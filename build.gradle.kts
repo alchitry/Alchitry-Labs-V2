@@ -26,7 +26,7 @@ plugins {
     id("at.stnwtr.gradle-secrets-plugin") version "1.0.1"
 }
 
-val versionText = "2.0.63"
+val versionText = "2.0.64"
 
 group = "com.alchitry"
 version = versionText
@@ -85,7 +85,7 @@ dependencies {
     implementation("io.github.vinceglb:filekit-dialogs:0.16.0")
     implementation("org.slf4j:slf4j-nop:2.0.20")
 
-    implementation("com.alchitry:Alchitry-Interface:1.0.2")
+    implementation("com.alchitry:Alchitry-Interface:1.0.3")
 
     linuxAmd64("org.jetbrains.compose.desktop:desktop-jvm-linux-x64:1.12.1")
     linuxAarch64("org.jetbrains.compose.desktop:desktop-jvm-linux-arm64:1.12.1")
