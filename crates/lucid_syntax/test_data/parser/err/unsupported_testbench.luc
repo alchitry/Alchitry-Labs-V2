@@ -1,0 +1,7 @@
+module Before () {}
+
+testbench bench {
+    module Fake () {}
+}
+
+module After () {}

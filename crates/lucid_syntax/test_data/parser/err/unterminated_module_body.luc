@@ -1,0 +1,3 @@
+module broken () {
+    sig value
+module kept () {}

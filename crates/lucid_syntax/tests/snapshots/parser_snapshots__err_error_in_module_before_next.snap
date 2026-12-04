@@ -1,0 +1,44 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..51
+  MODULE@0..33
+    MODULE_KW@0..6 "module"
+    NAME@6..13
+      WHITESPACE@6..7 " "
+      TYPE_ID@7..13 "broken"
+    PORT_LIST@13..16
+      WHITESPACE@13..14 " "
+      L_PAREN@14..15 "("
+      R_PAREN@15..16 ")"
+    MODULE_BODY@16..33
+      WHITESPACE@16..17 " "
+      L_BRACE@17..18 "{"
+      NEWLINE@18..19 "\n"
+      SIG_DEC@19..32
+        WHITESPACE@19..23 "    "
+        SIG_KW@23..26 "sig"
+        NAME@26..31
+          ERROR@26..31
+            WHITESPACE@26..27 " "
+            TEST_KW@27..31 "test"
+        SIGNAL_WIDTH@31..31
+        NEWLINE@31..32 "\n"
+      R_BRACE@32..33 "}"
+  NEWLINE@33..34 "\n"
+  MODULE@34..51
+    MODULE_KW@34..40 "module"
+    NAME@40..45
+      WHITESPACE@40..41 " "
+      TYPE_ID@41..45 "kept"
+    PORT_LIST@45..48
+      WHITESPACE@45..46 " "
+      L_PAREN@46..47 "("
+      R_PAREN@47..48 ")"
+    MODULE_BODY@48..51
+      WHITESPACE@48..49 " "
+      L_BRACE@49..50 "{"
+      R_BRACE@50..51 "}"
+
+error 27..31: expected name

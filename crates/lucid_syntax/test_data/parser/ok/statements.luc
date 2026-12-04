@@ -1,0 +1,31 @@
+module statements () {
+    const COUNT = 3
+    sig data[8] = 0
+    signed sig signedData[4] = 0;
+    dff state[1] (.clock(clk), .data(data))
+    enum Mode { Idle, Active,}
+    struct Packet { signed header[8], payload[16],}
+    Child u0[2] (.clk(clk), .out(data))
+    .port(clk) {
+        Child u1()
+        .inner(port) {
+            Child u2()
+        }
+    }
+    always {
+        sig temp[8]
+        temp = data
+        temp[0] = 1
+        if (temp) { temp = 0; } else { temp = 1; }
+        repeat (2, 3) { $display(1.0, temp); }
+        case (temp) {
+            0 +
+                1: temp = 1
+            default: temp = 0
+        }
+        case (temp) {
+            1: a
+            default: temp = 0
+        }
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "alchitry_cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "alchitry"
+path = "src/main.rs"
+
+[dependencies]
+lucid_syntax = { path = "../lucid_syntax" }

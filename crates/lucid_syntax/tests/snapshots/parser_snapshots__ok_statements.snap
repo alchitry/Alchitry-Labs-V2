@@ -1,0 +1,479 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..725
+  MODULE@0..725
+    MODULE_KW@0..6 "module"
+    NAME@6..17
+      WHITESPACE@6..7 " "
+      TYPE_ID@7..17 "statements"
+    PORT_LIST@17..20
+      WHITESPACE@17..18 " "
+      L_PAREN@18..19 "("
+      R_PAREN@19..20 ")"
+    MODULE_BODY@20..725
+      WHITESPACE@20..21 " "
+      L_BRACE@21..22 "{"
+      NEWLINE@22..23 "\n"
+      CONST_DEC@23..43
+        WHITESPACE@23..27 "    "
+        CONST_KW@27..32 "const"
+        NAME@32..38
+          WHITESPACE@32..33 " "
+          CONST_ID@33..38 "COUNT"
+        WHITESPACE@38..39 " "
+        EQ@39..40 "="
+        LITERAL@40..42
+          WHITESPACE@40..41 " "
+          INT@41..42 "3"
+        NEWLINE@42..43 "\n"
+      SIG_DEC@43..63
+        WHITESPACE@43..47 "    "
+        SIG_KW@47..50 "sig"
+        NAME@50..55
+          WHITESPACE@50..51 " "
+          TYPE_ID@51..55 "data"
+        SIGNAL_WIDTH@55..58
+          ARRAY_SIZE@55..58
+            L_BRACKET@55..56 "["
+            LITERAL@56..57
+              INT@56..57 "8"
+            R_BRACKET@57..58 "]"
+        WHITESPACE@58..59 " "
+        EQ@59..60 "="
+        LITERAL@60..62
+          WHITESPACE@60..61 " "
+          INT@61..62 "0"
+        NEWLINE@62..63 "\n"
+      SIG_DEC@63..96
+        WHITESPACE@63..67 "    "
+        SIGNED_KW@67..73 "signed"
+        WHITESPACE@73..74 " "
+        SIG_KW@74..77 "sig"
+        NAME@77..88
+          WHITESPACE@77..78 " "
+          TYPE_ID@78..88 "signedData"
+        SIGNAL_WIDTH@88..91
+          ARRAY_SIZE@88..91
+            L_BRACKET@88..89 "["
+            LITERAL@89..90
+              INT@89..90 "4"
+            R_BRACKET@90..91 "]"
+        WHITESPACE@91..92 " "
+        EQ@92..93 "="
+        LITERAL@93..95
+          WHITESPACE@93..94 " "
+          INT@94..95 "0"
+        SEMICOLON@95..96 ";"
+      NEWLINE@96..97 "\n"
+      DFF_DEC@97..141
+        WHITESPACE@97..101 "    "
+        DFF_KW@101..104 "dff"
+        NAME@104..110
+          WHITESPACE@104..105 " "
+          TYPE_ID@105..110 "state"
+        SIGNAL_WIDTH@110..113
+          ARRAY_SIZE@110..113
+            L_BRACKET@110..111 "["
+            LITERAL@111..112
+              INT@111..112 "1"
+            R_BRACKET@112..113 "]"
+        INST_CONS@113..140
+          WHITESPACE@113..114 " "
+          L_PAREN@114..115 "("
+          SIG_CON@115..126
+            DOT@115..116 "."
+            NAME@116..121
+              TYPE_ID@116..121 "clock"
+            L_PAREN@121..122 "("
+            SIGNAL@122..125
+              NAME@122..125
+                TYPE_ID@122..125 "clk"
+            R_PAREN@125..126 ")"
+          COMMA@126..127 ","
+          SIG_CON@127..139
+            WHITESPACE@127..128 " "
+            DOT@128..129 "."
+            NAME@129..133
+              TYPE_ID@129..133 "data"
+            L_PAREN@133..134 "("
+            SIGNAL@134..138
+              NAME@134..138
+                TYPE_ID@134..138 "data"
+            R_PAREN@138..139 ")"
+          R_PAREN@139..140 ")"
+        NEWLINE@140..141 "\n"
+      ENUM_DEC@141..172
+        WHITESPACE@141..145 "    "
+        ENUM_KW@145..149 "enum"
+        NAME@149..154
+          WHITESPACE@149..150 " "
+          SPACE_ID@150..154 "Mode"
+        WHITESPACE@154..155 " "
+        L_BRACE@155..156 "{"
+        NAME@156..161
+          WHITESPACE@156..157 " "
+          SPACE_ID@157..161 "Idle"
+        COMMA@161..162 ","
+        NAME@162..169
+          WHITESPACE@162..163 " "
+          SPACE_ID@163..169 "Active"
+        COMMA@169..170 ","
+        R_BRACE@170..171 "}"
+        NEWLINE@171..172 "\n"
+      STRUCT_DEC@172..224
+        WHITESPACE@172..176 "    "
+        STRUCT_KW@176..182 "struct"
+        NAME@182..189
+          WHITESPACE@182..183 " "
+          SPACE_ID@183..189 "Packet"
+        WHITESPACE@189..190 " "
+        L_BRACE@190..191 "{"
+        STRUCT_MEMBER@191..208
+          WHITESPACE@191..192 " "
+          SIGNED_KW@192..198 "signed"
+          NAME@198..205
+            WHITESPACE@198..199 " "
+            TYPE_ID@199..205 "header"
+          SIGNAL_WIDTH@205..208
+            ARRAY_SIZE@205..208
+              L_BRACKET@205..206 "["
+              LITERAL@206..207
+                INT@206..207 "8"
+              R_BRACKET@207..208 "]"
+        COMMA@208..209 ","
+        STRUCT_MEMBER@209..221
+          NAME@209..217
+            WHITESPACE@209..210 " "
+            TYPE_ID@210..217 "payload"
+          SIGNAL_WIDTH@217..221
+            ARRAY_SIZE@217..221
+              L_BRACKET@217..218 "["
+              LITERAL@218..220
+                INT@218..220 "16"
+              R_BRACKET@220..221 "]"
+        COMMA@221..222 ","
+        R_BRACE@222..223 "}"
+        NEWLINE@223..224 "\n"
+      MODULE_INST@224..264
+        NAME@224..233
+          WHITESPACE@224..228 "    "
+          SPACE_ID@228..233 "Child"
+        NAME@233..236
+          WHITESPACE@233..234 " "
+          TYPE_ID@234..236 "u0"
+        ARRAY_SIZE@236..239
+          L_BRACKET@236..237 "["
+          LITERAL@237..238
+            INT@237..238 "2"
+          R_BRACKET@238..239 "]"
+        INST_CONS@239..263
+          WHITESPACE@239..240 " "
+          L_PAREN@240..241 "("
+          SIG_CON@241..250
+            DOT@241..242 "."
+            NAME@242..245
+              TYPE_ID@242..245 "clk"
+            L_PAREN@245..246 "("
+            SIGNAL@246..249
+              NAME@246..249
+                TYPE_ID@246..249 "clk"
+            R_PAREN@249..250 ")"
+          COMMA@250..251 ","
+          SIG_CON@251..262
+            WHITESPACE@251..252 " "
+            DOT@252..253 "."
+            NAME@253..256
+              TYPE_ID@253..256 "out"
+            L_PAREN@256..257 "("
+            SIGNAL@257..261
+              NAME@257..261
+                TYPE_ID@257..261 "data"
+            R_PAREN@261..262 ")"
+          R_PAREN@262..263 ")"
+        NEWLINE@263..264 "\n"
+      ASSIGN_BLOCK@264..361
+        CON_LIST@264..278
+          SIG_CON@264..278
+            WHITESPACE@264..268 "    "
+            DOT@268..269 "."
+            NAME@269..273
+              TYPE_ID@269..273 "port"
+            L_PAREN@273..274 "("
+            SIGNAL@274..277
+              NAME@274..277
+                TYPE_ID@274..277 "clk"
+            R_PAREN@277..278 ")"
+        WHITESPACE@278..279 " "
+        L_BRACE@279..280 "{"
+        NEWLINE@280..281 "\n"
+        MODULE_INST@281..300
+          NAME@281..294
+            WHITESPACE@281..289 "        "
+            SPACE_ID@289..294 "Child"
+          NAME@294..297
+            WHITESPACE@294..295 " "
+            TYPE_ID@295..297 "u1"
+          INST_CONS@297..299
+            L_PAREN@297..298 "("
+            R_PAREN@298..299 ")"
+          NEWLINE@299..300 "\n"
+        ASSIGN_BLOCK@300..355
+          CON_LIST@300..320
+            SIG_CON@300..320
+              WHITESPACE@300..308 "        "
+              DOT@308..309 "."
+              NAME@309..314
+                TYPE_ID@309..314 "inner"
+              L_PAREN@314..315 "("
+              SIGNAL@315..319
+                NAME@315..319
+                  TYPE_ID@315..319 "port"
+              R_PAREN@319..320 ")"
+          WHITESPACE@320..321 " "
+          L_BRACE@321..322 "{"
+          NEWLINE@322..323 "\n"
+          MODULE_INST@323..346
+            NAME@323..340
+              WHITESPACE@323..335 "            "
+              SPACE_ID@335..340 "Child"
+            NAME@340..343
+              WHITESPACE@340..341 " "
+              TYPE_ID@341..343 "u2"
+            INST_CONS@343..345
+              L_PAREN@343..344 "("
+              R_PAREN@344..345 ")"
+            NEWLINE@345..346 "\n"
+          WHITESPACE@346..354 "        "
+          R_BRACE@354..355 "}"
+        NEWLINE@355..356 "\n"
+        WHITESPACE@356..360 "    "
+        R_BRACE@360..361 "}"
+      NEWLINE@361..362 "\n"
+      ALWAYS_BLOCK@362..723
+        WHITESPACE@362..366 "    "
+        ALWAYS_KW@366..372 "always"
+        BLOCK@372..723
+          WHITESPACE@372..373 " "
+          L_BRACE@373..374 "{"
+          NEWLINE@374..375 "\n"
+          SIG_DEC@375..395
+            WHITESPACE@375..383 "        "
+            SIG_KW@383..386 "sig"
+            NAME@386..391
+              WHITESPACE@386..387 " "
+              TYPE_ID@387..391 "temp"
+            SIGNAL_WIDTH@391..394
+              ARRAY_SIZE@391..394
+                L_BRACKET@391..392 "["
+                LITERAL@392..393
+                  INT@392..393 "8"
+                R_BRACKET@393..394 "]"
+            NEWLINE@394..395 "\n"
+          ASSIGN_STAT@395..415
+            SIGNAL@395..407
+              NAME@395..407
+                WHITESPACE@395..403 "        "
+                TYPE_ID@403..407 "temp"
+            WHITESPACE@407..408 " "
+            EQ@408..409 "="
+            SIGNAL@409..414
+              NAME@409..414
+                WHITESPACE@409..410 " "
+                TYPE_ID@410..414 "data"
+            NEWLINE@414..415 "\n"
+          ASSIGN_STAT@415..435
+            SIGNAL@415..430
+              NAME@415..427
+                WHITESPACE@415..423 "        "
+                TYPE_ID@423..427 "temp"
+              BIT_SELECTION@427..430
+                ARRAY_INDEX@427..430
+                  L_BRACKET@427..428 "["
+                  LITERAL@428..429
+                    INT@428..429 "0"
+                  R_BRACKET@429..430 "]"
+            WHITESPACE@430..431 " "
+            EQ@431..432 "="
+            LITERAL@432..434
+              WHITESPACE@432..433 " "
+              INT@433..434 "1"
+            NEWLINE@434..435 "\n"
+          IF_STAT@435..485
+            WHITESPACE@435..443 "        "
+            IF_KW@443..445 "if"
+            WHITESPACE@445..446 " "
+            L_PAREN@446..447 "("
+            SIGNAL@447..451
+              NAME@447..451
+                TYPE_ID@447..451 "temp"
+            R_PAREN@451..452 ")"
+            BLOCK@452..466
+              WHITESPACE@452..453 " "
+              L_BRACE@453..454 "{"
+              ASSIGN_STAT@454..464
+                SIGNAL@454..459
+                  NAME@454..459
+                    WHITESPACE@454..455 " "
+                    TYPE_ID@455..459 "temp"
+                WHITESPACE@459..460 " "
+                EQ@460..461 "="
+                LITERAL@461..463
+                  WHITESPACE@461..462 " "
+                  INT@462..463 "0"
+                SEMICOLON@463..464 ";"
+              WHITESPACE@464..465 " "
+              R_BRACE@465..466 "}"
+            ELSE_STAT@466..485
+              WHITESPACE@466..467 " "
+              ELSE_KW@467..471 "else"
+              BLOCK@471..485
+                WHITESPACE@471..472 " "
+                L_BRACE@472..473 "{"
+                ASSIGN_STAT@473..483
+                  SIGNAL@473..478
+                    NAME@473..478
+                      WHITESPACE@473..474 " "
+                      TYPE_ID@474..478 "temp"
+                  WHITESPACE@478..479 " "
+                  EQ@479..480 "="
+                  LITERAL@480..482
+                    WHITESPACE@480..481 " "
+                    INT@481..482 "1"
+                  SEMICOLON@482..483 ";"
+                WHITESPACE@483..484 " "
+                R_BRACE@484..485 "}"
+          NEWLINE@485..486 "\n"
+          REPEAT_STAT@486..532
+            WHITESPACE@486..494 "        "
+            REPEAT_KW@494..500 "repeat"
+            WHITESPACE@500..501 " "
+            L_PAREN@501..502 "("
+            LITERAL@502..503
+              INT@502..503 "2"
+            COMMA@503..504 ","
+            LITERAL@504..506
+              WHITESPACE@504..505 " "
+              INT@505..506 "3"
+            R_PAREN@506..507 ")"
+            BLOCK@507..532
+              WHITESPACE@507..508 " "
+              L_BRACE@508..509 "{"
+              FUNCTION_STAT@509..530
+                FUNCTION_CALL@509..529
+                  WHITESPACE@509..510 " "
+                  FUNCTION_ID@510..518 "$display"
+                  L_PAREN@518..519 "("
+                  LITERAL@519..522
+                    REAL@519..522 "1.0"
+                  COMMA@522..523 ","
+                  SIGNAL@523..528
+                    NAME@523..528
+                      WHITESPACE@523..524 " "
+                      TYPE_ID@524..528 "temp"
+                  R_PAREN@528..529 ")"
+                SEMICOLON@529..530 ";"
+              WHITESPACE@530..531 " "
+              R_BRACE@531..532 "}"
+          NEWLINE@532..533 "\n"
+          CASE_STAT@533..638
+            WHITESPACE@533..541 "        "
+            CASE_KW@541..545 "case"
+            WHITESPACE@545..546 " "
+            L_PAREN@546..547 "("
+            SIGNAL@547..551
+              NAME@547..551
+                TYPE_ID@547..551 "temp"
+            R_PAREN@551..552 ")"
+            WHITESPACE@552..553 " "
+            L_BRACE@553..554 "{"
+            NEWLINE@554..555 "\n"
+            CASE_ELEM@555..599
+              BIN_EXPR@555..588
+                LITERAL@555..568
+                  WHITESPACE@555..567 "            "
+                  INT@567..568 "0"
+                WHITESPACE@568..569 " "
+                PLUS@569..570 "+"
+                NEWLINE@570..571 "\n"
+                LITERAL@571..588
+                  WHITESPACE@571..587 "                "
+                  INT@587..588 "1"
+              COLON@588..589 ":"
+              CASE_BLOCK@589..599
+                ASSIGN_STAT@589..599
+                  SIGNAL@589..594
+                    NAME@589..594
+                      WHITESPACE@589..590 " "
+                      TYPE_ID@590..594 "temp"
+                  WHITESPACE@594..595 " "
+                  EQ@595..596 "="
+                  LITERAL@596..598
+                    WHITESPACE@596..597 " "
+                    INT@597..598 "1"
+                  NEWLINE@598..599 "\n"
+            CASE_ELEM@599..629
+              WHITESPACE@599..611 "            "
+              DEFAULT_KW@611..618 "default"
+              COLON@618..619 ":"
+              CASE_BLOCK@619..629
+                ASSIGN_STAT@619..629
+                  SIGNAL@619..624
+                    NAME@619..624
+                      WHITESPACE@619..620 " "
+                      TYPE_ID@620..624 "temp"
+                  WHITESPACE@624..625 " "
+                  EQ@625..626 "="
+                  LITERAL@626..628
+                    WHITESPACE@626..627 " "
+                    INT@627..628 "0"
+                  NEWLINE@628..629 "\n"
+            WHITESPACE@629..637 "        "
+            R_BRACE@637..638 "}"
+          NEWLINE@638..639 "\n"
+          CASE_STAT@639..717
+            WHITESPACE@639..647 "        "
+            CASE_KW@647..651 "case"
+            WHITESPACE@651..652 " "
+            L_PAREN@652..653 "("
+            SIGNAL@653..657
+              NAME@653..657
+                TYPE_ID@653..657 "temp"
+            R_PAREN@657..658 ")"
+            WHITESPACE@658..659 " "
+            L_BRACE@659..660 "{"
+            NEWLINE@660..661 "\n"
+            CASE_ELEM@661..678
+              LITERAL@661..674
+                WHITESPACE@661..673 "            "
+                INT@673..674 "1"
+              COLON@674..675 ":"
+              CASE_BLOCK@675..678
+                CASE_JUNK@675..678
+                  WHITESPACE@675..676 " "
+                  TYPE_ID@676..677 "a"
+                  NEWLINE@677..678 "\n"
+            CASE_ELEM@678..708
+              WHITESPACE@678..690 "            "
+              DEFAULT_KW@690..697 "default"
+              COLON@697..698 ":"
+              CASE_BLOCK@698..708
+                ASSIGN_STAT@698..708
+                  SIGNAL@698..703
+                    NAME@698..703
+                      WHITESPACE@698..699 " "
+                      TYPE_ID@699..703 "temp"
+                  WHITESPACE@703..704 " "
+                  EQ@704..705 "="
+                  LITERAL@705..707
+                    WHITESPACE@705..706 " "
+                    INT@706..707 "0"
+                  NEWLINE@707..708 "\n"
+            WHITESPACE@708..716 "        "
+            R_BRACE@716..717 "}"
+          NEWLINE@717..718 "\n"
+          WHITESPACE@718..722 "    "
+          R_BRACE@722..723 "}"
+      NEWLINE@723..724 "\n"
+      R_BRACE@724..725 "}"

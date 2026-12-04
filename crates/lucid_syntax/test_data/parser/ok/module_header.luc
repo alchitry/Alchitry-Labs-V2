@@ -1,0 +1,6 @@
+module blink #(WIDTH = 8, DEPTH ~ 4: 2) (
+    input clk,
+    signed output data [WIDTH],
+    output state <Bus.Data>,
+) {
+}

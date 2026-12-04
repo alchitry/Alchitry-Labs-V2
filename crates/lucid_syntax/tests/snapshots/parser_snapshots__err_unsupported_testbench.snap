@@ -1,0 +1,56 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..82
+  MODULE@0..19
+    MODULE_KW@0..6 "module"
+    NAME@6..13
+      WHITESPACE@6..7 " "
+      SPACE_ID@7..13 "Before"
+    PORT_LIST@13..16
+      WHITESPACE@13..14 " "
+      L_PAREN@14..15 "("
+      R_PAREN@15..16 ")"
+    MODULE_BODY@16..19
+      WHITESPACE@16..17 " "
+      L_BRACE@17..18 "{"
+      R_BRACE@18..19 "}"
+  NEWLINE@19..20 "\n"
+  NEWLINE@20..21 "\n"
+  ERROR@21..62
+    TESTBENCH_KW@21..30 "testbench"
+    WHITESPACE@30..31 " "
+    TYPE_ID@31..36 "bench"
+    WHITESPACE@36..37 " "
+    L_BRACE@37..38 "{"
+    NEWLINE@38..39 "\n"
+    WHITESPACE@39..43 "    "
+    MODULE_KW@43..49 "module"
+    WHITESPACE@49..50 " "
+    SPACE_ID@50..54 "Fake"
+    WHITESPACE@54..55 " "
+    L_PAREN@55..56 "("
+    R_PAREN@56..57 ")"
+    WHITESPACE@57..58 " "
+    L_BRACE@58..59 "{"
+    R_BRACE@59..60 "}"
+    NEWLINE@60..61 "\n"
+    R_BRACE@61..62 "}"
+  NEWLINE@62..63 "\n"
+  NEWLINE@63..64 "\n"
+  MODULE@64..82
+    MODULE_KW@64..70 "module"
+    NAME@70..76
+      WHITESPACE@70..71 " "
+      SPACE_ID@71..76 "After"
+    PORT_LIST@76..79
+      WHITESPACE@76..77 " "
+      L_PAREN@77..78 "("
+      R_PAREN@78..79 ")"
+    MODULE_BODY@79..82
+      WHITESPACE@79..80 " "
+      L_BRACE@80..81 "{"
+      R_BRACE@81..82 "}"
+
+error 21..62: testbenches are not supported; use a Python testbench

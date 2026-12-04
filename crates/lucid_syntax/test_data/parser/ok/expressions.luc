@@ -1,0 +1,24 @@
+module expressions #(
+    PRECEDENCE = a * b / c + d - e << f >> g <<< h >>> i & j ^ k | l < m > n == o != p >= q <= r && s || t ? u : v ? w : x,
+    REDUCE_OR = |a&b,
+    REDUCE_AND = &a|b,
+    REDUCE_XOR = ^a,
+    NEGATE = -a*b,
+    INVERT = ~a + !b,
+    GROUP = (a+b)*c,
+    LITERALS = 8hFF + b10 + d12 + 10 + "text",
+    LEFT_BIN = a - b - c,
+    TERNARY = a?b:c?d:e,
+    DUP = a x{b},
+    ARRAY = {a, b,},
+    CONCAT = c{a, b,},
+    CALL = $fn(1.0, a),
+    STRUCT = <Bus>(.left(a), .right()),
+    SELECT_INDEX = bus[2][1],
+    SELECT_CONST = bus[7:0],
+    SELECT_PLUS = bus[a+:b],
+    SELECT_MINUS = bus[a-:b],
+    MEMBER = bus[1].field[0],
+    NEWLINE = a
+        + b
+) () {}

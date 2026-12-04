@@ -1,0 +1,11 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..20
+  ERROR@0..20
+    TESTBENCH_KW@0..9 "testbench"
+    WHITESPACE@9..10 " "
+    TYPE_ID@10..20 "unfinished"
+
+error 0..20: testbenches are not supported; use a Python testbench

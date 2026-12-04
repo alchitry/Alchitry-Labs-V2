@@ -1,0 +1,7 @@
+module unsupported () {
+    sig before
+    test quick { sig hidden = 1 }
+    sig between
+    fun helper(value[8]) { value = 2 }
+    sig after
+}

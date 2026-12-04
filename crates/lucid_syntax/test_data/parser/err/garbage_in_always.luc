@@ -1,0 +1,6 @@
+module broken () {
+    always {
+        @
+        sig value
+    }
+}

@@ -1,0 +1,240 @@
+use rowan::{
+    Language, SyntaxElement as RowanSyntaxElement, SyntaxNode as RowanSyntaxNode,
+    SyntaxToken as RowanSyntaxToken,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u16)]
+#[allow(non_camel_case_types)]
+pub enum SyntaxKind {
+    // Tokens
+    GLOBAL_KW,
+    MODULE_KW,
+    TESTBENCH_KW,
+    INPUT_KW,
+    OUTPUT_KW,
+    INOUT_KW,
+    SIGNED_KW,
+    SIG_KW,
+    DFF_KW,
+    CONST_KW,
+    ENUM_KW,
+    STRUCT_KW,
+    FUN_KW,
+    TEST_KW,
+    ALWAYS_KW,
+    IF_KW,
+    ELSE_KW,
+    CASE_KW,
+    DEFAULT_KW,
+    REPEAT_KW,
+    HASH_PAREN,
+    HASH,
+    C_OPEN,
+    X_OPEN,
+    L_PAREN,
+    R_PAREN,
+    L_BRACKET,
+    R_BRACKET,
+    L_BRACE,
+    R_BRACE,
+    LT,
+    GT,
+    DOT,
+    COMMA,
+    SEMICOLON,
+    COLON,
+    EQ,
+    TILDE,
+    BANG,
+    MINUS,
+    PLUS,
+    STAR,
+    SLASH,
+    SHR,
+    SHL,
+    SHR_ARITH,
+    SHL_ARITH,
+    AMP,
+    CARET,
+    PIPE,
+    AND_AND,
+    OR_OR,
+    EQ_EQ,
+    NOT_EQ,
+    GE,
+    LE,
+    QUESTION,
+    HEX,
+    BIN,
+    DEC,
+    REAL,
+    INT,
+    STRING,
+    FUNCTION_ID,
+    TYPE_ID,
+    CONST_ID,
+    SPACE_ID,
+    NEWLINE,
+    WHITESPACE,
+    COMMENT,
+    BLOCK_COMMENT,
+    ERROR_TOKEN,
+
+    // Nodes
+    SOURCE_FILE,
+    GLOBAL,
+    MODULE,
+    PARAM_LIST,
+    PARAM_DEC,
+    PARAM_DEFAULT,
+    PARAM_CONSTRAINT,
+    PORT_LIST,
+    PORT_DEC,
+    PORT_DIRECTION,
+    SIGNAL_WIDTH,
+    ARRAY_SIZE,
+    STRUCT_TYPE,
+    STRUCT_CONST,
+    STRUCT_MEMBER_CONST,
+    MODULE_BODY,
+    CONST_DEC,
+    SIG_DEC,
+    DFF_DEC,
+    ENUM_DEC,
+    MODULE_INST,
+    INST_CONS,
+    CON_LIST,
+    SIG_CON,
+    PARAM_CON,
+    ASSIGN_BLOCK,
+    STRUCT_DEC,
+    STRUCT_MEMBER,
+    ALWAYS_BLOCK,
+    BLOCK,
+    ASSIGN_STAT,
+    CASE_STAT,
+    CASE_ELEM,
+    CASE_BLOCK,
+    CASE_JUNK,
+    IF_STAT,
+    ELSE_STAT,
+    REPEAT_STAT,
+    FUNCTION_STAT,
+    SIGNAL,
+    BIT_SELECTION,
+    ARRAY_INDEX,
+    BIT_SELECTOR_CONST,
+    BIT_SELECTOR_FIX_WIDTH,
+    NAME,
+    FUNCTION_CALL,
+    LITERAL,
+    GROUP_EXPR,
+    CONCAT_EXPR,
+    DUP_EXPR,
+    ARRAY_EXPR,
+    PREFIX_EXPR,
+    BIN_EXPR,
+    TERNARY_EXPR,
+    ERROR,
+    __LAST,
+}
+
+impl SyntaxKind {
+    pub const fn is_trivia(self) -> bool {
+        matches!(self, Self::WHITESPACE | Self::COMMENT | Self::BLOCK_COMMENT)
+    }
+
+    pub const fn is_token(self) -> bool {
+        (self as u16) < Self::SOURCE_FILE as u16
+    }
+
+    pub(crate) fn from_raw(raw: u16) -> Self {
+        assert!(
+            raw < Self::__LAST as u16,
+            "invalid Lucid syntax kind: {raw}"
+        );
+        // `SyntaxKind` is contiguous and repr(u16); Rowan only supplies values produced here.
+        unsafe { std::mem::transmute(raw) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LucidLanguage {}
+
+impl Language for LucidLanguage {
+    type Kind = SyntaxKind;
+
+    fn kind_from_raw(raw: rowan::SyntaxKind) -> Self::Kind {
+        SyntaxKind::from_raw(raw.0)
+    }
+
+    fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {
+        rowan::SyntaxKind(kind as u16)
+    }
+}
+
+pub type SyntaxNode = RowanSyntaxNode<LucidLanguage>;
+pub type SyntaxToken = RowanSyntaxToken<LucidLanguage>;
+pub type SyntaxElement = RowanSyntaxElement<LucidLanguage>;
+
+#[macro_export]
+macro_rules! T {
+    [global] => { $crate::syntax_kind::SyntaxKind::GLOBAL_KW };
+    [module] => { $crate::syntax_kind::SyntaxKind::MODULE_KW };
+    [testbench] => { $crate::syntax_kind::SyntaxKind::TESTBENCH_KW };
+    [input] => { $crate::syntax_kind::SyntaxKind::INPUT_KW };
+    [output] => { $crate::syntax_kind::SyntaxKind::OUTPUT_KW };
+    [inout] => { $crate::syntax_kind::SyntaxKind::INOUT_KW };
+    [signed] => { $crate::syntax_kind::SyntaxKind::SIGNED_KW };
+    [sig] => { $crate::syntax_kind::SyntaxKind::SIG_KW };
+    [dff] => { $crate::syntax_kind::SyntaxKind::DFF_KW };
+    [const] => { $crate::syntax_kind::SyntaxKind::CONST_KW };
+    [enum] => { $crate::syntax_kind::SyntaxKind::ENUM_KW };
+    [struct] => { $crate::syntax_kind::SyntaxKind::STRUCT_KW };
+    [fun] => { $crate::syntax_kind::SyntaxKind::FUN_KW };
+    [test] => { $crate::syntax_kind::SyntaxKind::TEST_KW };
+    [always] => { $crate::syntax_kind::SyntaxKind::ALWAYS_KW };
+    [if] => { $crate::syntax_kind::SyntaxKind::IF_KW };
+    [else] => { $crate::syntax_kind::SyntaxKind::ELSE_KW };
+    [case] => { $crate::syntax_kind::SyntaxKind::CASE_KW };
+    [default] => { $crate::syntax_kind::SyntaxKind::DEFAULT_KW };
+    [repeat] => { $crate::syntax_kind::SyntaxKind::REPEAT_KW };
+    [hash_paren] => { $crate::syntax_kind::SyntaxKind::HASH_PAREN };
+    [#] => { $crate::syntax_kind::SyntaxKind::HASH };
+    [c_open] => { $crate::syntax_kind::SyntaxKind::C_OPEN };
+    [x_open] => { $crate::syntax_kind::SyntaxKind::X_OPEN };
+    [l_paren] => { $crate::syntax_kind::SyntaxKind::L_PAREN };
+    [r_paren] => { $crate::syntax_kind::SyntaxKind::R_PAREN };
+    [l_bracket] => { $crate::syntax_kind::SyntaxKind::L_BRACKET };
+    [r_bracket] => { $crate::syntax_kind::SyntaxKind::R_BRACKET };
+    [l_brace] => { $crate::syntax_kind::SyntaxKind::L_BRACE };
+    [r_brace] => { $crate::syntax_kind::SyntaxKind::R_BRACE };
+    [<] => { $crate::syntax_kind::SyntaxKind::LT };
+    [>] => { $crate::syntax_kind::SyntaxKind::GT };
+    [.] => { $crate::syntax_kind::SyntaxKind::DOT };
+    [,] => { $crate::syntax_kind::SyntaxKind::COMMA };
+    [;] => { $crate::syntax_kind::SyntaxKind::SEMICOLON };
+    [:] => { $crate::syntax_kind::SyntaxKind::COLON };
+    [=] => { $crate::syntax_kind::SyntaxKind::EQ };
+    [~] => { $crate::syntax_kind::SyntaxKind::TILDE };
+    [!] => { $crate::syntax_kind::SyntaxKind::BANG };
+    [-] => { $crate::syntax_kind::SyntaxKind::MINUS };
+    [+] => { $crate::syntax_kind::SyntaxKind::PLUS };
+    [*] => { $crate::syntax_kind::SyntaxKind::STAR };
+    [/] => { $crate::syntax_kind::SyntaxKind::SLASH };
+    [>>] => { $crate::syntax_kind::SyntaxKind::SHR };
+    [<<] => { $crate::syntax_kind::SyntaxKind::SHL };
+    [>>>] => { $crate::syntax_kind::SyntaxKind::SHR_ARITH };
+    [<<<] => { $crate::syntax_kind::SyntaxKind::SHL_ARITH };
+    [&] => { $crate::syntax_kind::SyntaxKind::AMP };
+    [^] => { $crate::syntax_kind::SyntaxKind::CARET };
+    [|] => { $crate::syntax_kind::SyntaxKind::PIPE };
+    [&&] => { $crate::syntax_kind::SyntaxKind::AND_AND };
+    [||] => { $crate::syntax_kind::SyntaxKind::OR_OR };
+    [==] => { $crate::syntax_kind::SyntaxKind::EQ_EQ };
+    [!=] => { $crate::syntax_kind::SyntaxKind::NOT_EQ };
+    [>=] => { $crate::syntax_kind::SyntaxKind::GE };
+    [<=] => { $crate::syntax_kind::SyntaxKind::LE };
+    [?] => { $crate::syntax_kind::SyntaxKind::QUESTION };
+}

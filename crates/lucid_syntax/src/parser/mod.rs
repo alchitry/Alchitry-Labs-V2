@@ -1,0 +1,253 @@
+pub mod grammar;
+
+mod event;
+pub(crate) mod sink;
+
+use rowan::{TextRange, TextSize};
+
+use crate::{SyntaxError, SyntaxKind, Token};
+
+use self::event::Event;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TokenSet(u128);
+
+impl TokenSet {
+    pub const fn new(kinds: &[SyntaxKind]) -> Self {
+        let mut bits = 0;
+        let mut index = 0;
+        while index < kinds.len() {
+            let kind_index = kinds[index] as u16;
+            if kind_index < 128 {
+                bits |= 1u128 << kind_index;
+            }
+            index += 1;
+        }
+        Self(bits)
+    }
+
+    pub const fn contains(self, kind: SyntaxKind) -> bool {
+        let index = kind as u16;
+        index < 128 && self.0 & (1u128 << index) != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+pub struct Parser<'tokens> {
+    tokens: &'tokens [Token],
+    text: &'tokens str,
+    offsets: Vec<TextSize>,
+    pos: usize,
+    last_end: Option<TextSize>,
+    events: Vec<Event>,
+}
+
+impl<'tokens> Parser<'tokens> {
+    pub fn new(tokens: &'tokens [Token], text: &'tokens str) -> Self {
+        let mut offsets = Vec::with_capacity(tokens.len() + 1);
+        let mut offset = TextSize::from(0);
+        offsets.push(offset);
+        for token in tokens {
+            offset += token.len;
+            offsets.push(offset);
+        }
+        Self {
+            tokens,
+            text,
+            offsets,
+            pos: 0,
+            last_end: None,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn nth(&self, n: usize) -> Option<SyntaxKind> {
+        self.nth_index(n).map(|index| self.tokens[index].kind)
+    }
+
+    pub fn nth_text(&self, n: usize) -> Option<&'tokens str> {
+        let index = self.nth_index(n)?;
+        let start = u32::from(self.offsets[index]) as usize;
+        let end = u32::from(self.offsets[index + 1]) as usize;
+        self.text.get(start..end)
+    }
+
+    pub fn nth_skip_nls(&self, n: usize) -> Option<SyntaxKind> {
+        self.lookahead()
+            .filter(|kind| *kind != SyntaxKind::NEWLINE)
+            .nth(n)
+    }
+
+    pub fn lookahead(&self) -> impl Iterator<Item = SyntaxKind> + '_ {
+        self.tokens[self.pos..]
+            .iter()
+            .map(|token| token.kind)
+            .filter(|kind| !kind.is_trivia())
+    }
+
+    pub fn at(&self, kind: SyntaxKind) -> bool {
+        self.nth(0) == Some(kind)
+    }
+
+    pub fn at_skip_nls(&self, kind: SyntaxKind) -> bool {
+        self.nth_skip_nls(0) == Some(kind)
+    }
+
+    pub fn at_ts(&self, set: TokenSet) -> bool {
+        self.nth(0).is_some_and(|kind| set.contains(kind))
+    }
+
+    pub fn position(&self) -> usize {
+        self.nth_index(0).unwrap_or(self.tokens.len())
+    }
+
+    pub fn assert_progress(&self, before: usize) {
+        debug_assert!(
+            self.at_eof() || self.position() > before,
+            "parser loop made no progress at token index {before}"
+        );
+    }
+
+    pub fn at_eof(&self) -> bool {
+        self.nth(0).is_none()
+    }
+
+    pub fn bump(&mut self) -> Option<SyntaxKind> {
+        let index = self.nth_index(0)?;
+        let kind = self.tokens[index].kind;
+        self.events.push(Event::Token(index));
+        self.pos = index + 1;
+        self.last_end = Some(self.offsets[index + 1]);
+        Some(kind)
+    }
+
+    pub fn eat(&mut self, kind: SyntaxKind) -> bool {
+        if self.at(kind) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn eat_nls(&mut self) {
+        while self.eat(SyntaxKind::NEWLINE) {}
+    }
+
+    pub fn expect(&mut self, kind: SyntaxKind) -> bool {
+        if self.eat(kind) {
+            true
+        } else {
+            self.error(format!("expected {kind:?}"), self.current_range());
+            false
+        }
+    }
+
+    pub fn err_recover(&mut self, message: impl Into<String>, recovery: TokenSet) {
+        let marker = self.start();
+        self.error(message, self.current_range());
+        if !self.at_eof() && !self.at_ts(recovery) {
+            loop {
+                if self.at_eof() || self.at_ts(recovery) {
+                    break;
+                }
+                self.bump();
+            }
+        }
+        marker.complete(self, SyntaxKind::ERROR);
+    }
+
+    pub fn start(&mut self) -> Marker {
+        let pos = self.events.len();
+        self.events.push(Event::Start {
+            kind: None,
+            forward_parent: None,
+        });
+        Marker { pos }
+    }
+
+    pub fn error(&mut self, message: impl Into<String>, range: TextRange) {
+        self.events.push(Event::Error(SyntaxError {
+            message: message.into(),
+            range,
+        }));
+    }
+
+    pub fn error_range(&mut self, message: impl Into<String>, range: TextRange) {
+        self.error(message, range);
+    }
+
+    pub fn current_offset(&self) -> TextSize {
+        self.nth_index(0)
+            .map(|index| self.offsets[index])
+            .unwrap_or_else(|| *self.offsets.last().unwrap())
+    }
+
+    pub fn last_end(&self) -> Option<TextSize> {
+        self.last_end
+    }
+
+    pub(crate) fn into_events(self) -> Vec<Event> {
+        self.events
+    }
+
+    pub fn current_range(&self) -> TextRange {
+        if let Some(index) = self.nth_index(0) {
+            TextRange::new(self.offsets[index], self.offsets[index + 1])
+        } else {
+            TextRange::empty(self.current_offset())
+        }
+    }
+
+    fn nth_index(&self, n: usize) -> Option<usize> {
+        let mut remaining = n;
+        for index in self.pos..self.tokens.len() {
+            if self.tokens[index].kind.is_trivia() {
+                continue;
+            }
+            if remaining == 0 {
+                return Some(index);
+            }
+            remaining -= 1;
+        }
+        None
+    }
+}
+
+pub struct Marker {
+    pos: usize,
+}
+
+impl Marker {
+    pub fn complete(self, parser: &mut Parser<'_>, kind: SyntaxKind) -> CompletedMarker {
+        match &mut parser.events[self.pos] {
+            Event::Start { kind: slot, .. } => *slot = Some(kind),
+            _ => panic!("marker does not refer to a start event"),
+        }
+        parser.events.push(Event::Finish);
+        CompletedMarker { pos: self.pos }
+    }
+
+    pub fn abandon(self, parser: &mut Parser<'_>) {
+        parser.events[self.pos] = Event::Tombstone;
+    }
+}
+
+pub struct CompletedMarker {
+    pos: usize,
+}
+
+impl CompletedMarker {
+    pub fn precede(self, parser: &mut Parser<'_>) -> Marker {
+        let marker = parser.start();
+        let distance = marker.pos - self.pos;
+        match &mut parser.events[self.pos] {
+            Event::Start { forward_parent, .. } => *forward_parent = Some(distance),
+            _ => panic!("completed marker does not refer to a start event"),
+        }
+        marker
+    }
+}

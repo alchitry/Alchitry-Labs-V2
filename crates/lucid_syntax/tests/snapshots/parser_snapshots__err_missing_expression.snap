@@ -1,0 +1,47 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..54
+  MODULE@0..36
+    MODULE_KW@0..6 "module"
+    NAME@6..13
+      WHITESPACE@6..7 " "
+      TYPE_ID@7..13 "broken"
+    PORT_LIST@13..16
+      WHITESPACE@13..14 " "
+      L_PAREN@14..15 "("
+      R_PAREN@15..16 ")"
+    MODULE_BODY@16..36
+      WHITESPACE@16..17 " "
+      L_BRACE@17..18 "{"
+      NEWLINE@18..19 "\n"
+      SIG_DEC@19..35
+        WHITESPACE@19..23 "    "
+        SIG_KW@23..26 "sig"
+        NAME@26..32
+          WHITESPACE@26..27 " "
+          TYPE_ID@27..32 "value"
+        SIGNAL_WIDTH@32..32
+        WHITESPACE@32..33 " "
+        EQ@33..34 "="
+        NEWLINE@34..35 "\n"
+        ERROR@35..35
+      R_BRACE@35..36 "}"
+  NEWLINE@36..37 "\n"
+  MODULE@37..54
+    MODULE_KW@37..43 "module"
+    NAME@43..48
+      WHITESPACE@43..44 " "
+      TYPE_ID@44..48 "kept"
+    PORT_LIST@48..51
+      WHITESPACE@48..49 " "
+      L_PAREN@49..50 "("
+      R_PAREN@50..51 ")"
+    MODULE_BODY@51..54
+      WHITESPACE@51..52 " "
+      L_BRACE@52..53 "{"
+      R_BRACE@53..54 "}"
+
+error 35..36: expected expression
+error 35..36: expected NEWLINE

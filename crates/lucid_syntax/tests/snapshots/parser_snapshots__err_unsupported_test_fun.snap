@@ -1,0 +1,86 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..143
+  MODULE@0..143
+    MODULE_KW@0..6 "module"
+    NAME@6..18
+      WHITESPACE@6..7 " "
+      TYPE_ID@7..18 "unsupported"
+    PORT_LIST@18..21
+      WHITESPACE@18..19 " "
+      L_PAREN@19..20 "("
+      R_PAREN@20..21 ")"
+    MODULE_BODY@21..143
+      WHITESPACE@21..22 " "
+      L_BRACE@22..23 "{"
+      NEWLINE@23..24 "\n"
+      SIG_DEC@24..39
+        WHITESPACE@24..28 "    "
+        SIG_KW@28..31 "sig"
+        NAME@31..38
+          WHITESPACE@31..32 " "
+          TYPE_ID@32..38 "before"
+        SIGNAL_WIDTH@38..38
+        NEWLINE@38..39 "\n"
+      ERROR@39..72
+        WHITESPACE@39..43 "    "
+        TEST_KW@43..47 "test"
+        WHITESPACE@47..48 " "
+        TYPE_ID@48..53 "quick"
+        WHITESPACE@53..54 " "
+        L_BRACE@54..55 "{"
+        WHITESPACE@55..56 " "
+        SIG_KW@56..59 "sig"
+        WHITESPACE@59..60 " "
+        TYPE_ID@60..66 "hidden"
+        WHITESPACE@66..67 " "
+        EQ@67..68 "="
+        WHITESPACE@68..69 " "
+        INT@69..70 "1"
+        WHITESPACE@70..71 " "
+        R_BRACE@71..72 "}"
+      NEWLINE@72..73 "\n"
+      SIG_DEC@73..89
+        WHITESPACE@73..77 "    "
+        SIG_KW@77..80 "sig"
+        NAME@80..88
+          WHITESPACE@80..81 " "
+          TYPE_ID@81..88 "between"
+        SIGNAL_WIDTH@88..88
+        NEWLINE@88..89 "\n"
+      ERROR@89..127
+        WHITESPACE@89..93 "    "
+        FUN_KW@93..96 "fun"
+        WHITESPACE@96..97 " "
+        TYPE_ID@97..103 "helper"
+        L_PAREN@103..104 "("
+        TYPE_ID@104..109 "value"
+        L_BRACKET@109..110 "["
+        INT@110..111 "8"
+        R_BRACKET@111..112 "]"
+        R_PAREN@112..113 ")"
+        WHITESPACE@113..114 " "
+        L_BRACE@114..115 "{"
+        WHITESPACE@115..116 " "
+        TYPE_ID@116..121 "value"
+        WHITESPACE@121..122 " "
+        EQ@122..123 "="
+        WHITESPACE@123..124 " "
+        INT@124..125 "2"
+        WHITESPACE@125..126 " "
+        R_BRACE@126..127 "}"
+      NEWLINE@127..128 "\n"
+      SIG_DEC@128..142
+        WHITESPACE@128..132 "    "
+        SIG_KW@132..135 "sig"
+        NAME@135..141
+          WHITESPACE@135..136 " "
+          TYPE_ID@136..141 "after"
+        SIGNAL_WIDTH@141..141
+        NEWLINE@141..142 "\n"
+      R_BRACE@142..143 "}"
+
+error 43..72: test blocks are not supported; use a Python testbench
+error 93..127: fun blocks are not supported; use a Python testbench

@@ -1,0 +1,4 @@
+module broken () {
+    sig test
+}
+module kept () {}

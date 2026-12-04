@@ -1,0 +1,48 @@
+pub mod ast;
+pub mod error;
+pub mod lexer;
+pub mod parser;
+pub mod syntax_kind;
+
+use std::fmt::Write;
+
+use rowan::GreenNode;
+
+pub use error::SyntaxError;
+pub use lexer::{Token, lex};
+pub use syntax_kind::{LucidLanguage, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
+
+pub struct Parse {
+    green: GreenNode,
+    errors: Vec<SyntaxError>,
+}
+
+impl Parse {
+    pub fn syntax_node(&self) -> SyntaxNode {
+        SyntaxNode::new_root(self.green.clone())
+    }
+
+    pub fn errors(&self) -> &[SyntaxError] {
+        &self.errors
+    }
+
+    pub fn tree(&self) -> ast::SourceFile {
+        ast::SourceFile::cast(self.syntax_node()).expect("parse root is always a source file")
+    }
+
+    pub fn debug_tree(&self) -> String {
+        let mut output = format!("{:#?}", self.syntax_node());
+        for error in &self.errors {
+            let _ = write!(output, "\nerror {:?}: {}", error.range, error.message);
+        }
+        output
+    }
+}
+
+pub fn parse(text: &str) -> Parse {
+    let tokens = lex(text);
+    let mut parser = parser::Parser::new(&tokens, text);
+    parser::grammar::items::source(&mut parser);
+    let (green, errors) = parser::sink::finish(parser.into_events(), &tokens, text);
+    Parse { green, errors }
+}

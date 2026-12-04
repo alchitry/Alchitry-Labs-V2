@@ -1,0 +1,11 @@
+[package]
+name = "lucid_syntax"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+logos.workspace = true
+rowan.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

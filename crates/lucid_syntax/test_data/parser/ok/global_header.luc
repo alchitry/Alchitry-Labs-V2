@@ -1,0 +1,4 @@
+global Pins {
+    const LED = 1
+    enum Mode { Idle, On }
+}

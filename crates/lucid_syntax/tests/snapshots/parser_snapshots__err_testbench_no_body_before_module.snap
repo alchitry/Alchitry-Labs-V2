@@ -1,0 +1,25 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..38
+  ERROR@0..21
+    TESTBENCH_KW@0..9 "testbench"
+    WHITESPACE@9..10 " "
+    TYPE_ID@10..20 "unfinished"
+    NEWLINE@20..21 "\n"
+  MODULE@21..38
+    MODULE_KW@21..27 "module"
+    NAME@27..32
+      WHITESPACE@27..28 " "
+      TYPE_ID@28..32 "kept"
+    PORT_LIST@32..35
+      WHITESPACE@32..33 " "
+      L_PAREN@33..34 "("
+      R_PAREN@34..35 ")"
+    MODULE_BODY@35..38
+      WHITESPACE@35..36 " "
+      L_BRACE@36..37 "{"
+      R_BRACE@37..38 "}"
+
+error 0..21: testbenches are not supported; use a Python testbench
