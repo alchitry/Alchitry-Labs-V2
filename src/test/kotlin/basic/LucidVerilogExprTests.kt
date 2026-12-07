@@ -21,7 +21,8 @@ class LucidVerilogExprTests {
     private fun assertLucidMatchesVerilog(
         lucidExpr: String,
         vararg signals: Signal,
-        extraVerilogContext: String = ""
+        extraVerilogContext: String = "",
+        expectedLucidValue: Value? = null
     ) = runBlocking {
         val resolver = if (signals.isEmpty()) null else TestSignalResolver(*signals)
         val tester = SimpleLucidTester(lucidExpr, localSignalResolver = resolver)
@@ -41,6 +42,14 @@ class LucidVerilogExprTests {
 
         val lucidValue = tester.context.expr.resolve(exprCtx)?.value
             ?: error("No value resolved for Lucid expression \"$lucidExpr\"")
+
+        expectedLucidValue?.let { expected ->
+            assertEquals(
+                expected,
+                normalizeValue(lucidValue),
+                "Unexpected Lucid result for expression: \"$lucidExpr\""
+            )
+        }
 
         val verilogExpr = convertLucidExprToVerilog(lucidExpr, resolver)
 
@@ -257,6 +266,27 @@ class LucidVerilogExprTests {
         assertLucidMatchesVerilog("(4h5 > 8h10) ? 4hF : 8h00")
         assertLucidMatchesVerilog("1b0 ? 8h11 : (1b1 ? 8h22 : 8h33)")
         assertLucidMatchesVerilog("1b0 ? 4h1 : (1b1 ? 8h22 : 4h3)")
+
+        assertLucidMatchesVerilog(
+            "1b1 ? -4b1 : -4b0010",
+            expectedLucidValue = BitListValue("1111", 2, signed = true)
+        )
+        assertLucidMatchesVerilog(
+            "1b0 ? -4b1 : -8b00000010",
+            expectedLucidValue = BitListValue("11111110", 2, 8, signed = true)
+        )
+        assertLucidMatchesVerilog(
+            "1b1 ? -4b1 : 8b00000101",
+            expectedLucidValue = BitListValue("00001111", 2, 8, signed = false)
+        )
+        assertLucidMatchesVerilog(
+            "1b0 ? 8b00000101 : -4b1",
+            expectedLucidValue = BitListValue("00001111", 2, 8, signed = false)
+        )
+        assertLucidMatchesVerilog(
+            "1b0 ? 8b00000001 : 4b0010",
+            expectedLucidValue = BitListValue("00000010", 2, 8, signed = false)
+        )
     }
 
     @Test
@@ -618,6 +648,99 @@ class LucidVerilogExprTests {
         assertLucidMatchesVerilog("(a > b) ? a : b", sigA, sigB)
         assertLucidMatchesVerilog("(a > a4) ? a : a4", sigA, sigA4)
         assertLucidMatchesVerilog("(a4 > a) ? a4 : a", sigA4, sigA)
+
+        val sigSignedA4 = Signal(
+            "sa4",
+            SignalDirection.Both,
+            null,
+            BitListValue("1010", 2, width = 4, signed = true),
+            ExprType.Dynamic
+        )
+        val sigSignedA8 = Signal(
+            "sa8",
+            SignalDirection.Both,
+            null,
+            BitListValue("11111001", 2, width = 8, signed = true),
+            ExprType.Dynamic
+        )
+        val sigSignedB8 = Signal(
+            "sb8",
+            SignalDirection.Both,
+            null,
+            BitListValue("00000101", 2, width = 8, signed = true),
+            ExprType.Dynamic
+        )
+        val sigUnsigned8 = Signal(
+            "u8",
+            SignalDirection.Both,
+            null,
+            BitListValue("00000101", 2, width = 8, signed = false),
+            ExprType.Dynamic
+        )
+
+        assertLucidMatchesVerilog(
+            "sel ? sa4 : sa8",
+            sel,
+            sigSignedA4,
+            sigSignedA8,
+            expectedLucidValue = BitListValue("11111010", 2, 8, signed = true)
+        )
+        assertLucidMatchesVerilog(
+            "!sel ? sa4 : sa8",
+            sel,
+            sigSignedA4,
+            sigSignedA8,
+            expectedLucidValue = BitListValue("11111001", 2, 8, signed = true)
+        )
+        assertLucidMatchesVerilog(
+            "sel ? sa8 : sb8",
+            sel,
+            sigSignedA8,
+            sigSignedB8,
+            expectedLucidValue = BitListValue("11111001", 2, 8, signed = true)
+        )
+        assertLucidMatchesVerilog(
+            "!sel ? sa8 : sb8",
+            sel,
+            sigSignedA8,
+            sigSignedB8,
+            expectedLucidValue = BitListValue("00000101", 2, 8, signed = true)
+        )
+        assertLucidMatchesVerilog(
+            "sel ? sa4 : u8",
+            sel,
+            sigSignedA4,
+            sigUnsigned8,
+            expectedLucidValue = BitListValue("00001010", 2, 8, signed = false)
+        )
+        assertLucidMatchesVerilog(
+            "!sel ? sa4 : u8",
+            sel,
+            sigSignedA4,
+            sigUnsigned8,
+            expectedLucidValue = BitListValue("00000101", 2, 8, signed = false)
+        )
+        assertLucidMatchesVerilog(
+            "sel ? u8 : sa4",
+            sel,
+            sigUnsigned8,
+            sigSignedA4,
+            expectedLucidValue = BitListValue("00000101", 2, 8, signed = false)
+        )
+        assertLucidMatchesVerilog(
+            "!sel ? u8 : sa4",
+            sel,
+            sigUnsigned8,
+            sigSignedA4,
+            expectedLucidValue = BitListValue("00001010", 2, 8, signed = false)
+        )
+        assertLucidMatchesVerilog(
+            "sel ? sa8 : u8",
+            sel,
+            sigSignedA8,
+            sigUnsigned8,
+            expectedLucidValue = BitListValue("11111001", 2, 8, signed = false)
+        )
     }
 
     @Test

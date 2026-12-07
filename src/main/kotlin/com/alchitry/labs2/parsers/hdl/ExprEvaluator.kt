@@ -804,7 +804,12 @@ data class ExprEvaluator<T : ParserRuleContext>(
             return
         }
 
-        val value = if (cond.isTrue().lsb == Bit.B1) op1 else op2
+        val selectedValue = if (cond.isTrue().lsb == Bit.B1) op1 else op2
+        val value = if (op1 is SimpleValue && op2 is SimpleValue && selectedValue is SimpleValue) {
+            selectedValue.withSign(op1.signed && op2.signed)
+        } else {
+            selectedValue
+        }
         if (value.width != width) {
             exprs[ctx] = value.resizeToMatch(width).asExpr(type)
         } else {

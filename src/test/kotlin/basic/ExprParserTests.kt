@@ -786,6 +786,32 @@ internal class ExprParserTests {
     }
 
     @Test
+    fun testTernarySignedness() = runBlocking {
+        suspend fun assertTernary(expression: String, expected: BitListValue) {
+            val test = SimpleLucidTester(expression)
+            val tree = test.parser.expr().also { test.context.walk(it) }
+            val expr = test.context.expr.resolve(tree)!!
+
+            assertEquals(expected, expr.value, expression)
+            assertEquals(ExprType.Constant, expr.type)
+            assert(test.hasNoIssues)
+        }
+
+        assertTernary("1 ? -4b1 : -4b0010", BitListValue("1111", 2, signed = true))
+        assertTernary("0 ? -4b1 : -4b0010", BitListValue("1110", 2, signed = true))
+        assertTernary("1 ? -4b1 : -8b00000010", BitListValue("11111111", 2, 8, signed = true))
+        assertTernary("0 ? -4b1 : -8b00000010", BitListValue("11111110", 2, 8, signed = true))
+
+        assertTernary("1 ? -4b1 : 8b00000101", BitListValue("00001111", 2, 8, signed = false))
+        assertTernary("0 ? -4b1 : 8b00000101", BitListValue("00000101", 2, 8, signed = false))
+        assertTernary("1 ? 8b00000101 : -4b1", BitListValue("00000101", 2, 8, signed = false))
+        assertTernary("0 ? 8b00000101 : -4b1", BitListValue("00001111", 2, 8, signed = false))
+
+        assertTernary("1 ? 8b00000001 : 4b0010", BitListValue("00000001", 2, 8, signed = false))
+        assertTernary("0 ? 8b00000001 : 4b0010", BitListValue("00000010", 2, 8, signed = false))
+    }
+
+    @Test
     fun testInvert() = runBlocking {
         var test = SimpleLucidTester("!10")
         var tree = test.parser.expr().also { test.context.walk(it) }
