@@ -1,0 +1,9 @@
+//- file: a.luc
+module a () {
+    b instanceB ()
+}
+//- file: b.luc
+module b () {
+    a instanceA ()
+}
+//- top: a

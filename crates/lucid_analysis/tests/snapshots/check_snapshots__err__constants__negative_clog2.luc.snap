@@ -1,0 +1,5 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+negative_clog2.luc:1:33: error[L0202]: $clog2() argument must not be negative

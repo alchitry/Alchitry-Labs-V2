@@ -1,0 +1,521 @@
+mod decls;
+mod dff;
+mod instances;
+mod stmts;
+
+use std::collections::{HashMap, HashSet};
+
+use alchitry_diagnostics::{Diagnostic, Label, Origin, Severity};
+use lucid_syntax::ast;
+use num_traits::ToPrimitive;
+use salsa::Accumulator as _;
+use text_size::TextRange;
+
+use crate::codes;
+use crate::db::{Db, Diagnostics, Direction, ModuleId, ModuleRef, ParamEnv, Project, SourceFile};
+use crate::eval::{EvalDiagnostic, EvalScope, evaluate};
+use crate::global::GlobalScope;
+use crate::index::project_index;
+use crate::scope::Scope;
+use crate::signature::module_interface;
+use crate::syntax::parse_file;
+use crate::value::{Constness, ExprInfo, Value, Width};
+
+const INVALID_DIMENSIONS: &str = "L0201";
+const INVALID_CONSTANT: &str = "L0202";
+const WIDTH_TRUNCATION: &str = "L0205";
+const DECLARATION_NAME_CASE: &str = "L0301";
+const DUPLICATE_BODY_NAME: &str = "L0302";
+const WRITE_READ_ONLY: &str = "L0303";
+const INVALID_STATEMENT: &str = "L0304";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct SignalAccess {
+    pub name: String,
+    pub start: u32,
+    pub end: u32,
+    pub source: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ModuleFacts {
+    pub reads: Vec<SignalAccess>,
+    pub writes: Vec<SignalAccess>,
+    pub instances: Vec<InstanceFact>,
+    pub signals: Vec<SignalFact>,
+    pub always: Vec<AlwaysFlow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct AlwaysFlow {
+    pub source: u32,
+    pub start: u32,
+    pub end: u32,
+    pub latches: Vec<SignalAccess>,
+    pub read_before_write: Vec<SignalAccess>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum SignalKind {
+    Input,
+    Output,
+    InOut,
+    Sig,
+    Const,
+    DffD,
+    DffQ,
+    Temporary,
+    InstanceInput,
+    InstanceOutput,
+    InstanceInOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct SignalFact {
+    pub name: String,
+    pub kind: SignalKind,
+    pub start: u32,
+    pub end: u32,
+    pub connected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct InstanceFact {
+    pub module_name: String,
+    pub instance_name: String,
+    pub params: Vec<(String, ExprInfo)>,
+    pub array_sizes: Vec<u32>,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Declaration {
+    pub(crate) range: TextRange,
+}
+
+pub(crate) struct CheckContext<'db> {
+    pub(crate) db: &'db dyn Db,
+    pub(crate) file: SourceFile,
+    pub(crate) project: Project,
+    pub(crate) scope: Scope,
+    pub(crate) facts: ModuleFacts,
+    pub(crate) widths: HashMap<String, Width>,
+    pub(crate) directions: HashMap<String, Direction>,
+    pub(crate) declarations: HashMap<String, Declaration>,
+    pub(crate) readonly: HashSet<String>,
+    pub(crate) wired_instance_ports: HashSet<String>,
+    pub(crate) always_depth: usize,
+    pub(crate) current_source: u32,
+    pub(crate) next_source: u32,
+}
+
+#[salsa::tracked]
+pub fn check_module<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    env: ParamEnv<'db>,
+) -> ModuleFacts {
+    let file = module.file(db);
+    if project.extern_files(db).contains(&file) {
+        return ModuleFacts::default();
+    }
+    let parsed = parse_file(db, file);
+    let Some(ast_module) = parsed.tree().items().find_map(|item| match item {
+        ast::Item::Module(ast_module)
+            if ast_module
+                .name()
+                .is_some_and(|name| name.text() == *module.name(db)) =>
+        {
+            Some(ast_module)
+        }
+        _ => None,
+    }) else {
+        return ModuleFacts::default();
+    };
+
+    let index = project_index(db, project);
+    let globals = project_global_scope(db, project, index);
+    let interface = module_interface(db, project, ModuleRef::Lucid(module), env).clone();
+    let mut context = CheckContext {
+        db,
+        file,
+        project,
+        scope: Scope::new(globals),
+        facts: ModuleFacts::default(),
+        widths: HashMap::new(),
+        directions: HashMap::new(),
+        declarations: HashMap::new(),
+        readonly: HashSet::new(),
+        wired_instance_ports: ast_module
+            .body()
+            .into_iter()
+            .flat_map(|body| body.syntax().descendants())
+            .filter_map(ast::Signal::cast)
+            .filter_map(|signal| {
+                let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+                (names.len() >= 2).then(|| format!("{}.{}", names[0], names[1]))
+            })
+            .collect(),
+        always_depth: 0,
+        current_source: 0,
+        next_source: 1,
+    };
+
+    for (name, value) in env.values(db) {
+        context.scope.add_param(name.clone(), value.clone());
+        context.readonly.insert(name.clone());
+        context.declarations.insert(
+            name.clone(),
+            Declaration {
+                range: ast_module
+                    .param_list()
+                    .and_then(|params| {
+                        params.params().find(|param| {
+                            param
+                                .name()
+                                .is_some_and(|param_name| param_name.text() == *name)
+                        })
+                    })
+                    .and_then(|param| param.name())
+                    .map(|name| name.syntax().text_range())
+                    .unwrap_or_else(|| TextRange::empty(0.into())),
+            },
+        );
+    }
+    let ast_ports: Vec<_> = ast_module
+        .port_list()
+        .map(|ports| ports.ports().collect())
+        .unwrap_or_default();
+    for port in &interface.ports {
+        let width = ast_ports
+            .iter()
+            .find(|ast_port| ast_port.name().is_some_and(|name| name.text() == port.name))
+            .map(|ast_port| context.resolve_width(ast_port.width()))
+            .unwrap_or_else(|| port.width.clone());
+        context.scope.add_port(
+            port.name.clone(),
+            undefined_info(width.clone(), port.signed, Constness::Dynamic),
+        );
+        context.widths.insert(port.name.clone(), width);
+        context.directions.insert(port.name.clone(), port.direction);
+        if port.direction == Direction::Input {
+            context.readonly.insert(port.name.clone());
+        }
+        context.record_signal(
+            port.name.clone(),
+            match port.direction {
+                Direction::Input => SignalKind::Input,
+                Direction::Output => SignalKind::Output,
+                Direction::InOut => SignalKind::InOut,
+            },
+            ast_ports
+                .iter()
+                .find(|ast_port| ast_port.name().is_some_and(|name| name.text() == port.name))
+                .and_then(|ast_port| ast_port.name())
+                .map(|name| name.syntax().text_range())
+                .unwrap_or_else(|| TextRange::empty(0.into())),
+            true,
+        );
+        if let Some(name) = ast_module
+            .port_list()
+            .and_then(|ports| {
+                ports.ports().find(|port_dec| {
+                    port_dec
+                        .name()
+                        .is_some_and(|port_name| port_name.text() == port.name)
+                })
+            })
+            .and_then(|port| port.name())
+        {
+            context.declarations.insert(
+                port.name.clone(),
+                Declaration {
+                    range: name.syntax().text_range(),
+                },
+            );
+        }
+    }
+
+    if let Some(body) = ast_module.body() {
+        for stat in body.stats() {
+            context.check_stat(stat);
+        }
+    }
+    context.facts
+}
+
+impl<'db> CheckContext<'db> {
+    pub(crate) fn begin_driver_source(&mut self) -> u32 {
+        let previous = self.current_source;
+        self.current_source = self.next_source;
+        self.next_source = self.next_source.saturating_add(1);
+        previous
+    }
+
+    pub(crate) fn end_driver_source(&mut self, previous: u32) {
+        self.current_source = previous;
+    }
+    pub(crate) fn emit(
+        &self,
+        range: TextRange,
+        severity: Severity,
+        code: &'static str,
+        message: impl Into<String>,
+        labels: Vec<Label>,
+    ) {
+        let text = self.file.text(self.db);
+        let range_start = u32::from(range.start()) as usize;
+        let range_end = u32::from(range.end()) as usize;
+        let mut start = range_start.min(text.len());
+        let end = range_end.min(text.len()).max(start);
+        while let Some(character) = text
+            .get(start..end)
+            .and_then(|remaining| remaining.chars().next())
+            && character.is_whitespace()
+        {
+            start += character.len_utf8();
+        }
+        let range = TextRange::new((start as u32).into(), (end as u32).into());
+        Diagnostics(Diagnostic {
+            severity,
+            code,
+            message: message.into(),
+            file: self.file.id(self.db),
+            range,
+            labels,
+            notes: Vec::new(),
+            origin: Origin::LucidSemantic,
+        })
+        .accumulate(self.db);
+    }
+
+    pub(crate) fn evaluate(&self, expression: &ast::Expr) -> ExprInfo {
+        let mut diagnostics = Vec::new();
+        let result = evaluate(expression, &self.scope, &mut diagnostics);
+        for diagnostic in diagnostics {
+            self.emit_eval_diagnostic(diagnostic);
+        }
+        result
+    }
+
+    pub(crate) fn emit_eval_diagnostic(&self, diagnostic: EvalDiagnostic) {
+        self.emit(
+            diagnostic.range,
+            diagnostic.severity,
+            diagnostic.code,
+            diagnostic.message,
+            Vec::new(),
+        );
+    }
+
+    pub(crate) fn record_reads(&mut self, expression: &ast::Expr) {
+        for signal in expression
+            .syntax()
+            .descendants()
+            .filter_map(ast::Signal::cast)
+        {
+            let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+            let Some(base_name) = names.first() else {
+                continue;
+            };
+            let full_name = names.join(".");
+            let name = if self.widths.contains_key(&full_name) {
+                full_name
+            } else {
+                base_name.clone()
+            };
+            if self.widths.contains_key(&name) {
+                self.facts.reads.push(access_fact(
+                    &name,
+                    signal.syntax().text_range(),
+                    self.current_source,
+                ));
+                self.mark_instance_port_connected(&name);
+            }
+        }
+    }
+
+    pub(crate) fn record_write(&mut self, name: &str, range: TextRange) {
+        self.facts
+            .writes
+            .push(access_fact(name, range, self.current_source));
+        self.mark_instance_port_connected(name);
+    }
+
+    fn mark_instance_port_connected(&mut self, name: &str) {
+        if let Some(signal) = self
+            .facts
+            .signals
+            .iter_mut()
+            .find(|signal| signal.name == name)
+            && matches!(
+                signal.kind,
+                SignalKind::InstanceInput | SignalKind::InstanceOutput | SignalKind::InstanceInOut
+            )
+        {
+            signal.connected = true;
+        }
+    }
+
+    pub(crate) fn record_signal(
+        &mut self,
+        name: String,
+        kind: SignalKind,
+        range: TextRange,
+        connected: bool,
+    ) {
+        self.facts.signals.push(SignalFact {
+            name,
+            kind,
+            start: u32::from(range.start()),
+            end: u32::from(range.end()),
+            connected,
+        });
+    }
+
+    pub(crate) fn check_width_assignment(
+        &self,
+        target: &Width,
+        value: &ExprInfo,
+        range: TextRange,
+        context: &str,
+    ) {
+        if value.is_poisoned() || target.is_unknown() || value.width().is_unknown() {
+            return;
+        }
+        let source = value.width();
+        if !target.can_assign(&source) {
+            self.emit(
+                range,
+                Severity::Error,
+                INVALID_DIMENSIONS,
+                format!("{context} width is incompatible with the target"),
+                Vec::new(),
+            );
+        } else if target.will_truncate(&source) {
+            self.emit(
+                range,
+                Severity::Warning,
+                WIDTH_TRUNCATION,
+                format!("{context} value will be truncated"),
+                Vec::new(),
+            );
+        }
+    }
+
+    pub(crate) fn resolve_width(&self, width: Option<ast::SignalWidth>) -> Width {
+        let Some(width) = width else {
+            return Width::Bits(1);
+        };
+        let struct_path = width.struct_type();
+        let dimensions: Vec<_> = width.array_sizes().collect();
+        let is_struct = struct_path.is_some();
+        let mut result = if let Some(struct_path) = &struct_path {
+            let path: Vec<_> = struct_path.names().map(|name| name.text()).collect();
+            match self.scope.resolve_struct(&path) {
+                Some(struct_type) => Width::Struct(struct_type.id),
+                None => {
+                    self.emit(
+                        struct_path.syntax().text_range(),
+                        Severity::Error,
+                        codes::UNKNOWN_STRUCT,
+                        format!("Unknown struct type '{}'", path.join(".")),
+                        Vec::new(),
+                    );
+                    Width::Unknown
+                }
+            }
+        } else if let Some(packed_width) = dimensions.last() {
+            self.resolve_dimension(packed_width)
+                .map(Width::Bits)
+                .unwrap_or(Width::UnknownBits)
+        } else {
+            Width::Bits(1)
+        };
+        let array_dimensions = if is_struct {
+            dimensions.as_slice()
+        } else if !dimensions.is_empty() {
+            &dimensions[..dimensions.len() - 1]
+        } else {
+            dimensions.as_slice()
+        };
+        for size in array_dimensions.iter().rev() {
+            result = self
+                .resolve_dimension(size)
+                .map(|size| Width::Array(size, Box::new(result.clone())))
+                .unwrap_or_else(|| Width::UnknownArray(Box::new(result)));
+        }
+        result
+    }
+
+    pub(crate) fn resolve_dimension(&self, size: &ast::ArraySize) -> Option<u32> {
+        let expression = size.expr()?;
+        let value = self.evaluate(&expression);
+        if value.is_poisoned() || matches!(value.value, Value::Undefined(_)) {
+            return None;
+        }
+        let count = value
+            .constness
+            .is_known()
+            .then(|| value.value.integer())
+            .flatten()
+            .and_then(|value| value.to_u32());
+        match count {
+            Some(0) => {
+                self.emit(
+                    expression.syntax().text_range(),
+                    Severity::Error,
+                    INVALID_CONSTANT,
+                    "Array size must be greater than zero",
+                    Vec::new(),
+                );
+                None
+            }
+            Some(size) => Some(size),
+            None => {
+                self.emit(
+                    expression.syntax().text_range(),
+                    Severity::Error,
+                    INVALID_CONSTANT,
+                    "Array size must be a constant number that fits in an integer",
+                    Vec::new(),
+                );
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn undefined_info(width: Width, signed: bool, constness: Constness) -> ExprInfo {
+    let value = match width {
+        Width::Bits(width) if width <= 1_048_576 => Value::Bits(crate::value::BitList::new(
+            vec![crate::value::Bit::Bx; width as usize],
+            signed,
+        )),
+        width => Value::Undefined(width),
+    };
+    ExprInfo::new(value, constness)
+}
+
+fn project_global_scope(
+    db: &dyn Db,
+    project: Project,
+    index: &crate::index::ProjectIndex<'_>,
+) -> GlobalScope {
+    index
+        .globals
+        .first()
+        .map(|(_, global)| crate::global::global_scope(db, project, *global).clone())
+        .unwrap_or_default()
+}
+
+fn access_fact(name: &str, range: TextRange, source: u32) -> SignalAccess {
+    SignalAccess {
+        name: name.to_owned(),
+        start: u32::from(range.start()),
+        end: u32::from(range.end()),
+        source,
+    }
+}

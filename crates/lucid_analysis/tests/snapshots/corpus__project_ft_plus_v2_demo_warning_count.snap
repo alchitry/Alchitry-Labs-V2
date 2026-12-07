@@ -1,0 +1,5 @@
+---
+source: crates/lucid_analysis/tests/corpus.rs
+expression: warnings.to_string()
+---
+117

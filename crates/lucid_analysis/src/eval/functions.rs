@@ -1,0 +1,782 @@
+use alchitry_diagnostics::Severity;
+use lucid_syntax::{SyntaxKind, ast};
+use num_bigint::BigInt;
+use num_traits::{One, ToPrimitive, Zero};
+
+use crate::value::{Bit, BitList, Constness, ExprInfo, Value, Width};
+
+use super::{DiagnosticSink, Evaluator};
+
+enum FunctionArg {
+    Value(ExprInfo),
+    Real(f64),
+}
+
+impl FunctionArg {
+    fn constness(&self) -> Constness {
+        match self {
+            Self::Value(value) => value.constness,
+            Self::Real(_) => Constness::Constant,
+        }
+    }
+}
+
+impl<S: DiagnosticSink> Evaluator<'_, S> {
+    pub(crate) fn eval_function(&mut self, call: &ast::FunctionCall) -> ExprInfo {
+        let Some(token) = call.function_id() else {
+            return ExprInfo::poison();
+        };
+        let name = token.text().strip_prefix('$').unwrap_or(token.text());
+        if matches!(name, "tick" | "silent_tick" | "assert" | "print") {
+            self.emit(
+                call.syntax().text_range(),
+                Severity::Error,
+                "L0003",
+                format!("Test-only function ${name} is unsupported; use a Python testbench"),
+            );
+            return ExprInfo::poison();
+        }
+        let expressions: Vec<_> = call.args().collect();
+        if !valid_arg_count(name, expressions.len()) {
+            self.emit(
+                call.syntax().text_range(),
+                Severity::Error,
+                "L0204",
+                format!("${name}() received an invalid number of arguments"),
+            );
+            return ExprInfo::poison();
+        }
+        if !is_builtin(name) {
+            if !self.scope.has_function(name) {
+                self.emit(
+                    call.syntax().text_range(),
+                    Severity::Error,
+                    "L0112",
+                    format!("Unknown function '${name}'"),
+                );
+            }
+            return ExprInfo::poison();
+        }
+        let mut args = Vec::with_capacity(expressions.len());
+        for expression in &expressions {
+            if matches!(name, "fixed_point" | "c_fixed_point" | "f_fixed_point")
+                && let Some(real) = real_literal(expression)
+            {
+                args.push(FunctionArg::Real(real));
+            } else {
+                args.push(FunctionArg::Value(self.evaluate(expression)));
+            }
+        }
+        if args
+            .iter()
+            .any(|arg| matches!(arg, FunctionArg::Value(info) if info.is_poisoned()))
+        {
+            return ExprInfo::poison();
+        }
+        let input_constness = args
+            .iter()
+            .map(FunctionArg::constness)
+            .fold(Constness::Constant, Constness::combine);
+        let constness = match name {
+            "clog2" | "pow" | "cdiv" | "fixed_point" | "c_fixed_point" | "f_fixed_point" => {
+                input_constness.combine(Constness::Known)
+            }
+            "width" => Constness::Known,
+            "is_sim" => Constness::Fixed,
+            _ => input_constness,
+        };
+        let range = call.syntax().text_range();
+        match name {
+            "clog2" => self.clog2(&args, &expressions, range, constness),
+            "pow" => self.pow(&args, &expressions, range, constness),
+            "reverse" => self.reverse(&args, range, constness),
+            "flatten" => self.flatten(&args, range, constness),
+            "build" => self.build(&args, &expressions, range, constness),
+            "signed" => self.signedness(&args, range, constness, true),
+            "unsigned" => self.signedness(&args, range, constness, false),
+            "cdiv" => self.cdiv(&args, &expressions, range, constness),
+            "resize" => self.resize(&args, &expressions, range, constness),
+            "width" => self.width(&args, &expressions, range, constness),
+            "fixed_point" | "c_fixed_point" | "f_fixed_point" => {
+                self.fixed_point(&args, &expressions, range, constness)
+            }
+            "is_sim" => ExprInfo::new(
+                Value::Bits(BitList::from_bigint(&BigInt::zero(), 1, false)),
+                Constness::Fixed,
+            ),
+            _ => ExprInfo::poison(),
+        }
+    }
+
+    fn clog2(
+        &mut self,
+        args: &[FunctionArg],
+        expressions: &[ast::Expr],
+        _range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let Some(value) = self.constant_arg(&args[0], expressions[0].syntax().text_range()) else {
+            return ExprInfo::poison();
+        };
+        if value.sign() == num_bigint::Sign::Minus {
+            self.emit(
+                expressions[0].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "$clog2() argument must not be negative",
+            );
+            return ExprInfo::poison();
+        }
+        let result = if value.is_zero() {
+            BigInt::zero()
+        } else {
+            BigInt::from((&value - BigInt::one()).bits())
+        };
+        let width = BitList::minimum_bits(&result);
+        ExprInfo::new(
+            Value::Bits(BitList::from_bigint(&result, width, false)),
+            constness,
+        )
+    }
+
+    fn pow(
+        &mut self,
+        args: &[FunctionArg],
+        expressions: &[ast::Expr],
+        range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let Some(base) = self.constant_arg(&args[0], expressions[0].syntax().text_range()) else {
+            return ExprInfo::poison();
+        };
+        let Some(exponent) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
+        else {
+            return ExprInfo::poison();
+        };
+        if exponent.sign() == num_bigint::Sign::Minus {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "$pow() exponent must not be negative",
+            );
+            return ExprInfo::poison();
+        }
+        let Some(exponent) = exponent.to_u32() else {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "$pow() exponent must fit in 32 bits",
+            );
+            return ExprInfo::poison();
+        };
+        if exponent > 1_000_000 {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "$pow() result is too large to evaluate",
+            );
+            return ExprInfo::poison();
+        }
+        let result = base.pow(exponent);
+        let width = BitList::minimum_bits(&result);
+        ExprInfo::new(
+            Value::Bits(BitList::from_bigint(&result, width, false)),
+            constness,
+        )
+    }
+
+    fn reverse(
+        &mut self,
+        args: &[FunctionArg],
+        range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let FunctionArg::Value(value) = &args[0] else {
+            return ExprInfo::poison();
+        };
+        if !value.width().is_simple() && !value.width().is_array() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0204",
+                "$reverse() requires a flat value or array",
+            );
+            return ExprInfo::poison();
+        }
+        match &value.value {
+            Value::Bits(bits) => ExprInfo::new(
+                Value::Bits(BitList::new(
+                    bits.bits.iter().rev().copied().collect(),
+                    bits.signed,
+                )),
+                constness,
+            ),
+            Value::Undefined(width) => ExprInfo::undefined(width.clone(), constness),
+            Value::Array(values) => ExprInfo::new(
+                Value::Array(values.iter().rev().cloned().collect()),
+                constness,
+            ),
+            _ => ExprInfo::poison(),
+        }
+    }
+
+    fn flatten(
+        &mut self,
+        args: &[FunctionArg],
+        range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let FunctionArg::Value(value) = &args[0] else {
+            return ExprInfo::poison();
+        };
+        if !value.width().is_array() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0204",
+                "$flatten() requires an array value",
+            );
+            return ExprInfo::poison();
+        }
+        let Some(bit_width) = value
+            .width()
+            .bit_count()
+            .and_then(|width| u32::try_from(width).ok())
+        else {
+            return ExprInfo::undefined(Width::UnknownBits, constness);
+        };
+        match flatten_value(&value.value) {
+            Some(bits) => ExprInfo::new(Value::Bits(BitList::new(bits, false)), constness),
+            None if matches!(value.value, Value::Undefined(_)) => {
+                ExprInfo::undefined(Width::Bits(bit_width), constness)
+            }
+            None => {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    "L0204",
+                    "$flatten() cannot flatten structs",
+                );
+                ExprInfo::poison()
+            }
+        }
+    }
+
+    fn build(
+        &mut self,
+        args: &[FunctionArg],
+        expressions: &[ast::Expr],
+        range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let FunctionArg::Value(value) = &args[0] else {
+            return ExprInfo::poison();
+        };
+        let bits = match &value.value {
+            Value::Bits(bits) => Some(bits),
+            Value::Undefined(Width::Bits(_)) => None,
+            Value::Undefined(Width::UnknownBits) => None,
+            _ => {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    "L0204",
+                    "$build() requires a flat value",
+                );
+                return ExprInfo::poison();
+            }
+        };
+        let mut dimensions = Vec::new();
+        let mut factor = 1u64;
+        for (index, arg) in args.iter().enumerate().skip(1) {
+            let Some(raw_dimension) =
+                self.constant_arg(arg, expressions[index].syntax().text_range())
+            else {
+                if matches!(arg, FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+                {
+                    return ExprInfo::undefined(Width::Unknown, constness);
+                }
+                return ExprInfo::poison();
+            };
+            let Some(dimension) = raw_dimension.to_u32() else {
+                self.emit(
+                    expressions[index].syntax().text_range(),
+                    Severity::Error,
+                    "L0202",
+                    "$build() dimensions must be positive 32-bit constants",
+                );
+                return ExprInfo::poison();
+            };
+            if dimension == 0 {
+                self.emit(
+                    expressions[index].syntax().text_range(),
+                    Severity::Error,
+                    "L0202",
+                    "$build() dimensions must be greater than zero",
+                );
+                return ExprInfo::poison();
+            }
+            factor = match factor.checked_mul(u64::from(dimension)) {
+                Some(factor) => factor,
+                None => {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        "L0202",
+                        "$build() dimensions are too large",
+                    );
+                    return ExprInfo::poison();
+                }
+            };
+            dimensions.push(dimension);
+        }
+        let input_width = match value.width() {
+            Width::Bits(width) => Some(width),
+            Width::UnknownBits => None,
+            _ => None,
+        };
+        if input_width.is_some_and(|width| u64::from(width) % factor != 0) {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0204",
+                "$build() dimensions must divide the input width evenly",
+            );
+            return ExprInfo::poison();
+        }
+        let Some(bits) = bits else {
+            return ExprInfo::undefined(
+                input_width
+                    .map(|width| build_width(&dimensions, width))
+                    .unwrap_or_else(|| build_unknown_width(&dimensions)),
+                constness,
+            );
+        };
+        let built = build_bits(&bits.bits, &dimensions)
+            .unwrap_or_else(|| Value::Undefined(build_width(&dimensions, bits.width())));
+        ExprInfo::new(built, constness)
+    }
+
+    fn signedness(
+        &mut self,
+        args: &[FunctionArg],
+        range: rowan::TextRange,
+        constness: Constness,
+        signed: bool,
+    ) -> ExprInfo {
+        let FunctionArg::Value(value) = &args[0] else {
+            return ExprInfo::poison();
+        };
+        if !value.width().is_simple() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0204",
+                "Only single-dimensional values can use $signed() or $unsigned()",
+            );
+            return ExprInfo::poison();
+        }
+        match &value.value {
+            Value::Bits(bits) => ExprInfo::new(
+                Value::Bits(BitList::new(bits.bits.clone(), signed)),
+                constness,
+            ),
+            Value::Undefined(width) => ExprInfo::undefined(width.clone(), constness),
+            _ => ExprInfo::poison(),
+        }
+    }
+
+    fn cdiv(
+        &mut self,
+        args: &[FunctionArg],
+        expressions: &[ast::Expr],
+        _range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let Some(numerator) = self.constant_arg(&args[0], expressions[0].syntax().text_range())
+        else {
+            return ExprInfo::poison();
+        };
+        let Some(denominator) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
+        else {
+            return ExprInfo::poison();
+        };
+        if denominator.is_zero() {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "$cdiv() divisor must not be zero",
+            );
+            return ExprInfo::poison();
+        }
+        let quotient = &numerator / &denominator;
+        let remainder = &numerator % &denominator;
+        let result = if remainder.is_zero() {
+            quotient
+        } else if numerator.sign() == denominator.sign() {
+            quotient + 1
+        } else {
+            quotient
+        };
+        let width = BitList::minimum_bits(&result);
+        ExprInfo::new(
+            Value::Bits(BitList::from_bigint(&result, width, true)),
+            constness,
+        )
+    }
+
+    fn resize(
+        &mut self,
+        args: &[FunctionArg],
+        expressions: &[ast::Expr],
+        range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let FunctionArg::Value(value) = &args[0] else {
+            return ExprInfo::poison();
+        };
+        let Some(raw_size) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
+        else {
+            if matches!(&args[1], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+            {
+                return ExprInfo::undefined(Width::Unknown, constness);
+            }
+            return ExprInfo::poison();
+        };
+        let Some(size) = raw_size.to_u32() else {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "$resize() size must fit in 32 bits",
+            );
+            return ExprInfo::poison();
+        };
+        if size == 0 {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "$resize() size must be greater than zero",
+            );
+            return ExprInfo::poison();
+        }
+        if !value.width().is_simple() && !matches!(value.width(), Width::Unknown) {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0204",
+                "$resize() only accepts a flat value",
+            );
+            return ExprInfo::poison();
+        }
+        match &value.value {
+            Value::Bits(bits) => ExprInfo::new(Value::Bits(bits.resize(size)), constness),
+            Value::Undefined(_) => ExprInfo::undefined(Width::Bits(size), constness),
+            _ => ExprInfo::poison(),
+        }
+    }
+
+    fn width(
+        &mut self,
+        args: &[FunctionArg],
+        expressions: &[ast::Expr],
+        range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let FunctionArg::Value(value) = &args[0] else {
+            return ExprInfo::poison();
+        };
+        if value.width().is_unknown() {
+            return ExprInfo::undefined(Width::UnknownBits, constness);
+        }
+        let dimensions = width_dimensions(&value.width());
+        if args.len() == 1 {
+            let Some(width) = value
+                .width()
+                .bit_count()
+                .and_then(|width| u32::try_from(width).ok())
+            else {
+                return ExprInfo::undefined(Width::UnknownBits, constness);
+            };
+            return int_result(BigInt::from(width), constness);
+        }
+        let Some(raw_index) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
+        else {
+            if matches!(&args[1], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+            {
+                return ExprInfo::undefined(Width::UnknownBits, constness);
+            }
+            return ExprInfo::poison();
+        };
+        let Some(index) = raw_index.to_usize() else {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "$width() dimension index must be a non-negative integer",
+            );
+            return ExprInfo::poison();
+        };
+        let Some(size) = dimensions.get(index).copied() else {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0203",
+                "$width() dimension index is out of range",
+            );
+            return ExprInfo::poison();
+        };
+        int_result(BigInt::from(size), constness)
+    }
+
+    fn fixed_point(
+        &mut self,
+        args: &[FunctionArg],
+        expressions: &[ast::Expr],
+        range: rowan::TextRange,
+        constness: Constness,
+    ) -> ExprInfo {
+        let number = match &args[0] {
+            FunctionArg::Real(value) => *value,
+            FunctionArg::Value(value) => match value.value.integer() {
+                Some(value) => value.to_f64().unwrap_or(f64::NAN),
+                None => f64::NAN,
+            },
+        };
+        if !number.is_finite() {
+            self.emit(
+                expressions[0].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "Fixed-point value must be a finite number",
+            );
+            return ExprInfo::poison();
+        }
+        let Some(integer_size) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
+        else {
+            if matches!(&args[1], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+            {
+                return ExprInfo::undefined(Width::UnknownBits, constness);
+            }
+            return ExprInfo::poison();
+        };
+        let Some(integer_bits) = integer_size.to_u32() else {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "Fixed-point integer width must fit in 32 bits",
+            );
+            return ExprInfo::poison();
+        };
+        let Some(fraction_size) = self.constant_arg(&args[2], expressions[2].syntax().text_range())
+        else {
+            if matches!(&args[2], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+            {
+                return ExprInfo::undefined(Width::UnknownBits, constness);
+            }
+            return ExprInfo::poison();
+        };
+        let Some(fractional_bits) = fraction_size.to_u32() else {
+            self.emit(
+                expressions[2].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "Fixed-point fractional width must fit in 32 bits",
+            );
+            return ExprInfo::poison();
+        };
+        let Some(width) = integer_bits.checked_add(fractional_bits) else {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "Fixed-point width is too large",
+            );
+            return ExprInfo::poison();
+        };
+        if width == 0 {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "Fixed-point width must be greater than zero",
+            );
+            return ExprInfo::poison();
+        }
+        let scale = 2f64.powi(i32::try_from(fractional_bits).unwrap_or(i32::MAX));
+        let scaled = (number * scale).round();
+        if !scaled.is_finite() || scaled < i128::MIN as f64 || scaled > i128::MAX as f64 {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "Fixed-point value is out of range",
+            );
+            return ExprInfo::poison();
+        }
+        let value = BigInt::from(scaled as i128);
+        ExprInfo::new(
+            Value::Bits(BitList::from_bigint(&value, width, true)),
+            constness,
+        )
+    }
+
+    fn constant_arg(&mut self, arg: &FunctionArg, range: rowan::TextRange) -> Option<BigInt> {
+        let FunctionArg::Value(info) = arg else {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "This function argument must be a number",
+            );
+            return None;
+        };
+        if !info.constness.is_known() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "This function can only be used on constants",
+            );
+            return None;
+        }
+        if matches!(info.value, Value::Undefined(_)) {
+            return None;
+        }
+        match info.value.integer() {
+            Some(value) => Some(value),
+            None => {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    "L0202",
+                    "Function argument must be a number without x or z bits",
+                );
+                None
+            }
+        }
+    }
+}
+
+fn is_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "clog2"
+            | "pow"
+            | "reverse"
+            | "flatten"
+            | "build"
+            | "signed"
+            | "unsigned"
+            | "cdiv"
+            | "resize"
+            | "width"
+            | "fixed_point"
+            | "c_fixed_point"
+            | "f_fixed_point"
+            | "is_sim"
+    )
+}
+
+fn valid_arg_count(name: &str, count: usize) -> bool {
+    match name {
+        "clog2" | "reverse" | "flatten" | "signed" | "unsigned" => count == 1,
+        "pow" | "cdiv" | "resize" => count == 2,
+        "build" => count >= 2,
+        "width" => count >= 1,
+        "fixed_point" | "c_fixed_point" | "f_fixed_point" => count == 3,
+        "is_sim" | "tick" | "silent_tick" => count == 0,
+        "assert" => count == 1,
+        "print" => true,
+        _ => true,
+    }
+}
+
+fn real_literal(expression: &ast::Expr) -> Option<f64> {
+    let ast::Expr::Literal(literal) = expression else {
+        return None;
+    };
+    let token = literal.token()?;
+    (token.kind() == SyntaxKind::REAL)
+        .then(|| token.text().parse::<f64>().ok())
+        .flatten()
+}
+
+fn int_result(value: BigInt, constness: Constness) -> ExprInfo {
+    let width = BitList::minimum_bits(&value);
+    ExprInfo::new(
+        Value::Bits(BitList::from_bigint(&value, width, false)),
+        constness,
+    )
+}
+
+fn flatten_value(value: &Value) -> Option<Vec<Bit>> {
+    match value {
+        Value::Bits(bits) => Some(bits.bits.clone()),
+        Value::Array(values) => values.iter().try_fold(Vec::new(), |mut bits, value| {
+            bits.extend(flatten_value(value)?);
+            Some(bits)
+        }),
+        Value::Struct(_, _) | Value::Undefined(_) => None,
+    }
+}
+
+fn build_bits(bits: &[Bit], dimensions: &[u32]) -> Option<Value> {
+    let size = usize::try_from(*dimensions.first()?).ok()?;
+    let step = bits.len().checked_div(size)?;
+    let mut values = Vec::with_capacity(size);
+    for index in 0..size {
+        let start = step.checked_mul(index)?;
+        let end = start.checked_add(step)?;
+        let child = &bits[start..end];
+        if dimensions.len() == 1 {
+            values.push(Value::Bits(BitList::new(child.to_vec(), false)));
+        } else {
+            values.push(build_bits(child, &dimensions[1..])?);
+        }
+    }
+    Some(Value::Array(values))
+}
+
+fn build_width(dimensions: &[u32], bit_width: u32) -> Width {
+    let factor = dimensions.iter().try_fold(1u64, |factor, dimension| {
+        factor.checked_mul(u64::from(*dimension))
+    });
+    let leaf = factor
+        .and_then(|factor| u64::from(bit_width).checked_div(factor))
+        .and_then(|width| u32::try_from(width).ok())
+        .map(Width::Bits)
+        .unwrap_or(Width::UnknownBits);
+    dimensions.iter().rev().fold(leaf, |inner, dimension| {
+        Width::Array(*dimension, Box::new(inner))
+    })
+}
+
+fn build_unknown_width(dimensions: &[u32]) -> Width {
+    dimensions
+        .iter()
+        .rev()
+        .fold(Width::UnknownBits, |inner, dimension| {
+            Width::Array(*dimension, Box::new(inner))
+        })
+}
+
+fn width_dimensions(width: &Width) -> Vec<u32> {
+    match width {
+        Width::Bits(size) => vec![*size],
+        Width::Array(size, inner) => {
+            let mut dimensions = vec![*size];
+            dimensions.extend(width_dimensions(inner));
+            dimensions
+        }
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown | Width::Struct(_) => {
+            Vec::new()
+        }
+    }
+}

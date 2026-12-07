@@ -1,0 +1,5 @@
+module dffs (input clk, input rst, input arst, output q1, output q2) {
+    sig d[8] = 0
+    dff missingClock[8] (.d(d), .q(q1))
+    dff bothResets[8] (.clk(clk), .rst(rst), .arst(arst), .d(d), .q(q2))
+}

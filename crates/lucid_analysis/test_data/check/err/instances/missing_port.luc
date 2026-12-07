@@ -1,0 +1,6 @@
+//- file: child.luc
+module child (input data[8], input ready) {}
+//- file: top.luc
+module top (input data[8]) {
+    child u (.data(data))
+}

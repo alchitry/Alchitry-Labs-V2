@@ -1,0 +1,7 @@
+module widths () {
+    sig narrow[4]
+    sig wide[8]
+    always {
+        narrow = wide
+    }
+}

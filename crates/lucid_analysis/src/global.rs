@@ -1,0 +1,537 @@
+use alchitry_diagnostics::{Diagnostic, Label, Origin, Severity};
+use lucid_syntax::{ast, parse};
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
+use salsa::Accumulator as _;
+use std::collections::HashMap;
+use text_size::TextRange;
+
+use crate::codes;
+use crate::db::{Db, Diagnostics, GlobalId, Project, SourceFile};
+use crate::eval::{EvalDiagnostic, EvalScope, evaluate};
+use crate::names::{is_constant_name, is_lowercase_name, is_type_name};
+use crate::syntax::parse_file;
+use crate::value::{BitList, Constness, ExprInfo, StructMember, StructType, Value, Width};
+
+const DUPLICATE_GLOBAL_MEMBER: &str = "L0105";
+const ENUM_WIDTH_RESERVED: &str = "L0106";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct EnumInfo {
+    pub global: String,
+    pub name: String,
+    pub width: u32,
+    pub variants: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct GlobalScope {
+    pub global_names: Vec<String>,
+    pub constants: Vec<(Vec<String>, ExprInfo)>,
+    pub enums: Vec<EnumInfo>,
+    pub structs: Vec<StructType>,
+}
+
+#[derive(Clone)]
+struct StructMemberWidth {
+    global: String,
+    struct_id: u32,
+    member: String,
+    width: Option<StructMemberWidthExpr>,
+}
+
+#[derive(Clone)]
+struct StructMemberWidthExpr {
+    struct_type: Option<Vec<String>>,
+    dimensions: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ConstantDefinition {
+    global: String,
+    name: String,
+    file: SourceFile,
+    expression: ast::Expr,
+}
+
+#[salsa::tracked]
+pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'db>) -> GlobalScope {
+    let index = crate::index::project_index(db, project);
+    let mut constants = Vec::new();
+    let mut enums = Vec::new();
+    let mut structs = Vec::new();
+    let mut constant_definitions = Vec::new();
+    let mut struct_member_widths = Vec::new();
+    let global_names: Vec<_> = index.globals.iter().map(|(name, _)| name.clone()).collect();
+    let mut seen_names =
+        HashMap::<(String, String), (alchitry_diagnostics::FileId, TextRange)>::new();
+
+    for (global_name, global_id) in &index.globals {
+        let file = global_id.file(db);
+        let parsed = parse_file(db, file);
+        for item in parsed.tree().items() {
+            let ast::Item::Global(global) = item else {
+                continue;
+            };
+            if global.name().is_none_or(|name| name.text() != *global_name) {
+                continue;
+            }
+            for stat in global.stats() {
+                match stat {
+                    ast::GlobalStat::Const(constant) => {
+                        let Some(name) = constant.name() else {
+                            continue;
+                        };
+                        let name_text = name.text();
+                        let range = name.syntax().text_range();
+                        if !is_constant_name(&name_text) {
+                            emit_global_diag(
+                                db,
+                                file.id(db),
+                                range,
+                                codes::GLOBAL_NAME_CASE,
+                                format!("Global constant '{name_text}' must use uppercase letters"),
+                                Vec::new(),
+                            );
+                        }
+                        if let Some((previous_file, previous_range)) = seen_names.insert(
+                            (global_name.clone(), name_text.clone()),
+                            (file.id(db), range),
+                        ) {
+                            emit_global_diag(
+                                db,
+                                file.id(db),
+                                range,
+                                DUPLICATE_GLOBAL_MEMBER,
+                                format!("Duplicate global name '{name_text}'"),
+                                vec![Label {
+                                    file: previous_file,
+                                    range: previous_range,
+                                    message: "previously declared here".to_owned(),
+                                }],
+                            );
+                        }
+                        if let Some(expression) = constant.value() {
+                            constant_definitions.push(ConstantDefinition {
+                                global: global_name.clone(),
+                                name: name_text,
+                                file,
+                                expression,
+                            });
+                        }
+                    }
+                    ast::GlobalStat::Enum(enum_dec) => {
+                        let Some(name) = enum_dec.name() else {
+                            continue;
+                        };
+                        let enum_name = name.text();
+                        if !is_type_name(&enum_name) {
+                            emit_global_diag(
+                                db,
+                                file.id(db),
+                                name.syntax().text_range(),
+                                codes::GLOBAL_NAME_CASE,
+                                format!(
+                                    "Enum name '{enum_name}' must start uppercase and contain a lowercase letter"
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                        if seen_names
+                            .insert(
+                                (global_name.clone(), enum_name.clone()),
+                                (file.id(db), name.syntax().text_range()),
+                            )
+                            .is_some()
+                        {
+                            emit_global_diag(
+                                db,
+                                file.id(db),
+                                name.syntax().text_range(),
+                                DUPLICATE_GLOBAL_MEMBER,
+                                format!("Duplicate global name '{enum_name}'"),
+                                Vec::new(),
+                            );
+                        }
+                        let variants: Vec<_> = enum_dec.variants().collect();
+                        let width = enum_width(variants.len());
+                        let mut values = Vec::new();
+                        let mut seen_variants = HashMap::new();
+                        for (index, variant) in variants.iter().enumerate() {
+                            let variant_name = variant.text();
+                            let variant_range = variant.syntax().text_range();
+                            if variant_name == "WIDTH" {
+                                emit_global_diag(
+                                    db,
+                                    file.id(db),
+                                    variant_range,
+                                    ENUM_WIDTH_RESERVED,
+                                    "WIDTH is reserved inside enums".to_owned(),
+                                    Vec::new(),
+                                );
+                            }
+                            if !is_constant_name(&variant_name) {
+                                emit_global_diag(
+                                    db,
+                                    file.id(db),
+                                    variant_range,
+                                    codes::GLOBAL_NAME_CASE,
+                                    format!(
+                                        "Enum member '{variant_name}' must use uppercase letters"
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
+                            if let Some(previous_range) =
+                                seen_variants.insert(variant_name.clone(), variant_range)
+                            {
+                                emit_global_diag(
+                                    db,
+                                    file.id(db),
+                                    variant_range,
+                                    DUPLICATE_GLOBAL_MEMBER,
+                                    format!("Duplicate enum member '{variant_name}'"),
+                                    vec![Label {
+                                        file: file.id(db),
+                                        range: previous_range,
+                                        message: "previously declared here".to_owned(),
+                                    }],
+                                );
+                            }
+                            let value = Value::Bits(BitList::from_bigint(
+                                &BigInt::from(index),
+                                width,
+                                false,
+                            ));
+                            values.push((variant_name.clone(), value.clone()));
+                            constants.push((
+                                vec![global_name.clone(), enum_name.clone(), variant_name],
+                                ExprInfo::new(value, Constness::Constant),
+                            ));
+                        }
+                        let width_value = Value::Bits(BitList::from_bigint(
+                            &BigInt::from(width),
+                            BitList::minimum_bits(&BigInt::from(width)),
+                            false,
+                        ));
+                        constants.push((
+                            vec![global_name.clone(), enum_name.clone(), "WIDTH".to_owned()],
+                            ExprInfo::new(width_value, Constness::Constant),
+                        ));
+                        enums.push(EnumInfo {
+                            global: global_name.clone(),
+                            name: enum_name,
+                            width,
+                            variants: values,
+                        });
+                    }
+                    ast::GlobalStat::Struct(struct_dec) => {
+                        let Some(name) = struct_dec.name() else {
+                            continue;
+                        };
+                        let struct_name = name.text();
+                        if !is_lowercase_name(&struct_name) {
+                            emit_global_diag(
+                                db,
+                                file.id(db),
+                                name.syntax().text_range(),
+                                codes::MODULE_NAME_CASE,
+                                format!(
+                                    "Struct name '{struct_name}' must start with a lowercase letter"
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                        let key = (global_name.clone(), struct_name.clone());
+                        if let Some((previous_file, previous_range)) =
+                            seen_names.insert(key, (file.id(db), name.syntax().text_range()))
+                        {
+                            emit_global_diag(
+                                db,
+                                file.id(db),
+                                name.syntax().text_range(),
+                                DUPLICATE_GLOBAL_MEMBER,
+                                format!("Duplicate global name '{struct_name}'"),
+                                vec![Label {
+                                    file: previous_file,
+                                    range: previous_range,
+                                    message: "previously declared here".to_owned(),
+                                }],
+                            );
+                        }
+                        let id = u32::try_from(structs.len() + 1).unwrap_or(u32::MAX);
+                        let mut members = Vec::new();
+                        let mut seen_members = HashMap::new();
+                        for member in struct_dec.members() {
+                            let Some(member_name) = member.name() else {
+                                continue;
+                            };
+                            let member_text = member_name.text();
+                            let member_range = member_name.syntax().text_range();
+                            if !is_lowercase_name(&member_text) {
+                                emit_global_diag(
+                                    db,
+                                    file.id(db),
+                                    member_range,
+                                    codes::MODULE_NAME_CASE,
+                                    format!(
+                                        "Struct member '{member_text}' must start with a lowercase letter"
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
+                            if let Some(previous_range) =
+                                seen_members.insert(member_text.clone(), member_range)
+                            {
+                                emit_global_diag(
+                                    db,
+                                    file.id(db),
+                                    member_range,
+                                    DUPLICATE_GLOBAL_MEMBER,
+                                    format!("Duplicate struct member '{member_text}'"),
+                                    vec![Label {
+                                        file: file.id(db),
+                                        range: previous_range,
+                                        message: "previously declared here".to_owned(),
+                                    }],
+                                );
+                            }
+                            members.push(StructMember {
+                                name: member_text.clone(),
+                                width: Width::Bits(1),
+                                signed: member.is_signed(),
+                            });
+                            struct_member_widths.push(StructMemberWidth {
+                                global: global_name.clone(),
+                                struct_id: id,
+                                member: member_text,
+                                width: member.width().map(|width| StructMemberWidthExpr {
+                                    struct_type: width
+                                        .struct_type()
+                                        .map(|ty| ty.names().map(|name| name.text()).collect()),
+                                    dimensions: width
+                                        .array_sizes()
+                                        .filter_map(|size| size.expr())
+                                        .map(|expression| expression.syntax().text().to_string())
+                                        .collect(),
+                                }),
+                            });
+                        }
+                        structs.push(StructType {
+                            id,
+                            name: format!("{global_name}.{struct_name}"),
+                            members,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result = GlobalScope {
+        global_names,
+        constants,
+        enums,
+        structs,
+    };
+    let mut unresolved: Vec<_> = constant_definitions;
+    for _ in 0..=unresolved.len() {
+        if unresolved.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        let mut changed = false;
+        for definition in unresolved {
+            let scope = GlobalEvalScope {
+                global: &definition.global,
+                values: &result,
+            };
+            let mut diagnostics = Vec::new();
+            let value = evaluate(&definition.expression, &scope, &mut diagnostics);
+            for diagnostic in diagnostics {
+                emit_eval_diagnostic(db, definition.file.id(db), diagnostic);
+            }
+            if value.constness.is_known() && !value.is_poisoned() {
+                let path = vec![definition.global.clone(), definition.name.clone()];
+                result.constants.push((path, value.clone()));
+                changed = true;
+            } else {
+                next.push(definition);
+            }
+        }
+        if !changed {
+            break;
+        }
+        unresolved = next;
+    }
+    for member_width in struct_member_widths {
+        let Some(width_expr) = member_width.width else {
+            continue;
+        };
+        let scope = GlobalEvalScope {
+            global: &member_width.global,
+            values: &result,
+        };
+        let is_struct = width_expr.struct_type.is_some();
+        let mut width = match &width_expr.struct_type {
+            Some(path) => scope
+                .resolve_struct(path)
+                .map(|struct_type| Width::Struct(struct_type.id))
+                .unwrap_or(Width::Unknown),
+            None => match width_expr.dimensions.last() {
+                Some(packed_width) => evaluate_global_dimension(packed_width, &scope)
+                    .map(Width::Bits)
+                    .unwrap_or(Width::UnknownBits),
+                None => Width::Bits(1),
+            },
+        };
+        let array_dimensions = if is_struct {
+            width_expr.dimensions.as_slice()
+        } else {
+            &width_expr.dimensions[..width_expr.dimensions.len().saturating_sub(1)]
+        };
+        for dimension in array_dimensions.iter().rev() {
+            let size = evaluate_global_dimension(dimension, &scope);
+            width = match size {
+                Some(size) => Width::Array(size, Box::new(width)),
+                None => Width::UnknownArray(Box::new(width)),
+            };
+        }
+        if let Some(struct_type) = result
+            .structs
+            .iter_mut()
+            .find(|struct_type| struct_type.id == member_width.struct_id)
+            && let Some(member) = struct_type
+                .members
+                .iter_mut()
+                .find(|member| member.name == member_width.member)
+        {
+            member.width = width;
+        }
+    }
+    result
+}
+
+fn evaluate_global_dimension(source: &str, scope: &GlobalEvalScope<'_>) -> Option<u32> {
+    let expression = parse_global_expression(source)?;
+    let mut diagnostics = Vec::new();
+    let value = evaluate(&expression, scope, &mut diagnostics);
+    value
+        .constness
+        .is_known()
+        .then(|| value.value.integer())
+        .flatten()
+        .and_then(|value| value.to_u32())
+        .filter(|size| *size > 0)
+}
+
+impl EvalScope for GlobalScope {
+    fn resolve_signal(&self, path: &[String]) -> Option<ExprInfo> {
+        self.constants
+            .iter()
+            .find_map(|(candidate, value)| (candidate == path).then(|| value.clone()))
+    }
+
+    fn resolve_struct(&self, path: &[String]) -> Option<StructType> {
+        let joined = path.join(".");
+        self.structs.iter().find(|ty| ty.name == joined).cloned()
+    }
+
+    fn struct_type(&self, id: u32) -> Option<StructType> {
+        self.structs.iter().find(|ty| ty.id == id).cloned()
+    }
+}
+
+struct GlobalEvalScope<'a> {
+    global: &'a str,
+    values: &'a GlobalScope,
+}
+
+impl EvalScope for GlobalEvalScope<'_> {
+    fn resolve_signal(&self, path: &[String]) -> Option<ExprInfo> {
+        if path
+            .first()
+            .is_some_and(|head| self.values.global_names.contains(head))
+        {
+            return self.values.resolve_signal(path);
+        }
+        let mut qualified = vec![self.global.to_owned()];
+        qualified.extend(path.iter().cloned());
+        self.values.resolve_signal(&qualified)
+    }
+
+    fn resolve_struct(&self, path: &[String]) -> Option<StructType> {
+        if path
+            .first()
+            .is_some_and(|head| self.values.global_names.contains(head))
+        {
+            return self.values.resolve_struct(path);
+        }
+        let mut qualified = vec![self.global.to_owned()];
+        qualified.extend(path.iter().cloned());
+        self.values.resolve_struct(&qualified)
+    }
+
+    fn struct_type(&self, id: u32) -> Option<StructType> {
+        self.values.struct_type(id)
+    }
+}
+
+fn enum_width(variants: usize) -> u32 {
+    let maximum = variants.saturating_sub(1);
+    usize::BITS.saturating_sub(maximum.leading_zeros()).max(1)
+}
+
+fn parse_global_expression(source: &str) -> Option<ast::Expr> {
+    let parsed = parse(&format!("module m () {{\n    const VALUE = {source}\n}}\n"));
+    if !parsed.errors().is_empty() {
+        return None;
+    }
+    let module = parsed.tree().items().find_map(|item| match item {
+        ast::Item::Module(module) => Some(module),
+        _ => None,
+    })?;
+    module.body()?.stats().find_map(|stat| match stat {
+        ast::Stat::Const(constant) => constant.value(),
+        _ => None,
+    })
+}
+
+fn emit_global_diag(
+    db: &dyn Db,
+    file: alchitry_diagnostics::FileId,
+    range: TextRange,
+    code: &'static str,
+    message: String,
+    labels: Vec<Label>,
+) {
+    Diagnostics(Diagnostic {
+        severity: Severity::Error,
+        code,
+        message,
+        file,
+        range,
+        labels,
+        notes: Vec::new(),
+        origin: Origin::LucidSemantic,
+    })
+    .accumulate(db);
+}
+
+fn emit_eval_diagnostic(
+    db: &dyn Db,
+    file: alchitry_diagnostics::FileId,
+    diagnostic: EvalDiagnostic,
+) {
+    Diagnostics(Diagnostic {
+        severity: diagnostic.severity,
+        code: diagnostic.code,
+        message: diagnostic.message,
+        file,
+        range: diagnostic.range,
+        labels: Vec::new(),
+        notes: Vec::new(),
+        origin: Origin::LucidSemantic,
+    })
+    .accumulate(db);
+}

@@ -1,0 +1,5 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+unknown_function.luc:3:9: error[L0112]: Unknown function '$unknown'

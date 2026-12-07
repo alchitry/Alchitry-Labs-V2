@@ -1,0 +1,13 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+case_repeat.luc:2:8: error[L0506]: Signal 'data' is read but has no driver
+case_repeat.luc:3:8: warning[L0507]: Signal 'outputValue' is never read
+case_repeat.luc:5:13: error[L0201]: If condition must be a simple value
+case_repeat.luc:6:1: error[L0513]: Signal 'outputValue' is not driven on every path of its always block
+case_repeat.luc:8:15: error[L0514]: Signal 'data' is read before it is written in its always block
+case_repeat.luc:9:13: error[L0201]: Case value is wider than the case expression
+case_repeat.luc:10:13: error[L0201]: Case value is wider than the case expression
+case_repeat.luc:10:13: error[L0310]: Duplicate case value
+case_repeat.luc:12:9: error[L0304]: Repeat statement requires 1 to 4 arguments

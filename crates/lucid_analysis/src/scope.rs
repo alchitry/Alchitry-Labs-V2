@@ -1,0 +1,158 @@
+use std::collections::HashMap;
+
+use crate::codes;
+use crate::eval::EvalScope;
+use crate::global::GlobalScope;
+use crate::value::{ExprInfo, StructType};
+
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    locals: HashMap<Vec<String>, ExprInfo>,
+    params: HashMap<String, ExprInfo>,
+    ports: HashMap<String, ExprInfo>,
+    globals: GlobalScope,
+    local_structs: Vec<StructType>,
+}
+
+impl Scope {
+    pub fn new(globals: GlobalScope) -> Self {
+        Self {
+            globals,
+            ..Self::default()
+        }
+    }
+
+    pub fn add_local(&mut self, path: Vec<String>, value: ExprInfo) {
+        self.locals.insert(path, value);
+    }
+
+    pub fn add_param(&mut self, name: impl Into<String>, value: ExprInfo) {
+        self.params.insert(name.into(), value);
+    }
+
+    pub fn add_port(&mut self, name: impl Into<String>, value: ExprInfo) {
+        self.ports.insert(name.into(), value);
+    }
+
+    pub fn add_struct(&mut self, struct_type: StructType) {
+        self.local_structs.push(struct_type);
+    }
+
+    pub fn globals(&self) -> &GlobalScope {
+        &self.globals
+    }
+}
+
+impl EvalScope for Scope {
+    fn resolve_signal(&self, path: &[String]) -> Option<ExprInfo> {
+        self.locals
+            .get(path)
+            .cloned()
+            .or_else(|| {
+                if path.len() == 1 {
+                    self.params
+                        .get(&path[0])
+                        .or_else(|| self.ports.get(&path[0]))
+                        .cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.globals.resolve_signal(path))
+    }
+
+    fn resolve_struct(&self, path: &[String]) -> Option<StructType> {
+        self.local_structs
+            .iter()
+            .find(|struct_type| {
+                struct_type.name == path.join(".")
+                    || path.last().is_some_and(|name| struct_type.name == *name)
+            })
+            .cloned()
+            .or_else(|| self.globals.resolve_struct(path))
+    }
+
+    fn unresolved_signal(&self, path: &[String]) -> Option<(&'static str, String)> {
+        let name = path.first()?;
+        if path.len() > 1
+            && (self.locals.contains_key(std::slice::from_ref(name))
+                || self.params.contains_key(name)
+                || self.ports.contains_key(name))
+        {
+            return None;
+        }
+        if path.len() > 1 {
+            if self
+                .globals
+                .global_names
+                .iter()
+                .any(|global| global == name)
+            {
+                return Some((
+                    codes::UNKNOWN_GLOBAL,
+                    format!("Unknown global member '{}.{}'", name, path[1]),
+                ));
+            }
+            if name
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_uppercase())
+            {
+                return Some((
+                    codes::UNKNOWN_GLOBAL,
+                    format!("Unknown global namespace '{name}'"),
+                ));
+            }
+        }
+        Some((codes::UNKNOWN_SIGNAL, format!("Unknown signal '{name}'")))
+    }
+
+    fn struct_type(&self, id: u32) -> Option<StructType> {
+        self.local_structs
+            .iter()
+            .find(|struct_type| struct_type.id == id)
+            .cloned()
+            .or_else(|| self.globals.struct_type(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval::EvalScope;
+    use crate::global::GlobalScope;
+    use crate::value::{Constness, ExprInfo, Value, Width};
+
+    use super::Scope;
+
+    #[test]
+    fn lookup_prefers_local_then_parameter_then_port_then_global() {
+        let mut globals = GlobalScope::default();
+        let global_value = ExprInfo::undefined(Width::Bits(4), Constness::Constant);
+        globals.constants.push((
+            vec!["Pins".to_owned(), "DATA".to_owned()],
+            global_value.clone(),
+        ));
+        let mut scope = Scope::new(globals);
+        scope.add_port(
+            "DATA",
+            ExprInfo::undefined(Width::Bits(3), Constness::Dynamic),
+        );
+        scope.add_param(
+            "DATA",
+            ExprInfo::undefined(Width::Bits(2), Constness::Constant),
+        );
+        scope.add_local(
+            vec!["DATA".to_owned()],
+            ExprInfo::new(Value::Undefined(Width::Bits(1)), Constness::Dynamic),
+        );
+
+        assert_eq!(
+            scope.resolve_signal(&["DATA".to_owned()]).unwrap().width(),
+            Width::Bits(1)
+        );
+        assert_eq!(
+            scope.resolve_signal(&["Pins".to_owned(), "DATA".to_owned()]),
+            Some(global_value)
+        );
+    }
+}

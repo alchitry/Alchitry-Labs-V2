@@ -1,0 +1,5 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+

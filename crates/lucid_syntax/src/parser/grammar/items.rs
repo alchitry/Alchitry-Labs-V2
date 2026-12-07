@@ -5,7 +5,7 @@ use crate::{
     parser::{Parser, TokenSet},
 };
 
-use super::{expr::expr as parse_expr, stats::module_body, types};
+use super::{expr::expr as parse_expr, stats, stats::module_body, types};
 
 const ITEM_RECOVERY: TokenSet = TokenSet::new(&[
     SyntaxKind::GLOBAL_KW,
@@ -69,35 +69,12 @@ pub fn global(parser: &mut Parser<'_>) {
 }
 
 fn global_stat(parser: &mut Parser<'_>) {
-    let kind = match parser.nth(0) {
-        Some(SyntaxKind::CONST_KW) => SyntaxKind::CONST_DEC,
-        Some(SyntaxKind::ENUM_KW) => SyntaxKind::ENUM_DEC,
-        Some(SyntaxKind::STRUCT_KW) => SyntaxKind::STRUCT_DEC,
-        _ => return,
-    };
-    let marker = parser.start();
-    let mut nesting = Vec::new();
-    loop {
-        let Some(token) = parser.nth(0) else { break };
-        if nesting.is_empty() && matches!(token, SyntaxKind::NEWLINE | SyntaxKind::R_BRACE) {
-            break;
-        }
-        let before = parser.position();
-        match token {
-            SyntaxKind::L_PAREN => nesting.push(SyntaxKind::R_PAREN),
-            SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
-            SyntaxKind::L_BRACE => nesting.push(SyntaxKind::R_BRACE),
-            SyntaxKind::R_PAREN | SyntaxKind::R_BRACKET | SyntaxKind::R_BRACE => {
-                if nesting.last() == Some(&token) {
-                    nesting.pop();
-                }
-            }
-            _ => {}
-        }
-        parser.bump();
-        parser.assert_progress(before);
+    match parser.nth(0) {
+        Some(SyntaxKind::CONST_KW) => stats::const_dec(parser),
+        Some(SyntaxKind::ENUM_KW) => stats::enum_dec(parser),
+        Some(SyntaxKind::STRUCT_KW) => stats::struct_dec(parser),
+        _ => {}
     }
-    marker.complete(parser, kind);
 }
 
 pub fn module(parser: &mut Parser<'_>) {

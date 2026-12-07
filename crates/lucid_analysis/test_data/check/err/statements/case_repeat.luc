@@ -1,0 +1,16 @@
+module statements () {
+    sig data[4]
+    sig outputValue
+    always {
+        if ({1b0}) {
+            outputValue = 1
+        }
+        case (data) {
+            8d1: outputValue = 1
+            8d1: outputValue = 0
+        }
+        repeat(1, 2, 3, 4, 5) {
+            outputValue = 0
+        }
+    }
+}

@@ -1,0 +1,9 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+duplicate_and_case.luc:2:10: warning[L0508]: Const 'wrongName' is never used
+duplicate_and_case.luc:2:11: error[L0301]: Name 'wrongName' must use uppercase letters
+duplicate_and_case.luc:3:8: warning[L0507]: Signal 'duplicate' is never read
+duplicate_and_case.luc:4:8: warning[L0507]: Signal 'duplicate' is never read
+duplicate_and_case.luc:4:9: error[L0302]: Duplicate declaration 'duplicate'

@@ -96,7 +96,7 @@ fn stat(parser: &mut Parser<'_>) {
     }
 }
 
-fn const_dec(parser: &mut Parser<'_>) {
+pub(crate) fn const_dec(parser: &mut Parser<'_>) {
     let marker = parser.start();
     parser.expect(SyntaxKind::CONST_KW);
     parser.eat_nls();
@@ -145,7 +145,7 @@ fn dff_dec(parser: &mut Parser<'_>) {
     marker.complete(parser, SyntaxKind::DFF_DEC);
 }
 
-fn enum_dec(parser: &mut Parser<'_>) {
+pub(crate) fn enum_dec(parser: &mut Parser<'_>) {
     let marker = parser.start();
     parser.expect(SyntaxKind::ENUM_KW);
     parser.eat_nls();
@@ -170,7 +170,7 @@ fn enum_dec(parser: &mut Parser<'_>) {
     marker.complete(parser, SyntaxKind::ENUM_DEC);
 }
 
-fn struct_dec(parser: &mut Parser<'_>) {
+pub(crate) fn struct_dec(parser: &mut Parser<'_>) {
     let marker = parser.start();
     parser.expect(SyntaxKind::STRUCT_KW);
     parser.eat_nls();

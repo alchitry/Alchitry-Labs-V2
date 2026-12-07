@@ -1,0 +1,6 @@
+module bounds () {
+    sig data[8]
+    always {
+        data[8] = 1
+    }
+}

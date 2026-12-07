@@ -1,0 +1,10 @@
+module always_ok (input clk, output data) {
+    sig value[8] = 0
+    always {
+        if (clk) {
+            data = value[0]
+        } else {
+            data = 1
+        }
+    }
+}

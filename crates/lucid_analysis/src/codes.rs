@@ -1,0 +1,69 @@
+pub const SYNTAX_ERROR: &str = "L0001";
+pub const UNSUPPORTED_TESTBENCH: &str = "L0002";
+pub const UNSUPPORTED_TEST_BUILTIN: &str = "L0003";
+pub const DUPLICATE_MODULE: &str = "L0101";
+pub const DUPLICATE_GLOBAL: &str = "L0102";
+pub const MODULE_NAME_CASE: &str = "L0103";
+pub const GLOBAL_NAME_CASE: &str = "L0104";
+pub const UNKNOWN_SIGNAL: &str = "L0110";
+pub const UNKNOWN_GLOBAL: &str = "L0111";
+pub const ENUM_WIDTH_RESERVED: &str = "L0106";
+pub const DUPLICATE_HEADER_NAME: &str = "L0108";
+pub const DEFAULT_CONSTRAINT: &str = "L0109";
+pub const UNKNOWN_FUNCTION: &str = "L0112";
+pub const UNKNOWN_STRUCT: &str = "L0113";
+pub const UNKNOWN_STRUCT_MEMBER: &str = "L0114";
+pub const INVALID_DIMENSIONS: &str = "L0201";
+pub const INVALID_CONSTANT: &str = "L0202";
+pub const INVALID_BOUNDS: &str = "L0203";
+pub const INVALID_FUNCTION: &str = "L0204";
+pub const WIDTH_TRUNCATION: &str = "L0205";
+pub const DECLARATION_NAME_CASE: &str = "L0301";
+pub const DUPLICATE_BODY_NAME: &str = "L0302";
+pub const WRITE_READ_ONLY: &str = "L0303";
+pub const INVALID_STATEMENT: &str = "L0304";
+pub const DUPLICATE_CASE_VALUE: &str = "L0310";
+pub const CASE_JUNK: &str = "L0311";
+pub const INVALID_REPEAT_VARIABLE: &str = "L0312";
+pub const INSTANTIATION_LOOP: &str = "L0415";
+pub const UNKNOWN_TOP: &str = "L0416";
+pub const INPUT_NEVER_READ: &str = "L0501";
+pub const OUTPUT_NEVER_DRIVEN: &str = "L0502";
+pub const INOUT_NOT_CONNECTED: &str = "L0503";
+pub const INOUT_NEVER_READ: &str = "L0504";
+pub const INOUT_NEVER_DRIVEN: &str = "L0505";
+pub const SIGNAL_NO_DRIVER: &str = "L0506";
+pub const SIGNAL_NEVER_READ: &str = "L0507";
+pub const CONST_NEVER_USED: &str = "L0508";
+pub const DFF_D_NEVER_DRIVEN: &str = "L0509";
+pub const DFF_Q_NEVER_READ: &str = "L0510";
+pub const INSTANCE_OUTPUT_UNCONNECTED: &str = "L0511";
+pub const MULTIPLE_DRIVERS: &str = "L0512";
+pub const LATCH_IN_ALWAYS: &str = "L0513";
+pub const READ_BEFORE_WRITE: &str = "L0514";
+
+pub fn syntax_error_code(message: &str) -> &'static str {
+    if message.contains("not supported; use a Python testbench") {
+        UNSUPPORTED_TESTBENCH
+    } else {
+        SYNTAX_ERROR
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SYNTAX_ERROR, UNSUPPORTED_TESTBENCH, syntax_error_code};
+
+    #[test]
+    fn maps_unsupported_python_testbench_constructs_separately() {
+        assert_eq!(
+            syntax_error_code("testbenches are not supported; use a Python testbench"),
+            UNSUPPORTED_TESTBENCH
+        );
+        assert_eq!(
+            syntax_error_code("fun blocks are not supported; use a Python testbench"),
+            UNSUPPORTED_TESTBENCH
+        );
+        assert_eq!(syntax_error_code("expected expression"), SYNTAX_ERROR);
+    }
+}

@@ -11,29 +11,34 @@ SOURCE_FILE@0..60
     WHITESPACE@11..12 " "
     L_BRACE@12..13 "{"
     NEWLINE@13..14 "\n"
-    CONST_DEC@14..31
+    CONST_DEC@14..32
       WHITESPACE@14..18 "    "
       CONST_KW@18..23 "const"
-      WHITESPACE@23..24 " "
-      CONST_ID@24..27 "LED"
+      NAME@23..27
+        WHITESPACE@23..24 " "
+        CONST_ID@24..27 "LED"
       WHITESPACE@27..28 " "
       EQ@28..29 "="
-      WHITESPACE@29..30 " "
-      INT@30..31 "1"
-    NEWLINE@31..32 "\n"
-    ENUM_DEC@32..58
+      LITERAL@29..31
+        WHITESPACE@29..30 " "
+        INT@30..31 "1"
+      NEWLINE@31..32 "\n"
+    ENUM_DEC@32..59
       WHITESPACE@32..36 "    "
       ENUM_KW@36..40 "enum"
-      WHITESPACE@40..41 " "
-      SPACE_ID@41..45 "Mode"
+      NAME@40..45
+        WHITESPACE@40..41 " "
+        SPACE_ID@41..45 "Mode"
       WHITESPACE@45..46 " "
       L_BRACE@46..47 "{"
-      WHITESPACE@47..48 " "
-      SPACE_ID@48..52 "Idle"
+      NAME@47..52
+        WHITESPACE@47..48 " "
+        SPACE_ID@48..52 "Idle"
       COMMA@52..53 ","
-      WHITESPACE@53..54 " "
-      SPACE_ID@54..56 "On"
+      NAME@53..56
+        WHITESPACE@53..54 " "
+        SPACE_ID@54..56 "On"
       WHITESPACE@56..57 " "
       R_BRACE@57..58 "}"
-    NEWLINE@58..59 "\n"
+      NEWLINE@58..59 "\n"
     R_BRACE@59..60 "}"

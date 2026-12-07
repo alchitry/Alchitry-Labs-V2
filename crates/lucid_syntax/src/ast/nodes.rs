@@ -440,7 +440,7 @@ impl AssignStat {
     }
 
     pub fn value(&self) -> Option<Expr> {
-        support::child_enum(self.syntax(), Expr::cast)
+        support::children_enum(self.syntax(), Expr::cast).nth(1)
     }
 }
 
@@ -494,6 +494,10 @@ impl IfStat {
 
 impl ElseStat {
     pub fn block(&self) -> Option<Block> {
+        support::child(self.syntax())
+    }
+
+    pub fn if_stat(&self) -> Option<IfStat> {
         support::child(self.syntax())
     }
 }
@@ -560,7 +564,9 @@ impl BitSelectorFixWidth {
     }
 
     pub fn direction(&self) -> Option<SyntaxToken> {
-        support::tokens(self.syntax())
+        self.syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
             .find(|token| matches!(token.kind(), SyntaxKind::PLUS | SyntaxKind::MINUS))
     }
 }

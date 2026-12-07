@@ -1,0 +1,584 @@
+use std::collections::HashMap;
+
+use alchitry_diagnostics::{Label, Severity};
+use lucid_syntax::{SyntaxKind, ast, parse};
+
+use crate::codes;
+use crate::db::{Direction, ModuleRef, ParamEnv};
+use crate::eval::EvalScope;
+use crate::scope::Scope;
+use crate::signature::{module_interface, module_signature};
+use crate::value::{Constness, ExprInfo, Width};
+
+use super::{CheckContext, DUPLICATE_BODY_NAME, INVALID_DIMENSIONS, SignalKind};
+
+const UNKNOWN_MODULE: &str = "L0401";
+const MISSING_PARAMETER: &str = "L0402";
+const UNKNOWN_PARAMETER: &str = "L0403";
+const DUPLICATE_CONNECTION: &str = "L0404";
+const UNKNOWN_PORT: &str = "L0405";
+const MISSING_PORT: &str = "L0406";
+const DIRECT_OUTPUT: &str = "L0407";
+const INOUT_MISMATCH: &str = "L0408";
+const INSTANCE_ARRAY_INOUT: &str = "L0409";
+const PARAMETER_CONSTRAINT: &str = "L0410";
+
+#[derive(Clone)]
+struct ConnectionEntry {
+    name: String,
+    value: Option<ast::Expr>,
+    range: text_size::TextRange,
+    inherited: bool,
+}
+
+#[derive(Clone)]
+struct ParameterEntry {
+    name: String,
+    default: Option<ExprInfo>,
+    constraint: Option<String>,
+}
+
+impl CheckContext<'_> {
+    pub(crate) fn check_module_instance(
+        &mut self,
+        instance: ast::ModuleInst,
+        inherited: &[ast::Connection],
+    ) {
+        let Some(module_name) = instance.module_name() else {
+            return;
+        };
+        let Some(instance_name) = instance.name() else {
+            return;
+        };
+        let module_name = module_name.text();
+        let instance_text = instance_name.text();
+        let instance_range = instance_name.syntax().text_range();
+        if !crate::names::is_lowercase_name(&instance_text) {
+            self.emit(
+                instance_range,
+                Severity::Error,
+                super::DECLARATION_NAME_CASE,
+                format!("Instance name '{instance_text}' must start with a lowercase letter"),
+                Vec::new(),
+            );
+        }
+        if let Some(previous) = self.declarations.insert(
+            instance_text.clone(),
+            super::Declaration {
+                range: instance_range,
+            },
+        ) {
+            self.emit(
+                instance_range,
+                Severity::Error,
+                DUPLICATE_BODY_NAME,
+                format!("Duplicate declaration '{instance_text}'"),
+                vec![Label {
+                    file: self.file.id(self.db),
+                    range: previous.range,
+                    message: "previously declared here".to_owned(),
+                }],
+            );
+        }
+
+        let project_index = crate::index::project_index(self.db, self.project);
+        let Some(module_ref) = project_index.module(&module_name) else {
+            self.emit(
+                module_name_range(&instance),
+                Severity::Error,
+                UNKNOWN_MODULE,
+                format!("Unknown module '{module_name}'"),
+                Vec::new(),
+            );
+            return;
+        };
+        let local_connections: Vec<_> = instance
+            .inst_cons()
+            .map(|inst_cons| inst_cons.connections().collect())
+            .unwrap_or_default();
+        let (param_connections, port_connections) =
+            self.connection_maps(inherited, &local_connections);
+        let array_sizes = self.resolve_instance_array(&instance);
+
+        let (parameters, external_interface) = match module_ref {
+            ModuleRef::Lucid(module) => {
+                let signature = module_signature(self.db, self.project, module);
+                (
+                    signature
+                        .params
+                        .iter()
+                        .map(|param| ParameterEntry {
+                            name: param.name.clone(),
+                            default: param.default.clone(),
+                            constraint: param.constraint.clone(),
+                        })
+                        .collect::<Vec<_>>(),
+                    None,
+                )
+            }
+            ModuleRef::External(external) => {
+                let interface = external.interface(self.db).clone();
+                (
+                    interface
+                        .params
+                        .iter()
+                        .map(|param| ParameterEntry {
+                            name: param.name.clone(),
+                            default: param
+                                .default
+                                .clone()
+                                .map(|value| ExprInfo::new(value, Constness::Constant)),
+                            constraint: None,
+                        })
+                        .collect(),
+                    Some(interface),
+                )
+            }
+        };
+
+        for connection in param_connections.values() {
+            if !parameters.iter().any(|param| param.name == connection.name) {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    UNKNOWN_PARAMETER,
+                    format!(
+                        "Unknown parameter '{}' on module '{module_name}'",
+                        connection.name
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+
+        let mut values = Vec::new();
+        let mut explicit_parameters = HashMap::new();
+        for parameter in &parameters {
+            let connected = param_connections.get(&parameter.name);
+            let value = if let Some(connection) = connected {
+                explicit_parameters.insert(parameter.name.clone(), connection.range);
+                self.connection_value(connection)
+            } else if let Some(default) = &parameter.default {
+                default.clone()
+            } else {
+                self.emit(
+                    instance_range,
+                    Severity::Error,
+                    MISSING_PARAMETER,
+                    format!(
+                        "Missing required parameter '{}' on module '{module_name}'",
+                        parameter.name
+                    ),
+                    Vec::new(),
+                );
+                ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+            };
+            if let Some(default) = &parameter.default
+                && !value.is_poisoned()
+                && !parameter_width_compatible(&array_sizes, &default.width(), &value.width())
+            {
+                self.emit(
+                    connected.map_or(instance_range, |connection| connection.range),
+                    Severity::Error,
+                    INVALID_DIMENSIONS,
+                    format!("Parameter '{}' has an incompatible width", parameter.name),
+                    Vec::new(),
+                );
+            }
+            values.push((parameter.name.clone(), value));
+        }
+
+        for parameter in &parameters {
+            let Some(constraint) = &parameter.constraint else {
+                continue;
+            };
+            let Some(range) = explicit_parameters.get(&parameter.name).copied() else {
+                continue;
+            };
+            let Some(expression) = parse_expression(constraint) else {
+                continue;
+            };
+            let mut constraint_scope = Scope::new(self.scope.globals().clone());
+            for (name, value) in &values {
+                constraint_scope.add_param(name.clone(), value.clone());
+            }
+            let mut eval_diagnostics = Vec::new();
+            let result =
+                crate::eval::evaluate(&expression, &constraint_scope, &mut eval_diagnostics);
+            for diagnostic in eval_diagnostics {
+                self.emit_eval_diagnostic(diagnostic);
+            }
+            if !result.is_poisoned()
+                && result.constness.is_known()
+                && result.value.logical_truth() == crate::value::Bit::B0
+            {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    PARAMETER_CONSTRAINT,
+                    format!(
+                        "Parameter '{}' does not satisfy its constraint",
+                        parameter.name
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        let env = ParamEnv::new(self.db, values.clone());
+        let interface = external_interface
+            .unwrap_or_else(|| module_interface(self.db, self.project, module_ref, env).clone());
+
+        for connection in port_connections.values() {
+            if !interface
+                .ports
+                .iter()
+                .any(|port| port.name == connection.name)
+            {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    UNKNOWN_PORT,
+                    format!(
+                        "Unknown port '{}' on module '{module_name}'",
+                        connection.name
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+
+        for port in &interface.ports {
+            let width = array_sizes
+                .iter()
+                .rev()
+                .fold(port.width.clone(), |width, size| {
+                    Width::Array(*size, Box::new(width))
+                });
+            let connected = port_connections.contains_key(&port.name)
+                || self
+                    .wired_instance_ports
+                    .contains(&format!("{instance_text}.{}", port.name));
+            self.record_signal(
+                format!("{instance_text}.{}", port.name),
+                match port.direction {
+                    Direction::Input => SignalKind::InstanceInput,
+                    Direction::Output => SignalKind::InstanceOutput,
+                    Direction::InOut => SignalKind::InstanceInOut,
+                },
+                port_connections
+                    .get(&port.name)
+                    .map_or(instance_range, |connection| connection.range),
+                connected,
+            );
+            self.widths
+                .insert(format!("{instance_text}.{}", port.name), width.clone());
+            self.scope.add_local(
+                vec![instance_text.clone(), port.name.clone()],
+                ExprInfo::undefined(width, Constness::Dynamic),
+            );
+        }
+        let previous_driver_source = self.begin_driver_source();
+        for port in &interface.ports {
+            let Some(connection) = port_connections.get(&port.name) else {
+                if self
+                    .wired_instance_ports
+                    .contains(&format!("{instance_text}.{}", port.name))
+                {
+                    continue;
+                }
+                let optional_clock_reset = module_name == "clk_wiz_0" && port.name == "resetn";
+                if !optional_clock_reset
+                    && matches!(
+                        port.direction,
+                        crate::db::Direction::Input | crate::db::Direction::InOut
+                    )
+                {
+                    self.emit(
+                        instance_range,
+                        Severity::Error,
+                        MISSING_PORT,
+                        format!(
+                            "Missing required port '{}' on module '{module_name}'",
+                            port.name
+                        ),
+                        Vec::new(),
+                    );
+                }
+                continue;
+            };
+            if port.direction == Direction::InOut && !array_sizes.is_empty() && connection.inherited
+            {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    INSTANCE_ARRAY_INOUT,
+                    "Inout ports cannot be connected through a connection block on an instance array",
+                    Vec::new(),
+                );
+            }
+            let actual = self.connection_value(connection);
+            if actual.is_poisoned() {
+                continue;
+            }
+            if port.direction == Direction::Output
+                && connection
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| !matches!(value, ast::Expr::Signal(_)))
+            {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    DIRECT_OUTPUT,
+                    "Output ports must connect directly to a signal",
+                    Vec::new(),
+                );
+                continue;
+            }
+            let signal_name = connection
+                .value
+                .as_ref()
+                .and_then(|value| match value {
+                    ast::Expr::Signal(signal) => signal.names().next().map(|name| name.text()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| connection.name.clone());
+            if port.direction == Direction::InOut
+                && self.directions.get(&signal_name) != Some(&Direction::InOut)
+            {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    INOUT_MISMATCH,
+                    "Inout ports must connect to an inout signal",
+                    Vec::new(),
+                );
+            }
+            if port.direction == Direction::Output {
+                if self.readonly.contains(&signal_name) {
+                    self.emit(
+                        connection.range,
+                        Severity::Error,
+                        super::WRITE_READ_ONLY,
+                        format!("Cannot connect output port to read-only signal '{signal_name}'"),
+                        Vec::new(),
+                    );
+                }
+                self.record_write(&signal_name, connection.range);
+            } else {
+                if let Some(expression) = &connection.value {
+                    self.record_reads(expression);
+                } else if self.widths.contains_key(&connection.name) {
+                    self.facts.reads.push(super::SignalAccess {
+                        name: connection.name.clone(),
+                        start: u32::from(connection.range.start()),
+                        end: u32::from(connection.range.end()),
+                        source: self.current_source,
+                    });
+                }
+                if port.direction == Direction::InOut {
+                    self.record_write(&signal_name, connection.range);
+                    let port_name = format!("{instance_text}.{}", port.name);
+                    self.facts.reads.push(super::SignalAccess {
+                        name: port_name.clone(),
+                        start: u32::from(connection.range.start()),
+                        end: u32::from(connection.range.end()),
+                        source: self.current_source,
+                    });
+                    self.record_write(&port_name, connection.range);
+                }
+            }
+            let expected = array_sizes
+                .iter()
+                .rev()
+                .fold(port.width.clone(), |width, size| {
+                    Width::Array(*size, Box::new(width))
+                });
+            let assignment_width = if port.direction != Direction::InOut
+                && !array_sizes.is_empty()
+                && port.width.is_simple()
+                && actual.width().is_simple()
+            {
+                let bit_count = expected
+                    .bit_count()
+                    .and_then(|width| u32::try_from(width).ok());
+                bit_count.map(Width::Bits).unwrap_or(Width::UnknownBits)
+            } else {
+                expected.clone()
+            };
+            self.check_width_assignment(
+                &assignment_width,
+                &actual,
+                connection.range,
+                "Port connection",
+            );
+        }
+        self.end_driver_source(previous_driver_source);
+
+        self.facts.instances.push(super::InstanceFact {
+            module_name,
+            instance_name: instance_text,
+            params: values,
+            array_sizes,
+            start: u32::from(instance_range.start()),
+            end: u32::from(instance_range.end()),
+        });
+    }
+
+    pub(crate) fn check_assign_block(
+        &mut self,
+        block: ast::AssignBlock,
+        inherited: &[ast::Connection],
+    ) {
+        let mut connections = inherited.to_vec();
+        if let Some(list) = block.con_list() {
+            connections.extend(list.connections());
+        }
+        for child in block.syntax().children() {
+            match child.kind() {
+                SyntaxKind::MODULE_INST => {
+                    if let Some(instance) = ast::ModuleInst::cast(child) {
+                        self.check_module_instance(instance, &connections);
+                    }
+                }
+                SyntaxKind::DFF_DEC => {
+                    if let Some(dff) = ast::DffDec::cast(child) {
+                        self.check_dff(dff.clone());
+                        self.check_dff_instance(dff, &connections);
+                    }
+                }
+                SyntaxKind::ASSIGN_BLOCK => {
+                    if let Some(nested) = ast::AssignBlock::cast(child) {
+                        self.check_assign_block(nested, &connections);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn connection_maps(
+        &self,
+        inherited: &[ast::Connection],
+        local: &[ast::Connection],
+    ) -> (
+        HashMap<String, ConnectionEntry>,
+        HashMap<String, ConnectionEntry>,
+    ) {
+        let mut params = HashMap::new();
+        let mut ports = HashMap::new();
+        for (connection, is_inherited) in inherited
+            .iter()
+            .map(|connection| (connection, true))
+            .chain(local.iter().map(|connection| (connection, false)))
+        {
+            let (entry, is_param) = match connection {
+                ast::Connection::Param(connection) => (
+                    ConnectionEntry {
+                        name: connection
+                            .name()
+                            .map(|name| name.text())
+                            .unwrap_or_default(),
+                        value: connection.value(),
+                        range: connection.syntax().text_range(),
+                        inherited: is_inherited,
+                    },
+                    true,
+                ),
+                ast::Connection::Sig(connection) => (
+                    ConnectionEntry {
+                        name: connection
+                            .name()
+                            .map(|name| name.text())
+                            .unwrap_or_default(),
+                        value: connection.value(),
+                        range: connection.syntax().text_range(),
+                        inherited: is_inherited,
+                    },
+                    false,
+                ),
+            };
+            let map = if is_param { &mut params } else { &mut ports };
+            if let Some(previous) = map.insert(entry.name.clone(), entry.clone()) {
+                self.emit(
+                    entry.range,
+                    Severity::Error,
+                    DUPLICATE_CONNECTION,
+                    format!("Connection '{}' is assigned more than once", entry.name),
+                    vec![Label {
+                        file: self.file.id(self.db),
+                        range: previous.range,
+                        message: "previously assigned here".to_owned(),
+                    }],
+                );
+            }
+        }
+        (params, ports)
+    }
+
+    fn connection_value(&mut self, connection: &ConnectionEntry) -> ExprInfo {
+        if let Some(expression) = &connection.value {
+            return self.evaluate(expression);
+        }
+        if let Some(value) = self
+            .scope
+            .resolve_signal(std::slice::from_ref(&connection.name))
+        {
+            return value;
+        }
+        self.emit(
+            connection.range,
+            Severity::Error,
+            codes::UNKNOWN_SIGNAL,
+            format!("Unknown signal '{}'", connection.name),
+            Vec::new(),
+        );
+        ExprInfo::poison()
+    }
+
+    fn resolve_instance_array(&self, instance: &ast::ModuleInst) -> Vec<u32> {
+        instance
+            .array_sizes()
+            .filter_map(|size| self.resolve_dimension(&size))
+            .collect()
+    }
+}
+
+fn parse_expression(source: &str) -> Option<ast::Expr> {
+    let parsed = parse(&format!("module m () {{\n    const VALUE = {source}\n}}\n"));
+    if !parsed.errors().is_empty() {
+        return None;
+    }
+    let module = parsed.tree().items().find_map(|item| match item {
+        ast::Item::Module(module) => Some(module),
+        _ => None,
+    })?;
+    module.body()?.stats().find_map(|stat| match stat {
+        ast::Stat::Const(constant) => constant.value(),
+        _ => None,
+    })
+}
+
+fn module_name_range(instance: &ast::ModuleInst) -> text_size::TextRange {
+    instance
+        .module_name()
+        .map(|name| name.syntax().text_range())
+        .unwrap_or_else(|| instance.syntax().text_range())
+}
+
+fn parameter_width_compatible(
+    array_sizes: &[u32],
+    default_width: &Width,
+    actual_width: &Width,
+) -> bool {
+    if array_sizes.is_empty() || actual_width.is_simple() {
+        return default_width.can_assign(actual_width);
+    }
+    let expected = array_sizes
+        .iter()
+        .rev()
+        .fold(default_width.clone(), |width, size| {
+            Width::Array(*size, Box::new(width))
+        });
+    expected.can_assign(actual_width)
+}

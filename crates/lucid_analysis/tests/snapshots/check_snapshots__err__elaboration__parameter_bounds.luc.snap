@@ -1,0 +1,6 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+child.luc:2:8: warning[L0507]: Signal 'data' is never read
+child.luc:4:13: error[L0203]: Selection is out of bounds

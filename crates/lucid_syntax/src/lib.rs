@@ -12,6 +12,7 @@ pub use error::SyntaxError;
 pub use lexer::{Token, lex};
 pub use syntax_kind::{LucidLanguage, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parse {
     green: GreenNode,
     errors: Vec<SyntaxError>,

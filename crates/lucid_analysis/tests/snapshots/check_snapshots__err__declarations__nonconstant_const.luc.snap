@@ -1,0 +1,6 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+nonconstant_const.luc:2:10: warning[L0508]: Const 'VALUE' is never used
+nonconstant_const.luc:2:19: error[L0202]: Const value must be constant

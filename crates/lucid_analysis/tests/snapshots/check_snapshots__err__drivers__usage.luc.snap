@@ -1,0 +1,7 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+usage.luc:1:22: warning[L0501]: Input 'unusedInput' is never read
+usage.luc:1:42: error[L0502]: Output 'undriven' is never driven
+usage.luc:2:10: warning[L0508]: Const 'UNUSED' is never used

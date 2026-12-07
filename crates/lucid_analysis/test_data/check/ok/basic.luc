@@ -1,0 +1,6 @@
+module basic (output data) {
+    const VALUE = 0
+    always {
+        data = VALUE
+    }
+}

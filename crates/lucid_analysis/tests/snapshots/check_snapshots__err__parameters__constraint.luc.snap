@@ -1,0 +1,5 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+constraint.luc:1:34: error[L0109]: Default value for parameter 'WIDTH' does not satisfy its constraint

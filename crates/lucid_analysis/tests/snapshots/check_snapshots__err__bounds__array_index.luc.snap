@@ -1,0 +1,6 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+array_index.luc:2:8: warning[L0507]: Signal 'matrix' is never read
+array_index.luc:4:15: error[L0203]: Selection is out of bounds

@@ -1,0 +1,5 @@
+module functions () {
+    always {
+        $unknown(1)
+    }
+}

@@ -1,0 +1,6 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+struct_type.luc:2:8: warning[L0507]: Signal 'data' is never read
+struct_type.luc:2:14: error[L0113]: Unknown struct type 'Missing.Data'

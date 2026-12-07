@@ -1,0 +1,5 @@
+module declarations () {
+    const wrongName = 1
+    sig duplicate[4]
+    sig duplicate[8]
+}

@@ -1,0 +1,1 @@
+module invalid #(WIDTH = $clog2(-1)) () {}

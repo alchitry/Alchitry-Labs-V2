@@ -8,4 +8,6 @@ name = "alchitry"
 path = "src/main.rs"
 
 [dependencies]
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+lucid_analysis = { path = "../lucid_analysis" }
 lucid_syntax = { path = "../lucid_syntax" }

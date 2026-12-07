@@ -1,0 +1,1 @@
+module constrained #(WIDTH = 8d4: WIDTH == 8d8) () {}

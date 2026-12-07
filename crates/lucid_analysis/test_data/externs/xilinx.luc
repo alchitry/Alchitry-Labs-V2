@@ -1,0 +1,192 @@
+module clk_wiz_0 (
+    input clk_in,
+    input resetn,
+    output locked,
+    output clk_100,
+    output clk_200,
+    output pclk,
+    output pclkx5,
+) {}
+
+module clk_wiz_hd (
+    input reset,
+    input clk_in_100,
+    output locked,
+    output pclk,
+    output pclkx5,
+) {}
+
+module mig_7series_0 (
+    inout ddr3_dq[16],
+    inout ddr3_dqs_n[2],
+    inout ddr3_dqs_p[2],
+    output ddr3_addr[14],
+    output ddr3_ba[3],
+    output ddr3_ras_n,
+    output ddr3_cas_n,
+    output ddr3_we_n,
+    output ddr3_reset_n,
+    output ddr3_ck_p,
+    output ddr3_ck_n,
+    output ddr3_cke,
+    output ddr3_cs_n,
+    output ddr3_dm[2],
+    output ddr3_odt,
+    input sys_clk_i,
+    input clk_ref_i,
+    input sys_rst,
+    input app_sr_req,
+    input app_ref_req,
+    input app_zq_req,
+    input app_wdf_data[128],
+    input app_wdf_end,
+    input app_wdf_wren,
+    input app_wdf_mask[16],
+    input app_cmd[3],
+    input app_en,
+    input app_addr[28],
+    output app_rd_data[128],
+    output app_rd_data_valid,
+    output app_rdy,
+    output app_wdf_rdy,
+    output ui_clk_sync_rst,
+    output ui_clk,
+) {}
+
+module ibufds (
+    input i,
+    input ib,
+    output o,
+) {}
+
+module obufds (
+    input i,
+    output o,
+    output ob,
+) {}
+
+module idelayctrl (
+    input refclk,
+    input rst,
+    output rdy,
+) {}
+
+module simple_dual_port_ram #(WIDTH = 8d8, ENTRIES = 8d16) (
+    input wclk,
+    input rclk,
+    input write_enable,
+    input waddr[$clog2(ENTRIES)],
+    input raddr[$clog2(ENTRIES)],
+    input write_data[WIDTH],
+    output read_data[WIDTH],
+) {}
+
+module simple_ram #(WIDTH = 8d8, ENTRIES = 8d16) (
+    input clk,
+    input address[$clog2(ENTRIES)],
+    input write_data[WIDTH],
+    input write_enable,
+    output read_data[WIDTH],
+) {}
+
+module serdes_ddr_10_to_1 (
+    input clk,
+    input rst,
+    input data[10],
+    input ioclk,
+    output iob_out,
+) {}
+
+module serdes_ddr_1_to_10 (
+    input clk,
+    input clkx5,
+    input rst,
+    input data_p,
+    input data_n,
+    input bitslip,
+    input load_delay,
+    input delay[5],
+    output data[10],
+) {}
+
+module dvi_clocks #(CLK_FREQ = 8d125000000) (
+    input clk,
+    input rst,
+    output locked,
+    output pclk,
+    output pclkx5,
+) {}
+
+module bscane2 #(JTAG_CHAIN = 1) (
+    input tdo,
+    output capture,
+    output drck,
+    output reset,
+    output sel,
+    output shift,
+    output tck,
+    output tdi,
+) {}
+
+module fifo_generator_0 (
+    input wr_clk,
+    input rd_clk,
+    input rst,
+    input wr_en,
+    input rd_en,
+    input din[128],
+    output dout[128],
+    output full,
+    output prog_full,
+    output wr_rst_busy,
+) {}
+
+module cordic (
+    input aclk,
+    input s_axis_phase_tdata[16],
+    input s_axis_phase_tvalid,
+    input m_axis_dout_tready,
+    output s_axis_phase_tready,
+    output m_axis_dout_tdata[26],
+    output m_axis_dout_tvalid,
+) {}
+
+module div_gen_0 (
+    input aclk,
+    input s_axis_divisor_tvalid,
+    input s_axis_divisor_tuser[4],
+    input s_axis_divisor_tdata[32],
+    input s_axis_dividend_tvalid,
+    input s_axis_dividend_tdata[32],
+    input m_axis_dout_tready,
+    output s_axis_divisor_tready,
+    output s_axis_dividend_tready,
+    output m_axis_dout_tvalid,
+    output m_axis_dout_tuser[4],
+    output m_axis_dout_tdata[51],
+) {}
+
+module sqrt_calc (
+    input aclk,
+    input s_axis_cartesian_tvalid,
+    input s_axis_cartesian_tuser[32],
+    input s_axis_cartesian_tdata[32],
+    input m_axis_dout_tready,
+    output s_axis_cartesian_tready,
+    output m_axis_dout_tvalid,
+    output m_axis_dout_tuser[32],
+    output m_axis_dout_tdata[32],
+) {}
+
+module div_gen_16_16 (
+    input aclk,
+    input s_axis_dividend_tvalid,
+    input s_axis_divisor_tvalid,
+    input s_axis_dividend_tdata[32],
+    input s_axis_divisor_tdata[16],
+    input m_axis_dout_tready,
+    output s_axis_dividend_tready,
+    output s_axis_divisor_tready,
+    output m_axis_dout_tvalid,
+    output m_axis_dout_tdata[22],
+) {}

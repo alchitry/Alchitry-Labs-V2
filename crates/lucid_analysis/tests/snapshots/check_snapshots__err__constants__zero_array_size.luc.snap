@@ -1,0 +1,6 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+zero_array_size.luc:1:22: warning[L0501]: Input 'data' is never read
+zero_array_size.luc:1:28: error[L0202]: Array size must be greater than zero

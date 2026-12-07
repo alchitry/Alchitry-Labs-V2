@@ -5,384 +5,525 @@ sessionId: session-261204-082050-1kuz
 # Requirements
 
 ### Overview & Goals
-This is step 1 of `.ai/goals.md`: a Rust parser for Lucid V2 that accepts exactly the language defined by the current ANTLR grammar ([Lucid.g4](https://raw.githubusercontent.com/alchitry/Alchitry-Labs-V2/refs/heads/master/src/main/kotlin/com/alchitry/labs2/parsers/grammar/Lucid.g4)), **minus the testbench constructs**. Lucid testbenches will be replaced by Python testbenches (goal 5), so `testbench`, `test` and `fun` are not part of the parsed language. It uses `logos` for lexing and `rowan` for a lossless CST. Later steps (the SV translator, LSP, formatter, refactoring and debug-signal routing) will build on it, so it must:
-- keep all source text, including comments and whitespace
-- tolerate errors
-- expose a typed AST
+This is step 2 of `../goals.md`: Lucid semantic error checking, at minimum matching what Alchitry Labs V2 checks today (its `hdl/lucid/parsers/*`, `hdl/ExprEvaluator.kt` and `hdl/values/*`, at the same commit `c1524e1` as the vendored corpus). The checks cover:
+- expression widths and values
+- bounds
+- parameter constraints
+- instantiation and connection rules
+- driver and usage analysis
+
+Semantic diagnostics and the existing syntax errors from `lucid_syntax` come out through **one unified, ordered diagnostic stream**. The same stream will later carry SystemVerilog diagnostics and be what the LSP publishes. The engine is incremental (salsa), so the LSP gets real-time checking. Its elaboration result (an instance tree with concrete parameters) will be reused by the SystemVerilog translator.
 
 ### Scope
 **In scope**
-- Turn the empty single crate into a Cargo workspace, with `crates/lucid_syntax` (library) and `crates/alchitry_cli` (debug binary).
-- A lexer that matches ANTLR token behavior exactly, including the `x{` predicates and the rule that the first-defined token wins when two matches have equal length.
-- An event-based recursive-descent parser with a Pratt expression parser, covering every rule in `Lucid.g4` except the testbench-only rules (`testBench`, `testBlock`, `functionBlock`, `functionArg`, `functionBody`).
-- The `testbench`, `test` and `fun` keywords stay reserved. Using them gives a clear "not supported, use a Python testbench" error, and the parser skips the construct and keeps going.
-- Error recovery, so a single error doesn't stop the rest of the file from being parsed.
-- Typed AST wrappers over the CST.
-- Tests: the Alchitry Labs `.luc` library as a vendored corpus, CST snapshot tests, lexer tests and robustness tests.
-- A debug CLI that prints tokens, the CST and errors for a file.
+- New crate `crates/alchitry_diagnostics`: a language-agnostic `Diagnostic` model, a line index, and text rendering.
+- New crate `crates/lucid_analysis`: a salsa database with these parts:
+  - multi-file project index and name resolution
+  - a 4-state value and width model
+  - constant expression evaluation
+  - the checks listed in the Check Catalogue
+  - generic per-module checking
+  - full elaboration from an optional top module
+- External module interfaces (Verilog/SV/IP modules with no Lucid source), supplied either as Lucid header stubs or as `ModuleInterface` data. The future SV adapter plugs in here.
+- Driver and usage analysis (never read, never driven, multiple drivers, latches from partial driving, read before write).
+- CLI command `alchitry check`.
+- Tests:
+  - unit tests for values and widths
+  - per-category snapshot fixtures
+  - a zero-error check of the vendored corpus (component library and every example project)
+  - incrementality tests
+  - robustness tests
 
 **Out of scope**
-- Semantic analysis: name resolution, width checking, type checking.
-- SV translation, the LSP, formatting, incremental reparsing (the design leaves room for it) and a live differential test against the JVM ANTLR parser.
-- Lucid testbench syntax: the `testbench` item, `test` blocks and `fun` blocks. There are no tree nodes or AST types for them.
-- Rejecting simulation-only `$` functions such as `$tick` or `$assert`. Syntactically they are ordinary function calls; a later semantic pass can reject them.
+- Parsing SystemVerilog or Verilog. Externals are supplied by hand or by tests until goal step 4.
+- The LSP server, quick fixes, the SV translator and simulation.
+- Parsing `.alp` project files. The CLI takes files and directories.
+- Testbench semantics. Test-only built-ins (`$tick`, `$silent_tick`, `$assert`, `$print`) are reported as unsupported.
+- Timing or synthesis-level checks beyond what Alchitry Labs does.
+
+### Check Catalogue
+This is the minimum set: every diagnostic site found in the Alchitry Labs sources. Message wording follows Alchitry Labs, and so does severity (`reportError` becomes an error, `reportWarning` a warning). Each check gets a stable code.
+
+| Category | Checks |
+|---|---|
+| Naming | Case rules for each kind:<br>- module, sig, dff, instance, port, struct, struct member, repeat variable: lowercase first letter<br>- param: `[A-Z][A-Z0-9_]*`<br>- const and enum member: all caps<br>- enum and global: uppercase first letter, plus at least one lowercase letter<br>Also: `WIDTH` is reserved inside enums |
+| Duplicates | Duplicate names for:<br>- modules and globals (project-wide)<br>- params and ports<br>- body declarations: sig, dff, instance, const, enum, struct<br>- enum members and struct members<br>- repeat variables<br>Also: a port or param assigned twice in connections |
+| Resolution | Unknown:<br>- signal<br>- member or struct type<br>- global namespace<br>- module<br>- function<br>Also:<br>- "not a signal"<br>- "not an array"<br>- instantiation loops |
+| Constants | These must be constant:<br>- const values<br>- array sizes<br>- repeat counts<br>- dup counts<br>- case conditions<br>- the `$resize`/`$width` size arguments<br>Number rules:<br>- "must be a number" (no x/z) and "fits in an integer"<br>- array size > 0, repeat count ≥ 0, repeat step ≠ 0, dup count > 0<br>Also: an unresolved const width gets the `$resize` hint |
+| Widths and dimensions | - Operator dimension rules: only 1-D values for arithmetic, shift, negate and compare; matching dimensions for bitwise ops and ternary branches<br>- concat and array-builder element dimensions; no structs in concat or dup<br>- assignment, sig-init, dff-init and connection width compatibility (error), and truncation (warning)<br>- struct constants: unknown, missing and wrong-width members<br>- literal too wide (warning)<br>- case value wider than the case expression<br>- if, case and selector values must be simple |
+| Bounds | - Constant bit selection `[i]` and `[hi:lo]` inside the width<br>- fixed-width `[s+:w]` and `[s-:w]` inside the width<br>- constant array index inside the array size<br>- `$width` dimension index in range<br>- selection on a value that isn't an array |
+| Built-in functions | Checks for `$clog2 $pow $reverse $flatten $build $signed $unsigned $cdiv $resize $width $fixed_point $c_fixed_point $f_fixed_point $is_sim`:<br>- argument counts<br>- "can only be used on constants"<br>- real-argument rules<br>- NaN, zero and negative arguments<br>- fits in 32 bits<br>- not-flat and not-array arguments<br>- the `$build` divisibility rule<br>Also:<br>- test-only functions are unsupported<br>- warning: divisor not a constant power of 2 |
+| Parameters | - Missing default value<br>- the default must satisfy the constraint<br>- the constraint is checked at every instantiation, with concrete values<br>- missing required or unknown params<br>- param width must be compatible with the default's width<br>- a param without a default must be 1-D<br>- instance-array param dimensions |
+| Instances and connections | - Missing required ports and unknown ports<br>- outputs can't be connected directly<br>- an inout must connect to an inout, and only once<br>- no inouts in connection blocks of arrayed instances<br>- instance-array signal dimensions, and identical port widths across an instance array<br>- port width match |
+| DFF | - `clk` is required<br>- `rst` and `arst` are mutually exclusive<br>- unknown dff params and signals<br>- `clk`/`rst` must reduce to 1 bit (error), and are truncated if wider (warning)<br>- init width and dimensions |
+| Statements | - Writing a read-only signal<br>- a signal that already has a driver (multiple drivers)<br>- duplicate case values<br>- `repeat` takes 1–4 arguments<br>- `CASE_JUNK` is flagged |
+| Drivers and usage | - input never read; output never driven; inout not connected, never read or never driven<br>- const never used<br>- sig read without a driver; sig never read<br>- dff `d` never driven; dff `q` never read<br>- instance ports never read, never driven or not connected<br>- a signal not driven on every path of its always block (latch)<br>- a sig read before it is written in an always block |
 
 ### User Stories
-- As a toolchain developer, I want `lucid_syntax::parse(text)` to return a lossless tree and a list of errors, so the translator and LSP can be built on it.
-- As a future LSP user, I want useful errors and a usable tree even while a file is half-written.
-- As a maintainer, I want any valid Alchitry Labs library file to parse with no errors, so I can trust that it matches the ANTLR grammar.
+- As a Lucid developer, I want to run `alchitry check src/` and get one sorted list of syntax and semantic errors and warnings with source snippets.
+- As the future LSP, I want to update one file's text and ask for that file's diagnostics, with only the affected modules re-checked.
+- As the future SV translator, I want the elaborated instance tree with concrete parameter values and resolved widths.
+- As the future SV adapter, I want to register external module interfaces without touching Lucid analysis code.
 
 ### Functional Requirements
-- Running `parse(text)` never panics, and `tree.text() == text` for any input.
-- Every valid non-testbench program under `Lucid.g4` parses with zero errors. The tree has one node kind per supported grammar rule, with expression alternatives grouped into a few node kinds (see Technical Design).
-- A `testbench` item, or a `test`/`fun` block inside a module body, produces one error, `testbenches are not supported; use a Python testbench` (or the `test`/`fun` equivalent), covering the whole construct. The construct is wrapped in an `ERROR` node, and items and statements after it parse normally.
-- Matching ANTLR behavior includes:
-  - Newlines are significant. `semi` is `NL | NL* ';'`, and `NL*` is allowed wherever the grammar permits it.
-  - Operator precedence and associativity follow the ANTLR rules: binary operators are left-associative, while the ternary is right-associative.
-  - Lexer quirks are reproduced: `x{` splitting, `head` lexing as HEX, keywords beating identifiers when lengths tie, and REAL allowing a leading `-`.
-  - The `caseJunk` construct is accepted, as in ANTLR.
-- Each error has a message and a `TextRange`. Invalid input still produces `ERROR` nodes and a tree for the rest of the file.
-- The CLI command `alchitry parse <file> [--tokens]` prints the debug tree and errors as `line:col: message`.
+- **Unified stream**: `project_diagnostics(db, project)` returns syntax and semantic diagnostics for every file, and `file_diagnostics` returns them for one file.
+  - Order is deterministic: file path, then start offset, then severity, then code.
+  - Exact duplicates are removed.
+  - Every diagnostic has: severity, code, message, file, primary range, optional secondary labels (for example, "previously declared here"), notes, and origin.
+- **No cascades**:
+  - Expressions that contain `ERROR` nodes or are missing children evaluate to an unknown (poison) value, with no diagnostic.
+  - An unresolved name is reported once, and checks that depend on its unknown width or value are skipped.
+- **Generic check**: every Lucid module is checked once, using its default parameter values. A param without a default is an unknown value with Fixed constness.
+- **Elaboration**: if `top` is set, each instance is checked recursively with its concrete parameters.
+  - This covers constraints, bounds and widths.
+  - Instantiation loops are reported.
+  - Diagnostics that only appear under concrete parameters get a note: ``in instance `top.a.b` (WIDTH = 8)``.
+- **Externals**: an external module's ports and params feed instance checks. No body or driver checks run inside it.
+- **Corpus**: the vendored component library, and every example project together with that library, produce zero errors when the Xilinx/IP external stubs are supplied.
+- **Robustness**: there is no panic on any input, including truncated and mutated corpus files.
+- **CLI**:
+  - Command: `alchitry check <paths...> [--top <module>] [--extern <stub.luc>]... [--format short|rich]`.
+  - Directories are searched recursively for `*.luc`.
+  - `short` prints `path:line:col: severity[code]: message`.
+  - `rich` adds the source line, carets, labels and notes.
+  - The exit code is 1 if any error is reported.
 
 ### Non-Functional Requirements
-- Parsing takes linear time, and there is no backtracking beyond fixed-size lookahead.
-- Edition 2024 on stable Rust, with no build-time code generation.
-- Library crate dependencies: `logos`, `rowan`, `text-size` (re-exported by rowan). Dev dependency: `insta`.
+- **Incremental**: editing inside one module's body doesn't re-execute other modules' body checks. This is verified with salsa's event log.
+- Values have arbitrary width (using `num-bigint`), with no 64-bit limit.
+- Edition 2024 on stable Rust, with no build-time codegen.
+- New dependencies:
+  - `salsa 0.28`, `num-bigint`, `num-traits`, `text-size`
+  - `alchitry_diagnostics` depends only on `text-size`
 
 # Technical Design
 
 ### Current Implementation
-The repo is an empty crate: `Cargo.toml` (package `AlchitryCore_`, edition 2024, no dependencies) and a hello-world `src/main.rs`. The only reference material is `.ai/goals.md` and the Alchitry Labs V2 sources: the grammar, plus the `.luc` files in `src/main/resources/library/components/**`.
+- `crates/lucid_syntax`:
+  - `parse(text) -> Parse { green: GreenNode, errors: Vec<SyntaxError { message, range }> }`, defined in `lib.rs` and `error.rs`.
+  - Typed AST in `ast/nodes.rs`: `Module`, `ParamDec` (`default()`, `constraint()`), `PortDec`, `SigDec`, `DffDec`, `ModuleInst`, `InstCons`, `ConList`, `SigCon`/`ParamCon`, `AssignBlock`, `AlwaysBlock`, `Block`, `AssignStat`, `CaseStat`, `IfStat`, `RepeatStat`, `Signal`, `BitSelection`, the `Expr` enum, and more.
+  - Operator enums in `ast/ops.rs` (`BinExpr::op()`, `PrefixExpr::op()`).
+  - `GreenNode` is `Eq + Hash`, so it can be returned from salsa queries.
+- `crates/alchitry_cli/src/main.rs` has only `parse <file> [--tokens]`, and prints `line:col: message` through a local `line_column` helper.
+- Workspace dependencies (root `Cargo.toml`): `logos`, `rowan`, `insta`.
+- Reference behavior in Alchitry Labs (`src/main/kotlin/com/alchitry/labs2/parsers/`):
+  - Stages, run in order (`hdl/lucid/parsers/ParseStage.kt`): ModuleInternals, then Drivers, then Evaluation, then ErrorCheck.
+  - Checks are split across `ExprParser`, `BitSelectionParser`, `BlockParser`, `TypesParser`, `ModuleParser`, `SignalDriverParser`, `ConstantParser`, `EnumParser`, `StructParser` and `GlobalParser`.
+  - Expression semantics are in `hdl/ExprEvaluator.kt`.
+  - Values and widths are in `hdl/values/*` (`SignalWidth`, `BitListValue`, `UndefinedValue`).
+  - Constness is `ExprType` (Dynamic, Known, Fixed, Constant), and the built-ins are in `hdl/types/Function.kt`.
+- The corpus (`crates/lucid_syntax/test_data/corpus/library/{components,projects}`) instantiates non-Lucid modules: `clk_wiz_0`, `clk_wiz_hd`, `mig_7series_0`, `ibufds`, `obufds`, `idelayctrl`.
 
 ### Key Decisions
-- **Cargo workspace** (chosen by you). The root becomes a virtual workspace (`resolver = "3"`, `[workspace.dependencies]`). Future crates (`lucid_sv`, `sv_adapter`, `lsp`) can be added next to `lucid_syntax` with enforced boundaries.
-- **Event-based parser, rust-analyzer style** (chosen by you).
-  - The parser works on non-trivia tokens and emits `Start{kind}` / `Token` / `Finish` / `Error` events.
-  - A `Sink` replays the events into a rowan `GreenNodeBuilder` and inserts whitespace and comment trivia.
-  - `Marker::precede` handles left-recursive constructs (binary operators, dup) without backtracking.
-- **`NEWLINE` is a real token, not trivia.** Grammar functions call `p.eat_nls()` wherever `NL*` appears, and `semi()` checks for `NL` or `;`. This mirrors the grammar one-to-one and makes it easy to check parity.
-- **Lexing in two phases.**
-  - Phase 1: logos lexes raw tokens. Identifier-like and number-like words use a single permissive pattern that includes `x`.
-  - Phase 2: a fixup pass.
-    1. Truncate a word at the first `x` that is directly followed by `{`, and re-lex from that point so `x{` becomes its own token.
-    2. Classify the word: keyword → HEX/BIN/DEC (if the whole word matches) → CONST_ID (`[A-Z][A-Z0-9_]*`) → SPACE_ID / TYPE_ID.
-  - This reproduces ANTLR's semantic predicates and first-rule-wins ties, which logos can't express directly.
-- **Pratt expression parser** with binding powers derived from the order of alternatives in `expr`. Grouped node kinds: `PREFIX_EXPR` and `BIN_EXPR` keep the operator token, and the typed AST maps it to an op enum.
-- **Typed AST is hand-written**, using small `ast_node!` / `ast_enum!` macros, with no ungrammar or codegen. This keeps the build simple, and codegen can be added later if the node count grows.
-- **Snapshot tests use `insta`** over data-driven `.luc` files.
-- **Testbench constructs are excluded, but their keywords stay reserved.**
-  - `testbench`, `test` and `fun` are still lexed as keywords, as in ANTLR. That keeps token parity, so `test` is never a valid identifier.
-  - The parser recognizes these keywords only so it can report the targeted error and skip the construct as a balanced region.
-  - There are no `TEST_BENCH`, `TEST_BLOCK`, `FUNCTION_BLOCK` or `FUNCTION_ARG` node kinds and no AST types. This keeps the CST and AST limited to what the translator and LSP will support.
+- **Salsa query database** (chosen by you). Inputs, tracked functions, interned ids, and an accumulator for diagnostics. Salsa usage stays in `lucid_analysis`, so the LSP just owns an `AnalysisDatabase`.
+- **Generic check plus optional full elaboration** (chosen by you). `check_module(module, env)` is one memoized query:
+  - The generic pass calls it with the default environment.
+  - Elaboration calls it with concrete environments.
+  - Identical `(module, env)` pairs are shared.
+  - The SV translator will reuse `elaborate`.
+- **`alchitry_diagnostics` crate** (chosen by you). It is language-agnostic, and `lucid_analysis` converts `SyntaxError`s into it. The diagnostics crate doesn't depend on `lucid_syntax`.
+- **No separate HIR.** Queries work on the typed AST of the cached `parse_file`.
+  - Incrementality comes from **position-independent results**. `ModuleSignature` and `GlobalScope` contain no `TextRange`s, so salsa backdates them when only a body or an offset changes.
+  - Ranges are re-derived from the AST when a diagnostic is emitted.
+  - This avoids building a lowering layer now. A HIR can be introduced later behind the same queries.
+- **Value model ported from Alchitry Labs.**
+  - 4-state bits (`0 1 x z`), with arbitrary-width arithmetic through `num-bigint`.
+  - Every expression yields `ExprInfo { value, constness }`, and its width is `value.width()`.
+  - Dynamic signals carry all-`x` values of their declared width, as in Alchitry Labs. This lets one evaluator compute widths and constant values together.
+- **Poison values stop cascades.** `Width::Unknown` and `Value::Undefined(Width::Unknown)` come from errors or unresolved names, and every width or value check is skipped when an operand is poisoned.
+- **Driver analysis is a separate query.** It runs over the `ModuleFacts` (reads and writes per signal and bit range) produced by `check_module`, mirroring Alchitry Labs' separate Drivers stage. It runs only for the generic environment, so the warnings aren't duplicated for each instance.
+- **Stable codes and wording.** `codes.rs` lists each check as a `const` code (`L0101`…) with its default severity and a doc comment pointing to the Kotlin source site.
+  - Syntax errors use code `L0001`.
+  - Unsupported testbench constructs use `L0002`.
 
 ### Proposed Changes
-**Lexer (`lexer.rs`)**
-- `pub fn lex(text) -> Vec<Token { kind: SyntaxKind, len: TextSize }>`.
-- Covers every literal from the grammar:
-  - Keywords: `global module input output inout signed sig dff const enum struct always if else case default repeat`. `testbench`, `fun` and `test` are lexed as reserved keywords only (see Key Decisions).
-  - Punctuation: `#( # c{ x{ ( ) [ ] { } < > . , ; : = ~ ! - + * / >> << <<< >>> & ^ | && || == != >= <= ?`.
-  - `HEX BIN DEC REAL INT STRING FUNCTION_ID TYPE_ID CONST_ID SPACE_ID NEWLINE`.
-  - Trivia: `WHITESPACE COMMENT BLOCK_COMMENT`.
-  - `ERROR_TOKEN` for `ANY_CHAR`.
-- Parity rules handled in the fixup pass:
-  - Ties go to the first-defined token: `hab`, `head` → HEX; `b01` → BIN; `d12` → DEC; `if` → keyword.
-  - `ifx{` → `if`, `x{`.
-  - `8hFFx{` → HEX `8hFF`, `x{`.
-  - REAL may start with `-` (`a-1.5` → `a`, REAL `-1.5`); this is kept for parity.
-  - INT `_` is valid.
+**Query pipeline (`lucid_analysis`)**
+1. `parse_file(file)` wraps `lucid_syntax::parse`. It emits syntax diagnostics: `L0001`, plus `L0002` for the existing "not supported; use a Python testbench" messages.
+2. `project_index(project)` maps module and global names to definitions across `files` and `extern_files`, plus `externals`. It reports project-wide duplicates.
+3. `global_scope(global)` evaluates global consts, enums (members plus the implicit `WIDTH`) and structs.
+4. `module_signature(module)` produces params (default expression value, whether a constraint exists) and ports (direction, signed, width as a `WidthExpr` that may depend on params). It also runs the naming and duplicate checks for the header.
+5. `module_interface(module_ref, env)` resolves port widths under a `ParamEnv`. It works for both Lucid and external modules.
+6. `check_module(module, env)` is the body checker:
+   - builds the scope
+   - evaluates every expression
+   - checks declarations, statements, selections and bounds, instances, connections and dffs
+   - checks parameter constraints of child instances, using `module_interface` of each child with the env built from the connections
+   - returns `ModuleFacts`
+7. `module_drivers(module)` runs the driver and usage analysis over the generic `ModuleFacts`.
+8. `elaborate(project)` runs when `top` is set:
+   - It recursively builds `InstanceNode`s with concrete `ParamEnv`s.
+   - It detects loops with an instantiation stack.
+   - It calls `check_module` for each new `(module, env)` pair.
+9. `project_diagnostics(project)` and `file_diagnostics(project, file)` collect the accumulated `Diagnostics` from all of the above, then convert, attach elaboration notes, sort and dedup them.
 
-**Parser core (`parser/`)**
-- `Parser` provides `nth(n)`, `at`, `at_ts`, `bump`, `eat`, `expect`, `eat_nls`, `err_recover(msg, TokenSet)`, `start() -> Marker`, `Marker::complete/precede/abandon`, plus a lookahead helper that skips NL tokens.
-- `TokenSet` is a `u128`/`u256` bitset.
-- `Sink` attaches leading comments to the following node, as rust-analyzer does.
+**Scope and resolution (`scope.rs`)**: names are looked up in this order:
+1. repeat variables, then local declarations: `sig`, `dff` (`.d`, `.q`, plus ports such as `.clk`), instances (`inst.port`, arrays of instances), `const`, `enum`, `struct`
+2. params, then ports
+3. globals (`Global.CONST`, `Global.Enum.MEMBER`, `Global.struct`)
 
-**Grammar modules (`parser/grammar/`)**, one function per ANTLR rule:
-- `items.rs`:
-  - `source`, `global`, `globalStat`
-  - `module`
-  - `paramList`, `paramDec`, `portList`, `portDec`
-  - `unsupported_testbench`: error and skip (see Unsupported testbench constructs)
-- `types.rs`:
-  - `signalWidth`, `arraySize`, `structType`
-  - `structConst`, `structMemberConst`
-  - `bitSelection`, `arrayIndex`, `bitSelector`, `signal`
-  - `name`
-- `stats.rs`:
-  - `moduleBody`, `stat`
-  - Declarations: `constDec`, `sigDec`, `dffDec`, `enumDec`, `structDec`
-  - Instances and connections: `moduleInst`, `instCons`, `conList`, `connection`, `assignBlock`
-  - `unsupported_test_or_fun`: error and skip for `test`/`fun`
-- `always.rs`:
-  - `alwaysBlock`, `block` (braced or a single statement), `alwaysStat`
-  - `assignStat`, `ifStat`/`elseStat`, `repeatStat`
-  - `caseStat`, `caseElem`, `caseBlock`, `caseJunk`
-  - `function` calls used as statements
-- `expr.rs`: the Pratt parser, primaries, `function`, and `number`.
+Member access and struct members are resolved through the `StructType` in the width.
 
-**Statement dispatch**
-- In module bodies, a leading `name name` means a `moduleInst`, and a leading `.` or `#` means an `assignBlock`.
-- In always blocks, a leading `name` means `assignStat`, `$id` means a function statement, and `sig`/`signed` means `sigDec`.
+**Expression evaluator (`eval/expr.rs`)**: a port of `ExprEvaluator.kt`, with results memoized per expression node within one `check_module` run.
 
-**Expression precedence** (tightest first; binary operators are left-associative and ternary is right-associative):
-
-| Level | ANTLR label | Operators |
+| Expression | Result width (w = operand width) | Notes |
 |---|---|---|
-| 1 | ExprDup | postfix `x{ e }` |
-| 2 | ExprInvert / ExprNegate | prefix `~` `!` / `-` |
-| 3 | ExprMultDiv | `*` `/` |
-| 4 | ExprAddSub | `+` `-` |
-| 5 | ExprShift | `>>` `<<` `<<<` `>>>` |
-| 6 | ExprBitwiseAnd | `&` |
-| 7 | ExprBitwiseXor | `^` |
-| 8 | ExprBitwiseOr | `\|` |
-| 9 | ExprReduction | prefix `\|` `&` `^` (its operand absorbs levels 1–8, e.g. `\|a&b` = `\|(a&b)`) |
-| 10 | ExprCompare | `<` `>` `==` `!=` `>=` `<=` |
-| 11 | ExprLogicalAnd | `&&` |
-| 12 | ExprLogicalOr | `\|\|` |
-| 13 | ExprTernary | `? :` (right-associative as in ANTLR and SystemVerilog) |
+| INT / DEC / HEX / BIN | explicit width, or the minimum number of bits (at least 1) | warning if the value is wider than an explicit width |
+| STRING | an array of 8-bit characters | an empty string is an error |
+| `+` `-` | max(w1, w2) + 1 | 1-D only |
+| `*` | w1 + w2 | 1-D only |
+| `/` | w1 | warning unless the divisor is a constant power of 2 |
+| `<<` `<<<` | w + n if the amount n is constant, otherwise w | amount must be ≥ 0 and fit in an int |
+| `>>` `>>>` | w | arithmetic for signed values |
+| `&` `^` `\|` | merge (max), with matching dimensions | |
+| unary `~`, unary `-` | w | 1-D only for negate |
+| `!` and reductions | 1 | |
+| compare, `&&`, `\|\|` | 1 | 1-D only for compare |
+| `?:` | merge of the two branches | the condition must be simple |
+| `c{}` | sum of the outer dimensions | compatible inner dimensions |
+| `x{}` | outer dimension × count | the count must be constant and > 0 |
+| `{}` array | adds an outer dimension | all elements have the same dimensions |
 
-More expression rules:
-- A prefix operator parses its operand at its own level.
-- `NL*` is allowed before a binary or postfix operator: the parser peeks past NLs and only consumes them when an operator follows.
-- `+`/`-` followed by `:` is not treated as a binary operator, so `[a+:b]` parses as a fixed-width bit selector.
-- Primaries: signal, number, `<…>(…)` struct constant, `$fn(…)`, `( e )`, `c{ … }`, `{ … }` (array).
+Constness is the minimum across operands. Signedness is `signed` only when all operands are signed.
 
-**Unsupported testbench constructs**
-- On `testbench` at item level, or `test`/`fun` in a module body:
-  1. Open an `ERROR` node and emit a single error covering the construct.
-  2. Consume tokens up to the first `{` and then through its balanced `}`, via a shared `skip_balanced_braces` helper.
-  3. If a recovery token (an item keyword, or a `}` that closes the parent) shows up before any `{`, stop there.
-- Nothing inside the skipped region is reported, so one testbench doesn't flood the diagnostics.
+**Built-ins (`eval/functions.rs`)**: one function per built-in, with the argument rules from `ExprParser.kt`.
+- REAL arguments are allowed only where Alchitry Labs allows them, for example `$fixed_point`.
+- Test-only functions report `L0003 unsupported` and evaluate to poison.
 
-**Error recovery**
-- Item-level recovery set: `module global testbench` (`testbench` stays in the set so recovery can resync on it).
-- Statement-level recovery: NL, `;`, `}`, plus statement-start keywords.
-- List-level recovery: `,`, `)`, `]`, `}`.
-- `expect()` reports the error without consuming the token. Unexpected tokens are wrapped in `ERROR` nodes.
+**Selection and bounds (`eval/selection.rs`)**
+- Array indices are applied first, then bit selectors.
+- Constant indices are bounds-checked against the current dimension.
+- Dynamic indices are only checked for being simple, as in `BitSelectionParser.kt`.
+- `[hi:lo]` gives width hi-lo+1. `[s+:w]` and `[s-:w]` need a constant `w`, and a constant `s` must stay in range.
 
-**`caseJunk`**: a single-character letter, digit or `$` token that appears where a case statement could start, and doesn't form a valid statement, is wrapped in a `CASE_JUNK` node with no syntax error, as in ANTLR. Semantic passes will flag it later.
+**Statements (`check/stmts.rs`)**: assign, if, case and repeat follow `BlockParser.kt`.
+- `repeat` takes `(count)`, `(var, count)`, `(var, count, start)` or `(var, count, start, step)`. The loop variable is a Known value, with width and signedness as in `BlockParser.kt`.
+- Assignment checks:
+  - target writability: a port input or a `.q` is read-only
+  - a single driver per always-block target
+  - width compatibility (error) and truncation (warning)
+
+**Instances, params and dffs (`check/instances.rs`, `check/dff.rs`)**
+- Connections are merged from enclosing `AssignBlock` `ConList`s and the instance's own `InstCons`. A duplicate assignment is an error.
+- Params:
+  - missing required params and unknown params are errors
+  - each constraint is evaluated with the param bound to its concrete value, and a failure reports at the param connection
+  - default values are checked against their constraint in `module_signature`
+- Instance arrays apply the dimension rules to connected signals and params.
+- dff checks: `clk`/`rst`/`arst` rules, the `INIT` param and its width.
+
+**Driver analysis (`check/drivers.rs`)**
+- `ModuleFacts` records reads and writes per signal and bit range for each source: an always block, a sig initializer, a connection, or an instance output.
+- Usage warnings and errors follow `SignalDriverParser.kt`.
+- For each always block, a path-sensitive pass over if/case/repeat finds bits that are written on some paths but not all of them (latch error), and sig reads that happen before a full write.
+
+**Diagnostics crate (`alchitry_diagnostics`)**
+- `Diagnostic`, `Severity`, `Label`, `Origin`, `FileId`.
+- `sort_and_dedup`.
+- `LineIndex`, with UTF-8 and UTF-16 columns (the LSP will need UTF-16).
+- `render_short` and `render_rich` (snippet, carets, labels, notes), with no external dependencies.
+
+**CLI (`alchitry_cli`)**: adds `check`. It builds an `AnalysisDatabase`, loads the files and extern stubs as inputs, sets `top`, prints the rendered stream, and exits with code 1 if there are errors. `parse` is kept, and switches to `LineIndex` for line/column output.
 
 ### Data Models / Contracts
 ```rust
-// lib.rs
-pub fn parse(text: &str) -> Parse;
-pub fn lex(text: &str) -> Vec<Token>;
-pub struct Parse { green: GreenNode, errors: Vec<SyntaxError> }
-impl Parse {
-    pub fn syntax_node(&self) -> SyntaxNode;
-    pub fn tree(&self) -> ast::SourceFile;
-    pub fn errors(&self) -> &[SyntaxError];
-    pub fn debug_tree(&self) -> String; // tree + errors, used by snapshots/CLI
+// alchitry_diagnostics
+pub struct FileId(pub u32);
+pub enum Severity { Error, Warning, Info }
+pub enum Origin { LucidSyntax, LucidSemantic, SystemVerilog }
+pub struct Label { pub file: FileId, pub range: TextRange, pub message: String }
+pub struct Diagnostic {
+    pub severity: Severity, pub code: &'static str, pub message: String,
+    pub file: FileId, pub range: TextRange,
+    pub labels: Vec<Label>, pub notes: Vec<String>, pub origin: Origin,
 }
-pub struct SyntaxError { pub message: String, pub range: TextRange }
+pub fn sort_and_dedup(diags: &mut Vec<Diagnostic>, path_of: impl Fn(FileId) -> &Path);
+pub struct LineIndex; // new(text), line_col(offset) -> (line, col_utf8), line_col_utf16(offset)
+pub fn render_short(d: &Diagnostic, path: &Path, idx: &LineIndex) -> String;
+pub fn render_rich(d: &Diagnostic, path: &Path, text: &str, idx: &LineIndex) -> String;
 
-// syntax_kind.rs
-#[repr(u16)] pub enum SyntaxKind { /* tokens..., nodes..., ERROR, __LAST */ }
-pub enum LucidLanguage {} // impl rowan::Language
-pub type SyntaxNode = rowan::SyntaxNode<LucidLanguage>; // + SyntaxToken, SyntaxElement
-macro_rules! T { ... }    // T![module], T![x{], T![;] ...
+// lucid_analysis: database and inputs
+#[salsa::db] pub trait Db: salsa::Database {}
+#[salsa::db] #[derive(Default, Clone)] pub struct AnalysisDatabase { storage: salsa::Storage<Self> }
+#[salsa::input] pub struct SourceFile { pub id: FileId, #[returns(ref)] pub path: PathBuf, #[returns(ref)] pub text: String }
+#[salsa::input] pub struct ExternalModule { #[returns(ref)] pub interface: ModuleInterface }
+#[salsa::input] pub struct Project {
+    #[returns(ref)] pub files: Vec<SourceFile>,
+    #[returns(ref)] pub extern_files: Vec<SourceFile>, // Lucid header stubs; bodies ignored
+    #[returns(ref)] pub externals: Vec<ExternalModule>, // future SV adapter output
+    #[returns(ref)] pub top: Option<String>,
+}
+#[salsa::accumulator] pub struct Diagnostics(pub Diagnostic);
+#[salsa::interned] pub struct ModuleId<'db> { pub file: SourceFile, #[returns(ref)] pub name: String }
+#[salsa::interned] pub struct GlobalId<'db> { pub file: SourceFile, #[returns(ref)] pub name: String }
+#[salsa::interned] pub struct ParamEnv<'db> { #[returns(ref)] pub values: Vec<(String, ExprInfo)> }
+#[derive(salsa::Supertype)] pub enum ModuleRef<'db> { Lucid(ModuleId<'db>), External(ExternalModule) }
 
-// ast
-pub trait AstNode { fn can_cast(k: SyntaxKind) -> bool; fn cast(n: SyntaxNode) -> Option<Self>; fn syntax(&self) -> &SyntaxNode; }
-// e.g. Module::name(), param_list(), port_list(), body(); SigDec::is_signed(), name(), width(), init();
-// enum Item { Global, Module }, enum Stat { Const, Sig, Enum, Dff, ModuleInst, Assign, Always, Struct }, enum AlwaysStat {...},
-// enum Expr { Signal, Literal, StructConst, FunctionCall, Group, Concat, Dup, Array, Prefix, Bin, Ternary }
-// BinExpr::op() -> Option<BinOp>; PrefixExpr::op() -> Option<PrefixOp /* Invert, Not, Negate, ReduceOr, ReduceAnd, ReduceXor */>
+// queries (all #[salsa::tracked])
+fn parse_file(db, file: SourceFile) -> ParsedFile;              // GreenNode + Vec<SyntaxError>
+fn project_index(db, p: Project) -> ProjectIndex;              // name -> ModuleRef / GlobalId
+fn global_scope(db, p: Project, g: GlobalId) -> GlobalScope;
+fn module_signature(db, p: Project, m: ModuleId) -> ModuleSignature; // no TextRanges
+fn module_interface(db, p: Project, m: ModuleRef, env: ParamEnv) -> ModuleInterface;
+fn default_env(db, p: Project, m: ModuleId) -> ParamEnv;
+fn check_module(db, p: Project, m: ModuleId, env: ParamEnv) -> ModuleFacts;
+fn module_drivers(db, p: Project, m: ModuleId);
+fn elaborate(db, p: Project) -> Option<Elaboration>;
+pub fn project_diagnostics(db, p: Project) -> Vec<Diagnostic>;
+pub fn file_diagnostics(db: &dyn Db, p: Project, f: SourceFile) -> Vec<Diagnostic>;
+
+pub struct ModuleInterface { pub name: String, pub params: Vec<ParamInfo>, pub ports: Vec<PortInfo> }
+pub struct ParamInfo { pub name: String, pub default: Option<Value>, pub has_constraint: bool }
+pub struct PortInfo { pub name: String, pub direction: Direction, pub signed: bool, pub width: Width }
+pub struct Elaboration { pub root: InstanceNode }
+pub struct InstanceNode { pub path: String, pub module: ModuleRef, pub env: ParamEnv, pub children: Vec<InstanceNode> }
+
+// values
+pub enum Bit { B0, B1, Bx, Bz }
+pub struct BitList { pub bits: Vec<Bit> /* lsb first */, pub signed: bool }
+pub enum Value { Bits(BitList), Array(Vec<Value>), Struct(StructTypeId, Vec<(String, Value)>), Undefined(Width) }
+pub enum Width { Bits(u32), Array(u32, Box<Width>), Struct(StructTypeId), UnknownBits, UnknownArray(Box<Width>), Unknown /* poison */ }
+pub enum Constness { Dynamic, Known, Fixed, Constant } // Ord; combine = min
+pub struct ExprInfo { pub value: Value, pub constness: Constness }
+// Width::{is_simple, is_compatible_with, can_assign, will_truncate, merge, select} mirror SignalWidth.kt
 ```
-**Node kinds** (one per rule):
-- Top level and module headers: `SOURCE_FILE GLOBAL MODULE PARAM_LIST PARAM_DEC PARAM_DEFAULT PARAM_CONSTRAINT PORT_LIST PORT_DEC PORT_DIRECTION`.
-- Types and struct constants: `SIGNAL_WIDTH ARRAY_SIZE STRUCT_TYPE STRUCT_CONST STRUCT_MEMBER_CONST`.
-- Module body statements and connections: `MODULE_BODY CONST_DEC SIG_DEC DFF_DEC ENUM_DEC MODULE_INST INST_CONS CON_LIST SIG_CON PARAM_CON ASSIGN_BLOCK STRUCT_DEC STRUCT_MEMBER ALWAYS_BLOCK`.
-- Always-block statements: `BLOCK ASSIGN_STAT CASE_STAT CASE_ELEM CASE_BLOCK CASE_JUNK IF_STAT ELSE_STAT REPEAT_STAT FUNCTION_STAT`.
-- Signals and bit selection: `SIGNAL BIT_SELECTION ARRAY_INDEX BIT_SELECTOR_CONST BIT_SELECTOR_FIX_WIDTH NAME`.
-- Expressions: `FUNCTION_CALL LITERAL GROUP_EXPR CONCAT_EXPR DUP_EXPR ARRAY_EXPR PREFIX_EXPR BIN_EXPR TERNARY_EXPR`.
-- Errors: `ERROR`. This also wraps any skipped testbench, `test` or `fun` construct.
-
-`semi` tokens stay inside their statement node.
 
 ### File Structure
 ```
-Cargo.toml                      # MODIFIED: virtual workspace (members = crates/*), workspace deps
-src/main.rs                     # REMOVED (moved to alchitry_cli)
-crates/lucid_syntax/
+Cargo.toml                         # MODIFIED: workspace deps salsa, num-bigint, num-traits, text-size
+crates/alchitry_diagnostics/       # NEW
   Cargo.toml
-  src/lib.rs                    # parse(), lex(), Parse, re-exports
-  src/syntax_kind.rs            # SyntaxKind, LucidLanguage, T!
-  src/lexer.rs                  # logos raw lexer + fixup/classify pass
-  src/error.rs                  # SyntaxError
-  src/parser/mod.rs             # Parser, Marker, TokenSet
-  src/parser/event.rs
-  src/parser/sink.rs            # events -> GreenNode, trivia attachment
-  src/parser/grammar/{mod,items,types,stats,always,expr}.rs
-  src/ast/{mod,nodes,ops}.rs    # AstNode, ast_node!/ast_enum!, typed nodes, op enums
-  tests/lexer.rs                # lexer parity unit tests
-  tests/parser_snapshots.rs     # insta over test_data/parser/{ok,err}/*.luc
-  tests/corpus.rs               # zero-error + lossless + truncation robustness
-  tests/ast.rs                  # typed AST accessor tests
-  test_data/parser/ok/*.luc     # one file per grammar construct
-  test_data/parser/err/*.luc    # recovery cases
-  test_data/corpus/**/*.luc     # vendored Alchitry Labs V2 library (with SOURCE.md noting commit)
-  test_data/corpus_testbench/**/*.luc # vendored files containing testbenches (expect only "not supported" errors)
-  tests/snapshots/              # insta snapshots
+  src/lib.rs                       # Diagnostic, Severity, Label, Origin, FileId, sort_and_dedup
+  src/line_index.rs                # LineIndex (UTF-8/UTF-16)
+  src/render.rs                    # render_short, render_rich
+crates/lucid_analysis/             # NEW
+  Cargo.toml
+  src/lib.rs                       # public API + re-exports
+  src/db.rs                        # Db, AnalysisDatabase, inputs, interned ids, accumulator
+  src/codes.rs                     # diagnostic codes + default severities + Kotlin references
+  src/diag.rs                      # emit helpers, SyntaxError conversion, stream assembly
+  src/syntax.rs                    # parse_file
+  src/names.rs                     # naming-convention predicates
+  src/index.rs                     # project_index, duplicates
+  src/global.rs                    # global_scope
+  src/signature.rs                 # module_signature, module_interface, default_env, extern stubs
+  src/scope.rs                     # name resolution
+  src/value/{mod,bits,width,ops}.rs
+  src/eval/{mod,expr,functions,selection}.rs
+  src/check/{mod,decls,stmts,instances,dff,drivers}.rs
+  src/elaborate.rs
+  tests/value.rs                   # width/value unit tables
+  tests/check_snapshots.rs         # insta over test_data/check/{ok,err}/**/*.luc
+  tests/corpus.rs                  # components + each project: zero errors
+  tests/incremental.rs             # salsa event-log re-execution checks
+  tests/stream.rs                  # unified stream ordering, dedup, cascade suppression
+  test_data/check/ok/*.luc
+  test_data/check/err/<category>/*.luc  # `//- file: name.luc` splits multi-file fixtures; `//- top: name` sets top
+  test_data/externs/xilinx.luc     # header-only stubs: clk_wiz_0, clk_wiz_hd, mig_7series_0, ibufds, obufds, idelayctrl
+  tests/snapshots/
 crates/alchitry_cli/
-  Cargo.toml                    # bin name = "alchitry"
-  src/main.rs                   # `alchitry parse <file> [--tokens]`
+  Cargo.toml                       # MODIFIED: depend on lucid_analysis, alchitry_diagnostics
+  src/main.rs                      # MODIFIED: add `check`; `parse` uses LineIndex
 ```
+The corpus is read in place from `../lucid_syntax/test_data/corpus` (via `CARGO_MANIFEST_DIR`), not copied.
 
 ### Architecture Diagram
 ```mermaid
 graph LR
-  Src[source text] --> Logos[logos raw lexer]
-  Logos --> Fixup[fixup and classify]
-  Fixup --> Tokens
-  Tokens --> Parser[grammar fns + Pratt]
-  Parser --> Events
-  Events --> Sink
-  Tokens --> Sink
-  Sink --> Green[rowan GreenNode]
-  Sink --> Errors
-  Green --> AST[typed AST]
-  AST --> CLI[alchitry_cli]
+  Inputs[SourceFile and Project inputs] --> Parse[parse_file]
+  Parse --> Index[project_index]
+  Ext[ExternalModule and stubs] --> Index
+  Index --> Glob[global_scope]
+  Index --> Sig[module_signature]
+  Sig --> Iface[module_interface]
+  Glob --> Check[check_module]
+  Iface --> Check
+  Check --> Drivers[module_drivers]
+  Check --> Elab[elaborate]
+  Parse --> Acc[Diagnostics accumulator]
+  Check --> Acc
+  Drivers --> Acc
+  Elab --> Acc
+  Acc --> Stream[project_diagnostics]
+  Stream --> CLI[alchitry check]
+  Stream --> LSP[future LSP]
 ```
 
 ### Risks
-- **Newline ambiguity.** For example, in `a = b` followed by a newline and `- c`, ANTLR continues the expression greedily. The parser does the same (it peeks past NLs for a binary operator). Snapshot tests cover this.
-- **Lexer ties and the `x{` predicate** are subtle. Each rule gets a dedicated unit test with the expected ANTLR token stream.
-- **Corpus failures may come from grammar drift**, not parser bugs. Each failure is checked against `Lucid.g4` before the parser is changed, and the vendored commit hash is recorded.
-- **Some upstream `.luc` files contain testbenches.** Files whose source contains a `testbench` item are not part of the zero-error corpus. They go into `test_data/corpus_testbench/`, where they must produce only the "not supported" errors and their non-testbench items must parse cleanly.
-- **The project path ends with a space** (`AlchitryCore `). Paths in scripts and tests are always quoted, and tests use `CARGO_MANIFEST_DIR`.
+- **Parity gaps.** The Kotlin logic is spread across many files.
+  - Each `codes.rs` entry cites its source site at commit `c1524e1`.
+  - Every catalogue row has at least one err fixture.
+  - The corpus zero-error test catches false positives.
+- **Corpus false positives from missing externals.** Unknown non-Lucid modules are covered by `test_data/externs/xilinx.luc`, and each stub is checked against how the corpus uses it.
+- **Salsa API churn.** Pin `salsa = "0.28"`, keep macros in `db.rs`, and keep plain data types salsa-free.
+- **Lost incrementality.** Any `TextRange` or `SyntaxNode` that leaks into a signature result defeats backdating. `tests/incremental.rs` guards this.
+- **Elaboration blowup** on large instance arrays or deep hierarchies. Interned `ParamEnv`s mean each `(module, env)` pair is checked once. Instance arrays share one env.
+- **Driver analysis precision.** Bit-range tracking with dynamic indices is treated conservatively (the whole signal), as in Alchitry Labs, to avoid false latch errors.
+- **Project location.** The project is being moved to `/home/justin/RustroverProjects/AlchitryCore` (no trailing space). Tests use `CARGO_MANIFEST_DIR` and paths are never hard-coded, so nothing depends on the location. After the move, run `cargo clean` once to refresh Cargo's cached absolute paths.
 
 # Testing
 
 ### Validation Approach
-Run `cargo test --workspace` and `cargo clippy --workspace` at the end of every stage. Parity is checked through:
-- lexer token-stream tests
-- grammar-construct snapshots
-- the vendored real-world corpus, which must parse with zero errors
+Run `cargo test --workspace` and `cargo clippy --workspace` at the end of every stage. The existing `lucid_syntax` tests must keep passing. Parity with Alchitry Labs is checked through:
+- table-driven value and width unit tests
+- one or more err fixtures per Check Catalogue row
+- the corpus zero-error test, which catches false positives
 
 ### Key Scenarios
-- **Lexer**:
-  - keywords vs identifiers
-  - HEX/BIN/DEC vs TYPE_ID ties (`head`, `hello`, `b01`, `bad`)
-  - `x{` splitting (`ax{`, `fooxx{`, `8hFFx{`)
-  - `c{`, `#(`, `<<<`, REAL with a leading `-`
-  - STRING escapes, comments, CRLF newlines
-- **Snapshots (`test_data/parser/ok`)**:
-  - global with struct/const/enum; module with params (default, `~`, constraint) and ports (`signed`, arrays, struct types)
-  - each `stat` kind; nested assign blocks; module instances with arrays and connections
-  - always with if/else, case with default, repeat, function statements, single-statement blocks
-  - every expression alternative and every precedence level, e.g. `|a&b`, `-a*b`, `a?b:c?d:e`, `a x{b}`, `[a+:b]`, `[a-:b]`, `[a:b]`
-  - `semi` as NL vs `;`; optional trailing commas wherever the grammar allows them
-- **Corpus**: every vendored non-testbench `.luc` file parses with zero errors, and `syntax_node().text() == input`. Testbench-containing files produce only the "not supported" errors.
-- **Typed AST**: accessors return the expected names, widths, ops and child statements for sample modules.
-- **CLI**: `cargo run -p alchitry_cli -- parse <corpus file>` prints a tree and no errors.
+- **Values and widths** (`tests/value.rs`): each row of the width table is checked against hand-computed results from `ExprEvaluator.kt`:
+  - `8d5 + 8d3` gives 9 bits
+  - `a * b` gives the sum of the widths
+  - `a << 3` gives w+3
+  - `c{a, b}` gives the sum of the widths
+  - `{a, b}` gives a 2×w array
+- **Value semantics** (`tests/value.rs`): 4-state propagation (`x` through `+`), signed arithmetic, values wider than 64 bits, and `$clog2`, `$pow`, `$cdiv`, `$resize`, `$width`, `$fixed_point`, `$build`, `$reverse`, `$flatten`.
+- **Check snapshots** (`test_data/check/err/<category>/`): every catalogue category has fixtures, and each snapshot holds the rendered short-format stream. For example:
+  - a bad module, param or sig name
+  - a duplicate sig, plus a duplicate module across two files
+  - an unknown signal or struct member
+  - a non-constant array size
+  - assignment truncation (warning) and a dimension mismatch (error)
+  - `a[8]` on an 8-bit signal, `a[3+:6]` on 8 bits, and an array index out of range
+  - `$clog2` with two arguments, and `$resize` with a dynamic size
+  - a default that fails its constraint; an instantiation `#W(3)` that fails `W % 2 == 0`; a missing required param
+  - a missing port, an unknown port, a directly connected output, an inout connected to a sig
+  - a dff without `clk`, and a dff with both `rst` and `arst`
+  - duplicate case values, and a `repeat` with 5 arguments
+  - an unread input, an undriven output, a sig read with no driver, a latch from an `if` without `else`, read-before-write
+- **Clean fixtures** (`test_data/check/ok/`): globals with enums, structs and consts used across files; parameterized modules; instance arrays; nested connection blocks; repeat loops. All produce an empty stream.
+- **Elaboration**:
+  - `module child #(W = 8)` declares `sig a[W]` and reads `a[5]`. With `//- top:` set, `top` instantiates `child c(#W(4))`. The result is one bounds error with the note ``in instance `top.c` (W = 4)``. The generic check, with W = 8, reports nothing.
+  - Mutual instantiation `a` → `b` → `a` reports an instantiation loop.
+- **Unified stream** (`tests/stream.rs`):
+  - A file with both a syntax error and a semantic error yields one sorted stream.
+  - The ordering is stable across runs.
+  - Duplicates from the generic and elaborated checks are merged.
+- **Corpus** (`tests/corpus.rs`), with `xilinx.luc` stubs supplied:
+  - all of `library/components/**` as one project produces zero errors
+  - each `library/projects/Lucid/<name>/source` together with the components, with `top = alchitry_top`, produces zero errors
+  - warnings are allowed and are snapshotted as counts per project
+- **Incrementality** (`tests/incremental.rs`), using salsa's `WillExecute` events:
+  - Editing a statement inside module A's always block re-executes `check_module(A)` but not `check_module(B)`, even when B instantiates A.
+  - Adding a blank line above module B doesn't re-run `module_signature(B)`.
+- **CLI**: `cargo run -p alchitry_cli -- check "crates/lucid_syntax/test_data/corpus/library/components" --extern "crates/lucid_analysis/test_data/externs/xilinx.luc"` exits with code 0. On an err fixture, it prints `path:line:col: error[L....]: ...` and exits with code 1.
 
 ### Edge Cases
-- Recovery snapshots (`test_data/parser/err`):
-  - missing `)` in a port list
-  - an unterminated module body
-  - a garbage token inside an always block
-  - a missing expression after `=`
-  - an error in one module that leaves the following module intact
-  - `caseJunk` accepted without error
-  - a `testbench` item between two modules: one error, both modules parse intact
-  - `test` and `fun` blocks inside a module body: one error each, and the surrounding statements are intact
-  - `testbench` with no body (EOF, or a `module` keyword next): recovery stops at the item keyword
-  - `test` used as a signal name: an error, as in ANTLR, because the keyword is reserved
-- Robustness: every prefix truncation of several corpus files (and a few byte-mutated inputs) parses without panicking and stays lossless.
-- Empty file, a file with only comments or NLs, and a file without a trailing newline.
+- Cascade suppression:
+  - an `ERROR` node inside an expression produces only the syntax error
+  - an unknown signal is reported once, even if it is used in 5 expressions
+  - an unknown module produces only one error, with none for its connections
+- A param without a default and without an instantiation: the generic check doesn't report false width errors.
+- An empty file, a file with only a global, and a project with no modules.
+- Huge literals (a 1000-bit HEX value), a zero-width array, and negative repeat counts.
+- A test-only function such as `$tick()` reports "unsupported".
+- Robustness: every prefix truncation of several corpus files, run through `project_diagnostics`, doesn't panic.
 
 ### Test Changes
-All tests are new: `tests/lexer.rs`, `tests/parser_snapshots.rs`, `tests/corpus.rs`, `tests/ast.rs`, plus `insta` snapshots under `crates/lucid_syntax/tests/snapshots/`.
+- New in `crates/alchitry_diagnostics`: unit tests for `LineIndex` (UTF-8/UTF-16, CRLF), `sort_and_dedup` and the renderers.
+- New in `crates/lucid_analysis`: `tests/{value,check_snapshots,corpus,incremental,stream}.rs` and `insta` snapshots.
+- `lucid_syntax` tests are unchanged.
 
 # Delivery Steps
 
-### ✓ Step 1: Scaffold workspace, SyntaxKind and parity lexer
-The workspace builds, and `lucid_syntax::lex` produces the same token stream as the ANTLR lexer.
+### ✓ Step 1: Diagnostics crate, salsa database skeleton and unified syntax stream
+`alchitry check <paths>` prints the unified stream (syntax errors only, for now) from a salsa-backed `AnalysisDatabase`.
 
-- Convert the root `Cargo.toml` into a virtual workspace (`resolver = "3"`) with workspace dependencies `logos`, `rowan` and `insta`. Remove `src/main.rs`.
-- Create `crates/lucid_syntax` with:
-  - `syntax_kind.rs`: every token and node kind, `LucidLanguage`, the `T!` macro, and the SyntaxNode/Token aliases
-  - `error.rs`
-- Implement `lexer.rs`:
-  - logos raw tokens (punctuation, `c{`, `x{`, `#(`, numbers, STRING, REAL, FUNCTION_ID, NEWLINE, trivia, and `ERROR_TOKEN` for any other character)
-  - a fixup pass for `x{` truncation and re-lexing
-  - word classification in order: keyword → HEX/BIN/DEC (whole-word match) → CONST_ID → SPACE_ID/TYPE_ID
-- Add `tests/lexer.rs` covering every tie and predicate case listed in Testing.
+- Add workspace dependencies `salsa = "0.28"`, `num-bigint`, `num-traits` and `text-size`.
+- Create `crates/alchitry_diagnostics`:
+  - `Diagnostic`, `Severity`, `Label`, `Origin`, `FileId`, and `sort_and_dedup`
+  - `LineIndex`, with UTF-8 and UTF-16 columns
+  - `render_short` and `render_rich`
+  - unit tests
+- Create `crates/lucid_analysis`:
+  - `db.rs`: `Db`, `AnalysisDatabase`, the `SourceFile`/`Project`/`ExternalModule` inputs, and the `Diagnostics` accumulator
+  - `codes.rs` with `L0001`–`L0003`
+  - `parse_file`, with `SyntaxError` converted to `Diagnostic`
+  - `project_diagnostics` and `file_diagnostics`
+- Add `tests/stream.rs` (ordering, dedup) and the `check_snapshots.rs` harness, which supports `//- file:` and `//- top:` directives.
+- Add `alchitry check <paths...> [--top] [--extern] [--format]` to `alchitry_cli`, plus exit codes. Switch `parse` to `LineIndex`.
 
-### ✓ Step 2: Parser infrastructure, top-level items and debug CLI
-`parse()` builds a lossless rowan tree for globals and module headers, rejects `testbench` items with a single error, and `alchitry parse` prints the result.
+### ✓ Step 2: Value and width model with the constant expression evaluator
+Any Lucid expression over constants evaluates to an `ExprInfo` whose width, value and constness match Alchitry Labs.
 
-- Add `parser/mod.rs`:
-  - `Parser`, with lookahead that skips NL, plus `eat_nls`, `expect` and `err_recover`
-  - `Marker` (complete/precede/abandon)
-  - `TokenSet`
-- Add `parser/event.rs` and `parser/sink.rs`: replay events into `GreenNodeBuilder`, attach whitespace and comment trivia, and collect `SyntaxError`s.
-- Add the `Parse` API (`syntax_node`, `errors`, `debug_tree`) in `lib.rs`.
-- Add `grammar/items.rs` (`source`, `global`/`globalStat`, `module`, `paramList`/`paramDec`, `portList`/`portDec`/`portDirection`).
-- Add `skip_balanced_braces` and `unsupported_testbench`: wrap the construct in an `ERROR` node with the "not supported; use a Python testbench" message, and skip it.
-- Add `grammar/types.rs` (`name`, `signalWidth`, `arraySize`, `structType`).
-- Stub `moduleBody` and the expression parser so that brace-delimited bodies are consumed.
-- Create `crates/alchitry_cli` (binary `alchitry`) with `parse <file> [--tokens]`, printing the debug tree and `line:col: message` errors.
-- Set up the `insta` snapshot harness over `test_data/parser/{ok,err}/*.luc`, with the first header snapshots.
+- Implement `value/`:
+  - `Bit`, `BitList` (4-state, `num-bigint` arithmetic), `Value`, `Width`, `Constness`
+  - the `SignalWidth.kt` helpers: compatible, can-assign, will-truncate, merge, select
+- Implement `eval/expr.rs` according to the width table:
+  - literals
+  - prefix, binary and ternary expressions
+  - concat, dup and array builder
+  - struct constants
+  - poison propagation
+  - dimension, constness and number diagnostics through an emit sink
+- Implement `eval/functions.rs` with every non-test built-in and its argument rules. Test-only built-ins report "unsupported".
+- Implement `eval/selection.rs`: bit and array selection, plus the bounds checks.
+- Add `tests/value.rs` tables, plus evaluator tests that parse standalone expressions against a small in-memory test scope (named constants and signals of given widths). The `.luc` fixtures for these categories come in Steps 3–4, once scopes exist.
 
-### ✓ Step 3: Pratt expression parser and signals
-Every `expr` alternative parses with ANTLR precedence and associativity.
+### ✓ Step 3: Project index, globals, module signatures and name resolution
+Cross-file names resolve, and the naming, duplicate and resolution diagnostics appear in the stream.
 
-- Implement `grammar/expr.rs`:
-  - binding powers for the 13 levels; left associativity for binary operators and right associativity for the ternary
-  - prefix `~ ! -` and the low-precedence reduction `| & ^`
-  - postfix `x{ }` dup
-  - `NL*` allowed before binary operators
-  - the `+:`/`-:` exclusion
-- Primaries:
-  - `LITERAL` (HEX BIN DEC INT STRING)
-  - `SIGNAL` with `BIT_SELECTION`/`ARRAY_INDEX`/`BIT_SELECTOR_CONST`/`BIT_SELECTOR_FIX_WIDTH` and `.member` chains
-  - `STRUCT_CONST` with `STRUCT_MEMBER_CONST`
-  - `FUNCTION_CALL` (`$id(...)`, with REAL arguments allowed)
-  - group, `c{}` concat, `{}` array
-- Fill in the parameter-default, constraint and array-size expressions in item headers.
-- Add snapshot files for each precedence level and the tricky cases (`|a&b`, `-a*b`, `a?b:c?d:e`, `a x{b}`, newline continuation).
+- Implement `index.rs` (`project_index`, covering `files`, `extern_files` and `externals`, with project-wide duplicates) and `names.rs` (naming predicates).
+- Implement `global.rs`: `global_scope`, with consts, enums plus `WIDTH`, and structs.
+- Implement `signature.rs`:
+  - `module_signature`, position-independent: params, defaults, constraint presence, ports with `WidthExpr`
+  - header naming and duplicate checks
+  - default-vs-constraint checks
+  - `default_env` and `module_interface`
+  - loading header-only extern stubs
+- Implement `scope.rs` with the lookup order (locals, params, ports, globals), member access and the struct-member path.
+- Add `err/{naming,duplicates,resolution,parameters,constants}` fixtures and multi-file `ok` fixtures. Global-const fixtures exercise the Step 2 evaluator end to end.
+- Add `tests/incremental.rs`, case 1: a blank line above a module doesn't re-run its `module_signature`.
 
-### ✓ Step 4: Module body and always-block statements
-Every `stat` and `alwaysStat` construct parses, including `caseJunk`, and newline/`;` statement terminators behave as in ANTLR.
+### ✓ Step 4: Module body checking: declarations, expressions and always blocks
+`check_module(module, default_env)` reports every declaration, width, bounds and statement diagnostic in the Check Catalogue.
 
-- Implement `grammar/stats.rs`:
-  - `moduleBody`, plus `stat` dispatch: `name name` → instance; `.`/`#` → assign block; keywords → declarations
-  - declarations: `constDec`, `sigDec`, `dffDec`, `enumDec`, `structDec`/`structMember`
-  - instances and connections: `moduleInst`, `instCons`, `conList`, `connection`/`sigCon`/`paramCon`, nested `assignBlock`
-  - `test`/`fun` in a module body: a single "not supported" error, then skip via `skip_balanced_braces`
-  - a shared `semi()` helper
-- Implement `grammar/always.rs`:
-  - `alwaysBlock`; `block` (braced or a single statement)
-  - statements: `assignStat`, `ifStat`/`elseStat`, `repeatStat`, function statements, `sigDec`
-  - `caseStat`/`caseElem`/`caseBlock`, with `CASE_JUNK` accepted without an error
-- Add `ok` snapshots for every supported statement kind, for optional trailing commas, and for NL vs `;` terminators.
-- Add `err` snapshots for a testbench between modules and for `test`/`fun` blocks inside a module.
+- `check/decls.rs`:
+  - `const` (must be constant, plus the width hint)
+  - `sig` (init width and truncation)
+  - `enum` and `struct` declarations
+  - array-size rules
+- `check/stmts.rs`:
+  - assignments (writability, width compatibility and truncation, a single always-block driver)
+  - if conditions
+  - `case`: simple value, constant conditions, duplicates, too-wide values, `CASE_JUNK`
+  - `repeat` (1–4 arguments, count and step rules, loop variable scope)
+  - function statements
+- Record reads and writes in `ModuleFacts` for the driver analysis.
+- Add `err/{statements,declarations,widths,bounds,functions}` fixtures and `ok` fixtures.
 
-### ✓ Step 5: Error recovery and vendored corpus parity
-Malformed input produces localized errors and `ERROR` nodes, and every non-testbench Alchitry Labs library file parses with zero errors.
+### ✓ Step 5: Instances, parameters, dffs, externals and elaboration
+Instantiations are fully checked, and with a `top` set, every instance is re-checked with its concrete parameters.
 
-- Define recovery `TokenSet`s at item, statement and list level.
-- Use `expect()` without consuming the token, and wrap unexpected tokens in `ERROR` nodes. Guarantee the parser always makes progress, with a debug assertion against infinite loops.
-- Vendor every `*.luc` file from Alchitry-Labs-V2 `src/main/resources` (shallow sparse clone), with a `SOURCE.md` recording the commit:
-  - files without a `testbench` go into `test_data/corpus/`
-  - files containing a `testbench` go into `test_data/corpus_testbench/`
+- `check/instances.rs`:
+  - connection merging from `AssignBlock`/`ConList` and `InstCons`
+  - missing or unknown ports and params, duplicate assignments
+  - direct output connections and inout rules
+  - port width match
+  - instance-array dimensions and uniform widths
+  - param constraint evaluation with concrete values
+- `check/dff.rs`: `clk`/`rst`/`arst` rules, `INIT` and unknown connections.
+- External modules (`ExternalModule` and stub files) take part through `ModuleRef` and `module_interface`. Their bodies are never checked.
+- `elaborate.rs`:
+  - the instance tree with interned `ParamEnv`s
+  - loop detection
+  - a `check_module` call for each distinct `(module, env)`
+  - instance-path notes, and dedup against generic diagnostics in `project_diagnostics`
+- Add `err/{instances,dff,elaboration}` fixtures, including the `top.c (W = 4)` bounds case and an instantiation loop.
+
+### ✓ Step 6: Driver and usage analysis, corpus parity and incrementality
+The full catalogue is implemented, and the whole vendored corpus checks with zero errors.
+
+- `check/drivers.rs` (`module_drivers`):
+  - port, const, sig, dff and instance-port read/driven/connected warnings and errors
+  - a path-sensitive latch analysis per always block
+  - read-before-write detection
+  - conservative handling of dynamic indices
+- Add `test_data/externs/xilinx.luc` with stubs for `clk_wiz_0`, `clk_wiz_hd`, `mig_7series_0`, `ibufds`, `obufds` and `idelayctrl`, matching how the corpus uses them.
 - Add `tests/corpus.rs`:
-  - zero errors and a lossless round trip for every `corpus/` file
-  - for `corpus_testbench/` files: only "not supported" errors, and a lossless round trip
-  - prefix-truncation and mutation robustness: no panics, output still lossless
-- Add `err` recovery snapshots (missing `)`, unterminated body, garbage in an always block, missing expression, an error isolated to one module).
-- Fix parser parity bugs revealed by the corpus, checking each one against `Lucid.g4`.
-
-### ✓ Step 6: Typed AST layer
-Downstream crates can walk the tree through typed accessors instead of raw `SyntaxKind`s.
-
-- Add `ast/mod.rs`: the `AstNode` trait, the `ast_node!`/`ast_enum!` macros, and `support::child`/`children`/`token` helpers.
-- Add `ast/nodes.rs`:
-  - typed structs for every node kind
-  - enums `Item` (`Global`, `Module`), `GlobalStat`, `Stat` (no test or function variants), `AlwaysStat`, `Connection`, `Expr`
-  - accessors such as `Module::name/param_list/port_list/body`, `SigDec::is_signed/name/width/init` and `CaseElem::is_default/expr/block`
-- Add `ast/ops.rs`: `BinOp` and `PrefixOp` enums, plus `BinExpr::op()`, `lhs()`, `rhs()` and `PrefixExpr::op()`.
-- Add `Parse::tree() -> ast::SourceFile`.
-- Add `tests/ast.rs` checking the accessors on corpus samples, plus a test that every corpus node casts to its typed wrapper.
+  - the components project produces zero errors
+  - each example project (`top = alchitry_top`) produces zero errors
+  - warning counts are snapshotted
+  - truncation robustness
+- Fix parity issues the corpus reveals, checking each against the Kotlin source at `c1524e1`.
+- Add `err/drivers` fixtures.
+- Complete `tests/incremental.rs`: an edit to module A's body doesn't re-execute `check_module(B)`.
+- Smoke-test the CLI on the corpus and on an err fixture.

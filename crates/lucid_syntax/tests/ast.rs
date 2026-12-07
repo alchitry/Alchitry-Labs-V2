@@ -108,6 +108,45 @@ fn item_and_statement_accessors_return_typed_children() {
 }
 
 #[test]
+fn assignment_accessor_returns_the_right_hand_expression() {
+    let module = module_from(
+        "module m () {\n    sig target\n    always {\n        target = missing + 1\n    }\n}\n",
+    );
+    let always = module
+        .body()
+        .unwrap()
+        .stats()
+        .find_map(|stat| match stat {
+            Stat::Always(always) => Some(always),
+            _ => None,
+        })
+        .unwrap();
+    let assignment = always
+        .block()
+        .unwrap()
+        .statements()
+        .find_map(|stat| match stat {
+            lucid_syntax::ast::AlwaysStat::Assign(assignment) => Some(assignment),
+            _ => None,
+        })
+        .unwrap();
+
+    assert_eq!(
+        assignment.target().unwrap().name().unwrap().text(),
+        "target"
+    );
+    assert!(
+        assignment
+            .value()
+            .unwrap()
+            .syntax()
+            .text()
+            .to_string()
+            .contains("missing + 1")
+    );
+}
+
+#[test]
 fn expression_accessors_report_operator_associativity_and_selectors() {
     let source = include_str!("../test_data/parser/ok/expressions.luc");
     let module = module_from(source);

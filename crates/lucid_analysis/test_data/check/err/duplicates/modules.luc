@@ -1,0 +1,10 @@
+//- file: first.luc
+global Pins {
+    const LED = 1
+}
+module duplicate () {}
+//- file: second.luc
+global Pins {
+    const LED = 0
+}
+module duplicate () {}

@@ -1,0 +1,7 @@
+module widths () {
+    sig bits[4]
+    sig array[2][4]
+    always {
+        bits = array
+    }
+}

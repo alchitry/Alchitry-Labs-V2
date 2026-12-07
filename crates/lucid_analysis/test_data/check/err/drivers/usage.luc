@@ -1,0 +1,3 @@
+module drivers (input unusedInput, output undriven) {
+    const UNUSED = 1
+}

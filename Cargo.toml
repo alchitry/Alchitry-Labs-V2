@@ -9,4 +9,8 @@ version = "0.1.0"
 [workspace.dependencies]
 insta = "1.43"
 logos = "0.15"
+num-bigint = "0.4"
+num-traits = "0.2"
 rowan = "0.16"
+salsa = "0.28"
+text-size = "1.1"

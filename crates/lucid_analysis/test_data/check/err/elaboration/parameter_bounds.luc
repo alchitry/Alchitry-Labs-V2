@@ -1,0 +1,12 @@
+//- file: child.luc
+module child #(W = 8d8) () {
+    sig data[W]
+    always {
+        data[5] = 0
+    }
+}
+//- file: top.luc
+module top () {
+    child c (#W(8d4))
+}
+//- top: top

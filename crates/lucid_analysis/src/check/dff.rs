@@ -1,0 +1,266 @@
+use std::collections::HashMap;
+
+use crate::eval::EvalScope;
+use alchitry_diagnostics::{Label, Severity};
+use lucid_syntax::ast;
+
+use crate::value::Width;
+
+use super::{CheckContext, INVALID_CONSTANT, INVALID_DIMENSIONS, WRITE_READ_ONLY};
+
+const MISSING_CLOCK: &str = "L0411";
+const DFF_RESET_CONFLICT: &str = "L0412";
+const UNKNOWN_DFF_CONNECTION: &str = "L0413";
+const UNKNOWN_DFF_PARAMETER: &str = "L0414";
+
+#[derive(Clone)]
+struct DffConnection {
+    value: Option<ast::Expr>,
+    range: text_size::TextRange,
+}
+
+impl CheckContext<'_> {
+    pub(crate) fn check_dff_instance(&mut self, dff: ast::DffDec, inherited: &[ast::Connection]) {
+        let Some(name) = dff.name() else {
+            return;
+        };
+        let name = name.text();
+        let dff_width = self
+            .widths
+            .get(&format!("{name}.q"))
+            .cloned()
+            .unwrap_or(Width::Bits(1));
+        let mut signal_connections = HashMap::<String, DffConnection>::new();
+        let mut params = HashMap::<String, DffConnection>::new();
+        let own: Vec<_> = dff
+            .inst_cons()
+            .map(|connections| connections.connections().collect())
+            .unwrap_or_default();
+        for connection in inherited.iter().chain(own.iter()) {
+            let (key, value, range, parameter) = match connection {
+                ast::Connection::Param(connection) => (
+                    connection
+                        .name()
+                        .map(|name| name.text())
+                        .unwrap_or_default(),
+                    connection.value(),
+                    connection.syntax().text_range(),
+                    true,
+                ),
+                ast::Connection::Sig(connection) => (
+                    connection
+                        .name()
+                        .map(|name| name.text())
+                        .unwrap_or_default(),
+                    connection.value(),
+                    connection.syntax().text_range(),
+                    false,
+                ),
+            };
+            let map = if parameter {
+                &mut params
+            } else {
+                &mut signal_connections
+            };
+            if let Some(previous) = map.insert(key.clone(), DffConnection { value, range }) {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    super::DUPLICATE_BODY_NAME,
+                    format!("DFF connection '{key}' is assigned more than once"),
+                    vec![Label {
+                        file: self.file.id(self.db),
+                        range: previous.range,
+                        message: "previously assigned here".to_owned(),
+                    }],
+                );
+            }
+        }
+
+        for (parameter, connection) in &params {
+            if parameter != "INIT" {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    UNKNOWN_DFF_PARAMETER,
+                    format!("Unknown DFF parameter '{parameter}'"),
+                    Vec::new(),
+                );
+            }
+        }
+        let clock = signal_connections.get("clk");
+        if clock.is_none() {
+            self.emit(
+                name_range(&dff),
+                Severity::Error,
+                MISSING_CLOCK,
+                "DFF requires a clk connection",
+                Vec::new(),
+            );
+        }
+        if signal_connections.contains_key("rst") && signal_connections.contains_key("arst") {
+            self.emit(
+                signal_connections["arst"].range,
+                Severity::Error,
+                DFF_RESET_CONFLICT,
+                "DFF cannot use both rst and arst",
+                vec![Label {
+                    file: self.file.id(self.db),
+                    range: signal_connections["rst"].range,
+                    message: "rst connected here".to_owned(),
+                }],
+            );
+        }
+
+        for (signal_name, connection) in &signal_connections {
+            if !matches!(signal_name.as_str(), "clk" | "rst" | "arst" | "d" | "q") {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    UNKNOWN_DFF_CONNECTION,
+                    format!("Unknown DFF signal '{signal_name}'"),
+                    Vec::new(),
+                );
+                continue;
+            }
+            let actual = self.dff_connection_value(signal_name, connection, signal_name != "q");
+            if actual.is_poisoned() {
+                continue;
+            }
+            match signal_name.as_str() {
+                "clk" | "rst" | "arst" => match actual.width() {
+                    Width::Bits(1) | Width::UnknownBits => {}
+                    Width::Bits(width) if width > 1 => self.emit(
+                        connection.range,
+                        Severity::Warning,
+                        INVALID_DIMENSIONS,
+                        format!("DFF {signal_name} connection will be truncated to one bit"),
+                        Vec::new(),
+                    ),
+                    width if width.is_unknown() => {}
+                    _ => self.emit(
+                        connection.range,
+                        Severity::Error,
+                        INVALID_DIMENSIONS,
+                        format!("DFF {signal_name} connection must be a simple one-bit value"),
+                        Vec::new(),
+                    ),
+                },
+                "d" => {
+                    self.check_width_assignment(
+                        &dff_width,
+                        &actual,
+                        connection.range,
+                        "DFF d connection",
+                    );
+                    self.record_write(&format!("{name}.d"), connection.range);
+                }
+                "q" => {
+                    if connection
+                        .value
+                        .as_ref()
+                        .is_some_and(|expr| !matches!(expr, ast::Expr::Signal(_)))
+                    {
+                        self.emit(
+                            connection.range,
+                            Severity::Error,
+                            UNKNOWN_DFF_CONNECTION,
+                            "DFF q must connect directly to a signal",
+                            Vec::new(),
+                        );
+                        continue;
+                    }
+                    let target = connection.value.as_ref().and_then(|expr| match expr {
+                        ast::Expr::Signal(signal) => signal.names().next().map(|name| name.text()),
+                        _ => None,
+                    });
+                    if let Some(target) = target {
+                        if self.readonly.contains(&target) {
+                            self.emit(
+                                connection.range,
+                                Severity::Error,
+                                WRITE_READ_ONLY,
+                                format!("Cannot connect DFF q to read-only signal '{target}'"),
+                                Vec::new(),
+                            );
+                        }
+                        let previous_source = self.begin_driver_source();
+                        self.record_write(&target, connection.range);
+                        self.end_driver_source(previous_source);
+                    }
+                    self.check_width_assignment(
+                        &dff_width,
+                        &actual,
+                        connection.range,
+                        "DFF q connection",
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(initializer) = params.get("INIT") {
+            let actual = self.dff_connection_value("INIT", initializer, false);
+            if !actual.is_poisoned() {
+                if actual.constness != crate::value::Constness::Constant {
+                    self.emit(
+                        initializer.range,
+                        Severity::Error,
+                        INVALID_CONSTANT,
+                        "DFF INIT value must be constant",
+                        Vec::new(),
+                    );
+                    return;
+                }
+                if !actual.width().is_unknown() && !dff_width.can_assign(&actual.width()) {
+                    self.emit(
+                        initializer.range,
+                        Severity::Error,
+                        INVALID_DIMENSIONS,
+                        "DFF INIT width is incompatible with its data width",
+                        Vec::new(),
+                    );
+                } else if dff_width.will_truncate(&actual.width()) {
+                    self.emit(
+                        initializer.range,
+                        Severity::Warning,
+                        super::WIDTH_TRUNCATION,
+                        "DFF INIT value will be truncated",
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn dff_connection_value(
+        &mut self,
+        name: &str,
+        connection: &DffConnection,
+        read: bool,
+    ) -> crate::value::ExprInfo {
+        if let Some(value) = &connection.value {
+            if read && matches!(value, ast::Expr::Signal(_)) {
+                self.record_reads(value);
+            }
+            return self.evaluate(value);
+        }
+        if let Some(value) = self.scope.resolve_signal(&[name.to_owned()]) {
+            return value;
+        }
+        self.emit(
+            connection.range,
+            Severity::Error,
+            UNKNOWN_DFF_CONNECTION,
+            format!("DFF connection '{name}' has no signal value"),
+            Vec::new(),
+        );
+        crate::value::ExprInfo::poison()
+    }
+}
+
+fn name_range(dff: &ast::DffDec) -> text_size::TextRange {
+    dff.name()
+        .map(|name| name.syntax().text_range())
+        .unwrap_or_else(|| dff.syntax().text_range())
+}

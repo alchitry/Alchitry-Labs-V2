@@ -1,0 +1,7 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+alpha.luc:2:8: warning[L0507]: Signal 'broken' is never read
+alpha.luc:3:1: error[L0001]: expected expression
+alpha.luc:3:1: error[L0001]: expected NEWLINE

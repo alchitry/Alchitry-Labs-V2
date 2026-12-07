@@ -1,0 +1,224 @@
+use std::path::PathBuf;
+
+use alchitry_diagnostics::{FileId, Severity};
+use lucid_analysis::{
+    AnalysisDatabase, ModuleRef, Project, SourceFile, default_env, global_scope, module_interface,
+    module_signature, project_diagnostics, project_index,
+};
+
+fn file(db: &AnalysisDatabase, id: u32, name: &str, text: &str) -> SourceFile {
+    SourceFile::new(db, FileId(id), PathBuf::from(name), text.to_owned())
+}
+
+#[test]
+fn project_index_resolves_modules_and_reports_project_duplicates() {
+    let db = AnalysisDatabase::default();
+    let first = file(
+        &db,
+        0,
+        "a.luc",
+        "global Pins {\n    const LED = 1\n}\nmodule alpha () {}\n",
+    );
+    let second = file(
+        &db,
+        1,
+        "b.luc",
+        "global Pins {\n    const LED = 0\n}\nmodule alpha () {}\n",
+    );
+    let project = Project::new(&db, vec![first, second], Vec::new(), Vec::new(), None);
+
+    let index = project_index(&db, project);
+    assert!(matches!(index.module("alpha"), Some(ModuleRef::Lucid(_))));
+    assert!(index.global("Pins").is_some());
+
+    let diagnostics = project_diagnostics(&db, project);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "L0101")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "L0102")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.labels.len() == 1)
+    );
+}
+
+#[test]
+fn globals_resolve_across_files_and_parameterized_ports_use_concrete_defaults() {
+    let db = AnalysisDatabase::default();
+    let base = file(&db, 0, "base.luc", "global Base {\n    const TWO = 2\n}\n");
+    let child = file(
+        &db,
+        1,
+        "child.luc",
+        "global Derived {\n    const WIDTH = Base.TWO + 3\n}\nmodule child #(W = Derived.WIDTH) (input data[W], output result[W]) {\n    always {\n        result = data\n    }\n}\n",
+    );
+    let project = Project::new(&db, vec![base, child], Vec::new(), Vec::new(), None);
+
+    let index = project_index(&db, project);
+    let ModuleRef::Lucid(child_id) = index.module("child").unwrap() else {
+        panic!("expected a Lucid module")
+    };
+    let base_id = index.global("Base").unwrap();
+    let globals = global_scope(&db, project, base_id);
+    let signature = module_signature(&db, project, child_id);
+    assert!(
+        signature.params[0].default.is_some(),
+        "signature={signature:#?}; globals={globals:#?}"
+    );
+    let env = default_env(&db, project, child_id);
+    let interface = module_interface(&db, project, ModuleRef::Lucid(child_id), *env);
+
+    assert_eq!(interface.params.len(), 1);
+    assert_eq!(interface.params[0].name, "W");
+    assert_eq!(
+        interface.params[0].default.as_ref().unwrap().width(),
+        lucid_analysis::value::Width::Bits(3)
+    );
+    assert_eq!(interface.ports[0].name, "data");
+    assert_eq!(
+        interface.ports[0].width,
+        lucid_analysis::value::Width::Bits(5)
+    );
+    assert_eq!(interface.ports[1].name, "result");
+
+    let diagnostics = project_diagnostics(&db, project);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
+
+#[test]
+fn invalid_header_case_rules_are_reported_with_stable_codes() {
+    let db = AnalysisDatabase::default();
+    let input = file(
+        &db,
+        0,
+        "bad_header.luc",
+        "module bad #(width = 2, width = 3) (input Data, input Data) {}\n",
+    );
+    let project = Project::new(&db, vec![input], Vec::new(), Vec::new(), None);
+    let diagnostics = project_diagnostics(&db, project);
+
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "L0103")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "L0104")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "L0108")
+    );
+}
+
+#[test]
+fn global_enums_and_structs_provide_width_metadata_to_module_interfaces() {
+    let db = AnalysisDatabase::default();
+    let input = file(
+        &db,
+        0,
+        "types.luc",
+        "global Bus {\n    enum State { IDLE, ACTIVE }\n    struct data { low[4], high[8] }\n}\nmodule types (input payload <Bus.data>, input matrix[8][4]) {}\n",
+    );
+    let project = Project::new(&db, vec![input], Vec::new(), Vec::new(), None);
+    let index = project_index(&db, project);
+    let global_id = index.global("Bus").unwrap();
+    let global = global_scope(&db, project, global_id);
+    assert_eq!(global.enums[0].width, 1);
+    assert_eq!(global.enums[0].variants.len(), 2);
+    assert_eq!(
+        global.structs[0].members[0].width,
+        lucid_analysis::value::Width::Bits(4)
+    );
+    assert_eq!(
+        global.structs[0].members[1].width,
+        lucid_analysis::value::Width::Bits(8)
+    );
+
+    let ModuleRef::Lucid(module) = index.module("types").unwrap() else {
+        panic!("expected a Lucid module")
+    };
+    let env = default_env(&db, project, module);
+    let interface = module_interface(&db, project, ModuleRef::Lucid(module), *env);
+    assert_eq!(
+        interface.ports[0].width,
+        lucid_analysis::value::Width::Struct(global.structs[0].id)
+    );
+    assert_eq!(
+        interface.ports[1].width,
+        lucid_analysis::value::Width::Array(8, Box::new(lucid_analysis::value::Width::Bits(4)))
+    );
+    let diagnostics = project_diagnostics(&db, project);
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn unknown_parameter_default_names_and_functions_are_reported_once() {
+    let db = AnalysisDatabase::default();
+    let input = file(
+        &db,
+        0,
+        "unknowns.luc",
+        "module bad #(A = missing, B = NotAGlobal.VALUE, C = $unknown(1)) () {}\n",
+    );
+    let project = Project::new(&db, vec![input], Vec::new(), Vec::new(), None);
+    let diagnostics = project_diagnostics(&db, project);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "L0110")
+            .count(),
+        1
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "L0111")
+            .count(),
+        1
+    );
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "L0112")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn parameter_defaults_are_checked_against_their_constraints() {
+    let db = AnalysisDatabase::default();
+    let input = file(
+        &db,
+        0,
+        "constraints.luc",
+        "module good #(WIDTH = 8d8: WIDTH == 8d8) () {}\nmodule bad #(WIDTH = 8d4: WIDTH == 8d8) () {}\n",
+    );
+    let project = Project::new(&db, vec![input], Vec::new(), Vec::new(), None);
+    let diagnostics = project_diagnostics(&db, project);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "L0109")
+            .count(),
+        1,
+        "{diagnostics:#?}"
+    );
+    assert!(diagnostics[0].message.contains("Default value"));
+}

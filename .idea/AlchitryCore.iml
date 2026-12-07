@@ -6,6 +6,9 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/lucid_syntax/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/lucid_syntax/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_diagnostics/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/lucid_analysis/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/lucid_analysis/tests" isTestSource="true" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

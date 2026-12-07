@@ -1,0 +1,7 @@
+//- file: zeta.luc
+module zeta () {}
+//- file: alpha.luc
+module alpha () {
+    sig broken[4] =
+}
+//- top: alpha

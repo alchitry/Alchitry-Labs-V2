@@ -1,0 +1,6 @@
+module bounds () {
+    sig matrix[4][8]
+    always {
+        matrix[5][0] = 1
+    }
+}

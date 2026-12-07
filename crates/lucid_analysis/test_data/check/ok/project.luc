@@ -1,0 +1,14 @@
+//- file: child.luc
+global Pins {
+    const LED = 1
+}
+module child (output data) {
+    always {
+        data = Pins.LED
+    }
+}
+//- file: top.luc
+module top (output result) {
+    child child0 (.data(result))
+}
+//- top: top
