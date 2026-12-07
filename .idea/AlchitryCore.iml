@@ -9,6 +9,14 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_diagnostics/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/lucid_analysis/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/lucid_analysis/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/acf_syntax/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/acf_syntax/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_boards/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_boards/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_constraints/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_constraints/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_library/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_library/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_lsp/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_lsp/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_project/src" isTestSource="false" />

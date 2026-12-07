@@ -2,6 +2,6 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-child.luc:1:20: warning[L0501]: Input 'data' is never read
-child.luc:1:35: warning[L0501]: Input 'ready' is never read
+child.luc:1:21: warning[L0501]: Input 'data' is never read
+child.luc:1:36: warning[L0501]: Input 'ready' is never read
 top.luc:2:11: error[L0406]: Missing required port 'ready' on module 'child'

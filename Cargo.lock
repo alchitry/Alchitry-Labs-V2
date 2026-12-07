@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "acf_syntax"
+version = "0.1.0"
+dependencies = [
+ "insta",
+ "logos 0.15.1",
+ "rowan 0.16.1",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12,14 +21,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "alchitry_boards"
+version = "0.1.0"
+
+[[package]]
 name = "alchitry_cli"
 version = "0.1.0"
 dependencies = [
+ "acf_syntax",
+ "alchitry_boards",
  "alchitry_diagnostics",
+ "alchitry_library",
  "alchitry_lsp",
  "alchitry_project",
  "lucid_syntax",
  "sv_adapter",
+]
+
+[[package]]
+name = "alchitry_constraints"
+version = "0.1.0"
+dependencies = [
+ "acf_syntax",
+ "alchitry_boards",
+ "alchitry_diagnostics",
+ "text-size",
 ]
 
 [[package]]
@@ -30,10 +56,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alchitry_library"
+version = "0.1.0"
+dependencies = [
+ "include_dir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "alchitry_lsp"
 version = "0.1.0"
 dependencies = [
+ "alchitry_boards",
  "alchitry_diagnostics",
+ "alchitry_library",
  "alchitry_project",
  "lsp-server",
  "lsp-types",
@@ -47,10 +84,16 @@ dependencies = [
 name = "alchitry_project"
 version = "0.1.0"
 dependencies = [
+ "acf_syntax",
+ "alchitry_boards",
+ "alchitry_constraints",
  "alchitry_diagnostics",
+ "alchitry_library",
  "lucid_analysis",
  "lucid_syntax",
  "salsa",
+ "serde",
+ "serde_json",
  "sv_adapter",
  "text-size",
 ]
@@ -515,6 +558,25 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "include_dir"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "923d117408f1e49d914f1a379a309cffe4f18c05cf4e3d12e613a15fc81bd0dd"
+dependencies = [
+ "include_dir_macros",
+]
+
+[[package]]
+name = "include_dir_macros"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cab85a7ed0bd5f0e76d93846e0147172bed2e2d3f859bcc33a8d9699cad1a75"
+dependencies = [
+ "proc-macro2",
+ "quote",
 ]
 
 [[package]]

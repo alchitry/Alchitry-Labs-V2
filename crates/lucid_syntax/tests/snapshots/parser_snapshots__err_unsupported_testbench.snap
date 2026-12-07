@@ -5,15 +5,15 @@ expression: parsed.debug_tree()
 SOURCE_FILE@0..82
   MODULE@0..19
     MODULE_KW@0..6 "module"
-    NAME@6..13
-      WHITESPACE@6..7 " "
+    WHITESPACE@6..7 " "
+    NAME@7..13
       SPACE_ID@7..13 "Before"
-    PORT_LIST@13..16
-      WHITESPACE@13..14 " "
+    WHITESPACE@13..14 " "
+    PORT_LIST@14..16
       L_PAREN@14..15 "("
       R_PAREN@15..16 ")"
-    MODULE_BODY@16..19
-      WHITESPACE@16..17 " "
+    WHITESPACE@16..17 " "
+    MODULE_BODY@17..19
       L_BRACE@17..18 "{"
       R_BRACE@18..19 "}"
   NEWLINE@19..20 "\n"
@@ -41,15 +41,15 @@ SOURCE_FILE@0..82
   NEWLINE@63..64 "\n"
   MODULE@64..82
     MODULE_KW@64..70 "module"
-    NAME@70..76
-      WHITESPACE@70..71 " "
+    WHITESPACE@70..71 " "
+    NAME@71..76
       SPACE_ID@71..76 "After"
-    PORT_LIST@76..79
-      WHITESPACE@76..77 " "
+    WHITESPACE@76..77 " "
+    PORT_LIST@77..79
       L_PAREN@77..78 "("
       R_PAREN@78..79 ")"
-    MODULE_BODY@79..82
-      WHITESPACE@79..80 " "
+    WHITESPACE@79..80 " "
+    MODULE_BODY@80..82
       L_BRACE@80..81 "{"
       R_BRACE@81..82 "}"
 

@@ -5,33 +5,33 @@ expression: parsed.debug_tree()
 SOURCE_FILE@0..67
   MODULE@0..67
     MODULE_KW@0..6 "module"
-    NAME@6..13
-      WHITESPACE@6..7 " "
+    WHITESPACE@6..7 " "
+    NAME@7..13
       TYPE_ID@7..13 "broken"
-    PORT_LIST@13..16
-      WHITESPACE@13..14 " "
+    WHITESPACE@13..14 " "
+    PORT_LIST@14..16
       L_PAREN@14..15 "("
       R_PAREN@15..16 ")"
-    MODULE_BODY@16..67
-      WHITESPACE@16..17 " "
+    WHITESPACE@16..17 " "
+    MODULE_BODY@17..67
       L_BRACE@17..18 "{"
       NEWLINE@18..19 "\n"
-      ALWAYS_BLOCK@19..65
-        WHITESPACE@19..23 "    "
+      WHITESPACE@19..23 "    "
+      ALWAYS_BLOCK@23..65
         ALWAYS_KW@23..29 "always"
-        BLOCK@29..65
-          WHITESPACE@29..30 " "
+        WHITESPACE@29..30 " "
+        BLOCK@30..65
           L_BRACE@30..31 "{"
           NEWLINE@31..32 "\n"
-          ERROR@32..41
-            WHITESPACE@32..40 "        "
+          WHITESPACE@32..40 "        "
+          ERROR@40..41
             ERROR_TOKEN@40..41 "@"
           NEWLINE@41..42 "\n"
-          SIG_DEC@42..60
-            WHITESPACE@42..50 "        "
+          WHITESPACE@42..50 "        "
+          SIG_DEC@50..60
             SIG_KW@50..53 "sig"
-            NAME@53..59
-              WHITESPACE@53..54 " "
+            WHITESPACE@53..54 " "
+            NAME@54..59
               TYPE_ID@54..59 "value"
             SIGNAL_WIDTH@59..59
             NEWLINE@59..60 "\n"

@@ -1,0 +1,4 @@
+pin clk A2 STANDARD(LVCMOS33)
+native {
+    set port [acf_port(clk)]
+}

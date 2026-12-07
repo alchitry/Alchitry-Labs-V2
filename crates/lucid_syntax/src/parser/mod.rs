@@ -137,11 +137,23 @@ impl<'tokens> Parser<'tokens> {
         while self.eat(SyntaxKind::NEWLINE) {}
     }
 
+    pub fn eat_nls_before(&mut self, kind: SyntaxKind) -> bool {
+        if self.at_skip_nls(kind) {
+            self.eat_nls();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn expect(&mut self, kind: SyntaxKind) -> bool {
         if self.eat(kind) {
             true
         } else {
-            self.error(format!("expected {kind:?}"), self.current_range());
+            self.error(
+                format!("expected {}", kind.display_name()),
+                self.current_range(),
+            );
             false
         }
     }
@@ -160,6 +172,80 @@ impl<'tokens> Parser<'tokens> {
         marker.complete(self, SyntaxKind::ERROR);
     }
 
+    pub fn recover_balanced(
+        &mut self,
+        message: impl Into<String>,
+        stop: TokenSet,
+        stop_at_newline: bool,
+    ) {
+        let marker = self.start();
+        let start = self.position();
+        self.error(message, self.current_range());
+        let mut closers = Vec::new();
+        let mut brace_depth = 0usize;
+        while let Some(kind) = self.nth(0) {
+            if stop_at_newline && kind == SyntaxKind::NEWLINE && brace_depth == 0 {
+                break;
+            }
+            if closers.is_empty()
+                && (stop.contains(kind)
+                    || matches!(
+                        kind,
+                        SyntaxKind::MODULE_KW
+                            | SyntaxKind::GLOBAL_KW
+                            | SyntaxKind::TESTBENCH_KW
+                            | SyntaxKind::R_PAREN
+                            | SyntaxKind::R_BRACKET
+                            | SyntaxKind::R_BRACE
+                    ))
+            {
+                break;
+            }
+
+            match kind {
+                SyntaxKind::L_PAREN => closers.push(SyntaxKind::R_PAREN),
+                SyntaxKind::HASH_PAREN => closers.push(SyntaxKind::R_PAREN),
+                SyntaxKind::L_BRACKET => closers.push(SyntaxKind::R_BRACKET),
+                SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => {
+                    closers.push(SyntaxKind::R_BRACE);
+                    brace_depth += 1;
+                }
+                SyntaxKind::R_PAREN | SyntaxKind::R_BRACKET | SyntaxKind::R_BRACE => {
+                    if closers.last() == Some(&kind) {
+                        closers.pop();
+                        if kind == SyntaxKind::R_BRACE {
+                            brace_depth = brace_depth.saturating_sub(1);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            self.bump();
+        }
+        if self.position() == start {
+            marker.abandon(self);
+        } else {
+            marker.complete(self, SyntaxKind::ERROR);
+        }
+    }
+
+    pub fn expect_close(&mut self, kind: SyntaxKind, extra_stop: TokenSet) -> bool {
+        if self.eat(kind) {
+            return true;
+        }
+
+        let stop = extra_stop.union(TokenSet::new(&[
+            kind,
+            SyntaxKind::MODULE_KW,
+            SyntaxKind::GLOBAL_KW,
+            SyntaxKind::TESTBENCH_KW,
+        ]));
+        self.recover_balanced(format!("expected {}", kind.display_name()), stop, true);
+        self.eat(kind)
+    }
+
     pub fn start(&mut self) -> Marker {
         let pos = self.events.len();
         self.events.push(Event::Start {
@@ -170,6 +256,11 @@ impl<'tokens> Parser<'tokens> {
     }
 
     pub fn error(&mut self, message: impl Into<String>, range: TextRange) {
+        if self.events.iter().any(
+            |event| matches!(event, Event::Error(error) if error.range.start() == range.start()),
+        ) {
+            return;
+        }
         self.events.push(Event::Error(SyntaxError {
             message: message.into(),
             range,

@@ -53,8 +53,8 @@ pub fn array_size(parser: &mut Parser<'_>) {
     parser.expect(SyntaxKind::L_BRACKET);
     parser.eat_nls();
     parse_expr(parser);
-    parser.eat_nls();
-    parser.expect(SyntaxKind::R_BRACKET);
+    parser.eat_nls_before(SyntaxKind::R_BRACKET);
+    parser.expect_close(SyntaxKind::R_BRACKET, TokenSet::default());
     marker.complete(parser, SyntaxKind::ARRAY_SIZE);
 }
 

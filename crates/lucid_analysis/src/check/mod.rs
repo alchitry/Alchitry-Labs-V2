@@ -375,10 +375,14 @@ impl<'db> CheckContext<'db> {
         });
     }
 
+    /// Checks that `value` fits `target`. `expression` is the assigned source (`None` for
+    /// shorthand connections such as `.clk`, which name a signal directly); truncation is only
+    /// reported for expression kinds where it is likely unintended, see [`warns_on_truncation`].
     pub(crate) fn check_width_assignment(
         &self,
         target: &Width,
         value: &ExprInfo,
+        expression: Option<&ast::Expr>,
         range: TextRange,
         context: &str,
     ) {
@@ -394,7 +398,11 @@ impl<'db> CheckContext<'db> {
                 format!("{context} width is incompatible with the target"),
                 Vec::new(),
             );
-        } else if target.will_truncate(&source) {
+        } else if expression.is_none_or(|expression| {
+            warns_on_truncation(expression)
+                && !(matches!(expression, ast::Expr::Signal(_)) && known_value_fits(value, target))
+        }) && target.will_truncate(&source)
+        {
             self.emit(
                 range,
                 Severity::Warning,
@@ -486,6 +494,36 @@ impl<'db> CheckContext<'db> {
             }
         }
     }
+}
+
+/// Expression kinds whose truncation is reported, mirroring Alchitry Labs
+/// (`BlockParser.exitAssignStat`): signals, struct constants, concatenations, duplications,
+/// arrays and literals. Operators such as `a + 1` grow their width by design, so truncating
+/// them back (e.g. `a = a + 1`) is intentional and not reported.
+pub(crate) fn warns_on_truncation(expression: &ast::Expr) -> bool {
+    matches!(
+        expression,
+        ast::Expr::Signal(_)
+            | ast::Expr::StructConst(_)
+            | ast::Expr::Concat(_)
+            | ast::Expr::Dup(_)
+            | ast::Expr::Array(_)
+            | ast::Expr::Literal(_)
+    )
+}
+
+/// Whether a signal with a value known during checking (a `repeat` variable, `const` or param)
+/// actually fits `target`. Such signals are declared wider than their values (repeat variables
+/// are 32 bits), so their declared width alone would report harmless truncations like `out = i`.
+fn known_value_fits(value: &ExprInfo, target: &Width) -> bool {
+    let Width::Bits(target_bits) = target else {
+        return false;
+    };
+    value.constness.is_known()
+        && value
+            .value
+            .integer()
+            .is_some_and(|integer| crate::value::BitList::minimum_bits(&integer) <= *target_bits)
 }
 
 pub(crate) fn undefined_info(width: Width, signed: bool, constness: Constness) -> ExprInfo {

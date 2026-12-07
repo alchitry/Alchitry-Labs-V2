@@ -1,0 +1,6 @@
+STANDARD(LVCMOS33) {
+    native {
+        set_property PACKAGE_PIN [acf_pin(A2)]
+        set_property PACKAGE_PIN [acf_port(clk)]
+    }
+}

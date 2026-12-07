@@ -5,7 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+alchitry_boards = { path = "../alchitry_boards" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+alchitry_library = { path = "../alchitry_library" }
 alchitry_project = { path = "../alchitry_project" }
 lsp-server.workspace = true
 lsp-types.workspace = true

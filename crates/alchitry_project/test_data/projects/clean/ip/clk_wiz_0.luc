@@ -1,0 +1,4 @@
+module clk_wiz_0 (
+    output clk_out
+) {
+}

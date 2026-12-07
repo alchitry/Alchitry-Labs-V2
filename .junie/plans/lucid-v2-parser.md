@@ -615,3 +615,51 @@ The extension launches the server and supports opening, checking, formatting and
 - Add `editors/vscode` metadata, language configuration, Lucid TextMate grammar, client, launch configuration and usage instructions.
 - Build the extension with `npm install && npm run compile` when network access permits.
 - Run workspace tests and Clippy; document the VS Code F5/vsix testing flow.
+
+## Project files and constraints
+
+### ✓ Step 17: ACF syntax crate
+Add a lossless, error-tolerant parser and formatter for Alchitry Constraint Files.
+
+- Create `crates/acf_syntax` with a Logos lexer, Rowan event parser, typed AST, and formatter.
+- Match `Acf.g4` token behavior, including the `native { ... }` block and frequency-unit/name precedence.
+- Add recovery, snapshots, lexer tests, lossless parsing and truncation robustness tests.
+- Vendor the upstream `.acf` corpus with provenance and require zero syntax errors.
+
+### ✓ Step 18: Board definitions and pinout tables
+Represent supported boards, FPGA parts, converters and IO standards independently of constraint syntax.
+
+- Create `crates/alchitry_boards` with the eight board definitions and case-insensitive aliases.
+- Port converter pin tables and Artix7/Ice40 IO-standard capabilities from the pinned Labs source, with provenance.
+- Add table-count and spot-check tests for aliases, converter mappings, banks and IO standards.
+
+### ✓ Step 19: Format-neutral constraint model and ACF checks
+Parse ACF into a reusable constraint model and check attributes, pin assignments and top-level coverage.
+
+- Create `crates/alchitry_constraints` with `ConstraintSet`, `TopPorts`, selectors, pin attributes and native blocks.
+- Implement ACF attribute/pin/converter/direction/bank checks, port resolution and native substitutions.
+- Add the future native-format parser extension point; `.xdc`, `.pcf` and `.sdc` currently emit a not-checked info diagnostic.
+- Add fixtures for each check and coverage behavior, including MIG exemptions and partial coverage.
+
+### ✓ Step 20: Embedded and user component library
+Make built-in and user-provided components discoverable for project loading and virtual documents.
+
+- Create `crates/alchitry_library`, embed the pinned built-in component tree and preserve source text verbatim.
+- Implement component lookup, listing, filename normalization, metadata parsing and user-directory precedence.
+- Test embedded inventory, metadata and user component resolution.
+
+### ✓ Step 21: V2 project loading and mixed workspace integration
+Load `.alp` JSON projects into the existing workspace, resolve source/component/IP files and connect board/top constraints.
+
+- Add `.alp` model and diagnostics with useful source ranges; ignore V1 XML.
+- Add project loading, board/top selection, component libraries, top interface extraction and ACF/native constraint diagnostics.
+- Add ACF symbol occurrences, formatting, definitions and rename behavior; make library files read-only.
+- Vendor Labs V2 project fixtures and test resolution, error ranges, constraints, and project diagnostics.
+
+### ✓ Step 22: CLI, LSP and VS Code project workflows
+Expose `.alp`, ACF and component-library functionality through the existing tools.
+
+- Add CLI project inspection and `.alp`/directory checking with board and component-directory options; dispatch ACF parsing.
+- Add LSP project discovery/reload, project info and component-source requests, virtual component documents, and ACF formatting/navigation/rename.
+- Add VS Code ACF grammar, project auto-detection/open command, project tree and board/project status UI.
+- Run targeted integration tests, workspace tests and Clippy; compile and package the extension where available.

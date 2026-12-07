@@ -250,6 +250,64 @@ fn external_only_declarations_are_not_rename_targets() {
 }
 
 #[test]
+fn library_component_declarations_are_definition_targets_but_read_only() {
+    let component = "module counter (input clk, output value[8]) {\n    always {\n        value = 0\n    }\n}\n";
+    let sv_component = "module sv_counter (input clk); endmodule\n";
+    let source = "module top (input clk) {\n    sig result[8]\n    counter ctr (.clk(clk))\n    sv_counter svc (.clk(clk))\n    always {\n        result = ctr.value\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let component_file = workspace
+        .upsert_file(
+            "alchitry-component:/Timing/counter.luc",
+            component,
+            FileRole::Library,
+        )
+        .unwrap();
+    let sv_file = workspace
+        .upsert_file(
+            "alchitry-component:/Timing/sv_counter.v",
+            sv_component,
+            FileRole::Library,
+        )
+        .unwrap();
+    let source_file = add_lucid(&mut workspace, "top.luc", source);
+
+    let module = workspace
+        .definition(source_file, at(source, "counter ctr"))
+        .expect("component module definition");
+    assert_eq!(module.file, component_file);
+    assert!(module.decl);
+    assert_eq!(
+        &component[usize::from(module.range.start())..usize::from(module.range.end())],
+        "counter"
+    );
+
+    let port = workspace
+        .definition(source_file, at(source, "value"))
+        .expect("component port definition");
+    assert_eq!(port.file, component_file);
+
+    let sv_module = workspace
+        .definition(source_file, at(source, "sv_counter"))
+        .expect("SV component module definition");
+    assert_eq!(sv_module.file, sv_file);
+
+    let error = workspace
+        .rename(source_file, at(source, "counter ctr"), "renamed")
+        .unwrap_err();
+    assert!(error.contains("read-only"), "{error}");
+    assert!(
+        workspace
+            .rename(source_file, at(source, ".clk") + TextSize::from(1), "clock")
+            .is_err()
+    );
+    assert!(
+        workspace
+            .rename(source_file, at(source, "result"), "total")
+            .is_ok()
+    );
+}
+
+#[test]
 fn symbol_index_refreshes_when_an_open_file_changes() {
     let before = "module top () { sig old_name }\n";
     let after = "module top () { sig new_name }\n";

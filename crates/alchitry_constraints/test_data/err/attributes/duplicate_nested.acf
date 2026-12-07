@@ -1,0 +1,5 @@
+PULL(UP) {
+    PULL(DOWN) {
+        pin clk A2 STANDARD(LVCMOS33)
+    }
+}

@@ -1,4 +1,4 @@
-use std::{thread, time::Duration};
+use std::{path::Path, thread, time::Duration};
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::Uri;
@@ -179,6 +179,109 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
     send_request(&client, 4, "shutdown", Value::Null);
     let shutdown = response(&client, 4);
     assert!(shutdown.error.is_none(), "{shutdown:#?}");
+    send_notification(&client, "exit", Value::Null);
+    server_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn project_info_component_sources_and_acf_formatting_work_over_memory_connection() {
+    let project_directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_project/test_data/projects/clean");
+    let root_uri = url::Url::from_directory_path(&project_directory)
+        .unwrap()
+        .to_string();
+    let acf_path = project_directory.join("constraints/pins.acf");
+    let acf_uri: Uri = url::Url::from_file_path(&acf_path)
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap();
+    let acf_text = std::fs::read_to_string(&acf_path).unwrap();
+    let (client, server) = Connection::memory();
+    let server_thread = thread::spawn(move || alchitry_lsp::run(server));
+
+    send_request(
+        &client,
+        1,
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "workspaceFolders": [{ "uri": root_uri, "name": "project" }],
+            "capabilities": {},
+            "initializationOptions": { "lint": false }
+        }),
+    );
+    let initialized = response(&client, 1);
+    assert!(initialized.error.is_none(), "{initialized:#?}");
+    send_notification(&client, "initialized", json!({}));
+
+    send_request(&client, 2, "alchitry/projectInfo", Value::Null);
+    let project_info = response(&client, 2);
+    assert!(project_info.error.is_none(), "{project_info:#?}");
+    assert_eq!(
+        project_info.result.as_ref().unwrap()["board"],
+        "Alchitry Au"
+    );
+    assert!(
+        project_info.result.unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["language"] == "Acf")
+    );
+
+    send_request(
+        &client,
+        3,
+        "alchitry/componentSource",
+        json!({ "uri": "alchitry-component:/Conditioning/reset_conditioner.luc" }),
+    );
+    let component = response(&client, 3);
+    assert!(component.error.is_none(), "{component:#?}");
+    assert!(
+        component.result.unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("module reset_conditioner")
+    );
+
+    send_notification(
+        &client,
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": acf_uri,
+                "languageId": "acf",
+                "version": 1,
+                "text": acf_text
+            }
+        }),
+    );
+    let acf_diagnostics = published_diagnostics(&client);
+    assert_eq!(acf_diagnostics["uri"], acf_uri.as_str());
+    assert!(
+        acf_diagnostics["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    send_request(
+        &client,
+        4,
+        "textDocument/formatting",
+        json!({
+            "textDocument": { "uri": acf_uri },
+            "options": { "tabSize": 4, "insertSpaces": true }
+        }),
+    );
+    let formatted = response(&client, 4);
+    assert!(formatted.error.is_none(), "{formatted:#?}");
+    assert!(!formatted.result.unwrap().as_array().unwrap().is_empty());
+
+    send_request(&client, 5, "shutdown", Value::Null);
+    assert!(response(&client, 5).error.is_none());
     send_notification(&client, "exit", Value::Null);
     server_thread.join().unwrap().unwrap();
 }

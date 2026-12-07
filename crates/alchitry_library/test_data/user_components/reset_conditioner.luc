@@ -1,0 +1,8 @@
+/**
+    "name": "User Replacement",
+    "description": "This must not override the embedded built-in."
+**/
+module reset_conditioner (
+    input clk
+) {
+}

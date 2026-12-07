@@ -5,64 +5,64 @@ expression: parsed.debug_tree()
 SOURCE_FILE@0..123
   MODULE@0..123
     MODULE_KW@0..6 "module"
-    NAME@6..12
-      WHITESPACE@6..7 " "
+    WHITESPACE@6..7 " "
+    NAME@7..12
       TYPE_ID@7..12 "blink"
-    PARAM_LIST@12..39
-      WHITESPACE@12..13 " "
+    WHITESPACE@12..13 " "
+    PARAM_LIST@13..39
       HASH_PAREN@13..15 "#("
       PARAM_DEC@15..24
         NAME@15..20
           CONST_ID@15..20 "WIDTH"
-        PARAM_DEFAULT@20..24
-          WHITESPACE@20..21 " "
+        WHITESPACE@20..21 " "
+        PARAM_DEFAULT@21..24
           EQ@21..22 "="
-          LITERAL@22..24
-            WHITESPACE@22..23 " "
+          WHITESPACE@22..23 " "
+          LITERAL@23..24
             INT@23..24 "8"
       COMMA@24..25 ","
-      PARAM_DEC@25..38
-        NAME@25..31
-          WHITESPACE@25..26 " "
+      WHITESPACE@25..26 " "
+      PARAM_DEC@26..38
+        NAME@26..31
           CONST_ID@26..31 "DEPTH"
-        PARAM_DEFAULT@31..35
-          WHITESPACE@31..32 " "
+        WHITESPACE@31..32 " "
+        PARAM_DEFAULT@32..35
           TILDE@32..33 "~"
-          LITERAL@33..35
-            WHITESPACE@33..34 " "
+          WHITESPACE@33..34 " "
+          LITERAL@34..35
             INT@34..35 "4"
         COLON@35..36 ":"
-        PARAM_CONSTRAINT@36..38
-          LITERAL@36..38
-            WHITESPACE@36..37 " "
+        WHITESPACE@36..37 " "
+        PARAM_CONSTRAINT@37..38
+          LITERAL@37..38
             INT@37..38 "2"
       R_PAREN@38..39 ")"
-    PORT_LIST@39..119
-      WHITESPACE@39..40 " "
+    WHITESPACE@39..40 " "
+    PORT_LIST@40..119
       L_PAREN@40..41 "("
       NEWLINE@41..42 "\n"
-      PORT_DEC@42..55
-        PORT_DIRECTION@42..51
-          WHITESPACE@42..46 "    "
+      WHITESPACE@42..46 "    "
+      PORT_DEC@46..55
+        PORT_DIRECTION@46..51
           INPUT_KW@46..51 "input"
-        NAME@51..55
-          WHITESPACE@51..52 " "
+        WHITESPACE@51..52 " "
+        NAME@52..55
           TYPE_ID@52..55 "clk"
         SIGNAL_WIDTH@55..55
       COMMA@55..56 ","
       NEWLINE@56..57 "\n"
-      PORT_DEC@57..87
-        WHITESPACE@57..61 "    "
+      WHITESPACE@57..61 "    "
+      PORT_DEC@61..87
         SIGNED_KW@61..67 "signed"
-        PORT_DIRECTION@67..74
-          WHITESPACE@67..68 " "
+        WHITESPACE@67..68 " "
+        PORT_DIRECTION@68..74
           OUTPUT_KW@68..74 "output"
-        NAME@74..79
-          WHITESPACE@74..75 " "
+        WHITESPACE@74..75 " "
+        NAME@75..79
           TYPE_ID@75..79 "data"
-        SIGNAL_WIDTH@79..87
-          ARRAY_SIZE@79..87
-            WHITESPACE@79..80 " "
+        WHITESPACE@79..80 " "
+        SIGNAL_WIDTH@80..87
+          ARRAY_SIZE@80..87
             L_BRACKET@80..81 "["
             SIGNAL@81..86
               NAME@81..86
@@ -70,16 +70,16 @@ SOURCE_FILE@0..123
             R_BRACKET@86..87 "]"
       COMMA@87..88 ","
       NEWLINE@88..89 "\n"
-      PORT_DEC@89..116
-        PORT_DIRECTION@89..99
-          WHITESPACE@89..93 "    "
+      WHITESPACE@89..93 "    "
+      PORT_DEC@93..116
+        PORT_DIRECTION@93..99
           OUTPUT_KW@93..99 "output"
-        NAME@99..105
-          WHITESPACE@99..100 " "
+        WHITESPACE@99..100 " "
+        NAME@100..105
           TYPE_ID@100..105 "state"
-        SIGNAL_WIDTH@105..116
-          STRUCT_TYPE@105..116
-            WHITESPACE@105..106 " "
+        WHITESPACE@105..106 " "
+        SIGNAL_WIDTH@106..116
+          STRUCT_TYPE@106..116
             LT@106..107 "<"
             NAME@107..110
               SPACE_ID@107..110 "Bus"
@@ -90,8 +90,8 @@ SOURCE_FILE@0..123
       COMMA@116..117 ","
       NEWLINE@117..118 "\n"
       R_PAREN@118..119 ")"
-    MODULE_BODY@119..123
-      WHITESPACE@119..120 " "
+    WHITESPACE@119..120 " "
+    MODULE_BODY@120..123
       L_BRACE@120..121 "{"
       NEWLINE@121..122 "\n"
       R_BRACE@122..123 "}"

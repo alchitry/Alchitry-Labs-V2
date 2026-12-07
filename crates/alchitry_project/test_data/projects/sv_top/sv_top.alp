@@ -1,0 +1,16 @@
+{
+  "project": {
+    "type": "V1.3",
+    "projectName": "SV Top",
+    "board": "Au",
+    "sourceFiles": [
+      {
+        "file": {
+          "type": "DiskFile",
+          "path": "sv_top.sv"
+        },
+        "top": true
+      }
+    ]
+  }
+}

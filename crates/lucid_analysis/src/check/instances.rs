@@ -27,6 +27,8 @@ const PARAMETER_CONSTRAINT: &str = "L0410";
 struct ConnectionEntry {
     name: String,
     value: Option<ast::Expr>,
+    has_parens: bool,
+    is_param: bool,
     range: text_size::TextRange,
     inherited: bool,
 }
@@ -409,6 +411,7 @@ impl CheckContext<'_> {
             self.check_width_assignment(
                 &assignment_width,
                 &actual,
+                connection.value.as_ref(),
                 connection.range,
                 "Port connection",
             );
@@ -480,6 +483,8 @@ impl CheckContext<'_> {
                             .map(|name| name.text())
                             .unwrap_or_default(),
                         value: connection.value(),
+                        has_parens: connection.has_parens(),
+                        is_param: true,
                         range: connection.syntax().text_range(),
                         inherited: is_inherited,
                     },
@@ -492,6 +497,8 @@ impl CheckContext<'_> {
                             .map(|name| name.text())
                             .unwrap_or_default(),
                         value: connection.value(),
+                        has_parens: connection.has_parens(),
+                        is_param: false,
                         range: connection.syntax().text_range(),
                         inherited: is_inherited,
                     },
@@ -519,6 +526,21 @@ impl CheckContext<'_> {
     fn connection_value(&mut self, connection: &ConnectionEntry) -> ExprInfo {
         if let Some(expression) = &connection.value {
             return self.evaluate(expression);
+        }
+        if connection.has_parens {
+            let kind = if connection.is_param {
+                "parameter"
+            } else {
+                "port"
+            };
+            self.emit(
+                connection.range,
+                Severity::Error,
+                codes::MISSING_CONNECTION_VALUE,
+                format!("Missing value for {kind} '{}'", connection.name),
+                Vec::new(),
+            );
+            return ExprInfo::poison();
         }
         if let Some(value) = self
             .scope

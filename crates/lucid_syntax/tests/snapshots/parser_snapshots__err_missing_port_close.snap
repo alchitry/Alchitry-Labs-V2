@@ -5,35 +5,33 @@ expression: parsed.debug_tree()
 SOURCE_FILE@0..40
   MODULE@0..23
     MODULE_KW@0..6 "module"
-    NAME@6..13
-      WHITESPACE@6..7 " "
+    WHITESPACE@6..7 " "
+    NAME@7..13
       TYPE_ID@7..13 "broken"
-    PORT_LIST@13..23
-      WHITESPACE@13..14 " "
+    WHITESPACE@13..14 " "
+    PORT_LIST@14..23
       L_PAREN@14..15 "("
       PORT_DEC@15..22
         PORT_DIRECTION@15..20
           INPUT_KW@15..20 "input"
-        NAME@20..22
-          WHITESPACE@20..21 " "
+        WHITESPACE@20..21 " "
+        NAME@21..22
           TYPE_ID@21..22 "a"
         SIGNAL_WIDTH@22..22
       NEWLINE@22..23 "\n"
     MODULE_BODY@23..23
   MODULE@23..40
     MODULE_KW@23..29 "module"
-    NAME@29..34
-      WHITESPACE@29..30 " "
+    WHITESPACE@29..30 " "
+    NAME@30..34
       TYPE_ID@30..34 "kept"
-    PORT_LIST@34..37
-      WHITESPACE@34..35 " "
+    WHITESPACE@34..35 " "
+    PORT_LIST@35..37
       L_PAREN@35..36 "("
       R_PAREN@36..37 ")"
-    MODULE_BODY@37..40
-      WHITESPACE@37..38 " "
+    WHITESPACE@37..38 " "
+    MODULE_BODY@38..40
       L_BRACE@38..39 "{"
       R_BRACE@39..40 "}"
 
-error 23..29: expected R_PAREN
-error 23..29: expected L_BRACE
-error 23..29: expected R_BRACE
+error 23..29: expected ')'

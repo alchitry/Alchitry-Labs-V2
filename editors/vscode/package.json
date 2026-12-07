@@ -13,7 +13,11 @@
   "activationEvents": [
     "onLanguage:lucid",
     "onLanguage:verilog",
-    "onLanguage:systemverilog"
+    "onLanguage:systemverilog",
+    "onLanguage:acf",
+    "workspaceContains:**/*.alp",
+    "onCommand:alchitry.openProject",
+    "onView:alchitry.project"
   ],
   "main": "./out/extension.js",
   "files": [
@@ -21,6 +25,7 @@
     "syntaxes/**",
     "language-configuration.json",
     "verilog-language-configuration.json",
+    "acf-language-configuration.json",
     "README.md"
   ],
   "scripts": {
@@ -71,6 +76,53 @@
           ".svh"
         ],
         "configuration": "./verilog-language-configuration.json"
+      },
+      {
+        "id": "acf",
+        "aliases": [
+          "Alchitry Constraints",
+          "ACF"
+        ],
+        "extensions": [
+          ".acf"
+        ],
+        "configuration": "./acf-language-configuration.json"
+      },
+      {
+        "id": "xdc",
+        "aliases": [
+          "Xilinx Constraints"
+        ],
+        "extensions": [
+          ".xdc"
+        ]
+      },
+      {
+        "id": "pcf",
+        "aliases": [
+          "PCF Constraints"
+        ],
+        "extensions": [
+          ".pcf"
+        ]
+      },
+      {
+        "id": "sdc",
+        "aliases": [
+          "SDC Constraints"
+        ],
+        "extensions": [
+          ".sdc"
+        ]
+      },
+      {
+        "id": "alchitry-project",
+        "aliases": [
+          "Alchitry Project"
+        ],
+        "extensions": [
+          ".alp"
+        ]
       }
     ],
     "grammars": [
@@ -88,6 +140,11 @@
         "language": "systemverilog",
         "scopeName": "source.systemverilog",
         "path": "./syntaxes/systemverilog.tmLanguage.json"
+      },
+      {
+        "language": "acf",
+        "scopeName": "source.acf",
+        "path": "./syntaxes/acf.tmLanguage.json"
       }
     ],
     "configuration": {
@@ -115,8 +172,51 @@
           },
           "default": [],
           "description": "Additional Lucid header stubs or source files to treat as external interfaces. Paths are relative to the first workspace folder unless absolute."
+        },
+        "alchitry.project": {
+          "type": "string",
+          "default": "",
+          "description": "V2 .alp project file. Empty automatically selects the first project in the workspace."
+        },
+        "alchitry.board": {
+          "type": "string",
+          "enum": [
+            "",
+            "Alchitry Au",
+            "Alchitry Au+",
+            "Alchitry Au V2 35T",
+            "Alchitry Au V2 50T",
+            "Alchitry Cu",
+            "Alchitry Cu V2",
+            "Alchitry Pt V2 100T",
+            "Alchitry Pt V2 200T"
+          ],
+          "default": "",
+          "description": "Override the board declared in the selected project."
+        },
+        "alchitry.componentPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional component directories searched after the embedded built-in library."
         }
       }
+    },
+    "commands": [
+      {
+        "command": "alchitry.openProject",
+        "title": "Alchitry: Open Project"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "alchitry.project",
+          "name": "Alchitry Project"
+        }
+      ]
     }
   }
 }

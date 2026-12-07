@@ -1,0 +1,363 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use include_dir::{Dir, DirEntry, include_dir};
+use serde::Deserialize;
+
+static LUCID_COMPONENTS: Dir<'static> =
+    include_dir!("$CARGO_MANIFEST_DIR/../lucid_syntax/test_data/corpus/library/components");
+static SV_COMPONENTS: Dir<'static> =
+    include_dir!("$CARGO_MANIFEST_DIR/../sv_adapter/test_data/corpus/library/components");
+static ACF_COMPONENTS: Dir<'static> =
+    include_dir!("$CARGO_MANIFEST_DIR/../acf_syntax/test_data/corpus");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentSource {
+    Builtin,
+    Directory(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentOrigin {
+    Builtin,
+    Directory(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Component {
+    pub path: String,
+    pub name: String,
+    pub description: String,
+    pub supported_boards: Vec<String>,
+    pub text: String,
+    pub origin: ComponentOrigin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentLibrary {
+    sources: Vec<ComponentSource>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Metadata {
+    name: Option<String>,
+    description: Option<String>,
+    #[serde(default, rename = "supportedBoards")]
+    supported_boards: Vec<String>,
+}
+
+impl Default for ComponentLibrary {
+    fn default() -> Self {
+        Self {
+            sources: vec![ComponentSource::Builtin],
+        }
+    }
+}
+
+impl ComponentLibrary {
+    pub fn new(user_directories: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            sources: std::iter::once(ComponentSource::Builtin)
+                .chain(user_directories.into_iter().map(ComponentSource::Directory))
+                .collect(),
+        }
+    }
+
+    pub fn from_sources(sources: Vec<ComponentSource>) -> Self {
+        Self { sources }
+    }
+
+    pub fn sources(&self) -> &[ComponentSource] {
+        &self.sources
+    }
+
+    pub fn find(&self, requested: &str) -> Option<Component> {
+        let requested = normalize_requested_path(requested)?;
+        for (path, bytes) in builtin_files() {
+            if matches_component_path(&path, &requested)
+                && let Some(component) =
+                    component_from_bytes(&path, bytes, ComponentOrigin::Builtin)
+            {
+                return Some(component);
+            }
+        }
+
+        for source in &self.sources {
+            let ComponentSource::Directory(directory) = source else {
+                continue;
+            };
+            let mut candidates = Vec::new();
+            collect_directory(directory, directory, &mut candidates);
+            candidates.sort_by(|left, right| left.0.cmp(&right.0));
+            for (relative, path) in candidates {
+                if !matches_component_path(&relative, &requested) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let virtual_path = path.to_string_lossy().into_owned();
+                if let Some(component) = component_from_bytes(
+                    &virtual_path,
+                    &bytes,
+                    ComponentOrigin::Directory(directory.clone()),
+                ) {
+                    return Some(component);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn list(&self) -> Vec<Component> {
+        let mut components = builtin_files()
+            .into_iter()
+            .filter_map(|(path, bytes)| {
+                component_from_bytes(&path, bytes, ComponentOrigin::Builtin)
+            })
+            .collect::<Vec<_>>();
+        for source in &self.sources {
+            let ComponentSource::Directory(directory) = source else {
+                continue;
+            };
+            let mut candidates = Vec::new();
+            collect_directory(directory, directory, &mut candidates);
+            candidates.sort_by(|left, right| left.0.cmp(&right.0));
+            for (_, path) in candidates {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                if let Some(component) = component_from_bytes(
+                    &path.to_string_lossy(),
+                    &bytes,
+                    ComponentOrigin::Directory(directory.clone()),
+                ) {
+                    components.push(component);
+                }
+            }
+        }
+        components
+    }
+}
+
+fn builtin_files() -> Vec<(String, &'static [u8])> {
+    let mut files = Vec::new();
+    collect_embedded(&LUCID_COMPONENTS, "", &mut files);
+    collect_embedded(&SV_COMPONENTS, "", &mut files);
+    let mut constraints = Vec::new();
+    collect_embedded(&ACF_COMPONENTS, "", &mut constraints);
+    files.extend(
+        constraints
+            .into_iter()
+            .map(|(path, bytes)| (format!("Constraints/{path}"), bytes)),
+    );
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+}
+
+fn collect_embedded(
+    directory: &Dir<'static>,
+    prefix: &str,
+    output: &mut Vec<(String, &'static [u8])>,
+) {
+    for entry in directory.entries() {
+        match entry {
+            DirEntry::Dir(child) => {
+                let path = join_relative(
+                    prefix,
+                    child
+                        .path()
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .as_ref(),
+                );
+                collect_embedded(child, &path, output);
+            }
+            DirEntry::File(file) if is_component_file(file.path()) => {
+                let path = join_relative(
+                    prefix,
+                    file.path()
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .as_ref(),
+                );
+                output.push((path, file.contents()));
+            }
+            DirEntry::File(_) => {}
+        }
+    }
+}
+
+fn collect_directory(root: &Path, directory: &Path, output: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_directory(root, &path, output);
+        } else if path.is_file()
+            && is_component_file(&path)
+            && let Ok(relative) = path.strip_prefix(root)
+        {
+            output.push((relative.to_string_lossy().replace('\\', "/"), path));
+        }
+    }
+}
+
+fn is_component_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("luc" | "v" | "sv" | "acf")
+    )
+}
+
+fn component_from_bytes(path: &str, bytes: &[u8], origin: ComponentOrigin) -> Option<Component> {
+    let text = std::str::from_utf8(bytes).ok()?.to_owned();
+    let metadata = parse_metadata(&text);
+    let file_name = Path::new(path)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
+    let path = match &origin {
+        ComponentOrigin::Builtin => format!("alchitry-component:/{}", path.trim_start_matches('/')),
+        ComponentOrigin::Directory(_) => path.to_owned(),
+    };
+    Some(Component {
+        path,
+        name: metadata.name.unwrap_or_else(|| humanize(file_name)),
+        description: metadata.description.unwrap_or_default(),
+        supported_boards: metadata.supported_boards,
+        text,
+        origin,
+    })
+}
+
+fn parse_metadata(text: &str) -> Metadata {
+    let Some(header) = text.strip_prefix("/**") else {
+        return Metadata::default();
+    };
+    let Some((json, _)) = header.split_once("**/") else {
+        return Metadata::default();
+    };
+    let json = format!("{{{}}}", json.trim());
+    serde_json::from_str(&json).unwrap_or_default()
+}
+
+fn normalize_requested_path(path: &str) -> Option<String> {
+    let path = path
+        .strip_prefix("alchitry-component:")
+        .unwrap_or(path)
+        .replace('\\', "/");
+    let path = path.trim_start_matches('/');
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ => parts.push(part.to_owned()),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if let Some(file_name) = parts.last_mut() {
+        *file_name = snake_case_file_name(file_name);
+    }
+    Some(parts.join("/"))
+}
+
+fn matches_component_path(path: &str, requested: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    if normalized == requested || normalized.strip_prefix("library/components/") == Some(requested)
+    {
+        return true;
+    }
+    if requested.contains('/') {
+        return false;
+    }
+    let file_name = Path::new(&normalized)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if let Some(extension) = Path::new(requested)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        file_name == requested
+            || Path::new(file_name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                == Path::new(requested)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                && Path::new(file_name)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    == Some(extension)
+    } else {
+        Path::new(file_name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            == Some(requested)
+    }
+}
+
+fn snake_case_file_name(name: &str) -> String {
+    let path = Path::new(name);
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return name.to_owned();
+    };
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let mut result = String::new();
+    let chars = stem.chars().collect::<Vec<_>>();
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let previous_is_lower = index > 0
+                && (chars[index - 1].is_ascii_lowercase() || chars[index - 1].is_ascii_digit());
+            let acronym_end = index > 0
+                && chars[index - 1].is_ascii_uppercase()
+                && chars
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_ascii_lowercase());
+            if (previous_is_lower || acronym_end) && !result.ends_with('_') {
+                result.push('_');
+            }
+            result.push(ch.to_ascii_lowercase());
+        } else {
+            result.push(ch);
+        }
+    }
+    if let Some(extension) = extension {
+        format!("{result}.{extension}")
+    } else {
+        result
+    }
+}
+
+fn humanize(file_stem: &str) -> String {
+    file_stem
+        .split(['_', '-', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn join_relative(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}

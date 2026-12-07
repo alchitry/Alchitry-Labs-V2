@@ -1,0 +1,10 @@
+[package]
+name = "alchitry_constraints"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+acf_syntax = { path = "../acf_syntax" }
+alchitry_boards = { path = "../alchitry_boards" }
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+text-size.workspace = true

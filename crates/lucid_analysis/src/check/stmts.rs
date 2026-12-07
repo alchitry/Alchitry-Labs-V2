@@ -378,6 +378,7 @@ impl CheckContext<'_> {
         self.check_width_assignment(
             &target_width,
             &value,
+            Some(&value_expr),
             value_expr.syntax().text_range(),
             "Assignment",
         );

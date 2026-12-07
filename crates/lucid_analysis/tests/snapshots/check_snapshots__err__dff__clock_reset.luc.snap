@@ -2,7 +2,7 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-clock_reset.luc:3:8: warning[L0510]: DFF q signal 'missingClock.q' is never read
 clock_reset.luc:3:9: error[L0411]: DFF requires a clk connection
-clock_reset.luc:4:8: warning[L0510]: DFF q signal 'bothResets.q' is never read
+clock_reset.luc:3:9: warning[L0510]: DFF q signal 'missingClock.q' is never read
+clock_reset.luc:4:9: warning[L0510]: DFF q signal 'bothResets.q' is never read
 clock_reset.luc:4:46: error[L0412]: DFF cannot use both rst and arst

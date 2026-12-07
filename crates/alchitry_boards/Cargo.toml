@@ -1,0 +1,6 @@
+[package]
+name = "alchitry_boards"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

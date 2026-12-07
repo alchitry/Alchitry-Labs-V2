@@ -5,27 +5,27 @@ expression: parsed.debug_tree()
 SOURCE_FILE@0..143
   MODULE@0..143
     MODULE_KW@0..6 "module"
-    NAME@6..18
-      WHITESPACE@6..7 " "
+    WHITESPACE@6..7 " "
+    NAME@7..18
       TYPE_ID@7..18 "unsupported"
-    PORT_LIST@18..21
-      WHITESPACE@18..19 " "
+    WHITESPACE@18..19 " "
+    PORT_LIST@19..21
       L_PAREN@19..20 "("
       R_PAREN@20..21 ")"
-    MODULE_BODY@21..143
-      WHITESPACE@21..22 " "
+    WHITESPACE@21..22 " "
+    MODULE_BODY@22..143
       L_BRACE@22..23 "{"
       NEWLINE@23..24 "\n"
-      SIG_DEC@24..39
-        WHITESPACE@24..28 "    "
+      WHITESPACE@24..28 "    "
+      SIG_DEC@28..39
         SIG_KW@28..31 "sig"
-        NAME@31..38
-          WHITESPACE@31..32 " "
+        WHITESPACE@31..32 " "
+        NAME@32..38
           TYPE_ID@32..38 "before"
         SIGNAL_WIDTH@38..38
         NEWLINE@38..39 "\n"
-      ERROR@39..72
-        WHITESPACE@39..43 "    "
+      WHITESPACE@39..43 "    "
+      ERROR@43..72
         TEST_KW@43..47 "test"
         WHITESPACE@47..48 " "
         TYPE_ID@48..53 "quick"
@@ -42,16 +42,16 @@ SOURCE_FILE@0..143
         WHITESPACE@70..71 " "
         R_BRACE@71..72 "}"
       NEWLINE@72..73 "\n"
-      SIG_DEC@73..89
-        WHITESPACE@73..77 "    "
+      WHITESPACE@73..77 "    "
+      SIG_DEC@77..89
         SIG_KW@77..80 "sig"
-        NAME@80..88
-          WHITESPACE@80..81 " "
+        WHITESPACE@80..81 " "
+        NAME@81..88
           TYPE_ID@81..88 "between"
         SIGNAL_WIDTH@88..88
         NEWLINE@88..89 "\n"
-      ERROR@89..127
-        WHITESPACE@89..93 "    "
+      WHITESPACE@89..93 "    "
+      ERROR@93..127
         FUN_KW@93..96 "fun"
         WHITESPACE@96..97 " "
         TYPE_ID@97..103 "helper"
@@ -72,11 +72,11 @@ SOURCE_FILE@0..143
         WHITESPACE@125..126 " "
         R_BRACE@126..127 "}"
       NEWLINE@127..128 "\n"
-      SIG_DEC@128..142
-        WHITESPACE@128..132 "    "
+      WHITESPACE@128..132 "    "
+      SIG_DEC@132..142
         SIG_KW@132..135 "sig"
-        NAME@135..141
-          WHITESPACE@135..136 " "
+        WHITESPACE@135..136 " "
+        NAME@136..141
           TYPE_ID@136..141 "after"
         SIGNAL_WIDTH@141..141
         NEWLINE@141..142 "\n"

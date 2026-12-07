@@ -2,4 +2,4 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-b.luc:2:6: error[L0415]: Instantiation loop detected for module 'a'
+b.luc:2:7: error[L0415]: Instantiation loop detected for module 'a'

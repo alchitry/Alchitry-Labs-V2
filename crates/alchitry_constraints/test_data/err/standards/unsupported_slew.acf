@@ -1,0 +1,1 @@
+pin clk C11 STANDARD(LVDS_25) SLEW(FAST)

@@ -1,0 +1,5 @@
+SIDE(BOTTOM) {
+    PINOUT(PT_ALPHA) {
+        pin clk A2 STANDARD(LVCMOS33)
+    }
+}

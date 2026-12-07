@@ -1,0 +1,39 @@
+{
+  "project": {
+    "type": "V1.3",
+    "projectName": "Clean Project",
+    "board": "Alchitry Au",
+    "sourceFiles": [
+      {
+        "file": {
+          "type": "DiskFile",
+          "path": "source/alchitry_top.luc"
+        },
+        "top": true
+      },
+      {
+        "file": {
+          "type": "Component",
+          "path": "Conditioning/reset_conditioner.luc"
+        }
+      }
+    ],
+    "constraintFiles": [
+      {
+        "file": {
+          "type": "DiskFile",
+          "path": "constraints/pins.acf"
+        }
+      }
+    ],
+    "ipCores": [
+      {
+        "name": "clk_wiz_0",
+        "stub": {
+          "type": "DiskFile",
+          "path": "ip/clk_wiz_0.luc"
+        }
+      }
+    ]
+  }
+}

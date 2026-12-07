@@ -1,0 +1,23 @@
+---
+source: crates/acf_syntax/tests/parser.rs
+expression: err.debug_tree()
+---
+SOURCE_FILE@0..22
+  PIN@0..9
+    PIN_KW@0..3 "pin"
+    WHITESPACE@3..4 " "
+    PORT_NAME@4..8
+      BASIC_NAME@4..8 "data"
+    PIN_NAME@8..8
+    NEWLINE@8..9 "\n"
+  PIN@9..22
+    PIN_KW@9..12 "pin"
+    WHITESPACE@12..13 " "
+    PORT_NAME@13..18
+      BASIC_NAME@13..18 "reset"
+    WHITESPACE@18..19 " "
+    PIN_NAME@19..21
+      BASIC_NAME@19..21 "A1"
+    NEWLINE@21..22 "\n"
+
+error 8..9: expected pin name

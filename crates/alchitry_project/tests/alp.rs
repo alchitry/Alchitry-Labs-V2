@@ -1,0 +1,391 @@
+use std::path::{Path, PathBuf};
+
+use alchitry_boards::Board;
+use alchitry_diagnostics::{FileId, Origin, Severity};
+use alchitry_library::ComponentLibrary;
+use alchitry_project::{FileRole, Language, Workspace};
+use text_size::TextSize;
+
+fn clean_project_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/clean/clean.alp")
+}
+
+#[test]
+fn v2_project_loads_disk_component_constraint_and_ip_files() {
+    let path = clean_project_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+
+    assert_eq!(info.name, "Clean Project");
+    assert_eq!(info.board, Some(Board::Au));
+    assert_eq!(info.top.as_deref(), Some("alchitry_top"));
+    assert_eq!(info.ip_cores.len(), 1);
+    assert_eq!(info.ip_cores[0].name, "clk_wiz_0");
+    assert!(info.files.iter().any(|file| {
+        file.path.ends_with("reset_conditioner.luc") && file.role == FileRole::Library
+    }));
+    assert!(
+        info.files
+            .iter()
+            .any(|file| { file.path.ends_with("clk_wiz_0.luc") && file.role == FileRole::Extern })
+    );
+
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{diagnostics:#?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code != "C0501")
+    );
+}
+
+#[test]
+fn official_v1_0_template_envelope_loads_built_in_component_and_acf() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/official_v1_0/base.alp");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+
+    assert_eq!(info.name, "Base");
+    assert_eq!(info.board, Some(Board::Au));
+    assert_eq!(info.top.as_deref(), Some("alchitryTop"));
+    assert!(info.files.iter().any(|file| {
+        file.path.ends_with("reset_conditioner.luc") && file.role == FileRole::Library
+    }));
+    assert!(
+        info.files
+            .iter()
+            .any(|file| { file.language == Language::Acf && file.role == FileRole::Library })
+    );
+    assert!(
+        workspace
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| { diagnostic.code != "P0005" && diagnostic.code != "P0008" })
+    );
+}
+
+#[test]
+fn reloading_a_project_preserves_ids_for_unchanged_sources() {
+    let path = clean_project_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let library = ComponentLibrary::default();
+    let mut workspace = Workspace::new();
+    let first = workspace.load_project(path.clone(), text.clone(), &library);
+    let ids = first
+        .files
+        .iter()
+        .map(|file| (file.path.clone(), file.id))
+        .collect::<Vec<_>>();
+
+    let updated = text.replace("Clean Project", "Renamed Project");
+    let second = workspace.load_project(path, updated, &library);
+    assert_eq!(second.name, "Renamed Project");
+    for (path, id) in ids {
+        assert_eq!(
+            second
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap()
+                .id,
+            id
+        );
+    }
+}
+
+#[test]
+fn project_components_can_be_resolved_from_user_directories() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let user_components = root.join("../alchitry_library/test_data/user_components");
+    let library = ComponentLibrary::new([user_components.clone()]);
+    let text = r#"{
+      "project": {
+        "type": "V1.3",
+        "projectName": "External Component",
+        "board": "Au",
+        "top": "user_top",
+        "sourceFiles": [
+          { "file": { "type": "StringFile", "path": "user_top.luc", "content": "module user_top () {}" } },
+          { "file": { "type": "Component", "path": "customComponent.luc" } }
+        ]
+      }
+    }"#;
+    let path = root.join("test_data/projects/user_project.alp");
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(path, text, &library);
+    assert_eq!(info.top.as_deref(), Some("user_top"));
+    assert!(
+        info.files.iter().any(|file| {
+            file.path.ends_with("custom_component.luc") && file.role == FileRole::Library
+        }),
+        "{info:#?}"
+    );
+    assert!(workspace.component_source("customComponent.luc").is_some());
+}
+
+#[test]
+fn native_constraint_formats_join_the_diagnostic_stream_as_info() {
+    let path = clean_project_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut workspace = Workspace::new();
+    workspace.load_project(path, text, &ComponentLibrary::default());
+    let file = workspace
+        .upsert_file(
+            "constraints/extra.xdc",
+            "set_property PACKAGE_PIN A2",
+            FileRole::Source,
+        )
+        .unwrap();
+    let diagnostic = workspace
+        .diagnostics()
+        .into_iter()
+        .find(|diagnostic| diagnostic.file == file && diagnostic.code == "C0999")
+        .unwrap();
+    assert_eq!(diagnostic.origin, Origin::Constraint);
+    assert_eq!(diagnostic.severity, Severity::Info);
+    assert!(workspace.format(file).unwrap_err().contains("no formatter"));
+}
+
+#[test]
+fn acf_ports_join_lucid_symbols_for_rename_and_definition() {
+    let path = clean_project_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+    let acf = workspace
+        .files()
+        .find(|file| file.language == Language::Acf)
+        .unwrap()
+        .id;
+    let port_offset = workspace.file(acf).unwrap().text.find("clk").unwrap();
+    let offset = TextSize::from((port_offset + 1) as u32);
+
+    let definition = workspace.definition(acf, offset).unwrap();
+    assert!(definition.decl);
+    assert_eq!(definition.file, info.top_file.unwrap());
+    let references = workspace.references(acf, offset);
+    assert_eq!(references.len(), 3);
+    assert!(
+        references
+            .iter()
+            .any(|reference| reference.language == Language::Acf)
+    );
+    assert!(
+        references
+            .iter()
+            .any(|reference| reference.language == Language::Lucid)
+    );
+
+    let pin_offset = workspace
+        .file(acf)
+        .unwrap()
+        .text
+        .find("pin clk A2")
+        .unwrap()
+        + "pin clk ".len()
+        + 1;
+    let pin_definition = workspace
+        .definition(acf, TextSize::from(pin_offset as u32))
+        .expect("board pin should navigate to the connected top-level port");
+    assert!(pin_definition.decl);
+    assert_eq!(pin_definition.file, info.top_file.unwrap());
+    assert!(
+        workspace
+            .rename(acf, TextSize::from(pin_offset as u32), "A3")
+            .is_err()
+    );
+
+    let edits = workspace.rename(acf, offset, "clock").unwrap();
+    assert_eq!(edits.len(), 3);
+    assert!(edits.iter().any(|(file, _, _)| *file == acf));
+    assert!(
+        edits
+            .iter()
+            .any(|(file, _, _)| *file == info.top_file.unwrap())
+    );
+    assert!(workspace.format(acf).unwrap().contains("pin clk A2"));
+}
+
+#[test]
+fn library_acf_pin_navigates_to_explicit_top_without_project() {
+    let mut workspace = Workspace::new();
+    let top = workspace
+        .upsert_file("top.luc", "module top (input clk) {}\n", FileRole::Source)
+        .unwrap();
+    let acf = workspace
+        .upsert_file(
+            "alchitry-component:/Constraints/board.acf",
+            "pin clk A2\n",
+            FileRole::Library,
+        )
+        .unwrap();
+    workspace.set_top(Some("top".to_owned()));
+
+    let offset = TextSize::from(("pin clk ".len() + 1) as u32);
+    let definition = workspace
+        .definition(acf, offset)
+        .expect("library ACF board pin should navigate to the top port");
+    assert!(definition.decl);
+    assert_eq!(definition.file, top);
+    assert!(
+        workspace
+            .rename(
+                top,
+                TextSize::from("module top (input ".len() as u32),
+                "clock"
+            )
+            .unwrap_err()
+            .contains("read-only")
+    );
+}
+
+#[test]
+fn project_load_diagnostics_locate_json_board_file_and_top_errors() {
+    let text = r#"{
+      "project": {
+        "type": "V1.3",
+        "projectName": "Missing Inputs",
+        "board": "Unknown Board",
+        "sourceFiles": [{
+          "file": { "type": "DiskFile", "path": "missing/top.luc" },
+          "top": true
+        }]
+      }
+    }"#;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/missing.alp");
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+    assert_eq!(info.board, None);
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0004")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0005")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0006")
+    );
+    let missing = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "P0005")
+        .unwrap();
+    let file = workspace.file(missing.file).unwrap();
+    assert!(
+        file.text[usize::from(missing.range.start())..usize::from(missing.range.end())]
+            .contains("missing/top.luc")
+    );
+}
+
+#[test]
+fn bare_project_data_and_systemverilog_top_files_are_supported() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/sv_top");
+    let project_path = root.join("sv_top.alp");
+    let text = std::fs::read_to_string(&project_path).unwrap();
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(project_path, text, &ComponentLibrary::default());
+    assert_eq!(info.top.as_deref(), Some("sv_top"));
+    assert!(
+        info.files
+            .iter()
+            .any(|file| file.language == Language::SystemVerilog)
+    );
+    assert!(
+        workspace
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code != "P0008")
+    );
+
+    let bare = r#"{
+      "type": "V1.3",
+      "projectName": "Bare ProjectData",
+      "board": "Cu",
+      "top": "bare_top",
+      "sourceFiles": [{
+        "file": { "type": "StringFile", "path": "bare_top.luc", "content": "module bare_top () {}" }
+      }]
+    }"#;
+    let path = root.join("bare.alp");
+    let info = workspace.load_project(path, bare, &ComponentLibrary::default());
+    assert_eq!(info.name, "Bare ProjectData");
+    assert_eq!(info.board, Some(Board::Cu));
+    assert_eq!(info.top.as_deref(), Some("bare_top"));
+    assert!(
+        workspace
+            .files()
+            .any(|file| file.path.to_string_lossy().starts_with("alchitry-string:/"))
+    );
+}
+
+#[test]
+fn malformed_project_json_reports_a_positioned_diagnostic() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/broken.alp");
+    let mut workspace = Workspace::new();
+    workspace.load_project(path, "{\n  \"project\": [\n", &ComponentLibrary::default());
+    let diagnostics = workspace.diagnostics();
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "P0001")
+        .unwrap();
+    assert_eq!(diagnostic.file, FileId(0));
+    assert_eq!(diagnostic.range.start(), TextSize::from(17));
+    assert!(diagnostic.range.is_empty());
+}
+
+#[test]
+fn multiple_top_files_and_top_files_without_modules_are_reported() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/multiple.alp");
+    let text = r#"{
+      "type": "V1.3",
+      "projectName": "Multiple Tops",
+      "board": "Au",
+      "sourceFiles": [
+        { "file": { "type": "StringFile", "path": "first.luc", "content": "module first () {}" }, "top": true },
+        { "file": { "type": "StringFile", "path": "second.luc", "content": "module second () {}" }, "top": true }
+      ]
+    }"#;
+    let mut workspace = Workspace::new();
+    workspace.load_project(path, text, &ComponentLibrary::default());
+    let diagnostics = workspace.diagnostics();
+    let multiple = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "P0007")
+        .unwrap();
+    assert_eq!(multiple.labels.len(), 1);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/no_module.alp");
+    let text = r#"{
+      "project": {
+        "type": "V1.3",
+        "projectName": "No Module",
+        "board": "Au",
+        "sourceFiles": [{
+          "file": { "type": "DiskFile", "path": "no_module/empty.luc" },
+          "top": true
+        }]
+      }
+    }"#;
+    let mut workspace = Workspace::new();
+    workspace.load_project(path, text, &ComponentLibrary::default());
+    assert!(
+        workspace
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0008")
+    );
+}

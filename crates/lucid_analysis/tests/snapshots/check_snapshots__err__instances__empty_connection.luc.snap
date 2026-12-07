@@ -1,0 +1,8 @@
+---
+source: crates/lucid_analysis/tests/check_snapshots.rs
+expression: rendered
+---
+empty_connection.luc:4:11: warning[L0501]: Input 'clk' is never read
+empty_connection.luc:18:13: error[L0417]: Missing value for parameter 'SIZE'
+empty_connection.luc:18:22: error[L0417]: Missing value for port 'clk'
+empty_connection.luc:19:25: error[L0417]: Missing value for parameter 'INIT'

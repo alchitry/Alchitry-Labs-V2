@@ -47,8 +47,8 @@ fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
             parser.bump();
             parser.eat_nls();
             expr_bp(parser, 0);
-            parser.eat_nls();
-            parser.expect(SyntaxKind::R_BRACE);
+            parser.eat_nls_before(SyntaxKind::R_BRACE);
+            parser.expect_close(SyntaxKind::R_BRACE, TokenSet::default());
             lhs = marker.complete(parser, SyntaxKind::DUP_EXPR);
             continue;
         }
@@ -62,7 +62,7 @@ fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
             parser.bump();
             parser.eat_nls();
             expr_bp(parser, 0);
-            parser.eat_nls();
+            parser.eat_nls_before(SyntaxKind::COLON);
             parser.expect(SyntaxKind::COLON);
             parser.eat_nls();
             expr_bp(parser, BP_TERNARY);
@@ -166,8 +166,8 @@ fn group_expr(parser: &mut Parser<'_>) -> CompletedMarker {
     parser.expect(SyntaxKind::L_PAREN);
     parser.eat_nls();
     expr(parser);
-    parser.eat_nls();
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.eat_nls_before(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
     marker.complete(parser, SyntaxKind::GROUP_EXPR)
 }
 
@@ -175,7 +175,7 @@ fn concat_expr(parser: &mut Parser<'_>) -> CompletedMarker {
     let marker = parser.start();
     parser.expect(SyntaxKind::C_OPEN);
     parse_expr_list(parser, SyntaxKind::R_BRACE);
-    parser.expect(SyntaxKind::R_BRACE);
+    parser.expect_close(SyntaxKind::R_BRACE, TokenSet::default());
     marker.complete(parser, SyntaxKind::CONCAT_EXPR)
 }
 
@@ -183,7 +183,7 @@ fn array_expr(parser: &mut Parser<'_>) -> CompletedMarker {
     let marker = parser.start();
     parser.expect(SyntaxKind::L_BRACE);
     parse_expr_list(parser, SyntaxKind::R_BRACE);
-    parser.expect(SyntaxKind::R_BRACE);
+    parser.expect_close(SyntaxKind::R_BRACE, TokenSet::default());
     marker.complete(parser, SyntaxKind::ARRAY_EXPR)
 }
 
@@ -192,10 +192,15 @@ fn parse_expr_list(parser: &mut Parser<'_>, close: SyntaxKind) {
     while !parser.at_eof() && !parser.at(close) {
         let before = parser.position();
         expr(parser);
-        parser.eat_nls();
-        if !parser.eat(SyntaxKind::COMMA) {
+        if parser.at_skip_nls(close) {
+            parser.eat_nls();
             break;
         }
+        if !parser.at_skip_nls(SyntaxKind::COMMA) {
+            break;
+        }
+        parser.eat_nls();
+        parser.eat(SyntaxKind::COMMA);
         parser.eat_nls();
         if parser.at(close) || parser.position() == before {
             break;
@@ -216,16 +221,21 @@ pub(crate) fn function(parser: &mut Parser<'_>) -> CompletedMarker {
         } else {
             expr(parser);
         }
-        parser.eat_nls();
-        if !parser.eat(SyntaxKind::COMMA) {
+        if parser.at_skip_nls(SyntaxKind::R_PAREN) {
+            parser.eat_nls();
             break;
         }
+        if !parser.at_skip_nls(SyntaxKind::COMMA) {
+            break;
+        }
+        parser.eat_nls();
+        parser.eat(SyntaxKind::COMMA);
         parser.eat_nls();
         if parser.at(SyntaxKind::R_PAREN) || parser.position() == before {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
     marker.complete(parser, SyntaxKind::FUNCTION_CALL)
 }
 
@@ -238,14 +248,22 @@ fn struct_const(parser: &mut Parser<'_>) -> CompletedMarker {
     while !parser.at_eof() && parser.at(SyntaxKind::DOT) {
         let before = parser.position();
         struct_member_const(parser);
-        parser.eat_nls();
-        parser.eat(SyntaxKind::COMMA);
-        parser.eat_nls();
+        if parser.at_skip_nls(SyntaxKind::R_PAREN) {
+            parser.eat_nls();
+            break;
+        }
+        if parser.at_skip_nls(SyntaxKind::COMMA) {
+            parser.eat_nls();
+            parser.eat(SyntaxKind::COMMA);
+            parser.eat_nls();
+        } else {
+            break;
+        }
         if parser.position() == before {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
     marker.complete(parser, SyntaxKind::STRUCT_CONST)
 }
 
@@ -257,14 +275,14 @@ fn struct_member_const(parser: &mut Parser<'_>) -> CompletedMarker {
         Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID)
     ) {
         super::types::name(parser);
-        parser.eat_nls();
+        parser.eat_nls_before(SyntaxKind::L_PAREN);
         if parser.eat(SyntaxKind::L_PAREN) {
             parser.eat_nls();
             if !parser.at(SyntaxKind::R_PAREN) {
                 expr(parser);
-                parser.eat_nls();
+                parser.eat_nls_before(SyntaxKind::R_PAREN);
             }
-            parser.expect(SyntaxKind::R_PAREN);
+            parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
         }
     }
     marker.complete(parser, SyntaxKind::STRUCT_MEMBER_CONST)
@@ -322,7 +340,7 @@ fn bit_selection_part(parser: &mut Parser<'_>) -> bool {
             parser.eat_nls();
             expr(parser);
             parser.eat_nls();
-            parser.expect(SyntaxKind::R_BRACKET);
+            parser.expect_close(SyntaxKind::R_BRACKET, TokenSet::default());
             SyntaxKind::BIT_SELECTOR_CONST
         }
         Some(SyntaxKind::PLUS | SyntaxKind::MINUS)
@@ -334,11 +352,11 @@ fn bit_selection_part(parser: &mut Parser<'_>) -> bool {
             parser.eat_nls();
             expr(parser);
             parser.eat_nls();
-            parser.expect(SyntaxKind::R_BRACKET);
+            parser.expect_close(SyntaxKind::R_BRACKET, TokenSet::default());
             SyntaxKind::BIT_SELECTOR_FIX_WIDTH
         }
         _ => {
-            parser.expect(SyntaxKind::R_BRACKET);
+            parser.expect_close(SyntaxKind::R_BRACKET, TokenSet::default());
             SyntaxKind::ARRAY_INDEX
         }
     };

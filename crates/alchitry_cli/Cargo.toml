@@ -9,7 +9,10 @@ name = "alchitry"
 path = "src/main.rs"
 
 [dependencies]
+acf_syntax = { path = "../acf_syntax" }
+alchitry_boards = { path = "../alchitry_boards" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+alchitry_library = { path = "../alchitry_library" }
 alchitry_lsp = { path = "../alchitry_lsp" }
 alchitry_project = { path = "../alchitry_project" }
 lucid_syntax = { path = "../lucid_syntax" }

@@ -365,6 +365,11 @@ impl SigCon {
         support::child(self.syntax())
     }
 
+    /// Whether the connection has a parenthesized value, e.g. `.clk(clk)` or `.clk()`.
+    pub fn has_parens(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::L_PAREN).is_some()
+    }
+
     pub fn value(&self) -> Option<Expr> {
         support::child_enum(self.syntax(), Expr::cast)
     }
@@ -373,6 +378,11 @@ impl SigCon {
 impl ParamCon {
     pub fn name(&self) -> Option<Name> {
         support::child(self.syntax())
+    }
+
+    /// Whether the connection has a parenthesized value, e.g. `#SIZE(8)` or `#SIZE()`.
+    pub fn has_parens(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::L_PAREN).is_some()
     }
 
     pub fn value(&self) -> Option<Expr> {

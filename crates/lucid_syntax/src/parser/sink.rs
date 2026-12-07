@@ -40,6 +40,20 @@ pub(crate) fn finish(
                         _ => break,
                     }
                 }
+                if depth > 0 {
+                    while tokens
+                        .get(token_index)
+                        .is_some_and(|token| token.kind.is_trivia())
+                    {
+                        push_token(
+                            &mut builder,
+                            tokens,
+                            text,
+                            &mut token_index,
+                            &mut text_offset,
+                        );
+                    }
+                }
                 for kind in kinds.into_iter().rev() {
                     builder.start_node(to_raw(kind));
                     depth += 1;

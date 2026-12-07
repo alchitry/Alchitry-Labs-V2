@@ -1,0 +1,94 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Alchitry Constraint File",
+  "scopeName": "source.acf",
+  "fileTypes": ["acf"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#native" },
+    { "include": "#keywords" },
+    { "include": "#attributes" },
+    { "include": "#frequency" },
+    { "include": "#numbers" },
+    { "include": "#strings" },
+    { "include": "#ports" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.acf", "match": "//.*$" },
+        { "name": "comment.block.acf", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "native": {
+      "name": "meta.embedded.block.native.acf",
+      "begin": "\\b(native)\\s*(\\{)",
+      "beginCaptures": {
+        "1": { "name": "keyword.control.native.acf" },
+        "2": { "name": "punctuation.section.block.begin.acf" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.block.end.acf" }
+      },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#native-functions" },
+        { "include": "#native-punctuation" }
+      ]
+    },
+    "native-functions": {
+      "name": "support.function.native.acf",
+      "match": "\\b(?:acf_pin|acf_port)(?=\\s*\\()"
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.pin.acf", "match": "\\bpin\\b" },
+        { "name": "keyword.control.attribute.acf", "match": "\\b(?:SIDE|PINOUT|PULL|STANDARD|DRIVE|SLEW|FREQUENCY|DIFF_TERM)\\b" },
+        { "name": "constant.language.acf", "match": "\\b(?:TOP|BOTTOM|V1|V2|PT_ALPHA|UP|DOWN|KEEP|FAST|SLOW|TRUE|FALSE)\\b" }
+      ]
+    },
+    "attributes": {
+      "match": "([A-Za-z][A-Za-z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "entity.other.attribute-name.acf" }
+      }
+    },
+    "frequency": {
+      "name": "constant.numeric.frequency.acf",
+      "match": "(?<![A-Za-z0-9_])(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)\\s*(?:[mMkKgG]?[hH][zZ])\\b"
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.float.acf", "match": "(?<![A-Za-z0-9_])(?:[0-9]+\\.[0-9]*|\\.[0-9]+)" },
+        { "name": "constant.numeric.integer.acf", "match": "(?<![A-Za-z0-9_])[0-9]+(?![A-Za-z0-9_])" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.acf",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.acf", "match": "\\\\." }
+      ]
+    },
+    "ports": {
+      "patterns": [
+        { "name": "variable.other.port.acf", "match": "(?<=\\bpin\\s)[A-Za-z][A-Za-z0-9_]*(?=\\s*(?:\\[[0-9]+\\]|\\.|\\s))" },
+        { "name": "constant.other.pin.acf", "match": "(?<=\\bpin\\s+[A-Za-z][A-Za-z0-9_]*(?:\\[[0-9]+\\]|\\.[A-Za-z][A-Za-z0-9_]*)*\\s)[A-Za-z][A-Za-z0-9_]*" }
+      ]
+    },
+    "punctuation": {
+      "name": "punctuation.separator.acf",
+      "match": "[,.;(){}\\[\\]]"
+    },
+    "native-punctuation": {
+      "patterns": [
+        { "name": "keyword.operator.native.acf", "match": "[=+*/-]" },
+        { "name": "punctuation.section.brackets.acf", "match": "[\\[\\]{}()]" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+module alchitry_top (
+    input clk
+) {
+}

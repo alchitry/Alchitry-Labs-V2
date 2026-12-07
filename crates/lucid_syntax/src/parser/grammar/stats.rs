@@ -64,7 +64,7 @@ pub(crate) fn module_body(parser: &mut Parser<'_>) {
         }
         stat(parser);
         if parser.position() == before && !parser.at_eof() && !parser.at(SyntaxKind::R_BRACE) {
-            parser.err_recover("expected module statement", STAT_RECOVERY);
+            parser.recover_balanced("expected module statement", STAT_RECOVERY, true);
             if parser.position() == before && !parser.at_eof() {
                 parser.bump();
             }
@@ -92,7 +92,7 @@ fn stat(parser: &mut Parser<'_>) {
         Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
             module_inst(parser)
         }
-        _ => parser.err_recover("unexpected token in module body", STAT_RECOVERY),
+        _ => parser.recover_balanced("unexpected token in module body", STAT_RECOVERY, true),
     }
 }
 
@@ -165,7 +165,7 @@ pub(crate) fn enum_dec(parser: &mut Parser<'_>) {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_BRACE);
+    parser.expect_close(SyntaxKind::R_BRACE, TokenSet::default());
     semi(parser);
     marker.complete(parser, SyntaxKind::ENUM_DEC);
 }
@@ -190,7 +190,7 @@ pub(crate) fn struct_dec(parser: &mut Parser<'_>) {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_BRACE);
+    parser.expect_close(SyntaxKind::R_BRACE, TokenSet::default());
     semi(parser);
     marker.complete(parser, SyntaxKind::STRUCT_DEC);
 }
@@ -225,17 +225,27 @@ fn module_inst(parser: &mut Parser<'_>) {
 fn inst_cons(parser: &mut Parser<'_>) {
     let marker = parser.start();
     parser.expect(SyntaxKind::L_PAREN);
-    parser.eat_nls();
+    if parser.at_skip_nls(SyntaxKind::R_PAREN)
+        || parser.at_skip_nls(SyntaxKind::HASH)
+        || parser.at_skip_nls(SyntaxKind::DOT)
+    {
+        parser.eat_nls();
+    }
     while !parser.at_eof() && !parser.at(SyntaxKind::R_PAREN) {
         let before = parser.position();
         if is_connection_start(parser) {
             connection(parser);
         } else {
-            parser.err_recover("expected connection", LIST_RECOVERY);
+            parser.recover_balanced("expected connection", LIST_RECOVERY, true);
         }
-        parser.eat_nls();
-        parser.eat(SyntaxKind::COMMA);
-        parser.eat_nls();
+        if parser.at_skip_nls(SyntaxKind::COMMA) || parser.at_skip_nls(SyntaxKind::R_PAREN) {
+            parser.eat_nls();
+        } else if parser.at(SyntaxKind::NEWLINE) {
+            break;
+        }
+        if parser.eat(SyntaxKind::COMMA) {
+            parser.eat_nls();
+        }
         if parser.at(SyntaxKind::R_PAREN) || parser.position() == before {
             break;
         }
@@ -243,7 +253,7 @@ fn inst_cons(parser: &mut Parser<'_>) {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
     marker.complete(parser, SyntaxKind::INST_CONS);
 }
 
@@ -264,9 +274,10 @@ fn assign_block(parser: &mut Parser<'_>) {
                 module_inst(parser)
             }
             Some(SyntaxKind::HASH | SyntaxKind::DOT) => assign_block(parser),
-            _ => parser.err_recover(
+            _ => parser.recover_balanced(
                 "unexpected token in assignment block",
                 ASSIGN_BLOCK_RECOVERY,
+                true,
             ),
         }
         if parser.position() == before && !parser.at(SyntaxKind::R_BRACE) {
@@ -301,7 +312,7 @@ fn connection(parser: &mut Parser<'_>) {
     match parser.nth(0) {
         Some(SyntaxKind::HASH) => param_con(parser),
         Some(SyntaxKind::DOT) => sig_con(parser),
-        _ => parser.err_recover("expected connection", LIST_RECOVERY),
+        _ => parser.recover_balanced("expected connection", LIST_RECOVERY, true),
     }
 }
 
@@ -325,14 +336,14 @@ fn connection_value(parser: &mut Parser<'_>) {
         Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID)
     ) {
         types::name(parser);
-        parser.eat_nls();
+        parser.eat_nls_before(SyntaxKind::L_PAREN);
         if parser.eat(SyntaxKind::L_PAREN) {
             parser.eat_nls();
             if !parser.at(SyntaxKind::R_PAREN) {
                 expr(parser);
-                parser.eat_nls();
+                parser.eat_nls_before(SyntaxKind::R_PAREN);
             }
-            parser.expect(SyntaxKind::R_PAREN);
+            parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
         }
     }
 }
@@ -346,7 +357,14 @@ pub(crate) fn semi(parser: &mut Parser<'_>) {
         parser.eat_nls();
         parser.bump();
     } else if !parser.eat(SyntaxKind::NEWLINE) {
-        parser.expect(SyntaxKind::NEWLINE);
+        parser.recover_balanced(
+            "expected newline or ';'",
+            TokenSet::new(&[SyntaxKind::NEWLINE, SyntaxKind::SEMICOLON]),
+            true,
+        );
+        if !parser.eat(SyntaxKind::SEMICOLON) {
+            parser.eat(SyntaxKind::NEWLINE);
+        }
     }
 }
 

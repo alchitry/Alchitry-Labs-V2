@@ -1,0 +1,566 @@
+---
+source: crates/lucid_syntax/tests/parser_snapshots.rs
+expression: parsed.debug_tree()
+---
+SOURCE_FILE@0..983
+  MODULE@0..983
+    MODULE_KW@0..6 "module"
+    WHITESPACE@6..7 " "
+    NAME@7..19
+      TYPE_ID@7..19 "alchitry_top"
+    WHITESPACE@19..20 " "
+    PORT_LIST@20..234
+      L_PAREN@20..21 "("
+      NEWLINE@21..22 "\n"
+      WHITESPACE@22..26 "    "
+      PORT_DEC@26..35
+        PORT_DIRECTION@26..31
+          INPUT_KW@26..31 "input"
+        WHITESPACE@31..32 " "
+        NAME@32..35
+          TYPE_ID@32..35 "clk"
+        SIGNAL_WIDTH@35..35
+      COMMA@35..36 ","
+      NEWLINE@36..37 "\n"
+      WHITESPACE@37..41 "    "
+      PORT_DEC@41..52
+        PORT_DIRECTION@41..46
+          INPUT_KW@41..46 "input"
+        WHITESPACE@46..47 " "
+        NAME@47..52
+          TYPE_ID@47..52 "rst_n"
+        SIGNAL_WIDTH@52..52
+      COMMA@52..53 ","
+      NEWLINE@53..54 "\n"
+      WHITESPACE@54..58 "    "
+      PORT_DEC@58..71
+        PORT_DIRECTION@58..64
+          OUTPUT_KW@58..64 "output"
+        WHITESPACE@64..65 " "
+        NAME@65..68
+          TYPE_ID@65..68 "led"
+        SIGNAL_WIDTH@68..71
+          ARRAY_SIZE@68..71
+            L_BRACKET@68..69 "["
+            LITERAL@69..70
+              INT@69..70 "8"
+            R_BRACKET@70..71 "]"
+      COMMA@71..72 ","
+      NEWLINE@72..73 "\n"
+      WHITESPACE@73..77 "    "
+      PORT_DEC@77..89
+        PORT_DIRECTION@77..82
+          INPUT_KW@77..82 "input"
+        WHITESPACE@82..83 " "
+        NAME@83..89
+          TYPE_ID@83..89 "usb_rx"
+        SIGNAL_WIDTH@89..89
+      COMMA@89..90 ","
+      NEWLINE@90..91 "\n"
+      WHITESPACE@91..95 "    "
+      PORT_DEC@95..108
+        PORT_DIRECTION@95..101
+          OUTPUT_KW@95..101 "output"
+        WHITESPACE@101..102 " "
+        NAME@102..108
+          TYPE_ID@102..108 "usb_tx"
+        SIGNAL_WIDTH@108..108
+      COMMA@108..109 ","
+      NEWLINE@109..110 "\n"
+      WHITESPACE@110..114 "    "
+      PORT_DEC@114..133
+        PORT_DIRECTION@114..120
+          OUTPUT_KW@114..120 "output"
+        WHITESPACE@120..121 " "
+        NAME@121..127
+          TYPE_ID@121..127 "io_led"
+        SIGNAL_WIDTH@127..133
+          ARRAY_SIZE@127..130
+            L_BRACKET@127..128 "["
+            LITERAL@128..129
+              INT@128..129 "3"
+            R_BRACKET@129..130 "]"
+          ARRAY_SIZE@130..133
+            L_BRACKET@130..131 "["
+            LITERAL@131..132
+              INT@131..132 "8"
+            R_BRACKET@132..133 "]"
+      COMMA@133..134 ","
+      NEWLINE@134..135 "\n"
+      WHITESPACE@135..139 "    "
+      PORT_DEC@139..159
+        PORT_DIRECTION@139..145
+          OUTPUT_KW@139..145 "output"
+        WHITESPACE@145..146 " "
+        NAME@146..156
+          TYPE_ID@146..156 "io_segment"
+        SIGNAL_WIDTH@156..159
+          ARRAY_SIZE@156..159
+            L_BRACKET@156..157 "["
+            LITERAL@157..158
+              INT@157..158 "8"
+            R_BRACKET@158..159 "]"
+      COMMA@159..160 ","
+      NEWLINE@160..161 "\n"
+      WHITESPACE@161..165 "    "
+      PORT_DEC@165..184
+        PORT_DIRECTION@165..171
+          OUTPUT_KW@165..171 "output"
+        WHITESPACE@171..172 " "
+        NAME@172..181
+          TYPE_ID@172..181 "io_select"
+        SIGNAL_WIDTH@181..184
+          ARRAY_SIZE@181..184
+            L_BRACKET@181..182 "["
+            LITERAL@182..183
+              INT@182..183 "4"
+            R_BRACKET@183..184 "]"
+      COMMA@184..185 ","
+      NEWLINE@185..186 "\n"
+      WHITESPACE@186..190 "    "
+      PORT_DEC@190..208
+        PORT_DIRECTION@190..195
+          INPUT_KW@190..195 "input"
+        WHITESPACE@195..196 " "
+        NAME@196..205
+          TYPE_ID@196..205 "io_button"
+        SIGNAL_WIDTH@205..208
+          ARRAY_SIZE@205..208
+            L_BRACKET@205..206 "["
+            LITERAL@206..207
+              INT@206..207 "5"
+            R_BRACKET@207..208 "]"
+      COMMA@208..209 ","
+      NEWLINE@209..210 "\n"
+      WHITESPACE@210..214 "    "
+      PORT_DEC@214..232
+        PORT_DIRECTION@214..219
+          INPUT_KW@214..219 "input"
+        WHITESPACE@219..220 " "
+        NAME@220..226
+          TYPE_ID@220..226 "io_dip"
+        SIGNAL_WIDTH@226..232
+          ARRAY_SIZE@226..229
+            L_BRACKET@226..227 "["
+            LITERAL@227..228
+              INT@227..228 "3"
+            R_BRACKET@228..229 "]"
+          ARRAY_SIZE@229..232
+            L_BRACKET@229..230 "["
+            LITERAL@230..231
+              INT@230..231 "8"
+            R_BRACKET@231..232 "]"
+      NEWLINE@232..233 "\n"
+      R_PAREN@233..234 ")"
+    WHITESPACE@234..235 " "
+    MODULE_BODY@235..983
+      L_BRACE@235..236 "{"
+      NEWLINE@236..237 "\n"
+      WHITESPACE@237..241 "    "
+      SIG_DEC@241..249
+        SIG_KW@241..244 "sig"
+        WHITESPACE@244..245 " "
+        NAME@245..248
+          TYPE_ID@245..248 "rst"
+        SIGNAL_WIDTH@248..248
+        NEWLINE@248..249 "\n"
+      NEWLINE@249..250 "\n"
+      WHITESPACE@250..254 "    "
+      ENUM_DEC@254..280
+        ENUM_KW@254..258 "enum"
+        WHITESPACE@258..259 " "
+        NAME@259..263
+          SPACE_ID@259..263 "Test"
+        WHITESPACE@263..264 " "
+        L_BRACE@264..265 "{"
+        WHITESPACE@265..266 " "
+        NAME@266..270
+          CONST_ID@266..270 "INIT"
+        COMMA@270..271 ","
+        WHITESPACE@271..272 " "
+        NAME@272..277
+          CONST_ID@272..277 "START"
+        WHITESPACE@277..278 " "
+        R_BRACE@278..279 "}"
+        NEWLINE@279..280 "\n"
+      NEWLINE@280..281 "\n"
+      WHITESPACE@281..285 "    "
+      ASSIGN_BLOCK@285..645
+        CON_LIST@285..294
+          SIG_CON@285..294
+            DOT@285..286 "."
+            NAME@286..289
+              TYPE_ID@286..289 "clk"
+            L_PAREN@289..290 "("
+            SIGNAL@290..293
+              NAME@290..293
+                TYPE_ID@290..293 "clk"
+            R_PAREN@293..294 ")"
+        WHITESPACE@294..295 " "
+        L_BRACE@295..296 "{"
+        NEWLINE@296..297 "\n"
+        WHITESPACE@297..305 "        "
+        MODULE_INST@305..334
+          NAME@305..322
+            TYPE_ID@305..322 "reset_conditioner"
+          WHITESPACE@322..323 " "
+          NAME@323..333
+            TYPE_ID@323..333 "reset_cond"
+          NEWLINE@333..334 "\n"
+        WHITESPACE@334..342 "        "
+        MODULE_INST@342..390
+          NAME@342..355
+            TYPE_ID@342..355 "edge_detector"
+          WHITESPACE@355..356 " "
+          NAME@356..369
+            TYPE_ID@356..369 "edge_detector"
+          INST_CONS@369..389
+            L_PAREN@369..370 "("
+            PARAM_CON@370..378
+              HASH@370..371 "#"
+              NAME@371..375
+                CONST_ID@371..375 "RISE"
+              L_PAREN@375..376 "("
+              LITERAL@376..377
+                INT@376..377 "1"
+              R_PAREN@377..378 ")"
+            COMMA@378..379 ","
+            WHITESPACE@379..380 " "
+            PARAM_CON@380..388
+              HASH@380..381 "#"
+              NAME@381..385
+                CONST_ID@381..385 "FALL"
+              L_PAREN@385..386 "("
+              LITERAL@386..387
+                INT@386..387 "0"
+              R_PAREN@387..388 ")"
+            R_PAREN@388..389 ")"
+          NEWLINE@389..390 "\n"
+        NEWLINE@390..391 "\n"
+        WHITESPACE@391..399 "        "
+        ASSIGN_BLOCK@399..639
+          CON_LIST@399..408
+            SIG_CON@399..408
+              DOT@399..400 "."
+              NAME@400..403
+                TYPE_ID@400..403 "rst"
+              L_PAREN@403..404 "("
+              SIGNAL@404..407
+                NAME@404..407
+                  TYPE_ID@404..407 "rst"
+              R_PAREN@407..408 ")"
+          WHITESPACE@408..409 " "
+          L_BRACE@409..410 "{"
+          NEWLINE@410..411 "\n"
+          WHITESPACE@411..423 "            "
+          MODULE_INST@423..480
+            NAME@423..438
+              TYPE_ID@423..438 "multi_seven_seg"
+            WHITESPACE@438..439 " "
+            NAME@439..442
+              TYPE_ID@439..442 "seg"
+            WHITESPACE@442..443 " "
+            INST_CONS@443..479
+              L_PAREN@443..444 "("
+              PARAM_CON@444..466
+                HASH@444..445 "#"
+                NAME@445..448
+                  CONST_ID@445..448 "DIV"
+                L_PAREN@448..449 "("
+                FUNCTION_CALL@449..458
+                  FUNCTION_ID@449..456 "$is_sim"
+                  L_PAREN@456..457 "("
+                  R_PAREN@457..458 ")"
+                WHITESPACE@458..459 " "
+                ERROR@459..465
+                  INT@459..460 "1"
+                  WHITESPACE@460..461 " "
+                  COLON@461..462 ":"
+                  WHITESPACE@462..463 " "
+                  INT@463..465 "16"
+                R_PAREN@465..466 ")"
+              COMMA@466..467 ","
+              WHITESPACE@467..468 " "
+              PARAM_CON@468..478
+                HASH@468..469 "#"
+                NAME@469..475
+                  CONST_ID@469..475 "DIGITS"
+                L_PAREN@475..476 "("
+                LITERAL@476..477
+                  INT@476..477 "4"
+                R_PAREN@477..478 ")"
+              R_PAREN@478..479 ")"
+            NEWLINE@479..480 "\n"
+          WHITESPACE@480..492 "            "
+          MODULE_INST@492..535
+            NAME@492..513
+              TYPE_ID@492..513 "multi_decimal_counter"
+            WHITESPACE@513..514 " "
+            NAME@514..521
+              TYPE_ID@514..521 "dec_ctr"
+            WHITESPACE@521..522 " "
+            INST_CONS@522..534
+              L_PAREN@522..523 "("
+              PARAM_CON@523..533
+                HASH@523..524 "#"
+                NAME@524..530
+                  CONST_ID@524..530 "DIGITS"
+                L_PAREN@530..531 "("
+                LITERAL@531..532
+                  INT@531..532 "4"
+                R_PAREN@532..533 ")"
+              R_PAREN@533..534 ")"
+            NEWLINE@534..535 "\n"
+          WHITESPACE@535..547 "            "
+          MODULE_INST@547..596
+            NAME@547..554
+              TYPE_ID@547..554 "counter"
+            WHITESPACE@554..555 " "
+            NAME@555..558
+              TYPE_ID@555..558 "ctr"
+            WHITESPACE@558..559 " "
+            INST_CONS@559..595
+              L_PAREN@559..560 "("
+              PARAM_CON@560..568
+                HASH@560..561 "#"
+                NAME@561..565
+                  CONST_ID@561..565 "SIZE"
+                L_PAREN@565..566 "("
+                LITERAL@566..567
+                  INT@566..567 "1"
+                R_PAREN@567..568 ")"
+              COMMA@568..569 ","
+              WHITESPACE@569..570 " "
+              PARAM_CON@570..594
+                HASH@570..571 "#"
+                NAME@571..574
+                  CONST_ID@571..574 "DIV"
+                L_PAREN@574..575 "("
+                TERNARY_EXPR@575..593
+                  FUNCTION_CALL@575..584
+                    FUNCTION_ID@575..582 "$is_sim"
+                    L_PAREN@582..583 "("
+                    R_PAREN@583..584 ")"
+                  WHITESPACE@584..585 " "
+                  QUESTION@585..586 "?"
+                  WHITESPACE@586..587 " "
+                  LITERAL@587..588
+                    INT@587..588 "8"
+                  WHITESPACE@588..589 " "
+                  COLON@589..590 ":"
+                  WHITESPACE@590..591 " "
+                  LITERAL@591..593
+                    INT@591..593 "24"
+                R_PAREN@593..594 ")"
+              R_PAREN@594..595 ")"
+            NEWLINE@595..596 "\n"
+          WHITESPACE@596..608 "            "
+          MODULE_INST@608..630
+            NAME@608..615
+              TYPE_ID@608..615 "testing"
+            WHITESPACE@615..616 " "
+            NAME@616..617
+              TYPE_ID@616..617 "t"
+            WHITESPACE@617..618 " "
+            INST_CONS@618..629
+              L_PAREN@618..619 "("
+              PARAM_CON@619..628
+                HASH@619..620 "#"
+                NAME@620..625
+                  CONST_ID@620..625 "HELLO"
+                L_PAREN@625..626 "("
+                LITERAL@626..627
+                  INT@626..627 "0"
+                R_PAREN@627..628 ")"
+              R_PAREN@628..629 ")"
+            NEWLINE@629..630 "\n"
+          WHITESPACE@630..638 "        "
+          R_BRACE@638..639 "}"
+        NEWLINE@639..640 "\n"
+        WHITESPACE@640..644 "    "
+        R_BRACE@644..645 "}"
+      NEWLINE@645..646 "\n"
+      NEWLINE@646..647 "\n"
+      WHITESPACE@647..651 "    "
+      ALWAYS_BLOCK@651..981
+        ALWAYS_KW@651..657 "always"
+        WHITESPACE@657..658 " "
+        BLOCK@658..981
+          L_BRACE@658..659 "{"
+          NEWLINE@659..660 "\n"
+          WHITESPACE@660..668 "        "
+          ASSIGN_STAT@668..691
+            SIGNAL@668..681
+              NAME@668..678
+                TYPE_ID@668..678 "reset_cond"
+              DOT@678..679 "."
+              NAME@679..681
+                TYPE_ID@679..681 "in"
+            WHITESPACE@681..682 " "
+            EQ@682..683 "="
+            WHITESPACE@683..684 " "
+            PREFIX_EXPR@684..690
+              TILDE@684..685 "~"
+              SIGNAL@685..690
+                NAME@685..690
+                  TYPE_ID@685..690 "rst_n"
+            NEWLINE@690..691 "\n"
+          WHITESPACE@691..699 "        "
+          ASSIGN_STAT@699..720
+            SIGNAL@699..702
+              NAME@699..702
+                TYPE_ID@699..702 "rst"
+            WHITESPACE@702..703 " "
+            EQ@703..704 "="
+            WHITESPACE@704..705 " "
+            SIGNAL@705..719
+              NAME@705..715
+                TYPE_ID@705..715 "reset_cond"
+              DOT@715..716 "."
+              NAME@716..719
+                TYPE_ID@716..719 "out"
+            NEWLINE@719..720 "\n"
+          WHITESPACE@720..728 "        "
+          ASSIGN_STAT@728..752
+            SIGNAL@728..731
+              NAME@728..731
+                TYPE_ID@728..731 "led"
+            WHITESPACE@731..732 " "
+            EQ@732..733 "="
+            WHITESPACE@733..734 " "
+            CONCAT_EXPR@734..751
+              C_OPEN@734..736 "c{"
+              LITERAL@736..739
+                BIN@736..739 "3b0"
+              COMMA@739..740 ","
+              WHITESPACE@740..741 " "
+              SIGNAL@741..750
+                NAME@741..750
+                  TYPE_ID@741..750 "io_button"
+              R_BRACE@750..751 "}"
+            NEWLINE@751..752 "\n"
+          WHITESPACE@752..760 "        "
+          ASSIGN_STAT@760..776
+            SIGNAL@760..766
+              NAME@760..766
+                TYPE_ID@760..766 "usb_tx"
+            WHITESPACE@766..767 " "
+            EQ@767..768 "="
+            WHITESPACE@768..769 " "
+            SIGNAL@769..775
+              NAME@769..775
+                TYPE_ID@769..775 "usb_rx"
+            NEWLINE@775..776 "\n"
+          WHITESPACE@776..784 "        "
+          ASSIGN_STAT@784..813
+            SIGNAL@784..800
+              NAME@784..797
+                TYPE_ID@784..797 "edge_detector"
+              DOT@797..798 "."
+              NAME@798..800
+                TYPE_ID@798..800 "in"
+            WHITESPACE@800..801 " "
+            EQ@801..802 "="
+            WHITESPACE@802..803 " "
+            SIGNAL@803..812
+              NAME@803..806
+                TYPE_ID@803..806 "ctr"
+              DOT@806..807 "."
+              NAME@807..812
+                TYPE_ID@807..812 "value"
+            NEWLINE@812..813 "\n"
+          WHITESPACE@813..821 "        "
+          ASSIGN_STAT@821..853
+            SIGNAL@821..832
+              NAME@821..828
+                TYPE_ID@821..828 "dec_ctr"
+              DOT@828..829 "."
+              NAME@829..832
+                TYPE_ID@829..832 "inc"
+            WHITESPACE@832..833 " "
+            EQ@833..834 "="
+            WHITESPACE@834..835 " "
+            SIGNAL@835..852
+              NAME@835..848
+                TYPE_ID@835..848 "edge_detector"
+              DOT@848..849 "."
+              NAME@849..852
+                TYPE_ID@849..852 "out"
+            NEWLINE@852..853 "\n"
+          WHITESPACE@853..861 "        "
+          ASSIGN_STAT@861..889
+            SIGNAL@861..871
+              NAME@861..864
+                TYPE_ID@861..864 "seg"
+              DOT@864..865 "."
+              NAME@865..871
+                TYPE_ID@865..871 "values"
+            WHITESPACE@871..872 " "
+            EQ@872..873 "="
+            WHITESPACE@873..874 " "
+            SIGNAL@874..888
+              NAME@874..881
+                TYPE_ID@874..881 "dec_ctr"
+              DOT@881..882 "."
+              NAME@882..888
+                TYPE_ID@882..888 "digits"
+            NEWLINE@888..889 "\n"
+          WHITESPACE@889..897 "        "
+          ASSIGN_STAT@897..919
+            SIGNAL@897..907
+              NAME@897..907
+                TYPE_ID@897..907 "io_segment"
+            WHITESPACE@907..908 " "
+            EQ@908..909 "="
+            WHITESPACE@909..910 " "
+            PREFIX_EXPR@910..918
+              TILDE@910..911 "~"
+              SIGNAL@911..918
+                NAME@911..914
+                  TYPE_ID@911..914 "seg"
+                DOT@914..915 "."
+                NAME@915..918
+                  TYPE_ID@915..918 "seg"
+            NEWLINE@918..919 "\n"
+          WHITESPACE@919..927 "        "
+          ASSIGN_STAT@927..948
+            SIGNAL@927..936
+              NAME@927..936
+                TYPE_ID@927..936 "io_select"
+            WHITESPACE@936..937 " "
+            EQ@937..938 "="
+            WHITESPACE@938..939 " "
+            PREFIX_EXPR@939..947
+              TILDE@939..940 "~"
+              SIGNAL@940..947
+                NAME@940..943
+                  TYPE_ID@940..943 "seg"
+                DOT@943..944 "."
+                NAME@944..947
+                  TYPE_ID@944..947 "sel"
+            NEWLINE@947..948 "\n"
+          WHITESPACE@948..956 "        "
+          ASSIGN_STAT@956..976
+            SIGNAL@956..962
+              NAME@956..962
+                TYPE_ID@956..962 "io_led"
+            WHITESPACE@962..963 " "
+            EQ@963..964 "="
+            WHITESPACE@964..965 " "
+            DUP_EXPR@965..975
+              LITERAL@965..966
+                INT@965..966 "3"
+              X_OPEN@966..968 "x{"
+              ARRAY_EXPR@968..974
+                L_BRACE@968..969 "{"
+                LITERAL@969..973
+                  HEX@969..973 "8hFF"
+                R_BRACE@973..974 "}"
+              R_BRACE@974..975 "}"
+            NEWLINE@975..976 "\n"
+          WHITESPACE@976..980 "    "
+          R_BRACE@980..981 "}"
+      NEWLINE@981..982 "\n"
+      R_BRACE@982..983 "}"
+
+error 459..460: expected ')'

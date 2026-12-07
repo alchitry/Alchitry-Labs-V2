@@ -2,7 +2,7 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-header.luc:1:7: error[L0103]: Module name 'Wrong' must start with a lowercase letter
+header.luc:1:8: error[L0103]: Module name 'Wrong' must start with a lowercase letter
 header.luc:1:16: error[L0104]: Parameter 'width' must use uppercase letters, digits, or underscores
-header.luc:1:33: error[L0103]: Port name 'Data' must start with a lowercase letter
-header.luc:1:33: warning[L0501]: Input 'Data' is never read
+header.luc:1:34: error[L0103]: Port name 'Data' must start with a lowercase letter
+header.luc:1:34: warning[L0501]: Input 'Data' is never read

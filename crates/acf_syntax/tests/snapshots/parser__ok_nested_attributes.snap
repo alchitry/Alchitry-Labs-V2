@@ -1,0 +1,27 @@
+---
+source: crates/acf_syntax/tests/parser.rs
+expression: ok.debug_tree()
+---
+SOURCE_FILE@0..28
+  ATTRIBUTE_BLOCK@0..27
+    ATTRIBUTE@0..10
+      BASIC_NAME@0..6 "PINOUT"
+      L_PAREN@6..7 "("
+      ATTRIBUTE_VALUE@7..9
+        BASIC_NAME@7..9 "V2"
+      R_PAREN@9..10 ")"
+    WHITESPACE@10..11 " "
+    L_BRACE@11..12 "{"
+    NEWLINE@12..13 "\n"
+    WHITESPACE@13..14 " "
+    PIN@14..26
+      PIN_KW@14..17 "pin"
+      WHITESPACE@17..18 " "
+      PORT_NAME@18..21
+        BASIC_NAME@18..21 "clk"
+      WHITESPACE@21..22 " "
+      PIN_NAME@22..25
+        BASIC_NAME@22..25 "CLK"
+      NEWLINE@25..26 "\n"
+    R_BRACE@26..27 "}"
+  NEWLINE@27..28 "\n"

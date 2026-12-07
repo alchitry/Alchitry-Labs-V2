@@ -1,0 +1,3 @@
+SIDE(LEFT) {
+    pin clk A2
+}

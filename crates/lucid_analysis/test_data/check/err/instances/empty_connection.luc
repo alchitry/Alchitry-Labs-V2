@@ -1,0 +1,25 @@
+module child #(
+    SIZE = 8
+) (
+    input clk,
+    input in[SIZE],
+    output out[SIZE]
+) {
+    always {
+        out = in
+    }
+}
+
+module top (
+    input clk,
+    input value[8],
+    output result[8]
+) {
+    child c(#SIZE(), .clk(), .in(value))
+    dff d[8](.clk(clk), #INIT())
+
+    always {
+        d.d = c.out
+        result = d.q
+    }
+}

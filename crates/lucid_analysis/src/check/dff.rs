@@ -16,6 +16,7 @@ const UNKNOWN_DFF_PARAMETER: &str = "L0414";
 #[derive(Clone)]
 struct DffConnection {
     value: Option<ast::Expr>,
+    has_parens: bool,
     range: text_size::TextRange,
 }
 
@@ -37,13 +38,14 @@ impl CheckContext<'_> {
             .map(|connections| connections.connections().collect())
             .unwrap_or_default();
         for connection in inherited.iter().chain(own.iter()) {
-            let (key, value, range, parameter) = match connection {
+            let (key, value, has_parens, range, parameter) = match connection {
                 ast::Connection::Param(connection) => (
                     connection
                         .name()
                         .map(|name| name.text())
                         .unwrap_or_default(),
                     connection.value(),
+                    connection.has_parens(),
                     connection.syntax().text_range(),
                     true,
                 ),
@@ -53,6 +55,7 @@ impl CheckContext<'_> {
                         .map(|name| name.text())
                         .unwrap_or_default(),
                     connection.value(),
+                    connection.has_parens(),
                     connection.syntax().text_range(),
                     false,
                 ),
@@ -62,7 +65,12 @@ impl CheckContext<'_> {
             } else {
                 &mut signal_connections
             };
-            if let Some(previous) = map.insert(key.clone(), DffConnection { value, range }) {
+            let entry = DffConnection {
+                value,
+                has_parens,
+                range,
+            };
+            if let Some(previous) = map.insert(key.clone(), entry) {
                 self.emit(
                     range,
                     Severity::Error,
@@ -150,6 +158,7 @@ impl CheckContext<'_> {
                     self.check_width_assignment(
                         &dff_width,
                         &actual,
+                        connection.value.as_ref(),
                         connection.range,
                         "DFF d connection",
                     );
@@ -191,6 +200,7 @@ impl CheckContext<'_> {
                     self.check_width_assignment(
                         &dff_width,
                         &actual,
+                        connection.value.as_ref(),
                         connection.range,
                         "DFF q connection",
                     );
@@ -220,7 +230,12 @@ impl CheckContext<'_> {
                         "DFF INIT width is incompatible with its data width",
                         Vec::new(),
                     );
-                } else if dff_width.will_truncate(&actual.width()) {
+                } else if initializer
+                    .value
+                    .as_ref()
+                    .is_none_or(super::warns_on_truncation)
+                    && dff_width.will_truncate(&actual.width())
+                {
                     self.emit(
                         initializer.range,
                         Severity::Warning,
@@ -244,6 +259,17 @@ impl CheckContext<'_> {
                 self.record_reads(value);
             }
             return self.evaluate(value);
+        }
+        if connection.has_parens {
+            let kind = if name == "INIT" { "parameter" } else { "port" };
+            self.emit(
+                connection.range,
+                Severity::Error,
+                crate::codes::MISSING_CONNECTION_VALUE,
+                format!("Missing value for {kind} '{name}'"),
+                Vec::new(),
+            );
+            return crate::value::ExprInfo::poison();
         }
         if let Some(value) = self.scope.resolve_signal(&[name.to_owned()]) {
             return value;

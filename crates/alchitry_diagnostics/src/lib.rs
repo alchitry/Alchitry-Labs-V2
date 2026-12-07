@@ -33,6 +33,8 @@ pub enum Origin {
     LucidSyntax,
     LucidSemantic,
     SystemVerilog,
+    Constraint,
+    Project,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -10,15 +10,15 @@ SOURCE_FILE@0..38
     NEWLINE@20..21 "\n"
   MODULE@21..38
     MODULE_KW@21..27 "module"
-    NAME@27..32
-      WHITESPACE@27..28 " "
+    WHITESPACE@27..28 " "
+    NAME@28..32
       TYPE_ID@28..32 "kept"
-    PORT_LIST@32..35
-      WHITESPACE@32..33 " "
+    WHITESPACE@32..33 " "
+    PORT_LIST@33..35
       L_PAREN@33..34 "("
       R_PAREN@34..35 ")"
-    MODULE_BODY@35..38
-      WHITESPACE@35..36 " "
+    WHITESPACE@35..36 " "
+    MODULE_BODY@36..38
       L_BRACE@36..37 "{"
       R_BRACE@37..38 "}"
 

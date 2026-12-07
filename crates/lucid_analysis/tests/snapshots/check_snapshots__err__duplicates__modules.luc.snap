@@ -2,5 +2,5 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-second.luc:1:7: error[L0102]: Duplicate global 'Pins'
-second.luc:4:7: error[L0101]: Duplicate module 'duplicate'
+second.luc:1:8: error[L0102]: Duplicate global 'Pins'
+second.luc:4:8: error[L0101]: Duplicate module 'duplicate'

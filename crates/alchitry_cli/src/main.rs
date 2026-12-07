@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use alchitry_boards::Board;
 use alchitry_diagnostics::{LineIndex, Severity, render_rich, render_short};
+use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
 use lucid_syntax::{lex, parse};
 use sv_adapter::debug_tree;
@@ -33,6 +35,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
         }
         Some(command) if command == OsStr::new("parse") => run_parse(&args[1..]),
         Some(command) if command == OsStr::new("check") => run_check(&args[1..]),
+        Some(command) if command == OsStr::new("project") => run_project(&args[1..]),
         _ => Err(usage_error().into()),
     }
 }
@@ -49,8 +52,17 @@ fn run_parse(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     }
 
     let text = fs::read_to_string(&file)?;
+    let extension = file
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if show_tokens {
-        print_tokens(&text);
+        if extension == "acf" {
+            print_acf_tokens(&text);
+        } else {
+            print_tokens(&text);
+        }
     }
 
     if file
@@ -59,6 +71,17 @@ fn run_parse(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "sv" | "v"))
     {
         println!("{}", debug_tree(&file.display().to_string(), &text));
+        return Ok(0);
+    }
+
+    if extension == "acf" {
+        let parsed = acf_syntax::parse(&text);
+        println!("{:#?}", parsed.syntax_node());
+        let index = LineIndex::new(&text);
+        for error in parsed.errors() {
+            let (line, column) = index.line_col(error.range.start());
+            println!("{line}:{column}: {}", error.message);
+        }
         return Ok(0);
     }
 
@@ -75,7 +98,9 @@ fn run_parse(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
 fn run_check(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let mut input_paths = Vec::new();
     let mut extern_paths = Vec::new();
+    let mut component_paths = Vec::new();
     let mut top = None;
+    let mut board = None;
     let mut format = OutputFormat::Short;
     let mut lint = true;
     let mut index = 0;
@@ -89,6 +114,17 @@ fn run_check(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
                         .to_string_lossy()
                         .into_owned(),
                 );
+            }
+            Some("--board") => {
+                index += 1;
+                let name = args.get(index).ok_or_else(usage_error)?.to_string_lossy();
+                board = Some(Board::from_name(&name).ok_or_else(|| {
+                    IoError::new(ErrorKind::InvalidInput, format!("unknown board: {name}"))
+                })?);
+            }
+            Some("--components") => {
+                index += 1;
+                component_paths.push(PathBuf::from(args.get(index).ok_or_else(usage_error)?));
             }
             Some("--extern") => {
                 index += 1;
@@ -112,14 +148,34 @@ fn run_check(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         return Err(usage_error().into());
     }
 
-    let input_files = collect_source_files(&input_paths)?;
     let external_files = collect_source_files(&extern_paths)?;
     let mut workspace = Workspace::new();
     workspace.set_lint_enabled(lint);
-    workspace.set_top(top);
-    for path in input_files {
-        let text = fs::read_to_string(&path)?;
-        workspace.upsert_file(path, text, FileRole::Source)?;
+    let component_library = ComponentLibrary::new(component_paths);
+    if let Some(project_path) = find_project_file(&input_paths)? {
+        if input_paths.len() != 1 {
+            return Err(IoError::new(
+                ErrorKind::InvalidInput,
+                "pass either one .alp project/directory or individual source paths",
+            )
+            .into());
+        }
+        let text = fs::read_to_string(&project_path)?;
+        workspace.load_project(project_path, text, &component_library);
+        if let Some(board) = board {
+            workspace.set_board(Some(board));
+        }
+        if top.is_some() {
+            workspace.set_top(top);
+        }
+    } else {
+        let input_files = collect_source_files(&input_paths)?;
+        workspace.set_top(top);
+        workspace.set_board(board);
+        for path in input_files {
+            let text = fs::read_to_string(&path)?;
+            workspace.upsert_file(path, text, FileRole::Source)?;
+        }
     }
     for path in external_files {
         let text = fs::read_to_string(&path)?;
@@ -145,6 +201,59 @@ fn run_check(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     ))
 }
 
+fn run_project(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+    let path = PathBuf::from(args.first().ok_or_else(usage_error)?);
+    let mut component_paths = Vec::new();
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--components" {
+            index += 1;
+            component_paths.push(PathBuf::from(args.get(index).ok_or_else(usage_error)?));
+        } else {
+            return Err(usage_error().into());
+        }
+        index += 1;
+    }
+    if path.extension().and_then(|extension| extension.to_str()) != Some("alp") {
+        return Err(IoError::new(ErrorKind::InvalidInput, "project expects a .alp file").into());
+    }
+    let text = fs::read_to_string(&path)?;
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(path, text, &ComponentLibrary::new(component_paths));
+    println!("Project: {}", info.name);
+    println!(
+        "Board: {}",
+        info.board
+            .map_or("<unknown>".to_owned(), |board| board.name().to_owned())
+    );
+    println!("Top: {}", info.top.as_deref().unwrap_or("<none>"));
+    println!("Files:");
+    for file in &info.files {
+        println!(
+            "  {:?} {:?} {}",
+            file.role,
+            file.language,
+            file.path.display()
+        );
+    }
+    println!("IP cores:");
+    for core in &info.ip_cores {
+        println!("  {} ({} files)", core.name, core.files.len());
+    }
+    let diagnostics = workspace.diagnostics();
+    for diagnostic in &diagnostics {
+        if let Some(file) = workspace.file(diagnostic.file) {
+            let line_index = LineIndex::new(&file.text);
+            println!("{}", render_short(diagnostic, &file.path, &line_index));
+        }
+    }
+    Ok(i32::from(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error),
+    ))
+}
+
 #[derive(Clone, Copy)]
 enum OutputFormat {
     Short,
@@ -161,6 +270,57 @@ fn collect_source_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error
     Ok(files)
 }
 
+fn find_project_file(paths: &[PathBuf]) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let mut projects = Vec::new();
+    for path in paths {
+        if path.is_file() && has_extension(path, "alp") {
+            projects.push(path.clone());
+        } else if path.is_dir() {
+            collect_project_paths(path, &mut projects)?;
+        }
+    }
+    projects.sort();
+    projects.dedup();
+    match projects.as_slice() {
+        [] => Ok(None),
+        [path] => Ok(Some(path.clone())),
+        _ => Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "multiple .alp projects found; pass one project file explicitly: {}",
+                projects
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .into()),
+    }
+}
+
+fn collect_project_paths(path: &Path, projects: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
+    let mut entries = fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            let name = entry
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default();
+            if name.starts_with('.') || matches!(name, "target" | "node_modules") {
+                continue;
+            }
+            collect_project_paths(&entry, projects)?;
+        } else if has_extension(&entry, "alp") {
+            projects.push(entry);
+        }
+    }
+    Ok(())
+}
+
 fn collect_source_path(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     if path.is_dir() {
         let mut entries = fs::read_dir(path)?
@@ -168,6 +328,13 @@ fn collect_source_path(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<
             .collect::<Result<Vec<_>, _>>()?;
         entries.sort();
         for entry in entries {
+            let name = entry
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default();
+            if name.starts_with('.') || matches!(name, "target" | "node_modules") {
+                continue;
+            }
             collect_source_path(&entry, files)?;
         }
     } else if is_supported_source(path) {
@@ -183,14 +350,15 @@ fn collect_source_path(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<
 }
 
 fn is_supported_source(path: &Path) -> bool {
+    ["luc", "sv", "v", "svh", "vh", "acf", "xdc", "pcf", "sdc"]
+        .iter()
+        .any(|extension| has_extension(path, extension))
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "luc" | "sv" | "v" | "svh" | "vh"
-            )
-        })
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
 }
 
 fn print_tokens(text: &str) {
@@ -202,9 +370,18 @@ fn print_tokens(text: &str) {
     }
 }
 
+fn print_acf_tokens(text: &str) {
+    let mut offset = 0usize;
+    for token in acf_syntax::lex(text) {
+        let end = offset + u32::from(token.len) as usize;
+        println!("{:?} {:?}", token.kind, &text[offset..end]);
+        offset = end;
+    }
+}
+
 fn usage_error() -> IoError {
     IoError::new(
         ErrorKind::InvalidInput,
-        "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--extern <stub>]... [--format short|rich] [--no-lint]",
+        "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]...",
     )
 }

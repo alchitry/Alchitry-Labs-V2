@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+use acf_syntax::{SyntaxKind as AcfKind, ast::AstNode as AcfAstNode, parse as parse_acf};
 use alchitry_diagnostics::FileId;
 use lucid_syntax::{SyntaxKind, ast, lex, parse};
 use sv_adapter::SvSymbolKey;
-use text_size::TextRange;
+use text_size::{TextRange, TextSize};
 
 use crate::{FileRole, Language, Workspace};
 
@@ -106,32 +107,23 @@ pub(super) fn collect(workspace: &Workspace) -> Vec<SymbolOccurrence> {
         .filter(|file| file.language == Language::Lucid)
     {
         let parsed = parse(&file.text);
+        let indexed = is_indexed(file.role);
         for item in parsed.tree().items() {
             match item {
                 ast::Item::Module(module) => {
-                    let Some(record) = module_record(
-                        file.id,
-                        module,
-                        file.role == FileRole::Source,
-                        &mut occurrences,
-                    ) else {
+                    let Some(record) = module_record(file.id, module, indexed, &mut occurrences)
+                    else {
                         continue;
                     };
-                    if file.role == FileRole::Source {
+                    if indexed {
                         modules.push(record);
                     } else {
                         external_modules.push(record);
                     }
                 }
                 ast::Item::Global(global) => {
-                    index_global(
-                        &global,
-                        file.id,
-                        file.role == FileRole::Source,
-                        &mut globals,
-                        &mut occurrences,
-                    );
-                    if file.role == FileRole::Source {
+                    index_global(&global, file.id, indexed, &mut globals, &mut occurrences);
+                    if indexed {
                         global_records.push(GlobalRecord {
                             file: file.id,
                             global,
@@ -175,7 +167,7 @@ pub(super) fn collect(workspace: &Workspace) -> Vec<SymbolOccurrence> {
         let Some(file) = workspace.file(occurrence.file) else {
             continue;
         };
-        if file.role != FileRole::Source {
+        if !is_indexed(file.role) {
             continue;
         }
         let key = match &occurrence.key {
@@ -193,6 +185,46 @@ pub(super) fn collect(workspace: &Workspace) -> Vec<SymbolOccurrence> {
         });
     }
 
+    if let Some(top) = workspace.effective_top() {
+        for file in workspace
+            .files
+            .values()
+            .filter(|file| file.language == Language::Acf && is_indexed(file.role))
+        {
+            let parsed = parse_acf(&file.text);
+            let tree = parsed.tree();
+            for pin in tree.pins() {
+                let Some(port) = pin.port() else {
+                    continue;
+                };
+                if let Some(name) = port
+                    .syntax()
+                    .children_with_tokens()
+                    .filter_map(|element| element.into_token())
+                    .find(|token| matches!(token.kind(), AcfKind::BASIC_NAME | AcfKind::FREQ_UNIT))
+                {
+                    occurrences.push(SymbolOccurrence {
+                        file: file.id,
+                        range: name.text_range(),
+                        key: SymbolKey::Port(top.to_owned(), name.text().to_owned()),
+                        decl: false,
+                        language: Language::Acf,
+                    });
+                }
+            }
+            for native in tree.native_blocks() {
+                let Some(range) = native.body_range() else {
+                    continue;
+                };
+                let start = usize::from(range.start());
+                let end = usize::from(range.end());
+                if let Some(body) = file.text.get(start..end) {
+                    collect_acf_native_port_references(file.id, top, body, start, &mut occurrences);
+                }
+            }
+        }
+    }
+
     occurrences.sort_by(|left, right| {
         let left_path = workspace.file(left.file).map(|file| &file.path);
         let right_path = workspace.file(right.file).map(|file| &file.path);
@@ -208,6 +240,69 @@ pub(super) fn collect(workspace: &Workspace) -> Vec<SymbolOccurrence> {
             && left.decl == right.decl
     });
     occurrences
+}
+
+fn collect_acf_native_port_references(
+    file: FileId,
+    top: &str,
+    body: &str,
+    body_start: usize,
+    occurrences: &mut Vec<SymbolOccurrence>,
+) {
+    let mut cursor = 0;
+    while let Some(found) = body[cursor..].find("acf_port") {
+        let start = cursor + found;
+        let function_end = start + "acf_port".len();
+        let previous_is_word = start > 0
+            && (body.as_bytes()[start - 1].is_ascii_alphanumeric()
+                || body.as_bytes()[start - 1] == b'_');
+        if previous_is_word {
+            cursor = function_end;
+            continue;
+        }
+        let mut open = function_end;
+        while body
+            .as_bytes()
+            .get(open)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            open += 1;
+        }
+        if body.as_bytes().get(open) != Some(&b'(') {
+            cursor = function_end;
+            continue;
+        }
+        let Some(close_offset) = body[open + 1..].find(')') else {
+            break;
+        };
+        let close = open + 1 + close_offset;
+        let argument = &body[open + 1..close];
+        let trimmed = argument.trim();
+        let leading = argument.len() - argument.trim_start().len();
+        let name = trimmed.split(['[', '.']).next().unwrap_or_default();
+        if !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+            && name
+                .chars()
+                .all(|character| character == '_' || character.is_ascii_alphanumeric())
+        {
+            let name_start = body_start + open + 1 + leading;
+            occurrences.push(SymbolOccurrence {
+                file,
+                range: TextRange::new(
+                    TextSize::from(name_start as u32),
+                    TextSize::from((name_start + name.len()) as u32),
+                ),
+                key: SymbolKey::Port(top.to_owned(), name.to_owned()),
+                decl: false,
+                language: Language::Acf,
+            });
+        }
+        cursor = close + 1;
+    }
 }
 
 pub(super) fn valid_identifier(language: Language, name: &str) -> bool {
@@ -234,7 +329,23 @@ pub(super) fn valid_identifier(language: Language, name: &str) -> bool {
                     .split_whitespace()
                     .any(|keyword| keyword == name)
         }
+        Language::Acf => {
+            let mut chars = name.chars();
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            (first.is_ascii_alphabetic())
+                && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
+                && name != "pin"
+        }
+        Language::NativeConstraint(_) | Language::Alp => false,
     }
+}
+
+/// Files whose declarations and references are navigable. Library components are
+/// indexed so definitions can open them, but `Workspace::rename` keeps them read-only.
+fn is_indexed(role: FileRole) -> bool {
+    matches!(role, FileRole::Source | FileRole::Library)
 }
 
 fn module_record(

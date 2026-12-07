@@ -39,7 +39,7 @@ fn block(parser: &mut Parser<'_>) {
             }
             always_stat(parser);
             if parser.position() == before && !parser.at(SyntaxKind::R_BRACE) {
-                parser.err_recover("expected always statement", ALWAYS_RECOVERY);
+                parser.recover_balanced("expected always statement", ALWAYS_RECOVERY, true);
                 if parser.position() == before && !parser.at_eof() {
                     parser.bump();
                 }
@@ -63,7 +63,7 @@ fn always_stat(parser: &mut Parser<'_>) {
         Some(SyntaxKind::IF_KW) => if_stat(parser),
         Some(SyntaxKind::CASE_KW) => case_stat(parser),
         Some(SyntaxKind::REPEAT_KW) => repeat_stat(parser),
-        _ => parser.err_recover("unexpected always statement", ALWAYS_RECOVERY),
+        _ => parser.recover_balanced("unexpected always statement", ALWAYS_RECOVERY, true),
     }
 }
 
@@ -94,8 +94,8 @@ fn if_stat(parser: &mut Parser<'_>) {
     parser.expect(SyntaxKind::L_PAREN);
     parser.eat_nls();
     expr::expr(parser);
-    parser.eat_nls();
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.eat_nls_before(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::new(&[SyntaxKind::L_BRACE]));
     parser.eat_nls();
     block(parser);
     if parser.at_skip_nls(SyntaxKind::ELSE_KW) {
@@ -122,16 +122,21 @@ fn repeat_stat(parser: &mut Parser<'_>) {
     while !parser.at_eof() && !parser.at(SyntaxKind::R_PAREN) {
         let before = parser.position();
         expr::expr(parser);
-        parser.eat_nls();
-        if !parser.eat(SyntaxKind::COMMA) {
+        if parser.at_skip_nls(SyntaxKind::R_PAREN) {
+            parser.eat_nls();
             break;
         }
+        if !parser.at_skip_nls(SyntaxKind::COMMA) {
+            break;
+        }
+        parser.eat_nls();
+        parser.eat(SyntaxKind::COMMA);
         parser.eat_nls();
         if parser.at(SyntaxKind::R_PAREN) || parser.position() == before {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::new(&[SyntaxKind::L_BRACE]));
     parser.eat_nls();
     block(parser);
     marker.complete(parser, SyntaxKind::REPEAT_STAT);
@@ -144,8 +149,8 @@ fn case_stat(parser: &mut Parser<'_>) {
     parser.expect(SyntaxKind::L_PAREN);
     parser.eat_nls();
     expr::expr(parser);
-    parser.eat_nls();
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.eat_nls_before(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::new(&[SyntaxKind::L_BRACE]));
     parser.eat_nls();
     parser.expect(SyntaxKind::L_BRACE);
     parser.eat_nls();
@@ -154,7 +159,7 @@ fn case_stat(parser: &mut Parser<'_>) {
         case_elem(parser);
         parser.eat_nls();
         if parser.position() == before {
-            parser.err_recover("expected case element", ALWAYS_RECOVERY);
+            parser.recover_balanced("expected case element", ALWAYS_RECOVERY, true);
             if parser.position() == before && !parser.at_eof() {
                 parser.bump();
             }
@@ -193,7 +198,7 @@ fn case_block(parser: &mut Parser<'_>) {
         let before = parser.position();
         always_stat(parser);
         if parser.position() == before {
-            parser.err_recover("expected statement in case block", ALWAYS_RECOVERY);
+            parser.recover_balanced("expected statement in case block", ALWAYS_RECOVERY, true);
             if parser.position() == before && !parser.at_eof() {
                 parser.bump();
             }

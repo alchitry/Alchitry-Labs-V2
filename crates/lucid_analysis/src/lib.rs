@@ -30,3 +30,6 @@ pub use signature::{
     module_signature,
 };
 pub use syntax::parse_file;
+pub use top_interface::{TopInterface, top_interface};
+
+mod top_interface;

@@ -96,6 +96,7 @@ impl CheckContext<'_> {
             self.check_width_assignment(
                 &width,
                 &value,
+                Some(&initializer),
                 initializer.syntax().text_range(),
                 "Signal initializer",
             );

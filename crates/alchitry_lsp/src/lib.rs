@@ -4,7 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use alchitry_boards::Board;
 use alchitry_diagnostics::{Diagnostic as CoreDiagnostic, FileId, LineIndex, Origin, Severity};
+use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::{
@@ -82,6 +84,16 @@ pub fn run(connection: Connection) -> Result<(), String> {
         if diagnostics_dirty {
             state.publish_diagnostics(&connection)?;
         }
+        if state.project_changed {
+            state.project_changed = false;
+            connection
+                .sender
+                .send(Message::Notification(Notification::new(
+                    "alchitry/projectChanged".to_owned(),
+                    project_info_value(&state),
+                )))
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }
@@ -110,11 +122,20 @@ fn server_capabilities() -> ServerCapabilities {
 struct ServerState {
     workspace: Workspace,
     roots: Vec<PathBuf>,
+    project_setting: Option<PathBuf>,
+    project_path: Option<PathBuf>,
+    project_candidates: Vec<PathBuf>,
+    component_paths: Vec<PathBuf>,
+    component_library: ComponentLibrary,
+    top_override: Option<String>,
+    board_override: Option<Board>,
+    lint_enabled: bool,
     extern_paths: HashSet<PathBuf>,
     file_ids: HashMap<PathBuf, FileId>,
     open_documents: HashMap<String, (Uri, PathBuf, FileId)>,
     versions: HashMap<String, i32>,
     published: HashSet<String>,
+    project_changed: bool,
 }
 
 impl ServerState {
@@ -145,11 +166,20 @@ impl ServerState {
         let mut state = Self {
             workspace: Workspace::new(),
             roots,
+            project_setting: None,
+            project_path: None,
+            project_candidates: Vec::new(),
+            component_paths: Vec::new(),
+            component_library: ComponentLibrary::default(),
+            top_override: None,
+            board_override: None,
+            lint_enabled: true,
             extern_paths: HashSet::new(),
             file_ids: HashMap::new(),
             open_documents: HashMap::new(),
             versions: HashMap::new(),
             published: HashSet::new(),
+            project_changed: false,
         };
         state.apply_options(&initialization_options, true);
         state.scan_roots();
@@ -161,14 +191,66 @@ impl ServerState {
         let top = options
             .get("top")
             .and_then(Value::as_str)
+            .filter(|top| !top.trim().is_empty())
             .map(str::to_owned);
         if initial || options.get("top").is_some() {
+            self.top_override = top.clone();
             self.workspace.set_top(top);
         }
         if let Some(lint) = options.get("lint").and_then(Value::as_bool) {
+            self.lint_enabled = lint;
             self.workspace.set_lint_enabled(lint);
         } else if initial {
+            self.lint_enabled = true;
             self.workspace.set_lint_enabled(true);
+        }
+
+        if initial || options.get("project").is_some() {
+            let root = self.roots.first().cloned().unwrap_or_default();
+            self.project_setting = options
+                .get("project")
+                .and_then(Value::as_str)
+                .filter(|project| !project.trim().is_empty())
+                .map(PathBuf::from)
+                .map(|path| {
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        root.join(path)
+                    };
+                    normalize_path(&path)
+                });
+        }
+
+        if initial || options.get("board").is_some() {
+            self.board_override = options
+                .get("board")
+                .and_then(Value::as_str)
+                .and_then(Board::from_name);
+            if self.project_path.is_none() {
+                self.workspace.set_board(self.board_override);
+            }
+        }
+
+        if let Some(paths) = options.get("componentPaths").and_then(Value::as_array) {
+            let root = self.roots.first().cloned().unwrap_or_default();
+            self.component_paths = paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .map(|path| {
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        root.join(path)
+                    };
+                    normalize_path(&path)
+                })
+                .collect();
+            self.component_library = ComponentLibrary::new(self.component_paths.clone());
+        } else if initial {
+            self.component_paths.clear();
+            self.component_library = ComponentLibrary::default();
         }
 
         let new_externs = if let Some(paths) = options.get("externs").and_then(Value::as_array) {
@@ -195,9 +277,6 @@ impl ServerState {
             self.update_external_roles(&new_externs);
         }
         self.extern_paths = new_externs;
-        for path in self.extern_paths.clone() {
-            let _ = self.load_from_disk(&path, FileRole::Extern);
-        }
     }
 
     fn update_external_roles(&mut self, new_externs: &HashSet<PathBuf>) {
@@ -224,6 +303,28 @@ impl ServerState {
     }
 
     fn scan_roots(&mut self) {
+        let mut candidates = Vec::new();
+        for root in &self.roots {
+            collect_projects(root, &mut candidates);
+        }
+        candidates.sort();
+        candidates.dedup();
+        self.project_candidates = candidates.clone();
+        let selected_project = self
+            .project_setting
+            .clone()
+            .or_else(|| candidates.first().cloned());
+        if let Some(path) = selected_project
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            self.load_project_text(path, text);
+            return;
+        }
+
+        if self.project_path.is_some() {
+            self.reset_workspace_for_folder_scan();
+        }
+        self.project_path = None;
         let mut paths = Vec::new();
         for root in &self.roots {
             collect_sources(root, &mut paths);
@@ -238,11 +339,85 @@ impl ServerState {
             };
             let _ = self.load_from_disk(&path, role);
         }
+        for path in self.extern_paths.clone() {
+            let _ = self.load_from_disk(&path, FileRole::Extern);
+        }
+        self.workspace.set_top(self.top_override.clone());
+        self.workspace.set_board(self.board_override);
+        self.project_changed = true;
+    }
+
+    fn load_project_text(&mut self, path: PathBuf, text: String) {
+        self.workspace
+            .load_project(path.clone(), text, &self.component_library);
+        self.project_path = Some(path);
+        self.workspace.set_lint_enabled(self.lint_enabled);
+        self.workspace.set_top(self.top_override.clone());
+        if let Some(board) = self.board_override {
+            self.workspace.set_board(Some(board));
+        }
+        self.refresh_file_ids();
+        for external in self.extern_paths.clone() {
+            let _ = self.load_from_disk(&external, FileRole::Extern);
+        }
+        self.project_changed = true;
+    }
+
+    fn refresh_file_ids(&mut self) {
+        self.file_ids.clear();
+        for file in self.workspace.files() {
+            self.file_ids.insert(file.path.clone(), file.id);
+        }
+        for (_, path, file_id) in self.open_documents.values_mut() {
+            if let Some(current) = self.file_ids.get(path) {
+                *file_id = *current;
+            }
+        }
+    }
+
+    fn reset_workspace_for_folder_scan(&mut self) {
+        let open_texts = self
+            .open_documents
+            .values()
+            .filter_map(|(_, path, file_id)| {
+                self.workspace
+                    .file(*file_id)
+                    .map(|file| (path.clone(), file.text.clone()))
+            })
+            .collect::<Vec<_>>();
+        self.workspace = Workspace::new();
+        self.workspace.set_lint_enabled(self.lint_enabled);
+        self.file_ids.clear();
+        for (path, text) in open_texts {
+            let role = if self.extern_paths.contains(&path) {
+                FileRole::Extern
+            } else {
+                FileRole::Source
+            };
+            if let Ok(file_id) = self.workspace.upsert_file(path.clone(), text, role) {
+                self.file_ids.insert(path, file_id);
+            }
+        }
+        for (_, path, file_id) in self.open_documents.values_mut() {
+            if let Some(current) = self.file_ids.get(path) {
+                *file_id = *current;
+            }
+        }
     }
 
     fn load_from_disk(&mut self, path: &Path, role: FileRole) -> io::Result<FileId> {
         let path = normalize_path(path);
         let text = fs::read_to_string(&path)?;
+        if has_extension(&path, "alp")
+            && (self.project_path.as_ref() == Some(&path) || self.project_path.is_none())
+        {
+            self.load_project_text(path.clone(), text);
+            return self
+                .file_ids
+                .get(&path)
+                .copied()
+                .ok_or_else(|| io::Error::other("loaded project file is unavailable"));
+        }
         let file_id = self.workspace.upsert_file(path.clone(), text, role)?;
         self.file_ids.insert(path, file_id);
         Ok(file_id)
@@ -250,16 +425,30 @@ impl ServerState {
 
     fn upsert_text(&mut self, path: &Path, text: String) -> Result<(PathBuf, FileId), String> {
         let path = normalize_path(path);
-        let role = if self.extern_paths.contains(&path) {
+        let is_component = is_component_path(&path);
+        let role = if is_component {
+            FileRole::Library
+        } else if self.extern_paths.contains(&path) {
             FileRole::Extern
         } else {
             FileRole::Source
         };
         let file_id = self
             .workspace
-            .upsert_file(path.clone(), text, role)
+            .upsert_file(path.clone(), text.clone(), role)
             .map_err(|error| error.to_string())?;
         self.file_ids.insert(path.clone(), file_id);
+        if has_extension(&path, "alp")
+            && (self.project_path.as_ref() == Some(&path) || self.project_path.is_none())
+        {
+            self.load_project_text(path.clone(), text);
+            let file_id = self
+                .file_ids
+                .get(&path)
+                .copied()
+                .ok_or_else(|| "loaded project file is unavailable".to_owned())?;
+            return Ok((path, file_id));
+        }
         Ok((path, file_id))
     }
 
@@ -267,6 +456,18 @@ impl ServerState {
         let path = uri_to_path(uri)?;
         let path = normalize_path(&path);
         if let Some(file_id) = self.file_ids.get(&path).copied() {
+            return Ok((path, file_id));
+        }
+        if is_component_path(&path) {
+            let component = self
+                .workspace
+                .component_source(&path.to_string_lossy())
+                .ok_or_else(|| "component source is unavailable".to_owned())?;
+            let file_id = self
+                .workspace
+                .upsert_file(path.clone(), component.text, FileRole::Library)
+                .map_err(|error| error.to_string())?;
+            self.file_ids.insert(path.clone(), file_id);
             return Ok((path, file_id));
         }
         let role = if self.extern_paths.contains(&path) {
@@ -345,6 +546,9 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
         "textDocument/didChange" => serde_json::from_value(notification.params)
             .map(|params: lsp_types::DidChangeTextDocumentParams| {
                 let uri = params.text_document.uri;
+                if is_component_uri(&uri) {
+                    return false;
+                }
                 let uri_key = uri.as_str().to_owned();
                 let Some(change) = params.content_changes.last() else {
                     return false;
@@ -369,6 +573,9 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
                 let uri_key = uri.as_str();
                 state.open_documents.remove(uri_key);
                 state.versions.remove(uri_key);
+                if is_component_uri(&uri) {
+                    return true;
+                }
                 if let Ok(path) = uri_to_path(&uri) {
                     let path = normalize_path(&path);
                     if state.file_ids.contains_key(&path) {
@@ -391,12 +598,14 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
         "workspace/didChangeWatchedFiles" => serde_json::from_value(notification.params)
             .map(|params: lsp_types::DidChangeWatchedFilesParams| {
                 let mut changed = false;
+                let mut project_changed = false;
                 for event in params.changes {
                     let Ok(path) = uri_to_path(&event.uri) else {
                         continue;
                     };
                     let path = normalize_path(&path);
                     let is_open = state.open_documents.contains_key(event.uri.as_str());
+                    project_changed |= has_extension(&path, "alp");
                     match event.typ {
                         FileChangeType::DELETED if !is_open => {
                             if state.file_ids.remove(&path).is_some() {
@@ -415,12 +624,17 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
                         _ => {}
                     }
                 }
+                if project_changed {
+                    state.scan_roots();
+                    changed = true;
+                }
                 changed
             })
             .unwrap_or(false),
         "workspace/didChangeConfiguration" => serde_json::from_value(notification.params)
             .map(|params: lsp_types::DidChangeConfigurationParams| {
                 state.apply_options(&params.settings, false);
+                state.scan_roots();
                 true
             })
             .unwrap_or(false),
@@ -612,11 +826,93 @@ fn handle_request(state: &mut ServerState, request: &Request) -> Result<Value, S
             let _ = path;
             serde_json::to_value(highlights).map_err(ServerError::internal)
         }
+        "alchitry/projectInfo" => Ok(project_info_value(state)),
+        "alchitry/componentSource" => {
+            let requested = request
+                .params
+                .get("uri")
+                .or_else(|| request.params.get("path"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| ServerError::invalid_params("expected a component URI or path"))?;
+            let path = requested
+                .parse::<Uri>()
+                .ok()
+                .filter(|uri| uri.as_str().starts_with("alchitry-component:"))
+                .and_then(|uri| uri_to_path(&uri).ok())
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| requested.to_owned());
+            let component = state
+                .workspace
+                .component_source(&path)
+                .ok_or_else(|| ServerError::invalid_params("component source was not found"))?;
+            Ok(json!({
+                "uri": component.path,
+                "name": component.name,
+                "description": component.description,
+                "text": component.text,
+            }))
+        }
         _ => Err(ServerError {
             code: METHOD_NOT_FOUND,
             message: format!("unsupported method: {}", request.method),
         }),
     }
+}
+
+fn project_info_value(state: &ServerState) -> Value {
+    let Some(info) = state.workspace.project_info() else {
+        return json!({
+            "name": Value::Null,
+            "board": Value::Null,
+            "top": Value::Null,
+            "files": [],
+            "ipCores": [],
+            "candidates": state.project_candidates.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+        });
+    };
+    let files = info
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "id": file.id.0,
+                "path": file.path.display().to_string(),
+                "uri": path_to_uri(&file.path).map(|uri| uri.to_string()).unwrap_or_default(),
+                "language": format!("{:?}", file.language),
+                "role": format!("{:?}", file.role),
+            })
+        })
+        .collect::<Vec<_>>();
+    let candidates = state
+        .project_candidates
+        .clone()
+        .into_iter()
+        .chain(if state.project_candidates.is_empty() {
+            info.candidates.clone()
+        } else {
+            Vec::new()
+        })
+        .map(|path| {
+            json!({
+                "path": path.display().to_string(),
+                "uri": path_to_uri(&path).map(|uri| uri.to_string()).unwrap_or_default(),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "name": info.name,
+        "board": info.board.map(Board::name),
+        "top": info.top,
+        "topFile": info.top_file.and_then(|id| state.workspace.file(id)).map(|file| {
+            json!({
+                "path": file.path.display().to_string(),
+                "uri": path_to_uri(&file.path).map(|uri| uri.to_string()).unwrap_or_default(),
+            })
+        }),
+        "files": files,
+        "ipCores": info.ip_cores.iter().map(|core| json!({"name": core.name, "files": core.files.iter().map(|file| file.0).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+        "candidates": candidates,
+    })
 }
 
 struct ServerError {
@@ -679,6 +975,8 @@ fn convert_diagnostic(
             Origin::LucidSyntax => "Lucid syntax".to_owned(),
             Origin::LucidSemantic => "Lucid semantic".to_owned(),
             Origin::SystemVerilog => "SystemVerilog".to_owned(),
+            Origin::Constraint => "Constraint".to_owned(),
+            Origin::Project => "Alchitry Project".to_owned(),
         }),
         message,
         related_information: Some(related_information.collect()),
@@ -706,6 +1004,9 @@ fn full_range(text: &str) -> Range {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
+    if is_component_path(path) {
+        return path.to_owned();
+    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -715,18 +1016,68 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn uri_to_path(uri: &Uri) -> Result<PathBuf, String> {
-    url::Url::parse(uri.as_str())
-        .map_err(|error| error.to_string())?
-        .to_file_path()
+    let url = url::Url::parse(uri.as_str()).map_err(|error| error.to_string())?;
+    if uri.as_str().starts_with("alchitry-component:") {
+        return Ok(PathBuf::from(format!("alchitry-component:{}", url.path())));
+    }
+    url.to_file_path()
         .map_err(|_| "document URI is not a local file".to_owned())
 }
 
 fn path_to_uri(path: &Path) -> Result<Uri, String> {
+    if is_component_path(path) {
+        return path
+            .to_string_lossy()
+            .parse::<Uri>()
+            .map_err(|error| error.to_string());
+    }
     let url = url::Url::from_file_path(path)
         .map_err(|_| "workspace path cannot be represented as a file URI".to_owned())?;
     url.as_str()
         .parse::<Uri>()
         .map_err(|error| error.to_string())
+}
+
+fn is_component_uri(uri: &Uri) -> bool {
+    uri.as_str().starts_with("alchitry-component:")
+}
+
+fn is_component_path(path: &Path) -> bool {
+    path.to_string_lossy().starts_with("alchitry-component:")
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
+}
+
+fn collect_projects(directory: &Path, projects: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.')
+                || matches!(name.to_str(), Some("target" | "node_modules"))
+            {
+                continue;
+            }
+            collect_projects(&path, projects);
+        } else if file_type.is_file() && has_extension(&path, "alp") {
+            projects.push(normalize_path(&path));
+        }
+    }
 }
 
 fn collect_sources(directory: &Path, files: &mut Vec<PathBuf>) {
@@ -758,12 +1109,7 @@ fn collect_sources(directory: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn supported_source(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "luc" | "sv" | "v" | "svh" | "vh"
-            )
-        })
+    ["luc", "sv", "v", "svh", "vh", "acf", "xdc", "pcf", "sdc"]
+        .iter()
+        .any(|extension| has_extension(path, extension))
 }

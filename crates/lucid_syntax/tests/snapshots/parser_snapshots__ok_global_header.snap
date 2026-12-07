@@ -5,38 +5,38 @@ expression: parsed.debug_tree()
 SOURCE_FILE@0..60
   GLOBAL@0..60
     GLOBAL_KW@0..6 "global"
-    NAME@6..11
-      WHITESPACE@6..7 " "
+    WHITESPACE@6..7 " "
+    NAME@7..11
       SPACE_ID@7..11 "Pins"
     WHITESPACE@11..12 " "
     L_BRACE@12..13 "{"
     NEWLINE@13..14 "\n"
-    CONST_DEC@14..32
-      WHITESPACE@14..18 "    "
+    WHITESPACE@14..18 "    "
+    CONST_DEC@18..32
       CONST_KW@18..23 "const"
-      NAME@23..27
-        WHITESPACE@23..24 " "
+      WHITESPACE@23..24 " "
+      NAME@24..27
         CONST_ID@24..27 "LED"
       WHITESPACE@27..28 " "
       EQ@28..29 "="
-      LITERAL@29..31
-        WHITESPACE@29..30 " "
+      WHITESPACE@29..30 " "
+      LITERAL@30..31
         INT@30..31 "1"
       NEWLINE@31..32 "\n"
-    ENUM_DEC@32..59
-      WHITESPACE@32..36 "    "
+    WHITESPACE@32..36 "    "
+    ENUM_DEC@36..59
       ENUM_KW@36..40 "enum"
-      NAME@40..45
-        WHITESPACE@40..41 " "
+      WHITESPACE@40..41 " "
+      NAME@41..45
         SPACE_ID@41..45 "Mode"
       WHITESPACE@45..46 " "
       L_BRACE@46..47 "{"
-      NAME@47..52
-        WHITESPACE@47..48 " "
+      WHITESPACE@47..48 " "
+      NAME@48..52
         SPACE_ID@48..52 "Idle"
       COMMA@52..53 ","
-      NAME@53..56
-        WHITESPACE@53..54 " "
+      WHITESPACE@53..54 " "
+      NAME@54..56
         SPACE_ID@54..56 "On"
       WHITESPACE@56..57 " "
       R_BRACE@57..58 "}"

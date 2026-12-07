@@ -1,0 +1,65 @@
+module child (
+    input in[4],
+    output out[4]
+) {
+    always {
+        out = in
+    }
+}
+
+module truncation_kinds (
+    input clk,
+    input a[8],
+    input b[8],
+    output sum[8],
+    output product[8],
+    output shifted[8],
+    output from_signal[4],
+    output from_literal[4],
+    output from_concat[4],
+    output from_dup[4],
+    output from_function[4],
+    output from_ternary[4],
+    output from_child[4],
+    output from_child_sum[4],
+    output from_sigs[4],
+    output from_loop[3],
+    output from_small_const[4],
+    output from_large_const[4]
+) {
+    const SMALL = 8d9
+    const LARGE = 300
+    sig counted[8] = a + 1
+    sig copied[4] = a
+    child c(.in(a))
+    child c_sum(.in(a + b))
+    dff counter[4](.clk(clk))
+    dff wide_init[4](.clk(clk), #INIT(8hFF))
+
+    always {
+        // Operators that grow the width are truncated on purpose: no warnings.
+        sum = a + 1
+        product = a * b
+        shifted = a << 2
+        from_function = $unsigned(a)
+        from_ternary = a[0] ? a : b
+        counter.d = counter.q + 1
+        wide_init.d = wide_init.q
+        from_child_sum = c_sum.out
+        from_child = c.out
+        from_sigs = c{counted[0], copied[2:0]} + wide_init.q + counter.q
+        // Signals with known values that fit (repeat variables, consts) are not reported.
+        from_loop = 0
+        repeat(i, 8) {
+            if (a[i])
+                from_loop = i
+        }
+        from_small_const = SMALL
+        // Plain values that are too wide are reported.
+        from_signal = a
+        from_literal = 8hFF
+        from_concat = c{a, b}
+        from_dup = 2x{a}
+        from_large_const = LARGE
+    }
+}

@@ -2,4 +2,4 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-global.luc:1:28: error[L0111]: Unknown global namespace 'Missing'
+global.luc:1:29: error[L0111]: Unknown global namespace 'Missing'

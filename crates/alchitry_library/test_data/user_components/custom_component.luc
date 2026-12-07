@@ -1,0 +1,9 @@
+/**
+    "name": "External Custom Component",
+    "description": "A user-provided component for lookup tests.",
+    "supportedBoards": ["Alchitry Au"]
+**/
+module custom_component (
+    input clk
+) {
+}

@@ -1,0 +1,638 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use alchitry_boards::Board;
+use alchitry_diagnostics::{Diagnostic, FileId, Label, Origin, Severity};
+use alchitry_library::ComponentLibrary;
+use lucid_syntax::ast;
+use salsa::Setter as _;
+use serde_json::Value;
+use text_size::{TextRange, TextSize};
+
+use crate::{FileRole, Language, Workspace, WorkspaceFile};
+
+const INVALID_JSON: &str = "P0001";
+const INVALID_PROJECT: &str = "P0002";
+const UNSUPPORTED_VERSION: &str = "P0003";
+const UNKNOWN_BOARD: &str = "P0004";
+const MISSING_FILE: &str = "P0005";
+const MISSING_TOP: &str = "P0006";
+const MULTIPLE_TOPS: &str = "P0007";
+const TOP_WITHOUT_MODULE: &str = "P0008";
+const UNKNOWN_TOP: &str = "P0009";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectFileInfo {
+    pub id: FileId,
+    pub path: PathBuf,
+    pub language: Language,
+    pub role: FileRole,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpCoreInfo {
+    pub name: String,
+    pub files: Vec<FileId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub board: Option<Board>,
+    pub top: Option<String>,
+    pub top_file: Option<FileId>,
+    pub files: Vec<ProjectFileInfo>,
+    pub ip_cores: Vec<IpCoreInfo>,
+    pub candidates: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+struct TopCandidate {
+    file: FileId,
+    path: PathBuf,
+    range: TextRange,
+}
+
+impl Workspace {
+    pub fn load_project(
+        &mut self,
+        path: impl Into<PathBuf>,
+        text: impl Into<String>,
+        component_library: &ComponentLibrary,
+    ) -> ProjectInfo {
+        let path = path.into();
+        let text = text.into();
+        self.cached_symbols = None;
+        self.constraint_cache = None;
+        self.project_default_top = None;
+        self.top_override = None;
+        self.board = None;
+        self.project_info = None;
+        if self.project.top(&self.db).is_some() {
+            self.project.set_top(&mut self.db).to(None);
+        }
+        self.project_load_diagnostics.clear();
+        self.component_library = component_library.clone();
+
+        let alp_file = self
+            .upsert_file(path.clone(), text.clone(), FileRole::Source)
+            .unwrap_or(FileId(0));
+        let root = match serde_json::from_str::<Value>(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.prune_project_files(&[path.clone()].into_iter().collect());
+                self.refresh_sv_analysis();
+                let externals = self.sync_external_modules();
+                self.sync_lucid_project_inputs(externals);
+                self.project_load_diagnostics.push(project_diagnostic(
+                    Severity::Error,
+                    INVALID_JSON,
+                    format!("Invalid project JSON: {error}"),
+                    alp_file,
+                    json_error_range(&text, &error),
+                ));
+                let info = ProjectInfo {
+                    path: path.clone(),
+                    name: path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Project")
+                        .to_owned(),
+                    board: None,
+                    top: None,
+                    top_file: None,
+                    files: Vec::new(),
+                    ip_cores: Vec::new(),
+                    candidates: project_candidates(&path),
+                };
+                self.project_info = Some(info.clone());
+                return info;
+            }
+        };
+        let project = root.get("project").unwrap_or(&root);
+        if !project.is_object() {
+            self.project_load_diagnostics.push(project_diagnostic(
+                Severity::Error,
+                INVALID_PROJECT,
+                "Project JSON must contain a project object or a ProjectData object.",
+                alp_file,
+                TextRange::new(TextSize::from(0), TextSize::from(text.len() as u32)),
+            ));
+        }
+
+        let version = project.get("type").and_then(Value::as_str);
+        if version.is_some_and(|version| !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3")) {
+            let version = version.unwrap_or_default();
+            self.project_load_diagnostics.push(project_diagnostic(
+                Severity::Error,
+                UNSUPPORTED_VERSION,
+                format!("Unsupported Alchitry project version \"{version}\"."),
+                alp_file,
+                string_value_range(&text, version),
+            ));
+        }
+
+        let project_name = project
+            .get("projectName")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Project")
+                    .to_owned()
+            });
+        let board_name = project.get("board").and_then(Value::as_str);
+        let board = board_name.and_then(Board::from_name);
+        if let Some(board_name) = board_name
+            && board.is_none()
+        {
+            self.project_load_diagnostics.push(project_diagnostic(
+                Severity::Error,
+                UNKNOWN_BOARD,
+                format!("Unknown board \"{board_name}\"."),
+                alp_file,
+                string_value_range(&text, board_name),
+            ));
+        }
+        self.board = board;
+
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut files = Vec::new();
+        let mut tops = Vec::new();
+        let mut ip_cores = Vec::new();
+        let explicit_top = project
+            .get("top")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        if let Some(source_files) = project.get("sourceFiles").and_then(Value::as_array) {
+            for (index, source) in source_files.iter().enumerate() {
+                let top_marker = source.get("top").and_then(Value::as_bool).unwrap_or(false);
+                let candidate =
+                    self.load_reference(source, base, FileRole::Source, index, &text, alp_file);
+                if let Some(file) = candidate {
+                    files.push(project_file_info(&file));
+                    if top_marker {
+                        tops.push(TopCandidate {
+                            file: file.id,
+                            path: file.path.clone(),
+                            range: reference_path_range(&text, source),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(constraint_files) = project.get("constraintFiles").and_then(Value::as_array) {
+            for (index, source) in constraint_files.iter().enumerate() {
+                if let Some(file) =
+                    self.load_reference(source, base, FileRole::Source, index, &text, alp_file)
+                {
+                    files.push(project_file_info(&file));
+                }
+            }
+        }
+
+        if let Some(cores) = project.get("ipCores").and_then(Value::as_array) {
+            for (index, core) in cores.iter().enumerate() {
+                let name = core
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("IP core")
+                    .to_owned();
+                let mut core_files = Vec::new();
+                if let Some(stub) = core.get("stub")
+                    && let Some(file) =
+                        self.load_reference(stub, base, FileRole::Extern, index, &text, alp_file)
+                {
+                    core_files.push(file.id);
+                    files.push(project_file_info(&file));
+                }
+                if let Some(core_sources) = core.get("files").and_then(Value::as_array) {
+                    for (source_index, source) in core_sources.iter().enumerate() {
+                        if let Some(file) = self.load_reference(
+                            source,
+                            base,
+                            FileRole::Extern,
+                            index.saturating_mul(1000).saturating_add(source_index),
+                            &text,
+                            alp_file,
+                        ) {
+                            core_files.push(file.id);
+                            files.push(project_file_info(&file));
+                        }
+                    }
+                }
+                ip_cores.push(IpCoreInfo {
+                    name,
+                    files: core_files,
+                });
+            }
+        }
+
+        let keep = files
+            .iter()
+            .map(|file| file.path.clone())
+            .chain(std::iter::once(path.clone()))
+            .collect::<std::collections::HashSet<_>>();
+        self.prune_project_files(&keep);
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+
+        let mut selected_top_file = tops.first().map(|candidate| candidate.file);
+        if tops.len() > 1 {
+            let first = &tops[0];
+            for extra in tops.iter().skip(1) {
+                self.project_load_diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: MULTIPLE_TOPS,
+                    message: "Multiple top files are selected in the project.".to_owned(),
+                    file: alp_file,
+                    range: extra.range,
+                    labels: vec![Label {
+                        file: alp_file,
+                        range: first.range,
+                        message: format!("first top file: {}", first.path.display()),
+                    }],
+                    notes: Vec::new(),
+                    origin: Origin::Project,
+                });
+            }
+        }
+        if selected_top_file.is_none() && explicit_top.is_none() {
+            self.project_load_diagnostics.push(project_diagnostic(
+                Severity::Error,
+                MISSING_TOP,
+                "No top source file is selected in the project.",
+                alp_file,
+                key_value_range(&text, "sourceFiles"),
+            ));
+        }
+
+        let top_name = if let Some(explicit_top) = explicit_top.as_deref() {
+            let found = self.find_module_by_name(explicit_top);
+            if found.is_none() {
+                self.project_load_diagnostics.push(project_diagnostic(
+                    Severity::Error,
+                    UNKNOWN_TOP,
+                    format!("Top module \"{explicit_top}\" was not found."),
+                    alp_file,
+                    string_value_range(&text, explicit_top),
+                ));
+            } else {
+                selected_top_file = found.as_ref().map(|(file, _)| *file);
+            }
+            found.map(|(_, name)| name)
+        } else {
+            selected_top_file.and_then(|file| {
+                self.first_module_in_file(file).or_else(|| {
+                    let candidate = tops.iter().find(|candidate| candidate.file == file)?;
+                    self.project_load_diagnostics.push(project_diagnostic(
+                        Severity::Error,
+                        TOP_WITHOUT_MODULE,
+                        format!(
+                            "Top source file {} does not contain a module.",
+                            candidate.path.display()
+                        ),
+                        alp_file,
+                        candidate.range,
+                    ));
+                    None
+                })
+            })
+        };
+
+        self.project_default_top = top_name.clone();
+        self.top_override = None;
+        self.apply_effective_top();
+        let top_file = selected_top_file;
+        let info = ProjectInfo {
+            path: path.clone(),
+            name: project_name,
+            board,
+            top: top_name,
+            top_file,
+            files,
+            ip_cores,
+            candidates: project_candidates(&path),
+        };
+        self.project_info = Some(info.clone());
+        self.constraint_cache = None;
+        info
+    }
+
+    fn prune_project_files(&mut self, keep: &std::collections::HashSet<PathBuf>) {
+        let removed = self
+            .files
+            .keys()
+            .filter(|path| !keep.contains(*path))
+            .cloned()
+            .collect::<Vec<_>>();
+        for path in removed {
+            self.remove_file(&path);
+        }
+    }
+
+    fn load_reference(
+        &mut self,
+        reference: &Value,
+        base: &Path,
+        default_role: FileRole,
+        index: usize,
+        alp_text: &str,
+        alp_file: FileId,
+    ) -> Option<WorkspaceFile> {
+        let (kind, path, content) = file_reference(reference);
+        let source_path = path.clone().unwrap_or_default();
+        let range = string_value_range(alp_text, &source_path);
+        let role = if default_role == FileRole::Extern {
+            FileRole::Extern
+        } else {
+            default_role
+        };
+        let loaded = match kind.as_deref() {
+            Some("Component") => {
+                let Some(component) = self.component_library.find(&source_path) else {
+                    self.project_load_diagnostics.push(project_diagnostic(
+                        Severity::Error,
+                        MISSING_FILE,
+                        format!(
+                            "Component \"{source_path}\" was not found in the component library."
+                        ),
+                        alp_file,
+                        range,
+                    ));
+                    return None;
+                };
+                let role = if role == FileRole::Extern {
+                    FileRole::Extern
+                } else {
+                    FileRole::Library
+                };
+                (PathBuf::from(component.path), component.text, role)
+            }
+            Some("StringFile") => {
+                let content = content
+                    .or_else(|| {
+                        reference
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        reference
+                            .get("contents")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                let Some(content) = content else {
+                    self.project_load_diagnostics.push(project_diagnostic(
+                        Severity::Error,
+                        INVALID_PROJECT,
+                        "StringFile is missing its source text.",
+                        alp_file,
+                        range,
+                    ));
+                    return None;
+                };
+                let name = if source_path.is_empty() {
+                    format!("string_file_{index}.luc")
+                } else if Path::new(&source_path).extension().is_some() {
+                    source_path.clone()
+                } else {
+                    format!("{source_path}.luc")
+                };
+                (
+                    PathBuf::from(format!("alchitry-string:/{name}")),
+                    content,
+                    role,
+                )
+            }
+            Some("DiskFile") | None => {
+                let Some(path) = path else {
+                    self.project_load_diagnostics.push(project_diagnostic(
+                        Severity::Error,
+                        INVALID_PROJECT,
+                        "DiskFile is missing its path.",
+                        alp_file,
+                        range,
+                    ));
+                    return None;
+                };
+                let path = PathBuf::from(&path);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    base.join(path)
+                };
+                match fs::read_to_string(&path) {
+                    Ok(text) => (path, text, role),
+                    Err(error) => {
+                        self.project_load_diagnostics.push(project_diagnostic(
+                            Severity::Error,
+                            MISSING_FILE,
+                            format!("Unable to read project file {}: {error}", path.display()),
+                            alp_file,
+                            range,
+                        ));
+                        return None;
+                    }
+                }
+            }
+            Some(other) => {
+                self.project_load_diagnostics.push(project_diagnostic(
+                    Severity::Error,
+                    INVALID_PROJECT,
+                    format!("Unsupported project file type \"{other}\"."),
+                    alp_file,
+                    range,
+                ));
+                return None;
+            }
+        };
+        match self.upsert_file(loaded.0.clone(), loaded.1, loaded.2) {
+            Ok(id) => self.file(id).cloned(),
+            Err(error) => {
+                self.project_load_diagnostics.push(project_diagnostic(
+                    Severity::Error,
+                    INVALID_PROJECT,
+                    format!("Unsupported project file {}: {error}", loaded.0.display()),
+                    alp_file,
+                    range,
+                ));
+                None
+            }
+        }
+    }
+
+    fn first_module_in_file(&self, file: FileId) -> Option<String> {
+        let source = self.file(file)?;
+        match source.language {
+            Language::Lucid => lucid_syntax::parse(&source.text)
+                .tree()
+                .items()
+                .find_map(|item| match item {
+                    ast::Item::Module(module) => module.name().map(|name| name.text()),
+                    _ => None,
+                }),
+            Language::SystemVerilog | Language::SystemVerilogHeader => self
+                .cached_sv_analysis
+                .modules
+                .iter()
+                .filter(|module| module.file == file)
+                .min_by_key(|module| module.name_range.start())
+                .map(|module| module.name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn find_module_by_name(&self, name: &str) -> Option<(FileId, String)> {
+        self.files.values().find_map(|file| {
+            let candidate = match file.language {
+                Language::Lucid => {
+                    lucid_syntax::parse(&file.text)
+                        .tree()
+                        .items()
+                        .find_map(|item| match item {
+                            ast::Item::Module(module)
+                                if module
+                                    .name()
+                                    .is_some_and(|module_name| module_name.text() == name) =>
+                            {
+                                Some(name.to_owned())
+                            }
+                            _ => None,
+                        })
+                }
+                Language::SystemVerilog | Language::SystemVerilogHeader => self
+                    .cached_sv_analysis
+                    .modules
+                    .iter()
+                    .find(|module| module.file == file.id && module.name == name)
+                    .map(|module| module.name.clone()),
+                _ => None,
+            }?;
+            Some((file.id, candidate))
+        })
+    }
+}
+
+fn project_file_info(file: &WorkspaceFile) -> ProjectFileInfo {
+    ProjectFileInfo {
+        id: file.id,
+        path: file.path.clone(),
+        language: file.language,
+        role: file.role,
+    }
+}
+
+fn file_reference(reference: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    let file = reference.get("file").unwrap_or(reference);
+    if let Some(path) = file.as_str() {
+        return (None, Some(path.to_owned()), None);
+    }
+    (
+        file.get("type").and_then(Value::as_str).map(str::to_owned),
+        file.get("path").and_then(Value::as_str).map(str::to_owned),
+        file.get("content")
+            .or_else(|| file.get("text"))
+            .or_else(|| reference.get("content"))
+            .or_else(|| reference.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+}
+
+fn project_candidates(path: &Path) -> Vec<PathBuf> {
+    let Some(parent) = path.parent() else {
+        return vec![path.to_owned()];
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return vec![path.to_owned()];
+    };
+    let mut candidates = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|candidate| {
+            candidate
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("alp")
+        })
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates
+}
+
+fn string_value_range(text: &str, value: &str) -> TextRange {
+    let quoted = format!("\"{value}\"");
+    text.find(&quoted)
+        .map(|start| {
+            TextRange::new(
+                TextSize::from((start + 1) as u32),
+                TextSize::from((start + 1 + value.len()) as u32),
+            )
+        })
+        .unwrap_or_else(|| TextRange::empty(TextSize::from(0)))
+}
+
+fn reference_path_range(text: &str, reference: &Value) -> TextRange {
+    let (_, path, _) = file_reference(reference);
+    path.as_deref()
+        .map(|path| string_value_range(text, path))
+        .unwrap_or_else(|| TextRange::empty(TextSize::from(0)))
+}
+
+fn key_value_range(text: &str, key: &str) -> TextRange {
+    let key = format!("\"{key}\"");
+    text.find(&key)
+        .map(|start| {
+            TextRange::new(
+                TextSize::from(start as u32),
+                TextSize::from((start + key.len()) as u32),
+            )
+        })
+        .unwrap_or_else(|| TextRange::empty(TextSize::from(0)))
+}
+
+fn json_error_range(text: &str, error: &serde_json::Error) -> TextRange {
+    if error.is_eof() {
+        return TextRange::empty(TextSize::from(text.len() as u32));
+    }
+    let line_start = text
+        .split_inclusive('\n')
+        .take(error.line().saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>();
+    let line = text[line_start..]
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or_default();
+    let offset = line_start + error.column().saturating_sub(1).min(line.len());
+    let offset = offset.min(text.len());
+    TextRange::empty(TextSize::from(offset as u32))
+}
+
+fn project_diagnostic(
+    severity: Severity,
+    code: &'static str,
+    message: impl Into<String>,
+    file: FileId,
+    range: TextRange,
+) -> Diagnostic {
+    Diagnostic {
+        severity,
+        code,
+        message: message.into(),
+        file,
+        range,
+        labels: Vec::new(),
+        notes: Vec::new(),
+        origin: Origin::Project,
+    }
+}

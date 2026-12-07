@@ -109,7 +109,7 @@ fn param_list(parser: &mut Parser<'_>) {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::new(&[SyntaxKind::L_BRACE]));
     marker.complete(parser, SyntaxKind::PARAM_LIST);
 }
 
@@ -158,7 +158,7 @@ fn port_list(parser: &mut Parser<'_>) {
             break;
         }
     }
-    parser.expect(SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::new(&[SyntaxKind::L_BRACE]));
     marker.complete(parser, SyntaxKind::PORT_LIST);
 }
 

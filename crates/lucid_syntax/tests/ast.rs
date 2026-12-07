@@ -278,6 +278,34 @@ fn every_corpus_cst_node_has_a_typed_wrapper() {
     }
 }
 
+#[test]
+fn node_ranges_exclude_leading_trivia() {
+    let source = "module m (\n    input a // in\n) {\n    sig b = a  &  /* c */ a\n}\n";
+    let parsed = parse(source);
+    let sig = parsed
+        .syntax_node()
+        .descendants()
+        .find(|node| node.kind() == SyntaxKind::SIG_DEC)
+        .unwrap();
+    assert!(sig.text().to_string().starts_with("sig b"));
+
+    for path in luc_files(&corpus_directory()) {
+        let text = fs::read_to_string(&path).unwrap();
+        let root = parse(&text).syntax_node();
+        for node in root.descendants().skip(1) {
+            if let Some(token) = node.first_token() {
+                assert!(
+                    !token.kind().is_trivia(),
+                    "{} node {:?} at {:?} starts with trivia",
+                    path.display(),
+                    node.kind(),
+                    node.text_range()
+                );
+            }
+        }
+    }
+}
+
 fn corpus_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/corpus")
 }

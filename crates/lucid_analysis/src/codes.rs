@@ -27,6 +27,7 @@ pub const CASE_JUNK: &str = "L0311";
 pub const INVALID_REPEAT_VARIABLE: &str = "L0312";
 pub const INSTANTIATION_LOOP: &str = "L0415";
 pub const UNKNOWN_TOP: &str = "L0416";
+pub const MISSING_CONNECTION_VALUE: &str = "L0417";
 pub const INPUT_NEVER_READ: &str = "L0501";
 pub const OUTPUT_NEVER_DRIVEN: &str = "L0502";
 pub const INOUT_NOT_CONNECTED: &str = "L0503";

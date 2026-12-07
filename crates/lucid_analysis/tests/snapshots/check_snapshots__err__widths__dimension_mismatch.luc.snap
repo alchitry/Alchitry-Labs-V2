@@ -2,7 +2,7 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-dimension_mismatch.luc:2:8: warning[L0507]: Signal 'bits' is never read
-dimension_mismatch.luc:3:8: error[L0506]: Signal 'array' is read but has no driver
-dimension_mismatch.luc:5:15: error[L0514]: Signal 'array' is read before it is written in its always block
+dimension_mismatch.luc:2:9: warning[L0507]: Signal 'bits' is never read
+dimension_mismatch.luc:3:9: error[L0506]: Signal 'array' is read but has no driver
 dimension_mismatch.luc:5:16: error[L0201]: Assignment width is incompatible with the target
+dimension_mismatch.luc:5:16: error[L0514]: Signal 'array' is read before it is written in its always block
