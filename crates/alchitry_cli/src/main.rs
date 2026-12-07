@@ -6,9 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use alchitry_diagnostics::{FileId, LineIndex, Severity, render_rich, render_short};
-use lucid_analysis::{AnalysisDatabase, Project, SourceFile, project_diagnostics};
+use alchitry_diagnostics::{LineIndex, Severity, render_rich, render_short};
+use alchitry_project::{FileRole, Workspace};
 use lucid_syntax::{lex, parse};
+use sv_adapter::debug_tree;
 
 fn main() {
     match run() {
@@ -23,6 +24,13 @@ fn main() {
 fn run() -> Result<i32, Box<dyn Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.first().map(OsString::as_os_str) {
+        Some(command) if command == OsStr::new("lsp") => {
+            if args.len() != 1 {
+                return Err(usage_error().into());
+            }
+            alchitry_lsp::run_stdio().map_err(|error| IoError::other(error.to_string()))?;
+            Ok(0)
+        }
         Some(command) if command == OsStr::new("parse") => run_parse(&args[1..]),
         Some(command) if command == OsStr::new("check") => run_check(&args[1..]),
         _ => Err(usage_error().into()),
@@ -45,6 +53,15 @@ fn run_parse(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         print_tokens(&text);
     }
 
+    if file
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "sv" | "v"))
+    {
+        println!("{}", debug_tree(&file.display().to_string(), &text));
+        return Ok(0);
+    }
+
     let parsed = parse(&text);
     println!("{:#?}", parsed.syntax_node());
     let index = LineIndex::new(&text);
@@ -60,6 +77,7 @@ fn run_check(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let mut extern_paths = Vec::new();
     let mut top = None;
     let mut format = OutputFormat::Short;
+    let mut lint = true;
     let mut index = 0;
     while index < args.len() {
         match args[index].to_str() {
@@ -84,6 +102,7 @@ fn run_check(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
                     _ => return Err(usage_error().into()),
                 };
             }
+            Some("--no-lint") => lint = false,
             Some(value) if value.starts_with("--") => return Err(usage_error().into()),
             _ => input_paths.push(PathBuf::from(&args[index])),
         }
@@ -93,25 +112,27 @@ fn run_check(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         return Err(usage_error().into());
     }
 
-    let input_files = collect_lucid_files(&input_paths)?;
-    let external_files = collect_lucid_files(&extern_paths)?;
-    let db = AnalysisDatabase::default();
-    let files = load_sources(&db, input_files, 0)?;
-    let extern_files = load_sources(&db, external_files, files.len())?;
-    let project = Project::new(&db, files.clone(), extern_files.clone(), Vec::new(), top);
-    let diagnostics = project_diagnostics(&db, project);
-    let sources: Vec<_> = files
-        .iter()
-        .chain(extern_files.iter())
-        .map(|file| (file.id(&db), file.path(&db).clone(), file.text(&db).clone()))
-        .collect();
+    let input_files = collect_source_files(&input_paths)?;
+    let external_files = collect_source_files(&extern_paths)?;
+    let mut workspace = Workspace::new();
+    workspace.set_lint_enabled(lint);
+    workspace.set_top(top);
+    for path in input_files {
+        let text = fs::read_to_string(&path)?;
+        workspace.upsert_file(path, text, FileRole::Source)?;
+    }
+    for path in external_files {
+        let text = fs::read_to_string(&path)?;
+        workspace.upsert_file(path, text, FileRole::Extern)?;
+    }
+    let diagnostics = workspace.diagnostics();
 
     for diagnostic in &diagnostics {
-        if let Some((_, path, text)) = sources.iter().find(|(id, _, _)| *id == diagnostic.file) {
-            let line_index = LineIndex::new(text);
+        if let Some(file) = workspace.file(diagnostic.file) {
+            let line_index = LineIndex::new(&file.text);
             let rendered = match format {
-                OutputFormat::Short => render_short(diagnostic, path, &line_index),
-                OutputFormat::Rich => render_rich(diagnostic, path, text, &line_index),
+                OutputFormat::Short => render_short(diagnostic, &file.path, &line_index),
+                OutputFormat::Rich => render_rich(diagnostic, &file.path, &file.text, &line_index),
             };
             println!("{rendered}");
         }
@@ -130,55 +151,46 @@ enum OutputFormat {
     Rich,
 }
 
-fn collect_lucid_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+fn collect_source_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let mut files = Vec::new();
     for path in paths {
-        collect_lucid_path(path, &mut files)?;
+        collect_source_path(path, &mut files)?;
     }
     files.sort();
     files.dedup();
     Ok(files)
 }
 
-fn collect_lucid_path(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
+fn collect_source_path(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
     if path.is_dir() {
         let mut entries = fs::read_dir(path)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<Result<Vec<_>, _>>()?;
         entries.sort();
         for entry in entries {
-            collect_lucid_path(&entry, files)?;
+            collect_source_path(&entry, files)?;
         }
-    } else if path.extension().is_some_and(|extension| extension == "luc") {
+    } else if is_supported_source(path) {
         files.push(path.to_path_buf());
     } else {
         return Err(IoError::new(
             ErrorKind::InvalidInput,
-            format!("expected a .luc file or directory: {}", path.display()),
+            format!("expected a source file or directory: {}", path.display()),
         )
         .into());
     }
     Ok(())
 }
 
-fn load_sources(
-    db: &AnalysisDatabase,
-    paths: Vec<PathBuf>,
-    first_id: usize,
-) -> Result<Vec<SourceFile>, Box<dyn Error>> {
-    paths
-        .into_iter()
-        .enumerate()
-        .map(|(index, path)| {
-            let text = fs::read_to_string(&path)?;
-            Ok(SourceFile::new(
-                db,
-                FileId(u32::try_from(first_id + index)?),
-                path,
-                text,
-            ))
+fn is_supported_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "luc" | "sv" | "v" | "svh" | "vh"
+            )
         })
-        .collect()
 }
 
 fn print_tokens(text: &str) {
@@ -193,6 +205,6 @@ fn print_tokens(text: &str) {
 fn usage_error() -> IoError {
     IoError::new(
         ErrorKind::InvalidInput,
-        "usage: alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--extern <stub.luc>]... [--format short|rich]",
+        "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--extern <stub>]... [--format short|rich] [--no-lint]",
     )
 }

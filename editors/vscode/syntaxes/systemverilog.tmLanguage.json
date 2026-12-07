@@ -1,0 +1,151 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "SystemVerilog",
+  "scopeName": "source.systemverilog",
+  "fileTypes": [
+    "sv",
+    "svh"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#scope"
+    },
+    {
+      "include": "source.verilog"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.systemverilog",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.systemverilog",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.triple.systemverilog",
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.systemverilog",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "(?<![A-Za-z0-9_$])(interface|package|program|class|checker|module|macromodule)\\s+(?:(static|automatic|virtual)\\s+)?([A-Za-z_][A-Za-z0-9_$]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.structure.systemverilog"
+            },
+            "2": {
+              "name": "storage.modifier.systemverilog"
+            },
+            "3": {
+              "name": "entity.name.type.module.systemverilog"
+            }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_$])(function|task)\\s+(?:(automatic|static|virtual)\\s+)?(?:([A-Za-z_][A-Za-z0-9_$]*(?:::[A-Za-z_][A-Za-z0-9_$]*)?)\\s*(?=[\\[A-Za-z_]))?(?:(\\[[^\\]]*\\])\\s*)?([A-Za-z_][A-Za-z0-9_$]*)(?=\\s*[;(])",
+          "captures": {
+            "1": {
+              "name": "keyword.other.structure.systemverilog"
+            },
+            "2": {
+              "name": "storage.modifier.systemverilog"
+            },
+            "3": {
+              "name": "storage.type.systemverilog"
+            },
+            "5": {
+              "name": "entity.name.function.systemverilog"
+            }
+          }
+        },
+        {
+          "match": "(?<![A-Za-z0-9_$])(typedef)\\s+(?:(enum|struct|union|class|interface\\s+class)\\b[^;{]*?)?([A-Za-z_][A-Za-z0-9_$]*)\\s*;",
+          "captures": {
+            "1": {
+              "name": "keyword.other.typedef.systemverilog"
+            },
+            "2": {
+              "name": "keyword.other.typedef.systemverilog"
+            },
+            "3": {
+              "name": "entity.name.type.systemverilog"
+            }
+          }
+        },
+        {
+          "match": "(\\})\\s*([A-Za-z_][A-Za-z0-9_$]*)\\s*(?=;)",
+          "captures": {
+            "2": {
+              "name": "entity.name.type.systemverilog"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.systemverilog",
+          "match": "(?<![A-Za-z0-9_$])(?:unique|unique0|priority|foreach|do|break|continue|return|iff|inside|with|matches|tagged|wildcard|dist|solve|before|randcase|randsequence|join_any|join_none|wait_order)(?![A-Za-z0-9_$])"
+        },
+        {
+          "name": "keyword.other.structure.systemverilog",
+          "match": "(?<![A-Za-z0-9_$])(?:interface|endinterface|modport|package|endpackage|program|endprogram|class|endclass|extends|implements|typedef|enum|struct|union|packed|import|export|clocking|endclocking|property|endproperty|sequence|endsequence|covergroup|endgroup|coverpoint|cross|bins|ignore_bins|illegal_bins|checker|endchecker|constraint|let|bind|timeunit|timeprecision|global|default_disable)(?![A-Za-z0-9_$])"
+        },
+        {
+          "name": "keyword.other.process.systemverilog",
+          "match": "(?<![A-Za-z0-9_$])(?:always_ff|always_comb|always_latch|final|assert|assume|cover|expect|restrict)(?![A-Za-z0-9_$])"
+        },
+        {
+          "name": "storage.type.systemverilog",
+          "match": "(?<![A-Za-z0-9_$])(?:logic|bit|byte|shortint|int|longint|shortreal|string|chandle|void|type|var|interconnect|nettype)(?![A-Za-z0-9_$])"
+        },
+        {
+          "name": "storage.modifier.systemverilog",
+          "match": "(?<![A-Za-z0-9_$])(?:const|static|virtual|local|protected|rand|randc|ref|extern|pure|context|forkjoin|soft|automatic)(?![A-Za-z0-9_$])"
+        },
+        {
+          "name": "variable.language.systemverilog",
+          "match": "(?<![A-Za-z0-9_$])(?:this|super|null|new)(?![A-Za-z0-9_$])"
+        }
+      ]
+    },
+    "scope": {
+      "match": "([A-Za-z_][A-Za-z0-9_$]*)(::)",
+      "captures": {
+        "1": {
+          "name": "entity.name.namespace.systemverilog"
+        },
+        "2": {
+          "name": "punctuation.separator.scope.systemverilog"
+        }
+      }
+    }
+  }
+}

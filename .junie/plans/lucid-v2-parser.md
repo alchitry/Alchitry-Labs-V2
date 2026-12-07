@@ -16,6 +16,9 @@ Semantic diagnostics and the existing syntax errors from `lucid_syntax` come out
 
 ### Scope
 **In scope**
+- Parse and check SystemVerilog/Verilog sources with `astli` behind a narrow `sv_adapter` crate.
+- Add a mixed-language `alchitry_project` host and CLI support so SV diagnostics join the existing unified stream and SV modules provide Lucid external interfaces.
+- Vendor a small upstream SystemVerilog corpus and cover preprocessing, diagnostics, lint and interface extraction.
 - New crate `crates/alchitry_diagnostics`: a language-agnostic `Diagnostic` model, a line index, and text rendering.
 - New crate `crates/lucid_analysis`: a salsa database with these parts:
   - multi-file project index and name resolution
@@ -35,8 +38,8 @@ Semantic diagnostics and the existing syntax errors from `lucid_syntax` come out
   - robustness tests
 
 **Out of scope**
-- Parsing SystemVerilog or Verilog. Externals are supplied by hand or by tests until goal step 4.
-- The LSP server, quick fixes, the SV translator and simulation.
+- SV formatting, per-instance SV re-elaboration with Lucid parameter overrides, checking SV-to-Lucid port connections, and the translator.
+- The LSP server, quick fixes, and simulation.
 - Parsing `.alp` project files. The CLI takes files and directories.
 - Testbench semantics. Test-only built-ins (`$tick`, `$silent_tick`, `$assert`, `$print`) are reported as unsupported.
 - Timing or synthesis-level checks beyond what Alchitry Labs does.
@@ -527,3 +530,88 @@ The full catalogue is implemented, and the whole vendored corpus checks with zer
 - Add `err/drivers` fixtures.
 - Complete `tests/incremental.rs`: an edit to module A's body doesn't re-execute `check_module(B)`.
 - Smoke-test the CLI on the corpus and on an err fixture.
+
+### ✓ Step 7: SystemVerilog adapter foundation and parsing pipeline
+Add the isolated `sv_adapter` crate and get in-memory SV input through preprocessing, parsing, lowering and default elaboration without exposing `astli` types publicly.
+
+- Add workspace dependency `astli = "0.10"` and set `rust-version = "1.92"` (the active toolchain is 1.100.1).
+- Create `crates/sv_adapter` with `SvSource`, `SvOptions`, `SvAnalysis`, and the documented public SV module/interface data models.
+- Implement an overlay preprocessor reader that serves project sources and headers from memory, then falls back to disk.
+- Implement the `astli` pipeline: preprocess, expand, `parse_expanded`, lower, construct `Design`, and run `Elaboration::new` at defaults.
+- Add `debug_tree(path, text)` and a `catch_unwind` boundary that converts an astli panic into an internal SV diagnostic.
+
+### ✓ Step 8: SV diagnostics, lint and source mapping
+SystemVerilog parser, preprocessor, semantic and lint findings convert to the shared diagnostic model with originating file locations.
+
+- Run `check()` per file and raw `SyntaxTree` linting; configure the lowrisc lint group as Allow while retaining correctness and suspicious checks.
+- Map astli codes, severities, spans, labels and help into `Diagnostic`; map Note to Info and set `Origin::SystemVerilog`.
+- Use `origins.reported_at(span)` for source identity, falling back to the include site for header locations and safely handling external spans.
+- Filter `unknown-definition` diagnostics for names in `SvOptions::known_modules` so SV can instantiate Lucid modules.
+- Test syntax errors/ranges, unknown ports/definitions, missing includes, in-memory header includes, macro location mapping, known-module suppression, and lint switches.
+
+### ✓ Step 9: SV module interfaces and vendored corpus
+SV module declarations yield external interfaces for Lucid checks, and representative upstream files parse/check without errors.
+
+- Extract ANSI and non-ANSI ports, direction, signedness, packed/unpacked widths, params/defaults, localparams and parameter-dependent width flags.
+- Treat non-ANSI ports with unknown direction as InOut/Unknown and skip interface ports.
+- Add interface extraction tests, including parameter references in dimensions.
+- Vendor the 10 upstream `.v` components from commit `c1524e1` with a provenance `SOURCE.md`, plus hand-written `unisim_stubs.v` for their Xilinx primitives.
+- Ensure every vendored source analyzes with zero errors.
+
+### ✓ Step 10: Mixed-language project host and Lucid external bridge
+The `alchitry_project` crate owns mixed source inputs, combines diagnostics, and incrementally refreshes Lucid external interfaces from SV analysis.
+
+- Create `crates/alchitry_project` with a `Workspace` that adds/updates/removes source or extern files by path and extension, sets the top, provides `diagnostics()` and retrieves files by `FileId`.
+- Combine Lucid, SV and bridge diagnostics and run the shared deterministic `sort_and_dedup`.
+- Re-run SV analysis only when SV text changes; convert `SvModule` params/ports/types to Lucid `ModuleInterface` and reuse external Salsa inputs by module name, calling setters only when values change.
+- Extend `ExternalModule` with optional source location and use it for duplicate-module diagnostics; update constructor call sites.
+- Add mixed tests for Lucid-to-SV width/unknown-port checks, param-dependent unknown widths, cross-language duplicate labels, SV instantiating Lucid, origin ordering, and SV edits updating Lucid diagnostics.
+
+### ✓ Step 11: Mixed CLI and end-to-end verification
+`alchitry check` accepts mixed-language projects, and integrated checks cover a clean corpus and rendered diagnostics.
+
+- Update `alchitry_cli check` to collect `.luc`, `.sv`, `.v`, `.svh` and `.vh` through `Workspace`; add `--no-lint`.
+- Dispatch `alchitry parse` for `.sv` and `.v` through `sv_adapter::debug_tree`.
+- Add the mixed-corpus test (Lucid components, vendored `.v`, reduced Vivado-IP stubs) and require zero errors.
+- Smoke-test mixed CLI diagnostics in rich format and rerun workspace tests and clippy.
+
+## LSP, formatting and rename
+
+### ✓ Step 12: SystemVerilog occurrences and formatting
+The SV adapter exposes renameable symbol occurrences and a safe formatting wrapper without leaking `astli` types.
+
+- Extend `SvAnalysis` with `SvOccurrence` entries keyed as module, port, parameter, or local declaration symbols using `astli::sema::Sites`.
+- Keep only occurrences whose spans resolve to workspace sources and whose source text matches the symbol name.
+- Add `format(path, text)` through `astli::fmt::format`.
+- Test module/port/local/formal occurrences and formatter success/refusal.
+
+### ✓ Step 13: Lucid formatting
+The Lucid formatter follows Labs indentation and spacing conventions while preserving all non-trivia token text.
+
+- Add `crates/lucid_syntax/src/format.rs` with four-space indentation for modules, globals, assignment blocks, lists, parens, cases, and statement blocks.
+- Normalize semicolon/newline behavior, LF newlines, trailing whitespace, and spacing while preserving comments and strings.
+- Return the input unchanged on syntax errors or if formatting changes the non-trivia token stream beyond permitted semicolon removal.
+- Test indentation cases, spacing, idempotence, and lossless non-trivia corpus formatting.
+
+### ✓ Step 14: Cross-language symbol index and workspace operations
+`Workspace` resolves Lucid and SV occurrences into shared keys and provides definition, references, rename, and formatting operations.
+
+- Add the Lucid occurrence index in `alchitry_project`, covering local scopes, repeat variables, globals, modules, ports and parameters.
+- Add shared `SymbolKey` values and `Workspace::{occurrence_at, references, definition, rename, format}`.
+- Validate rename identifiers in the source language; handle shared assign-block port names only when every nested instance agrees.
+- Exclude external declarations and unmatched macro-generated sites.
+- Test Lucid local/port/module changes, cross-language rename, scoping, shared assign blocks, invalid names, definitions and references.
+
+### ✓ Step 15: LSP server and CLI
+The stdio LSP publishes mixed diagnostics and serves document formatting, rename, definition, references, and highlights.
+
+- Add `alchitry_lsp` with full-document sync, workspace scanning, configuration, file-watch handling, and diagnostics refresh/clearing.
+- Implement formatting, prepare-rename, rename, definition, references, and document-highlight requests with UTF-16 positions.
+- Add `alchitry lsp` and an in-memory LSP integration test covering initialization, open diagnostics, formatting and rename.
+
+### ✓ Step 16: VS Code extension and end-to-end verification
+The extension launches the server and supports opening, checking, formatting and renaming Lucid and SystemVerilog projects.
+
+- Add `editors/vscode` metadata, language configuration, Lucid TextMate grammar, client, launch configuration and usage instructions.
+- Build the extension with `npm install && npm run compile` when network access permits.
+- Run workspace tests and Clippy; document the VS Code F5/vsix testing flow.

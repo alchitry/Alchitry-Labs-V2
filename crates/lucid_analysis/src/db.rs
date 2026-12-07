@@ -5,6 +5,7 @@ use std::{
 
 use crate::value::{Value, Width};
 use alchitry_diagnostics::{Diagnostic, FileId};
+use text_size::TextRange;
 
 pub type QueryEvent = (salsa::IngredientIndex, salsa::DatabaseKeyIndex);
 
@@ -100,6 +101,8 @@ pub struct PortInfo {
 pub struct ExternalModule {
     #[returns(ref)]
     pub interface: ModuleInterface,
+    #[returns(copy)]
+    pub location: Option<(FileId, TextRange)>,
 }
 
 #[salsa::input]

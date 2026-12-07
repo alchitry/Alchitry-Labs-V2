@@ -1,0 +1,112 @@
+{
+  "scopeName": "source.lucid",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#dup"
+    },
+    {
+      "include": "#identifiers"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.lucid",
+          "begin": "//",
+          "end": "$"
+        },
+        {
+          "name": "comment.block.lucid",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.lucid",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.lucid",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "functions": {
+      "name": "support.function.lucid",
+      "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "keywords": {
+      "name": "keyword.control.lucid",
+      "match": "\\b(?:global|module|input|output|inout|signed|sig|dff|const|enum|struct|fun|always|if|else|case|default|repeat)(?:\\b|(?=x\\{))"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.lucid",
+          "match": "\\b(?:[0-9]+)?[hH](?:(?!x\\{)[0-9a-fA-FxXzZ_])+(?:\\b|(?=x\\{))"
+        },
+        {
+          "name": "constant.numeric.binary.lucid",
+          "match": "\\b(?:[0-9]+)?[bB](?:(?!x\\{)[01xXzZ_])+(?:\\b|(?=x\\{))"
+        },
+        {
+          "name": "constant.numeric.decimal.lucid",
+          "match": "\\b(?:[0-9]+)?[dD]-?[0-9_]+(?:\\b|(?=x\\{))"
+        },
+        {
+          "name": "constant.numeric.real.lucid",
+          "match": "-?[0-9]+\\.[0-9]+"
+        },
+        {
+          "name": "constant.numeric.integer.lucid",
+          "match": "\\b[0-9][0-9_]*(?:\\b|(?=x\\{))"
+        }
+      ]
+    },
+    "dup": {
+      "name": "keyword.operator.dup.lucid",
+      "match": "x(?=\\{)"
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "name": "constant.other.enum.lucid",
+          "match": "\\b[A-Z][A-Z0-9_]*(?:\\b|(?=x\\{))"
+        },
+        {
+          "name": "entity.name.type.lucid",
+          "match": "\\b[A-Z](?:(?!x\\{)[A-Za-z0-9_])*(?:\\b|(?=x\\{))"
+        },
+        {
+          "name": "variable.other.lucid",
+          "match": "\\b(?!x\\{)[a-z](?:(?!x\\{)[A-Za-z0-9_])*(?:\\b|(?=x\\{))"
+        }
+      ]
+    },
+    "operators": {
+      "name": "keyword.operator.lucid",
+      "match": "(?:<<<|>>>|<<|>>|&&|\\|\\||==|!=|>=|<=|[+*/&|^~!<>=?:-])"
+    }
+  }
+}

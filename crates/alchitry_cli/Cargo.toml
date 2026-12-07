@@ -2,6 +2,7 @@
 name = "alchitry_cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "alchitry"
@@ -9,5 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
-lucid_analysis = { path = "../lucid_analysis" }
+alchitry_lsp = { path = "../alchitry_lsp" }
+alchitry_project = { path = "../alchitry_project" }
 lucid_syntax = { path = "../lucid_syntax" }
+sv_adapter = { path = "../sv_adapter" }

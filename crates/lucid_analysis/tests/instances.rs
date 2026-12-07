@@ -99,6 +99,7 @@ fn external_interfaces_participate_in_connection_checks() {
                 width: lucid_analysis::value::Width::Bits(8),
             }],
         },
+        None,
     );
     let project = Project::new(&db, vec![file], Vec::new(), vec![external], None);
     let diagnostics = project_diagnostics(&db, project);

@@ -1,0 +1,122 @@
+{
+  "name": "alchitry-hdl",
+  "displayName": "Alchitry HDL",
+  "description": "Lucid and SystemVerilog language support powered by Alchitry Core.",
+  "version": "0.1.0",
+  "publisher": "alchitry",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:lucid",
+    "onLanguage:verilog",
+    "onLanguage:systemverilog"
+  ],
+  "main": "./out/extension.js",
+  "files": [
+    "out/**",
+    "syntaxes/**",
+    "language-configuration.json",
+    "verilog-language-configuration.json",
+    "README.md"
+  ],
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.12",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^2.26.1",
+    "typescript": "^5.4.5"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "lucid",
+        "aliases": [
+          "Lucid",
+          "luc"
+        ],
+        "extensions": [
+          ".luc"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "verilog",
+        "aliases": [
+          "Verilog"
+        ],
+        "extensions": [
+          ".v",
+          ".vh"
+        ],
+        "configuration": "./verilog-language-configuration.json"
+      },
+      {
+        "id": "systemverilog",
+        "aliases": [
+          "SystemVerilog"
+        ],
+        "extensions": [
+          ".sv",
+          ".svh"
+        ],
+        "configuration": "./verilog-language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "lucid",
+        "scopeName": "source.lucid",
+        "path": "./syntaxes/lucid.tmLanguage.json"
+      },
+      {
+        "language": "verilog",
+        "scopeName": "source.verilog",
+        "path": "./syntaxes/verilog.tmLanguage.json"
+      },
+      {
+        "language": "systemverilog",
+        "scopeName": "source.systemverilog",
+        "path": "./syntaxes/systemverilog.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Alchitry HDL",
+      "properties": {
+        "alchitry.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Alchitry executable. If empty, uses target/debug/alchitry in this checkout when available, otherwise searches PATH."
+        },
+        "alchitry.top": {
+          "type": "string",
+          "default": "",
+          "description": "Optional top-level Lucid module for elaborated diagnostics."
+        },
+        "alchitry.lint": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable SystemVerilog lint diagnostics."
+        },
+        "alchitry.externs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional Lucid header stubs or source files to treat as external interfaces. Paths are relative to the first workspace folder unless absolute."
+        }
+      }
+    }
+  }
+}

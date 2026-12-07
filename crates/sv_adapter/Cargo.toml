@@ -1,0 +1,10 @@
+[package]
+name = "sv_adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+astli.workspace = true
+text-size.workspace = true

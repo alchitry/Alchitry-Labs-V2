@@ -55,6 +55,29 @@ impl LineIndex {
         (line, content.encode_utf16().count())
     }
 
+    pub fn offset_utf16(&self, line: usize, column: usize) -> Option<TextSize> {
+        let start = *self.starts.get(line)?;
+        let end = *self.ends.get(line)?;
+        let content = self.text.get(start..end)?;
+        let mut units = 0;
+        for (byte_offset, character) in content.char_indices() {
+            if units == column {
+                return Some(TextSize::from((start + byte_offset) as u32));
+            }
+            let next_units = units + character.len_utf16();
+            if column < next_units {
+                return Some(TextSize::from((start + byte_offset) as u32));
+            }
+            units = next_units;
+            if units == column {
+                return Some(TextSize::from(
+                    (start + byte_offset + character.len_utf8()) as u32,
+                ));
+            }
+        }
+        Some(TextSize::from(end as u32))
+    }
+
     pub fn line_range(&self, one_based_line: usize) -> Option<Range<usize>> {
         let line = one_based_line.checked_sub(1)?;
         Some(*self.starts.get(line)?..*self.ends.get(line)?)
@@ -109,5 +132,18 @@ mod tests {
     fn rounds_offsets_inside_utf8_characters_back_to_a_boundary() {
         let index = LineIndex::new("éx");
         assert_eq!(index.line_col(TextSize::from(1)), (1, 1));
+    }
+
+    #[test]
+    fn maps_utf16_positions_to_byte_offsets_and_clamps_surrogate_pairs() {
+        let index = LineIndex::new("a😀é\r\nz");
+        assert_eq!(index.offset_utf16(0, 0), Some(TextSize::from(0)));
+        assert_eq!(index.offset_utf16(0, 1), Some(TextSize::from(1)));
+        assert_eq!(index.offset_utf16(0, 2), Some(TextSize::from(1)));
+        assert_eq!(index.offset_utf16(0, 3), Some(TextSize::from(5)));
+        assert_eq!(index.offset_utf16(0, 4), Some(TextSize::from(7)));
+        assert_eq!(index.offset_utf16(0, 100), Some(TextSize::from(7)));
+        assert_eq!(index.offset_utf16(2, 0), None);
+        assert_eq!(index.offset_utf16(1, 0), Some(TextSize::from(9)));
     }
 }

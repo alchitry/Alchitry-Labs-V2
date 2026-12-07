@@ -1,0 +1,769 @@
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use alchitry_diagnostics::{Diagnostic as CoreDiagnostic, FileId, LineIndex, Origin, Severity};
+use alchitry_project::{FileRole, Workspace};
+use lsp_server::{Connection, Message, Notification, Request, Response};
+use lsp_types::{
+    Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
+    DocumentFormattingParams, DocumentHighlight, DocumentHighlightKind, FileChangeType,
+    GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, PublishDiagnosticsParams,
+    Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextEdit, Uri,
+};
+use serde_json::{Value, json};
+use text_size::{TextRange, TextSize};
+
+const INVALID_PARAMS: i32 = -32602;
+const METHOD_NOT_FOUND: i32 = -32601;
+const INTERNAL_ERROR: i32 = -32603;
+
+pub fn run_stdio() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (connection, io_threads) = Connection::stdio();
+    let server_result = run(connection);
+    let thread_result = io_threads
+        .join()
+        .map_err(|error| io::Error::other(error.to_string()));
+    server_result.map_err(io::Error::other)?;
+    thread_result?;
+    Ok(())
+}
+
+pub fn run(connection: Connection) -> Result<(), String> {
+    let initialization = connection
+        .initialize(serde_json::to_value(server_capabilities()).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    let params: InitializeParams = serde_json::from_value(initialization)
+        .map_err(|error| format!("invalid initialize parameters: {error}"))?;
+    let mut state = ServerState::new(params);
+
+    'server: loop {
+        let first = connection
+            .receiver
+            .recv()
+            .map_err(|error| error.to_string())?;
+        let mut batch = vec![first];
+        batch.extend(connection.receiver.try_iter());
+        let mut diagnostics_dirty = false;
+
+        for message in batch {
+            match message {
+                Message::Request(request) => {
+                    if connection
+                        .handle_shutdown(&request)
+                        .map_err(|error| error.to_string())?
+                    {
+                        break 'server;
+                    }
+                    let response = match handle_request(&mut state, &request) {
+                        Ok(result) => Response::new_ok(request.id.clone(), result),
+                        Err(error) => {
+                            Response::new_err(request.id.clone(), error.code, error.message)
+                        }
+                    };
+                    connection
+                        .sender
+                        .send(Message::Response(response))
+                        .map_err(|error| error.to_string())?;
+                }
+                Message::Notification(notification) => {
+                    if notification.method == "exit" {
+                        break 'server;
+                    }
+                    diagnostics_dirty |= handle_notification(&mut state, notification);
+                }
+                Message::Response(_) => {}
+            }
+        }
+
+        if diagnostics_dirty {
+            state.publish_diagnostics(&connection)?;
+        }
+    }
+    Ok(())
+}
+
+fn server_capabilities() -> ServerCapabilities {
+    ServerCapabilities {
+        text_document_sync: Some(TextDocumentSyncCapability::Options(
+            TextDocumentSyncOptions {
+                open_close: Some(true),
+                change: Some(TextDocumentSyncKind::FULL),
+                ..TextDocumentSyncOptions::default()
+            },
+        )),
+        document_formatting_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        document_highlight_provider: Some(OneOf::Left(true)),
+        ..ServerCapabilities::default()
+    }
+}
+
+struct ServerState {
+    workspace: Workspace,
+    roots: Vec<PathBuf>,
+    extern_paths: HashSet<PathBuf>,
+    file_ids: HashMap<PathBuf, FileId>,
+    open_documents: HashMap<String, (Uri, PathBuf, FileId)>,
+    versions: HashMap<String, i32>,
+    published: HashSet<String>,
+}
+
+impl ServerState {
+    #[allow(deprecated)]
+    fn new(params: InitializeParams) -> Self {
+        let initialization_options = params.initialization_options.unwrap_or(Value::Null);
+        let mut roots: Vec<_> = params
+            .workspace_folders
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|folder| uri_to_path(&folder.uri).ok())
+            .map(|path| normalize_path(&path))
+            .collect();
+        if roots.is_empty()
+            && let Some(root_uri) = params.root_uri
+            && let Ok(root) = uri_to_path(&root_uri)
+        {
+            roots.push(normalize_path(&root));
+        }
+        if roots.is_empty()
+            && let Ok(root) = std::env::current_dir()
+        {
+            roots.push(normalize_path(&root));
+        }
+        roots.sort();
+        roots.dedup();
+
+        let mut state = Self {
+            workspace: Workspace::new(),
+            roots,
+            extern_paths: HashSet::new(),
+            file_ids: HashMap::new(),
+            open_documents: HashMap::new(),
+            versions: HashMap::new(),
+            published: HashSet::new(),
+        };
+        state.apply_options(&initialization_options, true);
+        state.scan_roots();
+        state
+    }
+
+    fn apply_options(&mut self, options: &Value, initial: bool) {
+        let options = options.get("alchitry").unwrap_or(options);
+        let top = options
+            .get("top")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if initial || options.get("top").is_some() {
+            self.workspace.set_top(top);
+        }
+        if let Some(lint) = options.get("lint").and_then(Value::as_bool) {
+            self.workspace.set_lint_enabled(lint);
+        } else if initial {
+            self.workspace.set_lint_enabled(true);
+        }
+
+        let new_externs = if let Some(paths) = options.get("externs").and_then(Value::as_array) {
+            let root = self.roots.first().cloned().unwrap_or_default();
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .map(|path| {
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        root.join(path)
+                    };
+                    normalize_path(&path)
+                })
+                .collect()
+        } else if initial {
+            HashSet::new()
+        } else {
+            self.extern_paths.clone()
+        };
+        if !initial {
+            self.update_external_roles(&new_externs);
+        }
+        self.extern_paths = new_externs;
+        for path in self.extern_paths.clone() {
+            let _ = self.load_from_disk(&path, FileRole::Extern);
+        }
+    }
+
+    fn update_external_roles(&mut self, new_externs: &HashSet<PathBuf>) {
+        let previous = self.extern_paths.clone();
+        for path in previous.difference(new_externs) {
+            if self.roots.iter().any(|root| path.starts_with(root)) {
+                if let Some(file_id) = self.file_ids.get(path).copied()
+                    && let Some(file) = self.workspace.file(file_id)
+                {
+                    let text = file.text.clone();
+                    if let Ok(file_id) =
+                        self.workspace
+                            .upsert_file(path.clone(), text, FileRole::Source)
+                    {
+                        self.file_ids.insert(path.clone(), file_id);
+                    }
+                }
+            } else if self.file_ids.remove(path).is_some() {
+                self.workspace.remove_file(path);
+                self.open_documents
+                    .retain(|_, (_, open_path, _)| open_path != path);
+            }
+        }
+    }
+
+    fn scan_roots(&mut self) {
+        let mut paths = Vec::new();
+        for root in &self.roots {
+            collect_sources(root, &mut paths);
+        }
+        paths.sort();
+        paths.dedup();
+        for path in paths {
+            let role = if self.extern_paths.contains(&path) {
+                FileRole::Extern
+            } else {
+                FileRole::Source
+            };
+            let _ = self.load_from_disk(&path, role);
+        }
+    }
+
+    fn load_from_disk(&mut self, path: &Path, role: FileRole) -> io::Result<FileId> {
+        let path = normalize_path(path);
+        let text = fs::read_to_string(&path)?;
+        let file_id = self.workspace.upsert_file(path.clone(), text, role)?;
+        self.file_ids.insert(path, file_id);
+        Ok(file_id)
+    }
+
+    fn upsert_text(&mut self, path: &Path, text: String) -> Result<(PathBuf, FileId), String> {
+        let path = normalize_path(path);
+        let role = if self.extern_paths.contains(&path) {
+            FileRole::Extern
+        } else {
+            FileRole::Source
+        };
+        let file_id = self
+            .workspace
+            .upsert_file(path.clone(), text, role)
+            .map_err(|error| error.to_string())?;
+        self.file_ids.insert(path.clone(), file_id);
+        Ok((path, file_id))
+    }
+
+    fn ensure_uri(&mut self, uri: &Uri) -> Result<(PathBuf, FileId), String> {
+        let path = uri_to_path(uri)?;
+        let path = normalize_path(&path);
+        if let Some(file_id) = self.file_ids.get(&path).copied() {
+            return Ok((path, file_id));
+        }
+        let role = if self.extern_paths.contains(&path) {
+            FileRole::Extern
+        } else {
+            FileRole::Source
+        };
+        let file_id = self
+            .load_from_disk(&path, role)
+            .map_err(|error| error.to_string())?;
+        Ok((path, file_id))
+    }
+
+    fn publish_diagnostics(&mut self, connection: &Connection) -> Result<(), String> {
+        let diagnostics = self.workspace.diagnostics();
+        let mut by_file: HashMap<FileId, Vec<LspDiagnostic>> = HashMap::new();
+        for diagnostic in &diagnostics {
+            let Some(file) = self.workspace.file(diagnostic.file) else {
+                continue;
+            };
+            by_file
+                .entry(diagnostic.file)
+                .or_default()
+                .push(convert_diagnostic(diagnostic, &file.text, &self.workspace));
+        }
+
+        let current: HashSet<_> = self.open_documents.keys().cloned().collect();
+        for uri_key in current.union(&self.published) {
+            let params = if let Some((uri, _, file_id)) = self.open_documents.get(uri_key) {
+                PublishDiagnosticsParams {
+                    uri: uri.clone(),
+                    diagnostics: by_file.remove(file_id).unwrap_or_default(),
+                    version: self.versions.get(uri_key).copied(),
+                }
+            } else {
+                PublishDiagnosticsParams {
+                    uri: uri_key.parse::<Uri>().map_err(|error| error.to_string())?,
+                    diagnostics: Vec::new(),
+                    version: None,
+                }
+            };
+            connection
+                .sender
+                .send(Message::Notification(Notification::new(
+                    "textDocument/publishDiagnostics".to_owned(),
+                    serde_json::to_value(params).map_err(|error| error.to_string())?,
+                )))
+                .map_err(|error| error.to_string())?;
+        }
+        self.published = current;
+        Ok(())
+    }
+}
+
+fn handle_notification(state: &mut ServerState, notification: Notification) -> bool {
+    match notification.method.as_str() {
+        "initialized" => true,
+        "textDocument/didOpen" => serde_json::from_value(notification.params)
+            .map(|params: lsp_types::DidOpenTextDocumentParams| {
+                let uri = params.text_document.uri;
+                let uri_key = uri.as_str().to_owned();
+                let document_path = uri_to_path(&uri);
+                let version = params.text_document.version;
+                if let Ok(document_path) = document_path
+                    && let Ok((path, file_id)) =
+                        state.upsert_text(&document_path, params.text_document.text)
+                {
+                    state
+                        .open_documents
+                        .insert(uri_key.clone(), (uri.clone(), path, file_id));
+                    state.versions.insert(uri_key, version);
+                }
+                true
+            })
+            .unwrap_or(false),
+        "textDocument/didChange" => serde_json::from_value(notification.params)
+            .map(|params: lsp_types::DidChangeTextDocumentParams| {
+                let uri = params.text_document.uri;
+                let uri_key = uri.as_str().to_owned();
+                let Some(change) = params.content_changes.last() else {
+                    return false;
+                };
+                let Ok(path) = uri_to_path(&uri) else {
+                    return false;
+                };
+                if let Ok((path, file_id)) = state.upsert_text(&path, change.text.clone()) {
+                    state
+                        .open_documents
+                        .insert(uri_key.clone(), (uri, path, file_id));
+                    state.versions.insert(uri_key, params.text_document.version);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false),
+        "textDocument/didClose" => serde_json::from_value(notification.params)
+            .map(|params: lsp_types::DidCloseTextDocumentParams| {
+                let uri = params.text_document.uri;
+                let uri_key = uri.as_str();
+                state.open_documents.remove(uri_key);
+                state.versions.remove(uri_key);
+                if let Ok(path) = uri_to_path(&uri) {
+                    let path = normalize_path(&path);
+                    if state.file_ids.contains_key(&path) {
+                        let role = if state.extern_paths.contains(&path) {
+                            FileRole::Extern
+                        } else {
+                            FileRole::Source
+                        };
+                        if let Ok(text) = fs::read_to_string(&path) {
+                            let _ = state.workspace.upsert_file(path, text, role);
+                        } else {
+                            state.workspace.remove_file(&path);
+                            state.file_ids.remove(&path);
+                        }
+                    }
+                }
+                true
+            })
+            .unwrap_or(false),
+        "workspace/didChangeWatchedFiles" => serde_json::from_value(notification.params)
+            .map(|params: lsp_types::DidChangeWatchedFilesParams| {
+                let mut changed = false;
+                for event in params.changes {
+                    let Ok(path) = uri_to_path(&event.uri) else {
+                        continue;
+                    };
+                    let path = normalize_path(&path);
+                    let is_open = state.open_documents.contains_key(event.uri.as_str());
+                    match event.typ {
+                        FileChangeType::DELETED if !is_open => {
+                            if state.file_ids.remove(&path).is_some() {
+                                state.workspace.remove_file(&path);
+                                changed = true;
+                            }
+                        }
+                        FileChangeType::CREATED | FileChangeType::CHANGED if !is_open => {
+                            let role = if state.extern_paths.contains(&path) {
+                                FileRole::Extern
+                            } else {
+                                FileRole::Source
+                            };
+                            changed |= state.load_from_disk(&path, role).is_ok();
+                        }
+                        _ => {}
+                    }
+                }
+                changed
+            })
+            .unwrap_or(false),
+        "workspace/didChangeConfiguration" => serde_json::from_value(notification.params)
+            .map(|params: lsp_types::DidChangeConfigurationParams| {
+                state.apply_options(&params.settings, false);
+                true
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+#[allow(clippy::mutable_key_type)]
+fn handle_request(state: &mut ServerState, request: &Request) -> Result<Value, ServerError> {
+    match request.method.as_str() {
+        "textDocument/formatting" => {
+            let params: DocumentFormattingParams = decode_params(&request.params)?;
+            let (path, file_id) = state
+                .ensure_uri(&params.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let current_text = file.text.clone();
+            let formatted = state
+                .workspace
+                .format(file_id)
+                .map_err(ServerError::invalid_params)?;
+            if formatted == current_text {
+                return Ok(json!([]));
+            }
+            let range = full_range(&current_text);
+            let _ = path;
+            Ok(serde_json::to_value(vec![TextEdit::new(range, formatted)])
+                .map_err(ServerError::internal)?)
+        }
+        "textDocument/prepareRename" => {
+            let params: lsp_types::TextDocumentPositionParams = decode_params(&request.params)?;
+            let (path, file_id) = state
+                .ensure_uri(&params.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let text = file.text.clone();
+            let index = LineIndex::new(&text);
+            let Some(offset) = index.offset_utf16(
+                params.position.line as usize,
+                params.position.character as usize,
+            ) else {
+                return Ok(Value::Null);
+            };
+            let Some(occurrence) = state.workspace.occurrence_at(file_id, offset) else {
+                return Ok(Value::Null);
+            };
+            if state.workspace.definition(file_id, offset).is_none() {
+                return Ok(Value::Null);
+            }
+            let _ = path;
+            serde_json::to_value(range_for(&text, occurrence.range)).map_err(ServerError::internal)
+        }
+        "textDocument/rename" => {
+            let params: RenameParams = decode_params(&request.params)?;
+            let (path, file_id) = state
+                .ensure_uri(&params.text_document_position.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let index = LineIndex::new(&file.text);
+            let position = params.text_document_position.position;
+            let Some(offset) =
+                index.offset_utf16(position.line as usize, position.character as usize)
+            else {
+                return Err(ServerError::invalid_params(
+                    "position is outside the document",
+                ));
+            };
+            let raw_edits = state
+                .workspace
+                .rename(file_id, offset, &params.new_name)
+                .map_err(ServerError::invalid_params)?;
+            let mut changes = HashMap::new();
+            for (edit_file, range, new_text) in raw_edits {
+                let Some(file) = state.workspace.file(edit_file) else {
+                    continue;
+                };
+                let uri = path_to_uri(&file.path).map_err(ServerError::internal)?;
+                changes
+                    .entry(uri)
+                    .or_insert_with(Vec::new)
+                    .push(TextEdit::new(range_for(&file.text, range), new_text));
+            }
+            let _ = path;
+            serde_json::to_value(lsp_types::WorkspaceEdit {
+                changes: Some(changes),
+                document_changes: None,
+                change_annotations: None,
+            })
+            .map_err(ServerError::internal)
+        }
+        "textDocument/definition" => {
+            let params: lsp_types::TextDocumentPositionParams = decode_params(&request.params)?;
+            let (path, file_id) = state
+                .ensure_uri(&params.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let index = LineIndex::new(&file.text);
+            let Some(offset) = index.offset_utf16(
+                params.position.line as usize,
+                params.position.character as usize,
+            ) else {
+                return Ok(Value::Null);
+            };
+            let Some(definition) = state.workspace.definition(file_id, offset) else {
+                return Ok(Value::Null);
+            };
+            let Some(definition_file) = state.workspace.file(definition.file) else {
+                return Ok(Value::Null);
+            };
+            let uri = path_to_uri(&definition_file.path).map_err(ServerError::internal)?;
+            let _ = path;
+            serde_json::to_value(GotoDefinitionResponse::Scalar(Location::new(
+                uri,
+                range_for(&definition_file.text, definition.range),
+            )))
+            .map_err(ServerError::internal)
+        }
+        "textDocument/references" => {
+            let params: ReferenceParams = decode_params(&request.params)?;
+            let position = params.text_document_position;
+            let (path, file_id) = state
+                .ensure_uri(&position.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let index = LineIndex::new(&file.text);
+            let Some(offset) = index.offset_utf16(
+                position.position.line as usize,
+                position.position.character as usize,
+            ) else {
+                return Ok(json!([]));
+            };
+            let references = state.workspace.references(file_id, offset);
+            let locations: Vec<_> = references
+                .into_iter()
+                .filter(|reference| params.context.include_declaration || !reference.decl)
+                .filter_map(|reference| {
+                    let file = state.workspace.file(reference.file)?;
+                    let uri = path_to_uri(&file.path).ok()?;
+                    Some(Location::new(uri, range_for(&file.text, reference.range)))
+                })
+                .collect();
+            let _ = path;
+            serde_json::to_value(locations).map_err(ServerError::internal)
+        }
+        "textDocument/documentHighlight" => {
+            let params: lsp_types::TextDocumentPositionParams = decode_params(&request.params)?;
+            let (path, file_id) = state
+                .ensure_uri(&params.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let index = LineIndex::new(&file.text);
+            let Some(offset) = index.offset_utf16(
+                params.position.line as usize,
+                params.position.character as usize,
+            ) else {
+                return Ok(json!([]));
+            };
+            let highlights: Vec<_> = state
+                .workspace
+                .references(file_id, offset)
+                .into_iter()
+                .filter(|occurrence| occurrence.file == file_id)
+                .filter_map(|occurrence| {
+                    let file = state.workspace.file(file_id)?;
+                    Some(DocumentHighlight {
+                        range: range_for(&file.text, occurrence.range),
+                        kind: Some(DocumentHighlightKind::TEXT),
+                    })
+                })
+                .collect();
+            let _ = path;
+            serde_json::to_value(highlights).map_err(ServerError::internal)
+        }
+        _ => Err(ServerError {
+            code: METHOD_NOT_FOUND,
+            message: format!("unsupported method: {}", request.method),
+        }),
+    }
+}
+
+struct ServerError {
+    code: i32,
+    message: String,
+}
+
+impl ServerError {
+    fn invalid_params(message: impl Into<String>) -> Self {
+        Self {
+            code: INVALID_PARAMS,
+            message: message.into(),
+        }
+    }
+
+    fn internal(error: impl ToString) -> Self {
+        Self {
+            code: INTERNAL_ERROR,
+            message: error.to_string(),
+        }
+    }
+}
+
+fn decode_params<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, ServerError> {
+    serde_json::from_value(value.clone())
+        .map_err(|error| ServerError::invalid_params(error.to_string()))
+}
+
+fn convert_diagnostic(
+    diagnostic: &CoreDiagnostic,
+    text: &str,
+    workspace: &Workspace,
+) -> LspDiagnostic {
+    let index = LineIndex::new(text);
+    let related_information = diagnostic.labels.iter().filter_map(|label| {
+        let file = workspace.file(label.file)?;
+        let uri = path_to_uri(&file.path).ok()?;
+        Some(DiagnosticRelatedInformation {
+            location: Location::new(uri, range_for(&file.text, label.range)),
+            message: label.message.clone(),
+        })
+    });
+    let mut message = diagnostic.message.clone();
+    if !diagnostic.notes.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(&diagnostic.notes.join("\n"));
+    }
+    LspDiagnostic {
+        range: range_for_index(&index, diagnostic.range),
+        severity: Some(match diagnostic.severity {
+            Severity::Error => DiagnosticSeverity::ERROR,
+            Severity::Warning => DiagnosticSeverity::WARNING,
+            Severity::Info => DiagnosticSeverity::INFORMATION,
+        }),
+        code: Some(lsp_types::NumberOrString::String(
+            diagnostic.code.to_owned(),
+        )),
+        code_description: None,
+        source: Some(match diagnostic.origin {
+            Origin::LucidSyntax => "Lucid syntax".to_owned(),
+            Origin::LucidSemantic => "Lucid semantic".to_owned(),
+            Origin::SystemVerilog => "SystemVerilog".to_owned(),
+        }),
+        message,
+        related_information: Some(related_information.collect()),
+        tags: None,
+        data: None,
+    }
+}
+
+fn range_for(text: &str, range: TextRange) -> Range {
+    range_for_index(&LineIndex::new(text), range)
+}
+
+fn range_for_index(index: &LineIndex, range: TextRange) -> Range {
+    let (start_line, start_character) = index.line_col_utf16(range.start());
+    let (end_line, end_character) = index.line_col_utf16(range.end());
+    Range::new(
+        Position::new(start_line as u32, start_character as u32),
+        Position::new(end_line as u32, end_character as u32),
+    )
+}
+
+fn full_range(text: &str) -> Range {
+    let length = TextSize::from(text.len().min(u32::MAX as usize) as u32);
+    range_for(text, TextRange::new(TextSize::from(0), length))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    fs::canonicalize(&absolute).unwrap_or(absolute)
+}
+
+fn uri_to_path(uri: &Uri) -> Result<PathBuf, String> {
+    url::Url::parse(uri.as_str())
+        .map_err(|error| error.to_string())?
+        .to_file_path()
+        .map_err(|_| "document URI is not a local file".to_owned())
+}
+
+fn path_to_uri(path: &Path) -> Result<Uri, String> {
+    let url = url::Url::from_file_path(path)
+        .map_err(|_| "workspace path cannot be represented as a file URI".to_owned())?;
+    url.as_str()
+        .parse::<Uri>()
+        .map_err(|error| error.to_string())
+}
+
+fn collect_sources(directory: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.')
+                || matches!(name.to_str(), Some("target" | "node_modules"))
+            {
+                continue;
+            }
+            collect_sources(&path, files);
+        } else if file_type.is_file() && supported_source(&path) {
+            files.push(normalize_path(&path));
+        }
+    }
+}
+
+fn supported_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "luc" | "sv" | "v" | "svh" | "vh"
+            )
+        })
+}

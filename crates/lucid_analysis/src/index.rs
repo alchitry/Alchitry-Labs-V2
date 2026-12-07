@@ -142,17 +142,29 @@ pub fn project_index<'db>(db: &'db dyn Db, project: Project) -> ProjectIndex<'db
     for external in project.externals(db) {
         let interface = external.interface(db);
         let name = interface.name.clone();
-        if previous_modules.contains_key(&name) {
+        let (file, range) = external
+            .location(db)
+            .unwrap_or((alchitry_diagnostics::FileId(0), TextRange::empty(0.into())));
+        if let Some(previous) = previous_modules.get(&name) {
             emit_duplicate(
                 db,
-                alchitry_diagnostics::FileId(0),
-                TextRange::empty(0.into()),
+                file,
+                range,
                 DUPLICATE_MODULE,
                 format!("Duplicate module '{name}'"),
-                previous_modules[&name].clone(),
+                previous.clone(),
             );
             continue;
         }
+        previous_modules.insert(
+            name.clone(),
+            PreviousDeclaration {
+                file,
+                range,
+                is_component: false,
+                is_example: false,
+            },
+        );
         modules.insert(name.clone(), ModuleRef::External(*external));
     }
 

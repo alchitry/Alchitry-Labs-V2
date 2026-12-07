@@ -1,0 +1,15 @@
+[package]
+name = "alchitry_lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+alchitry_project = { path = "../alchitry_project" }
+lsp-server.workspace = true
+lsp-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+text-size.workspace = true
+url.workspace = true

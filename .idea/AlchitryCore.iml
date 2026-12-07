@@ -9,6 +9,12 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_diagnostics/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/lucid_analysis/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/lucid_analysis/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_lsp/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_lsp/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_project/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_project/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/sv_adapter/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/sv_adapter/tests" isTestSource="true" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

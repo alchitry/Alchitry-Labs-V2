@@ -1,0 +1,13 @@
+[package]
+name = "alchitry_project"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+lucid_analysis = { path = "../lucid_analysis" }
+lucid_syntax = { path = "../lucid_syntax" }
+salsa.workspace = true
+sv_adapter = { path = "../sv_adapter" }
+text-size.workspace = true
