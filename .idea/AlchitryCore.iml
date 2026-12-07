@@ -13,6 +13,8 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/acf_syntax/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_boards/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_boards/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_build/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_cli/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_constraints/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_constraints/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_library/src" isTestSource="false" />
@@ -21,6 +23,8 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_lsp/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_project/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_project/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/lucid_sv/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/lucid_sv/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/sv_adapter/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/sv_adapter/tests" isTestSource="true" />
       <excludeFolder url="file://$MODULE_DIR$/target" />

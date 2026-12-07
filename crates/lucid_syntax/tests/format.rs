@@ -112,8 +112,9 @@ fn returns_malformed_source_unchanged() {
 
 #[test]
 fn corpus_formatting_is_idempotent_and_preserves_non_trivia_tokens() {
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/corpus");
-    for file in luc_files(&corpus) {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let corpora = [manifest.join("../alchitry_library/library")];
+    for file in corpora.iter().flat_map(|corpus| luc_files(corpus)) {
         let input = fs::read_to_string(&file).unwrap();
         let formatted = format(&input);
         assert_eq!(

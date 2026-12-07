@@ -3,7 +3,10 @@ mod dff;
 mod instances;
 mod stmts;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use alchitry_diagnostics::{Diagnostic, Label, Origin, Severity};
 use lucid_syntax::ast;
@@ -13,11 +16,11 @@ use text_size::TextRange;
 
 use crate::codes;
 use crate::db::{Db, Diagnostics, Direction, ModuleId, ModuleRef, ParamEnv, Project, SourceFile};
-use crate::eval::{EvalDiagnostic, EvalScope, evaluate};
+use crate::eval::{EvalDiagnostic, EvalScope, Evaluator};
 use crate::global::GlobalScope;
 use crate::index::project_index;
 use crate::scope::Scope;
-use crate::signature::module_interface;
+use crate::signature::{module_interface, module_signature};
 use crate::syntax::parse_file;
 use crate::value::{Constness, ExprInfo, Value, Width};
 
@@ -44,6 +47,31 @@ pub struct ModuleFacts {
     pub instances: Vec<InstanceFact>,
     pub signals: Vec<SignalFact>,
     pub always: Vec<AlwaysFlow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ExpressionType {
+    pub start: u32,
+    pub end: u32,
+    pub info: ExprInfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct DeclarationType {
+    pub name: String,
+    pub kind: SignalKind,
+    pub width: Width,
+    pub signed: bool,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ModuleTypes {
+    pub module: String,
+    pub params: Vec<(String, ExprInfo)>,
+    pub declarations: Vec<DeclarationType>,
+    pub expressions: Vec<ExpressionType>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -101,6 +129,7 @@ pub(crate) struct CheckContext<'db> {
     pub(crate) scope: Scope,
     pub(crate) facts: ModuleFacts,
     pub(crate) widths: HashMap<String, Width>,
+    pub(crate) signedness: HashMap<String, bool>,
     pub(crate) directions: HashMap<String, Direction>,
     pub(crate) declarations: HashMap<String, Declaration>,
     pub(crate) readonly: HashSet<String>,
@@ -108,6 +137,8 @@ pub(crate) struct CheckContext<'db> {
     pub(crate) always_depth: usize,
     pub(crate) current_source: u32,
     pub(crate) next_source: u32,
+    pub(crate) generic: bool,
+    pub(crate) recorder: Option<RefCell<HashMap<TextRange, ExprInfo>>>,
 }
 
 #[salsa::tracked]
@@ -117,9 +148,44 @@ pub fn check_module<'db>(
     module: ModuleId<'db>,
     env: ParamEnv<'db>,
 ) -> ModuleFacts {
+    check_module_inner(db, project, module, env, false, false).0
+}
+
+#[salsa::tracked]
+pub fn module_types<'db>(db: &'db dyn Db, project: Project, module: ModuleId<'db>) -> ModuleTypes {
+    let signature = module_signature(db, project, module);
+    let values: Vec<(String, ExprInfo)> = signature
+        .params
+        .iter()
+        .map(|param| {
+            (
+                param.name.clone(),
+                ExprInfo::undefined(
+                    param
+                        .default
+                        .as_ref()
+                        .map(ExprInfo::width)
+                        .unwrap_or(Width::Unknown),
+                    Constness::Fixed,
+                ),
+            )
+        })
+        .collect();
+    let env = ParamEnv::new(db, values);
+    check_module_inner(db, project, module, env, true, true).1
+}
+
+fn check_module_inner<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    env: ParamEnv<'db>,
+    generic: bool,
+    record_types: bool,
+) -> (ModuleFacts, ModuleTypes) {
     let file = module.file(db);
     if project.extern_files(db).contains(&file) {
-        return ModuleFacts::default();
+        return (ModuleFacts::default(), ModuleTypes::default());
     }
     let parsed = parse_file(db, file);
     let Some(ast_module) = parsed.tree().items().find_map(|item| match item {
@@ -132,7 +198,7 @@ pub fn check_module<'db>(
         }
         _ => None,
     }) else {
-        return ModuleFacts::default();
+        return (ModuleFacts::default(), ModuleTypes::default());
     };
 
     let index = project_index(db, project);
@@ -145,6 +211,7 @@ pub fn check_module<'db>(
         scope: Scope::new(globals),
         facts: ModuleFacts::default(),
         widths: HashMap::new(),
+        signedness: HashMap::new(),
         directions: HashMap::new(),
         declarations: HashMap::new(),
         readonly: HashSet::new(),
@@ -161,6 +228,8 @@ pub fn check_module<'db>(
         always_depth: 0,
         current_source: 0,
         next_source: 1,
+        generic,
+        recorder: record_types.then(|| RefCell::new(HashMap::new())),
     };
 
     for (name, value) in env.values(db) {
@@ -199,6 +268,7 @@ pub fn check_module<'db>(
             undefined_info(width.clone(), port.signed, Constness::Dynamic),
         );
         context.widths.insert(port.name.clone(), width);
+        context.signedness.insert(port.name.clone(), port.signed);
         context.directions.insert(port.name.clone(), port.direction);
         if port.direction == Direction::Input {
             context.readonly.insert(port.name.clone());
@@ -243,7 +313,12 @@ pub fn check_module<'db>(
             context.check_stat(stat);
         }
     }
-    context.facts
+    let module_types = if record_types {
+        context.collect_module_types(module.name(db).clone(), env.values(db).clone(), &ast_module)
+    } else {
+        ModuleTypes::default()
+    };
+    (context.facts, module_types)
 }
 
 impl<'db> CheckContext<'db> {
@@ -293,11 +368,92 @@ impl<'db> CheckContext<'db> {
 
     pub(crate) fn evaluate(&self, expression: &ast::Expr) -> ExprInfo {
         let mut diagnostics = Vec::new();
-        let result = evaluate(expression, &self.scope, &mut diagnostics);
+        let mut evaluator = Evaluator::new(&self.scope, &mut diagnostics);
+        let result = evaluator.evaluate(expression);
+        if let Some(recorder) = &self.recorder {
+            let mut recorder = recorder.borrow_mut();
+            for (syntax, info) in evaluator.into_cache() {
+                recorder.insert(syntax.text_range(), info);
+            }
+        }
         for diagnostic in diagnostics {
             self.emit_eval_diagnostic(diagnostic);
         }
         result
+    }
+
+    fn collect_module_types(
+        &self,
+        module: String,
+        params: Vec<(String, ExprInfo)>,
+        ast_module: &ast::Module,
+    ) -> ModuleTypes {
+        let mut declarations = self
+            .facts
+            .signals
+            .iter()
+            .map(|signal| DeclarationType {
+                name: signal.name.clone(),
+                kind: signal.kind,
+                width: self
+                    .widths
+                    .get(&signal.name)
+                    .cloned()
+                    .unwrap_or(Width::Unknown),
+                signed: self.signedness.get(&signal.name).copied().unwrap_or(false),
+                start: signal.start,
+                end: signal.end,
+            })
+            .collect::<Vec<_>>();
+        for repeat in ast_module
+            .syntax()
+            .descendants()
+            .filter_map(ast::RepeatStat::cast)
+        {
+            let Some(ast::Expr::Signal(signal)) = repeat.expressions().next() else {
+                continue;
+            };
+            let Some(name) = signal.names().next() else {
+                continue;
+            };
+            let range = name.syntax().text_range();
+            declarations.push(DeclarationType {
+                name: name.text(),
+                kind: SignalKind::Temporary,
+                width: Width::Bits(32),
+                signed: true,
+                start: u32::from(range.start()),
+                end: u32::from(range.end()),
+            });
+        }
+        declarations.sort_by_key(|declaration| {
+            (declaration.start, declaration.end, declaration.name.clone())
+        });
+        declarations.dedup_by(|left, right| {
+            left.start == right.start && left.end == right.end && left.name == right.name
+        });
+        let mut expressions = self
+            .recorder
+            .as_ref()
+            .map(|recorder| {
+                recorder
+                    .borrow()
+                    .iter()
+                    .map(|(range, info)| ExpressionType {
+                        start: u32::from(range.start()),
+                        end: u32::from(range.end()),
+                        info: info.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        expressions.sort_by_key(|expression| (expression.start, expression.end));
+        ModuleTypes {
+            module,
+            params,
+            declarations,
+            expressions,
+        }
     }
 
     pub(crate) fn emit_eval_diagnostic(&self, diagnostic: EvalDiagnostic) {

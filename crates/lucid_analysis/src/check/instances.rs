@@ -274,6 +274,8 @@ impl CheckContext<'_> {
             );
             self.widths
                 .insert(format!("{instance_text}.{}", port.name), width.clone());
+            self.signedness
+                .insert(format!("{instance_text}.{}", port.name), port.signed);
             self.scope.add_local(
                 vec![instance_text.clone(), port.name.clone()],
                 ExprInfo::undefined(width, Constness::Dynamic),

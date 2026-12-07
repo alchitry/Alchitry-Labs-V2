@@ -25,11 +25,24 @@ name = "alchitry_boards"
 version = "0.1.0"
 
 [[package]]
+name = "alchitry_build"
+version = "0.1.0"
+dependencies = [
+ "alchitry_boards",
+ "alchitry_constraints",
+ "alchitry_diagnostics",
+ "alchitry_project",
+ "libc",
+ "lucid_sv",
+]
+
+[[package]]
 name = "alchitry_cli"
 version = "0.1.0"
 dependencies = [
  "acf_syntax",
  "alchitry_boards",
+ "alchitry_build",
  "alchitry_diagnostics",
  "alchitry_library",
  "alchitry_lsp",
@@ -69,6 +82,7 @@ name = "alchitry_lsp"
 version = "0.1.0"
 dependencies = [
  "alchitry_boards",
+ "alchitry_build",
  "alchitry_diagnostics",
  "alchitry_library",
  "alchitry_project",
@@ -90,6 +104,7 @@ dependencies = [
  "alchitry_diagnostics",
  "alchitry_library",
  "lucid_analysis",
+ "lucid_sv",
  "lucid_syntax",
  "salsa",
  "serde",
@@ -764,6 +779,21 @@ dependencies = [
  "num-traits",
  "rowan 0.16.1",
  "salsa",
+ "text-size",
+]
+
+[[package]]
+name = "lucid_sv"
+version = "0.1.0"
+dependencies = [
+ "alchitry_diagnostics",
+ "lucid_analysis",
+ "lucid_syntax",
+ "num-bigint",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "sv_adapter",
  "text-size",
 ]
 

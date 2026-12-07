@@ -582,7 +582,13 @@ impl CheckContext<'_> {
             let previous_width = self.widths.get(&name).cloned();
             let width = 32;
             self.widths.insert(name.clone(), Width::Bits(width));
-            if let (Some(count), Some(start), Some(step)) = (count, start, step)
+            if self.generic {
+                self.scope.add_local(
+                    vec![name.clone()],
+                    ExprInfo::undefined(Width::Bits(width), Constness::Fixed),
+                );
+                self.check_block(block);
+            } else if let (Some(count), Some(start), Some(step)) = (count, start, step)
                 && count <= 1024
             {
                 for iteration in 0..count {

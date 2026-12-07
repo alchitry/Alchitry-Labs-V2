@@ -1,0 +1,52 @@
+mod names;
+mod translate;
+pub mod width;
+
+use alchitry_diagnostics::Diagnostic;
+use serde::{Deserialize, Serialize};
+
+pub use translate::translate;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvFile {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalName {
+    pub lucid_name: String,
+    pub sv_name: String,
+    pub kind: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleName {
+    pub lucid_module: String,
+    pub lucid_file: String,
+    pub sv_module: String,
+    pub sv_file: String,
+    pub signals: Vec<SignalName>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameMap {
+    pub modules: Vec<ModuleName>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Translation {
+    pub files: Vec<SvFile>,
+    pub name_map: NameMap,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Translation {
+    pub fn name_map_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(&self.name_map)
+    }
+}
+
+pub(crate) use names::{module_name, parameter_name, signal_name};

@@ -1,0 +1,310 @@
+use std::fmt::Write as _;
+
+use crate::{ConstraintSet, PinConstraint, PinPull, PortType, Selector, TopPorts};
+
+pub fn to_xdc(set: &ConstraintSet) -> String {
+    let mut output = String::new();
+    let mut clocks = Vec::new();
+    for pin in &set.pins {
+        let Some(port) = pin.resolved_port.as_deref() else {
+            continue;
+        };
+        if let Some(fpga_pin) = pin.fpga_pin.as_deref() {
+            writeln!(
+                output,
+                "set_property PACKAGE_PIN {} [get_ports {}]",
+                tcl_value(fpga_pin),
+                tcl_value(port)
+            )
+            .unwrap();
+        }
+        let attributes = &pin.attributes;
+        if let Some(standard) = &attributes.standard {
+            writeln!(
+                output,
+                "set_property IOSTANDARD {} [get_ports {}]",
+                tcl_value(&standard.value),
+                tcl_value(port)
+            )
+            .unwrap();
+        }
+        if let Some(pull) = &attributes.pull {
+            let property = match pull.value {
+                PinPull::Up => "PULLUP",
+                PinPull::Down => "PULLDOWN",
+                PinPull::Keep => "KEEPER",
+            };
+            writeln!(
+                output,
+                "set_property {property} TRUE [get_ports {}]",
+                tcl_value(port)
+            )
+            .unwrap();
+        }
+        if let Some(drive) = &attributes.drive {
+            writeln!(
+                output,
+                "set_property DRIVE {} [get_ports {}]",
+                drive.value,
+                tcl_value(port)
+            )
+            .unwrap();
+        }
+        if let Some(slew) = &attributes.slew {
+            writeln!(
+                output,
+                "set_property SLEW {} [get_ports {}]",
+                tcl_value(&slew.value),
+                tcl_value(port)
+            )
+            .unwrap();
+        }
+        if let Some(diff_term) = &attributes.diff_term {
+            writeln!(
+                output,
+                "set_property DIFF_TERM {} [get_ports {}]",
+                if diff_term.value { "TRUE" } else { "FALSE" },
+                tcl_value(port)
+            )
+            .unwrap();
+        }
+        if let Some(frequency) = &attributes.frequency_hz {
+            let period_ns = 1_000_000_000f64 / frequency.value as f64;
+            let clock_name = format!("clk_{}", pin.port.name);
+            writeln!(
+                output,
+                "create_clock -name {} -period {:.3} [get_ports {}]",
+                tcl_value(&clock_name),
+                period_ns,
+                tcl_value(port)
+            )
+            .unwrap();
+            clocks.push(clock_name);
+        }
+    }
+    if clocks.len() > 1 {
+        let groups = clocks
+            .iter()
+            .map(|clock| format!("-group [get_clocks {}]", tcl_value(clock)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(output, "set_clock_groups -asynchronous {groups}").unwrap();
+    }
+    append_native(&mut output, set);
+    output
+}
+
+pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
+    let mut output = String::new();
+    for pin in &set.pins {
+        let Some(fpga_pin) = pin.fpga_pin.as_deref() else {
+            continue;
+        };
+        let port = pin
+            .port
+            .selectors
+            .is_empty()
+            .then(|| pin.resolved_port.as_deref().map(str::to_owned))
+            .flatten()
+            .or_else(|| pcf_port(pin, top))
+            .or_else(|| pin.resolved_port.clone());
+        if let Some(port) = port {
+            writeln!(
+                output,
+                "set_io {} {}",
+                pcf_value(&port),
+                pcf_value(fpga_pin)
+            )
+            .unwrap();
+        }
+    }
+    append_native(&mut output, set);
+    output
+}
+
+pub fn to_sdc(set: &ConstraintSet) -> String {
+    let mut output = String::new();
+    let mut clocks = Vec::new();
+    for pin in &set.pins {
+        let (Some(port), Some(frequency)) = (
+            pin.resolved_port.as_deref(),
+            pin.attributes.frequency_hz.as_ref(),
+        ) else {
+            continue;
+        };
+        let clock_name = format!("clk_{}", pin.port.name);
+        let period_ns = 1_000_000_000f64 / frequency.value as f64;
+        writeln!(
+            output,
+            "create_clock -name {} -period {:.3} [get_ports {}]",
+            tcl_value(&clock_name),
+            period_ns,
+            tcl_value(port)
+        )
+        .unwrap();
+        clocks.push(clock_name);
+    }
+    if clocks.len() > 1 {
+        let groups = clocks
+            .iter()
+            .map(|clock| format!("-group [get_clocks {}]", tcl_value(clock)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(output, "set_clock_groups -asynchronous {groups}").unwrap();
+    }
+    append_native(&mut output, set);
+    output
+}
+
+fn pcf_port(pin: &PinConstraint, top: &TopPorts) -> Option<String> {
+    if pin.port.selectors.is_empty() {
+        return None;
+    }
+    let port = top.get(&pin.port.name)?;
+    let single_bit = PortType::Bits(1);
+    let mut offset = 0u64;
+    let mut current = &port.width;
+    for selector in &pin.port.selectors {
+        match (selector, current) {
+            (Selector::Index(index), PortType::Array(size, element)) if *index < *size => {
+                offset =
+                    offset.checked_add(u64::from(*index).checked_mul(element.bit_count()?)?)?;
+                current = element;
+            }
+            (Selector::Index(index), PortType::Bits(width)) if *index < *width => {
+                offset = offset.checked_add(u64::from(*index))?;
+                current = &single_bit;
+            }
+            (Selector::Member(member), PortType::Struct(members)) => {
+                let mut found = None;
+                for (member_name, member_type) in members {
+                    if member_name == member {
+                        found = Some(member_type);
+                        break;
+                    }
+                    offset = offset.checked_add(member_type.bit_count()?)?;
+                }
+                current = found?;
+            }
+            _ => return None,
+        }
+    }
+    (current.bit_count()? == 1).then(|| format!("{}[{offset}]", pin.port.name))
+}
+
+fn append_native(output: &mut String, set: &ConstraintSet) {
+    for block in &set.native {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&block.text);
+        if !block.text.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+}
+
+fn tcl_value(value: &str) -> String {
+    format!("{{{}}}", value.replace('\\', "\\\\").replace('}', "\\}"))
+}
+
+fn pcf_value(value: &str) -> String {
+    if value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || "_[]:.".contains(character))
+    {
+        value.to_owned()
+    } else {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alchitry_diagnostics::FileId;
+    use text_size::{TextRange, TextSize};
+
+    use super::{to_pcf, to_sdc, to_xdc};
+    use crate::{
+        ConstraintSet, Located, NativeBlock, PinAttributes, PinConstraint, PinPull, PortDirection,
+        PortPath, PortType, Selector, TopPort, TopPorts,
+    };
+
+    fn set() -> ConstraintSet {
+        ConstraintSet {
+            pins: vec![PinConstraint {
+                port: PortPath {
+                    name: "data".to_owned(),
+                    selectors: vec![Selector::Index(2), Selector::Index(0)],
+                },
+                resolved_port: Some("data[2]".to_owned()),
+                pin: "A2".to_owned(),
+                fpga_pin: Some("M1".to_owned()),
+                bank: Some(3),
+                attributes: PinAttributes {
+                    standard: Some(Located {
+                        value: "LVCMOS33".to_owned(),
+                        file: FileId(1),
+                        range: TextRange::empty(TextSize::from(0)),
+                    }),
+                    pull: Some(Located {
+                        value: PinPull::Up,
+                        file: FileId(1),
+                        range: TextRange::empty(TextSize::from(0)),
+                    }),
+                    drive: Some(Located {
+                        value: 8,
+                        file: FileId(1),
+                        range: TextRange::empty(TextSize::from(0)),
+                    }),
+                    slew: None,
+                    frequency_hz: Some(Located {
+                        value: 100_000_000,
+                        file: FileId(1),
+                        range: TextRange::empty(TextSize::from(0)),
+                    }),
+                    diff_term: None,
+                },
+                file: FileId(1),
+                range: TextRange::empty(TextSize::from(0)),
+            }],
+            native: vec![NativeBlock {
+                text: "set_property PACKAGE_PIN N1 [get_ports rst]".to_owned(),
+                file: FileId(1),
+                range: TextRange::empty(TextSize::from(0)),
+            }],
+        }
+    }
+
+    #[test]
+    fn xdc_and_sdc_export_timing_and_native_constraints() {
+        let constraints = set();
+        let xdc = to_xdc(&constraints);
+        assert!(xdc.contains("set_property PACKAGE_PIN {M1} [get_ports {data[2]}]"));
+        assert!(xdc.contains("set_property IOSTANDARD {LVCMOS33}"));
+        assert!(xdc.contains("set_property PULLUP TRUE"));
+        assert!(xdc.contains("set_property DRIVE 8"));
+        assert!(xdc.contains("create_clock -name {clk_data} -period 10.000"));
+        assert!(xdc.contains("set_property PACKAGE_PIN N1"));
+        let sdc = to_sdc(&constraints);
+        assert!(sdc.contains("create_clock -name {clk_data} -period 10.000"));
+        assert!(sdc.contains("set_property PACKAGE_PIN N1"));
+    }
+
+    #[test]
+    fn pcf_uses_flattened_top_bit_index() {
+        let mut constraints = set();
+        constraints.pins[0].resolved_port = None;
+        constraints.native.clear();
+        let top = TopPorts {
+            ports: vec![TopPort {
+                name: "data".to_owned(),
+                direction: PortDirection::Output,
+                width: PortType::Array(4, Box::new(PortType::Bits(8))),
+                file: FileId(2),
+                range: TextRange::empty(TextSize::from(0)),
+            }],
+        };
+        assert_eq!(to_pcf(&constraints, &top), "set_io data[16] M1\n");
+    }
+}

@@ -67,6 +67,10 @@ impl CheckContext<'_> {
             return;
         }
         self.widths.insert(name_text.clone(), value.width());
+        self.signedness.insert(
+            name_text.clone(),
+            matches!(&value.value, Value::Bits(bits) if bits.signed),
+        );
         self.readonly.insert(name_text.clone());
         self.scope.add_local(vec![name_text], value);
     }
@@ -90,6 +94,8 @@ impl CheckContext<'_> {
             true,
         );
         let width = self.resolve_width(signal.width());
+        self.signedness
+            .insert(name_text.clone(), signal.is_signed());
         if let Some(initializer) = signal.init() {
             let value = self.evaluate(&initializer);
             self.record_reads(&initializer);
@@ -118,6 +124,7 @@ impl CheckContext<'_> {
         self.check_declaration_name(&name_text, range, false);
         self.declare(&name_text, range, false);
         let width = self.resolve_width(dff.width());
+        self.signedness.insert(name_text.clone(), dff.is_signed());
         for field in ["d", "q", "clk", "rst", "arst"] {
             let path = vec![name_text.clone(), field.to_owned()];
             let field_width = if matches!(field, "clk" | "rst" | "arst") {
@@ -127,6 +134,8 @@ impl CheckContext<'_> {
             };
             self.widths
                 .insert(format!("{name_text}.{field}"), field_width.clone());
+            self.signedness
+                .insert(format!("{name_text}.{field}"), dff.is_signed());
             self.scope.add_local(
                 path,
                 undefined_info(field_width, dff.is_signed(), Constness::Dynamic),

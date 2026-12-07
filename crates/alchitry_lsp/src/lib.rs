@@ -2,9 +2,15 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
 };
 
 use alchitry_boards::Board;
+use alchitry_build::{BuildConfig, prepare as prepare_build, run_prepared};
 use alchitry_diagnostics::{Diagnostic as CoreDiagnostic, FileId, LineIndex, Origin, Severity};
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
@@ -60,7 +66,7 @@ pub fn run(connection: Connection) -> Result<(), String> {
                     {
                         break 'server;
                     }
-                    let response = match handle_request(&mut state, &request) {
+                    let response = match handle_request(&mut state, &request, &connection) {
                         Ok(result) => Response::new_ok(request.id.clone(), result),
                         Err(error) => {
                             Response::new_err(request.id.clone(), error.code, error.message)
@@ -136,6 +142,13 @@ struct ServerState {
     versions: HashMap<String, i32>,
     published: HashSet<String>,
     project_changed: bool,
+    build_config: BuildConfig,
+    active_build: Option<ActiveBuild>,
+}
+
+struct ActiveBuild {
+    cancelled: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
 }
 
 impl ServerState {
@@ -180,6 +193,8 @@ impl ServerState {
             versions: HashMap::new(),
             published: HashSet::new(),
             project_changed: false,
+            build_config: BuildConfig::default(),
+            active_build: None,
         };
         state.apply_options(&initialization_options, true);
         state.scan_roots();
@@ -203,6 +218,24 @@ impl ServerState {
         } else if initial {
             self.lint_enabled = true;
             self.workspace.set_lint_enabled(true);
+        }
+
+        let root = self.roots.first().cloned().unwrap_or_default();
+        if initial || options.get("vivadoPath").is_some() {
+            self.build_config.vivado_path = option_path(options, "vivadoPath", &root);
+        }
+        if initial || options.get("iceCubePath").is_some() {
+            self.build_config.icecube_path = option_path(options, "iceCubePath", &root);
+        }
+        if initial || options.get("iceCubeLicense").is_some() {
+            self.build_config.icecube_license = option_path(options, "iceCubeLicense", &root);
+        }
+        if initial || options.get("tclshPath").is_some() {
+            self.build_config.tclsh_path = option_command(options, "tclshPath", &root)
+                .unwrap_or_else(|| PathBuf::from("tclsh"));
+        }
+        if let Some(jobs) = options.get("jobs").and_then(Value::as_u64) {
+            self.build_config.jobs = usize::try_from(jobs).unwrap_or(1).max(1);
         }
 
         if initial || options.get("project").is_some() {
@@ -520,6 +553,17 @@ impl ServerState {
         self.published = current;
         Ok(())
     }
+
+    fn cancel_build(&self) -> bool {
+        if let Some(build) = &self.active_build
+            && build.running.load(Ordering::Acquire)
+        {
+            build.cancelled.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn handle_notification(state: &mut ServerState, notification: Notification) -> bool {
@@ -638,13 +682,23 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
                 true
             })
             .unwrap_or(false),
+        "alchitry/cancelBuild" => {
+            state.cancel_build();
+            false
+        }
         _ => false,
     }
 }
 
 #[allow(clippy::mutable_key_type)]
-fn handle_request(state: &mut ServerState, request: &Request) -> Result<Value, ServerError> {
+fn handle_request(
+    state: &mut ServerState,
+    request: &Request,
+    connection: &Connection,
+) -> Result<Value, ServerError> {
     match request.method.as_str() {
+        "alchitry/build" => start_build(state, request, connection),
+        "alchitry/cancelBuild" => Ok(json!({ "cancelled": state.cancel_build() })),
         "textDocument/formatting" => {
             let params: DocumentFormattingParams = decode_params(&request.params)?;
             let (path, file_id) = state
@@ -859,6 +913,74 @@ fn handle_request(state: &mut ServerState, request: &Request) -> Result<Value, S
     }
 }
 
+fn start_build(
+    state: &mut ServerState,
+    request: &Request,
+    connection: &Connection,
+) -> Result<Value, ServerError> {
+    if state
+        .active_build
+        .as_ref()
+        .is_some_and(|build| build.running.load(Ordering::Acquire))
+    {
+        return Err(ServerError::invalid_params("a build is already running"));
+    }
+    let root = request
+        .params
+        .get("directory")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| state.project_path.clone())
+        .or_else(|| state.roots.first().cloned())
+        .ok_or_else(|| ServerError::invalid_params("no project or workspace directory is open"))?;
+    let directory = if has_extension(&root, "alp") {
+        root.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("build")
+    } else {
+        root.join("build")
+    };
+    let prepared = prepare_build(&mut state.workspace, &directory)
+        .map_err(|error| ServerError::invalid_params(error.to_string()))?;
+    let config = state.build_config.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+    state.active_build = Some(ActiveBuild {
+        cancelled: cancelled.clone(),
+        running: running.clone(),
+    });
+    let sender = connection.sender.clone();
+    thread::spawn(move || {
+        let output_sender = sender.clone();
+        let result = run_prepared(prepared, &config, &cancelled, |line| {
+            let _ = output_sender.send(Message::Notification(Notification::new(
+                "alchitry/buildOutput".to_owned(),
+                json!({ "text": line }),
+            )));
+        });
+        running.store(false, Ordering::Release);
+        let result = match result {
+            Ok(result) => json!({
+                "success": true,
+                "status": result.status.code(),
+                "directory": result.prepared.directory.display().to_string(),
+                "bitstream": result.bitstream.map(|path| path.display().to_string()),
+                "timing": result.timing.map(|timing| json!({
+                    "constraintsMet": timing.constraints_met,
+                    "wnsNs": timing.wns_ns,
+                    "tnsNs": timing.tns_ns,
+                })),
+            }),
+            Err(error) => json!({ "success": false, "error": error.to_string() }),
+        };
+        let _ = sender.send(Message::Notification(Notification::new(
+            "alchitry/buildFinished".to_owned(),
+            result,
+        )));
+    });
+    Ok(json!({ "started": true }))
+}
+
 fn project_info_value(state: &ServerState) -> Value {
     let Some(info) = state.workspace.project_info() else {
         return json!({
@@ -910,7 +1032,27 @@ fn project_info_value(state: &ServerState) -> Value {
             })
         }),
         "files": files,
-        "ipCores": info.ip_cores.iter().map(|core| json!({"name": core.name, "files": core.files.iter().map(|file| file.0).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+        "ipCores": info.ip_cores.iter().map(|core| {
+            let path_value = |path: &Path| json!({
+                "path": path.display().to_string(),
+                "uri": path_to_uri(path).map(|uri| uri.to_string()).unwrap_or_default(),
+            });
+            let stub = core.stub.and_then(|id| state.workspace.file(id)).map(|file| json!({
+                "id": file.id.0,
+                "path": file.path.display().to_string(),
+                "uri": path_to_uri(&file.path).map(|uri| uri.to_string()).unwrap_or_default(),
+            }));
+            json!({
+                "name": core.name,
+                "vlnv": core.vlnv,
+                "part": core.part,
+                "stub": stub,
+                "xci": core.xci.as_deref().map(path_value),
+                "files": core.files.iter().map(|path| path_value(path)).collect::<Vec<_>>(),
+                "simSources": core.sim_sources.iter().map(|path| path_value(path)).collect::<Vec<_>>(),
+                "generated": core.generated,
+            })
+        }).collect::<Vec<_>>(),
         "candidates": candidates,
     })
 }
@@ -977,6 +1119,7 @@ fn convert_diagnostic(
             Origin::SystemVerilog => "SystemVerilog".to_owned(),
             Origin::Constraint => "Constraint".to_owned(),
             Origin::Project => "Alchitry Project".to_owned(),
+            Origin::Translator => "Lucid translator".to_owned(),
         }),
         message,
         related_information: Some(related_information.collect()),
@@ -1013,6 +1156,37 @@ fn normalize_path(path: &Path) -> PathBuf {
         std::env::current_dir().unwrap_or_default().join(path)
     };
     fs::canonicalize(&absolute).unwrap_or(absolute)
+}
+
+fn option_path(options: &Value, key: &str, root: &Path) -> Option<PathBuf> {
+    let path = PathBuf::from(options.get(key)?.as_str()?.trim());
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    Some(normalize_path(&path))
+}
+
+fn option_command(options: &Value, key: &str, root: &Path) -> Option<PathBuf> {
+    let value = options.get(key)?.as_str()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    if path.is_absolute() || path.components().count() > 1 {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        };
+        Some(normalize_path(&path))
+    } else {
+        Some(path)
+    }
 }
 
 fn uri_to_path(uri: &Uri) -> Result<PathBuf, String> {

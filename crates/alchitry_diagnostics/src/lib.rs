@@ -35,6 +35,7 @@ pub enum Origin {
     SystemVerilog,
     Constraint,
     Project,
+    Translator,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -6,12 +6,7 @@ use std::{
 use include_dir::{Dir, DirEntry, include_dir};
 use serde::Deserialize;
 
-static LUCID_COMPONENTS: Dir<'static> =
-    include_dir!("$CARGO_MANIFEST_DIR/../lucid_syntax/test_data/corpus/library/components");
-static SV_COMPONENTS: Dir<'static> =
-    include_dir!("$CARGO_MANIFEST_DIR/../sv_adapter/test_data/corpus/library/components");
-static ACF_COMPONENTS: Dir<'static> =
-    include_dir!("$CARGO_MANIFEST_DIR/../acf_syntax/test_data/corpus");
+static COMPONENTS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/library/components");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComponentSource {
@@ -144,15 +139,7 @@ impl ComponentLibrary {
 
 fn builtin_files() -> Vec<(String, &'static [u8])> {
     let mut files = Vec::new();
-    collect_embedded(&LUCID_COMPONENTS, "", &mut files);
-    collect_embedded(&SV_COMPONENTS, "", &mut files);
-    let mut constraints = Vec::new();
-    collect_embedded(&ACF_COMPONENTS, "", &mut constraints);
-    files.extend(
-        constraints
-            .into_iter()
-            .map(|(path, bytes)| (format!("Constraints/{path}"), bytes)),
-    );
+    collect_embedded(&COMPONENTS, "", &mut files);
     files.sort_by(|left, right| left.0.cmp(&right.0));
     files
 }

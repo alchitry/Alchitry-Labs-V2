@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 acf_syntax = { path = "../acf_syntax" }
+alchitry_build = { path = "../alchitry_build" }
 alchitry_boards = { path = "../alchitry_boards" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_library = { path = "../alchitry_library" }

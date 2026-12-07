@@ -17,6 +17,8 @@
     "onLanguage:acf",
     "workspaceContains:**/*.alp",
     "onCommand:alchitry.openProject",
+    "onCommand:alchitry.build",
+    "onCommand:alchitry.cancelBuild",
     "onView:alchitry.project"
   ],
   "main": "./out/extension.js",
@@ -201,6 +203,32 @@
           },
           "default": [],
           "description": "Additional component directories searched after the embedded built-in library."
+        },
+        "alchitry.vivadoPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Vivado installation directory or executable path."
+        },
+        "alchitry.iceCubePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional iCEcube2 installation directory."
+        },
+        "alchitry.iceCubeLicense": {
+          "type": "string",
+          "default": "",
+          "description": "Optional iCEcube2 license file path."
+        },
+        "alchitry.tclshPath": {
+          "type": "string",
+          "default": "tclsh",
+          "description": "Tcl interpreter used for the iCEcube2 flow."
+        },
+        "alchitry.jobs": {
+          "type": "number",
+          "default": 1,
+          "minimum": 1,
+          "description": "Parallel synthesis jobs used by iCEcube2."
         }
       }
     },
@@ -208,6 +236,14 @@
       {
         "command": "alchitry.openProject",
         "title": "Alchitry: Open Project"
+      },
+      {
+        "command": "alchitry.build",
+        "title": "Alchitry: Build Project"
+      },
+      {
+        "command": "alchitry.cancelBuild",
+        "title": "Alchitry: Cancel Build"
       }
     ],
     "views": {

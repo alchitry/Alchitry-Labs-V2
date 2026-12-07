@@ -3,7 +3,8 @@ use std::{fs, path::Path};
 use acf_syntax::parse;
 
 fn corpus_files() -> Vec<std::path::PathBuf> {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/corpus");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../alchitry_library/library/components/Constraints");
     let mut files: Vec<_> = fs::read_dir(directory)
         .unwrap()
         .map(|entry| entry.unwrap().path())

@@ -1,0 +1,15 @@
+[package]
+name = "alchitry_build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alchitry_boards = { path = "../alchitry_boards" }
+alchitry_constraints = { path = "../alchitry_constraints" }
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+alchitry_project = { path = "../alchitry_project" }
+lucid_sv = { path = "../lucid_sv" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

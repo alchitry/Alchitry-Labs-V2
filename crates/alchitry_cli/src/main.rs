@@ -7,6 +7,7 @@ use std::{
 };
 
 use alchitry_boards::Board;
+use alchitry_build::{BuildConfig, build as build_project};
 use alchitry_diagnostics::{LineIndex, Severity, render_rich, render_short};
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
@@ -36,6 +37,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
         Some(command) if command == OsStr::new("parse") => run_parse(&args[1..]),
         Some(command) if command == OsStr::new("check") => run_check(&args[1..]),
         Some(command) if command == OsStr::new("project") => run_project(&args[1..]),
+        Some(command) if command == OsStr::new("translate") => run_translate(&args[1..]),
+        Some(command) if command == OsStr::new("build") => run_build(&args[1..]),
         _ => Err(usage_error().into()),
     }
 }
@@ -254,6 +257,148 @@ fn run_project(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     ))
 }
 
+fn run_translate(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+    let path = PathBuf::from(args.first().ok_or_else(usage_error)?);
+    let mut output_directory = None;
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--out" {
+            index += 1;
+            output_directory = Some(PathBuf::from(args.get(index).ok_or_else(usage_error)?));
+        } else {
+            return Err(usage_error().into());
+        }
+        index += 1;
+    }
+    if !has_extension(&path, "alp") {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            "translate expects a .alp project file",
+        )
+        .into());
+    }
+    let text = fs::read_to_string(&path)?;
+    let mut workspace = Workspace::new();
+    workspace.load_project(path.clone(), text, &ComponentLibrary::default());
+    let diagnostics = workspace.diagnostics();
+    print_project_diagnostics(&workspace, &diagnostics);
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        return Ok(1);
+    }
+    let translation = workspace.translate();
+    print_project_diagnostics(&workspace, &translation.diagnostics);
+    if translation
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        return Ok(1);
+    }
+    let directory = output_directory.unwrap_or_else(|| {
+        path.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("build")
+            .join("source")
+    });
+    fs::create_dir_all(&directory)?;
+    for file in &translation.files {
+        fs::write(directory.join(&file.name), &file.text)?;
+        println!("{}", directory.join(&file.name).display());
+    }
+    fs::write(
+        directory.join("name_map.json"),
+        translation.name_map_json()?,
+    )?;
+    Ok(0)
+}
+
+fn run_build(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+    let path = PathBuf::from(args.first().ok_or_else(usage_error)?);
+    if !has_extension(&path, "alp") {
+        return Err(
+            IoError::new(ErrorKind::InvalidInput, "build expects a .alp project file").into(),
+        );
+    }
+    let mut config = BuildConfig::default();
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].to_str() {
+            Some("--vivado") => {
+                index += 1;
+                config.vivado_path = Some(PathBuf::from(args.get(index).ok_or_else(usage_error)?));
+            }
+            Some("--icecube") => {
+                index += 1;
+                config.icecube_path = Some(PathBuf::from(args.get(index).ok_or_else(usage_error)?));
+            }
+            Some("--icecube-license") => {
+                index += 1;
+                config.icecube_license =
+                    Some(PathBuf::from(args.get(index).ok_or_else(usage_error)?));
+            }
+            Some("--tclsh") => {
+                index += 1;
+                config.tclsh_path = PathBuf::from(args.get(index).ok_or_else(usage_error)?);
+            }
+            Some("--jobs") => {
+                index += 1;
+                config.jobs = args
+                    .get(index)
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(usage_error)?
+                    .parse()?;
+                if config.jobs == 0 {
+                    return Err(
+                        IoError::new(ErrorKind::InvalidInput, "--jobs must be positive").into(),
+                    );
+                }
+            }
+            _ => return Err(usage_error().into()),
+        }
+        index += 1;
+    }
+    let text = fs::read_to_string(&path)?;
+    let mut workspace = Workspace::new();
+    workspace.load_project(path.clone(), text, &ComponentLibrary::default());
+    let directory = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("build");
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let result = build_project(&mut workspace, &directory, &config, &cancelled, |line| {
+        println!("{line}")
+    })?;
+    println!("Build completed: {}", result.prepared.directory.display());
+    if let Some(bitstream) = result.bitstream {
+        println!("Bitstream: {}", bitstream.display());
+    }
+    if let Some(timing) = result.timing {
+        println!("Timing constraints met: {}", timing.constraints_met);
+        if let Some(wns) = timing.wns_ns {
+            println!("Worst negative slack: {wns} ns");
+        }
+        if let Some(tns) = timing.tns_ns {
+            println!("Total negative slack: {tns} ns");
+        }
+    }
+    Ok(0)
+}
+
+fn print_project_diagnostics(
+    workspace: &Workspace,
+    diagnostics: &[alchitry_diagnostics::Diagnostic],
+) {
+    for diagnostic in diagnostics {
+        if let Some(file) = workspace.file(diagnostic.file) {
+            let line_index = LineIndex::new(&file.text);
+            println!("{}", render_short(diagnostic, &file.path, &line_index));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OutputFormat {
     Short,
@@ -382,6 +527,6 @@ fn print_acf_tokens(text: &str) {
 fn usage_error() -> IoError {
     IoError::new(
         ErrorKind::InvalidInput,
-        "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]...",
+        "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--tclsh path] [--jobs n]",
     )
 }

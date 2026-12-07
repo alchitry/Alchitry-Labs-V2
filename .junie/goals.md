@@ -63,10 +63,25 @@ In general the [Alchitry Labs V2 Source](https://github.com/alchitry/Alchitry-La
 10. Add support for Python testbenches and simulation
     1. It should use `marlin` to simulate the fully translated code.
     2. Simulation needs to support interactive simulators like the current Lucid simulator and virtual Io board
+    3. Create a plan outline what a Python testbench could look like
 11. Create a GUI using `gpui-kit` that matches the current Alchitry Labs V2 IDE.
-    1. This should have drag and droppable tabs.
-    2. A full code editor with syntax highlighting and autocomplete.
-    3. Git integration
+    1. Match the current Alchitry Labs style and layout as close as possible.
+    2. This should have drag and droppable tabs and resizable areas like the current Alchitry Labs V2 IDE.
+    3. A full code editor
+       1. Syntax highlighting
+       2. Autocomplete
+       3. CTRL+Click to definition
+       4. Hover for messages
+       5. Should be able to be split into multiple panes (horizontal and vertical)
+    4. It doesn't need to have full feature parity with the current Alchitry Labs V2 IDE. Implement the following.
+       1. Open project
+       2. Project creation
+          1. Project templates are in the `alchitry_library` crate as part of the component library.
+       3. Project save as
+       4. New source file (Lucid, SystemVerilog, ACF)
+       5. New testbench
+       6. Run simulation (no waveforms yet, just text output)
+       7. Build project
 12. Add support for debugging
     1. This requires providing a netlist that the user can select signals from. These signals are then routed to the
        top-level module and into a special debug core that is added.

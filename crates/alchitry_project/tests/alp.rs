@@ -15,20 +15,55 @@ fn v2_project_loads_disk_component_constraint_and_ip_files() {
     let path = clean_project_path();
     let text = std::fs::read_to_string(&path).unwrap();
     let mut workspace = Workspace::new();
-    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+    let info = workspace.load_project(path.clone(), text, &ComponentLibrary::default());
 
     assert_eq!(info.name, "Clean Project");
     assert_eq!(info.board, Some(Board::Au));
     assert_eq!(info.top.as_deref(), Some("alchitry_top"));
     assert_eq!(info.ip_cores.len(), 1);
     assert_eq!(info.ip_cores[0].name, "clk_wiz_0");
+    assert_eq!(
+        workspace.file(info.ip_cores[0].stub.unwrap()).unwrap().role,
+        FileRole::IpStub
+    );
+    assert_eq!(
+        info.ip_cores[0].xci.as_deref(),
+        Some(path.parent().unwrap().join("ip/clk_wiz_0.xci").as_path())
+    );
+    assert_eq!(
+        info.ip_cores[0].vlnv.as_deref(),
+        Some("xilinx.com:ip:clk_wiz:6.0")
+    );
+    assert_eq!(info.ip_cores[0].part.as_deref(), Some("xc7a35tftg256-1"));
+    assert!(
+        info.ip_cores[0]
+            .sim_sources
+            .iter()
+            .any(|source| { source.ends_with("clk_wiz_0_sim_netlist.v") })
+    );
+    assert!(
+        info.ip_cores[0]
+            .files
+            .iter()
+            .any(|file| file.ends_with("clk_wiz_0.veo"))
+    );
     assert!(info.files.iter().any(|file| {
         file.path.ends_with("reset_conditioner.luc") && file.role == FileRole::Library
     }));
     assert!(
         info.files
             .iter()
-            .any(|file| { file.path.ends_with("clk_wiz_0.luc") && file.role == FileRole::Extern })
+            .any(|file| { file.path.ends_with("clk_wiz_0.luc") && file.role == FileRole::IpStub })
+    );
+    let build_inputs = workspace.build_inputs();
+    assert_eq!(build_inputs.board, Some(Board::Au));
+    assert_eq!(build_inputs.top.as_deref(), Some("alchitry_top"));
+    assert_eq!(build_inputs.ip_cores.len(), 1);
+    assert!(
+        build_inputs
+            .source_files
+            .iter()
+            .all(|file| file.role != FileRole::IpStub)
     );
 
     let diagnostics = workspace.diagnostics();
@@ -42,6 +77,89 @@ fn v2_project_loads_disk_component_constraint_and_ip_files() {
         diagnostics
             .iter()
             .all(|diagnostic| diagnostic.code != "C0501")
+    );
+
+    workspace.set_board(Some(Board::Cu));
+    assert!(
+        workspace
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0012")
+    );
+}
+
+#[test]
+fn missing_ip_stub_and_xci_are_reported() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/missing_ip/missing.alp");
+    let text = r#"{"project":{"type":"V1.3","projectName":"Missing IP","board":"Alchitry Au","ipCores":[{"name":"missing_core"}]}}"#;
+    let mut workspace = Workspace::new();
+    workspace.load_project(path, text, &ComponentLibrary::default());
+
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0010")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0011")
+    );
+}
+
+#[test]
+fn top_port_interface_uses_the_effective_top_override() {
+    let mut workspace = Workspace::new();
+    workspace
+        .upsert_file(
+            "tops.luc",
+            "module first (input a) {}\nmodule selected (input b[4]) {}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    workspace.set_top(Some("selected".to_owned()));
+
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{diagnostics:#?}"
+    );
+
+    let ports = workspace.top_ports().expect("effective top has ports");
+
+    assert_eq!(ports.ports.len(), 1);
+    assert_eq!(ports.ports[0].name, "b");
+}
+
+#[test]
+fn ip_stub_declarations_are_navigation_targets_but_read_only() {
+    let mut workspace = Workspace::new();
+    let source = workspace
+        .upsert_file(
+            "top.luc",
+            "module top () { ip_core core() }\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let stub = workspace
+        .upsert_file("ip/ip_core.luc", "module ip_core () {}\n", FileRole::IpStub)
+        .unwrap();
+    let source_text = workspace.file(source).unwrap().text.clone();
+    let offset = source_text.find("ip_core").unwrap();
+
+    let definition = workspace
+        .definition(source, TextSize::from(offset as u32))
+        .expect("IP stub module should be a definition target");
+    assert_eq!(definition.file, stub);
+    assert!(
+        workspace
+            .rename(source, TextSize::from(offset as u32), "renamed_ip")
+            .unwrap_err()
+            .contains("read-only")
     );
 }
 

@@ -11,6 +11,7 @@ alchitry_constraints = { path = "../alchitry_constraints" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_library = { path = "../alchitry_library" }
 lucid_analysis = { path = "../lucid_analysis" }
+lucid_sv = { path = "../lucid_sv" }
 lucid_syntax = { path = "../lucid_syntax" }
 salsa.workspace = true
 serde.workspace = true

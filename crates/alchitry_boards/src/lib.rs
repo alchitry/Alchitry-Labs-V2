@@ -22,6 +22,12 @@ pub enum FpgaFamily {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Toolchain {
+    Vivado,
+    IceCube2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BoardSide {
     Top,
     Bottom,
@@ -159,6 +165,34 @@ impl Board {
         match self {
             Self::Cu | Self::CuV2 => FpgaFamily::Ice40,
             _ => FpgaFamily::Artix7,
+        }
+    }
+
+    pub const fn toolchain(self) -> Toolchain {
+        match self.family() {
+            FpgaFamily::Artix7 => Toolchain::Vivado,
+            FpgaFamily::Ice40 => Toolchain::IceCube2,
+        }
+    }
+
+    pub const fn ice_device(self) -> Option<&'static str> {
+        match self.family() {
+            FpgaFamily::Ice40 => Some("iCE40HX8K"),
+            FpgaFamily::Artix7 => None,
+        }
+    }
+
+    pub const fn ice_package(self) -> Option<&'static str> {
+        match self.family() {
+            FpgaFamily::Ice40 => Some("CB132"),
+            FpgaFamily::Artix7 => None,
+        }
+    }
+
+    pub const fn spi_bus_width(self) -> u8 {
+        match self.family() {
+            FpgaFamily::Ice40 => 1,
+            FpgaFamily::Artix7 => 4,
         }
     }
 

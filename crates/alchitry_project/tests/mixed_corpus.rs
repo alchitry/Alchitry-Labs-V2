@@ -10,20 +10,18 @@ use alchitry_project::{FileRole, Workspace};
 #[test]
 fn component_library_with_vendored_sv_and_vivado_stubs_has_no_errors() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest.parent().unwrap();
-    let lucid_components = workspace_root.join("lucid_syntax/test_data/corpus/library/components");
-    let sv_components = manifest.join("../sv_adapter/test_data/corpus/library/components");
+    let components = manifest.join("../alchitry_library/library/components");
     let unisim_stubs = manifest.join("../sv_adapter/test_data/externs/unisim_stubs.v");
     let vivado_stubs = manifest.join("test_data/externs/vivado_ip_stubs.sv");
     let mut sv_files = Vec::new();
-    collect_files(&sv_components, "v", &mut sv_files).unwrap();
+    collect_files(&components, "v", &mut sv_files).unwrap();
     let sv_module_stems: HashSet<_> = sv_files
         .iter()
         .filter_map(|path| path.file_stem()?.to_str().map(str::to_owned))
         .collect();
 
     let mut lucids = Vec::new();
-    collect_files(&lucid_components, "luc", &mut lucids).unwrap();
+    collect_files(&components, "luc", &mut lucids).unwrap();
     let mut workspace = Workspace::new();
     for path in lucids {
         if path

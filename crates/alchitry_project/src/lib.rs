@@ -24,6 +24,7 @@ use text_size::{TextRange, TextSize};
 
 mod alp;
 mod symbols;
+mod xci;
 
 pub use alp::{IpCoreInfo, ProjectFileInfo, ProjectInfo};
 pub use symbols::{SymbolKey, SymbolOccurrence};
@@ -43,6 +44,7 @@ pub enum FileRole {
     Source,
     Extern,
     Library,
+    IpStub,
 }
 
 #[derive(Clone)]
@@ -53,6 +55,15 @@ pub struct WorkspaceFile {
     pub language: Language,
     pub role: FileRole,
     source: SourceFile,
+}
+
+#[derive(Clone)]
+pub struct BuildInputs {
+    pub board: Option<Board>,
+    pub top: Option<String>,
+    pub source_files: Vec<WorkspaceFile>,
+    pub constraint_files: Vec<WorkspaceFile>,
+    pub ip_cores: Vec<IpCoreInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +235,38 @@ impl Workspace {
         self.files.values()
     }
 
+    pub fn build_inputs(&self) -> BuildInputs {
+        let source_files = self
+            .files
+            .values()
+            .filter(|file| {
+                matches!(file.role, FileRole::Source | FileRole::Library)
+                    && matches!(
+                        file.language,
+                        Language::Lucid | Language::SystemVerilog | Language::SystemVerilogHeader
+                    )
+            })
+            .cloned()
+            .collect();
+        let constraint_files = self
+            .files
+            .values()
+            .filter(|file| matches!(file.language, Language::Acf | Language::NativeConstraint(_)))
+            .cloned()
+            .collect();
+        BuildInputs {
+            board: self.board,
+            top: self.effective_top().map(str::to_owned),
+            source_files,
+            constraint_files,
+            ip_cores: self
+                .project_info
+                .as_ref()
+                .map(|info| info.ip_cores.clone())
+                .unwrap_or_default(),
+        }
+    }
+
     pub fn diagnostics(&mut self) -> Vec<Diagnostic> {
         self.refresh_sv_analysis();
 
@@ -240,6 +283,7 @@ impl Workspace {
                 .cloned(),
         );
         diagnostics.extend(self.project_load_diagnostics.iter().cloned());
+        diagnostics.extend(self.ip_core_part_diagnostics());
         diagnostics.extend(self.constraint_diagnostics());
         sort_and_dedup(&mut diagnostics, |file| {
             self.file(file)
@@ -255,6 +299,17 @@ impl Workspace {
             .as_ref()
             .map(|cache| cache.set.clone())
             .unwrap_or_default()
+    }
+
+    pub fn translate(&self) -> lucid_sv::Translation {
+        lucid_sv::translate(&self.db, self.project)
+    }
+
+    pub fn top_ports(&mut self) -> Option<TopPorts> {
+        self.refresh_sv_analysis();
+        self.effective_top()?;
+        let interface = top_interface(&self.db, self.project)?;
+        Some(self.constraint_top_ports(&interface))
     }
 
     fn refresh_sv_analysis(&mut self) {
@@ -513,9 +568,9 @@ impl Workspace {
         }
         if occurrences.iter().any(|occurrence| {
             self.file(occurrence.file)
-                .is_some_and(|file| file.role == FileRole::Library)
+                .is_some_and(|file| matches!(file.role, FileRole::Library | FileRole::IpStub))
         }) {
-            return Err("symbol is used by a read-only component library file".to_owned());
+            return Err("symbol is used by a read-only component or IP core file".to_owned());
         }
         if occurrences
             .iter()
@@ -606,7 +661,7 @@ impl Workspace {
         {
             match file.role {
                 FileRole::Source | FileRole::Library => files.push(file.source),
-                FileRole::Extern => extern_files.push(file.source),
+                FileRole::Extern | FileRole::IpStub => extern_files.push(file.source),
             }
         }
         if self.project.files(&self.db).as_slice() != files.as_slice() {

@@ -11,7 +11,7 @@ use salsa::Setter as _;
 #[test]
 fn component_library_checks_without_errors_using_xilinx_stubs() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let corpus = root.join("../lucid_syntax/test_data/corpus/library/components");
+    let corpus = root.join("../alchitry_library/library/components");
     let stubs = root.join("test_data/externs/xilinx.luc");
     let (diagnostics, paths) = check_project(&[corpus], &[stubs], None)?;
     let errors: Vec<_> = diagnostics
@@ -30,7 +30,7 @@ fn component_library_checks_without_errors_using_xilinx_stubs() -> Result<(), Bo
 #[test]
 fn every_example_project_checks_with_components_and_xilinx_stubs() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let corpus = root.join("../lucid_syntax/test_data/corpus/library");
+    let corpus = root.join("../alchitry_library/library");
     let components = corpus.join("components");
     let projects = corpus.join("projects/Lucid");
     let stubs = root.join("test_data/externs/xilinx.luc");
@@ -127,8 +127,7 @@ fn format_errors(errors: &[&alchitry_diagnostics::Diagnostic], paths: &[PathBuf]
 #[test]
 fn semantic_checking_survives_every_prefix_truncation_of_corpus_files() -> Result<(), Box<dyn Error>>
 {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../lucid_syntax/test_data/corpus/library/components");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library/components");
     let paths = [
         root.join("Conditioning/reset_conditioner.luc"),
         root.join("Internal/xilinx_probe.luc"),

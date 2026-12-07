@@ -28,9 +28,19 @@ fn corpus_directory(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn corpus_files(name: &str) -> Vec<PathBuf> {
+    let mut files = luc_files(&corpus_directory(name));
+    if name == "corpus" {
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library");
+        files.extend(luc_files(&library));
+        files.sort();
+    }
+    files
+}
+
 #[test]
 fn vendored_non_testbench_corpus_parses_losslessly() {
-    let files = luc_files(&corpus_directory("corpus"));
+    let files = corpus_files("corpus");
     assert_eq!(files.len(), 102, "vendored corpus file count changed");
     let mut failures = Vec::new();
     for file in files {
@@ -51,7 +61,7 @@ fn vendored_non_testbench_corpus_parses_losslessly() {
 
 #[test]
 fn testbench_corpus_has_only_targeted_errors_and_is_lossless() {
-    for file in luc_files(&corpus_directory("corpus_testbench")) {
+    for file in corpus_files("corpus_testbench") {
         let input = fs::read_to_string(&file).unwrap();
         let parsed = parse(&input);
         assert_eq!(
@@ -74,7 +84,7 @@ fn testbench_corpus_has_only_targeted_errors_and_is_lossless() {
 
 #[test]
 fn truncation_and_byte_mutation_never_panic_or_lose_source() {
-    let mut samples: Vec<_> = luc_files(&corpus_directory("corpus"))
+    let mut samples: Vec<_> = corpus_files("corpus")
         .into_iter()
         .map(|file| (fs::read_to_string(&file).unwrap(), file))
         .collect();

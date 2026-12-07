@@ -115,7 +115,7 @@ pub(super) fn collect(workspace: &Workspace) -> Vec<SymbolOccurrence> {
                     else {
                         continue;
                     };
-                    if indexed {
+                    if indexed && file.role != FileRole::IpStub {
                         modules.push(record);
                     } else {
                         external_modules.push(record);
@@ -345,7 +345,10 @@ pub(super) fn valid_identifier(language: Language, name: &str) -> bool {
 /// Files whose declarations and references are navigable. Library components are
 /// indexed so definitions can open them, but `Workspace::rename` keeps them read-only.
 fn is_indexed(role: FileRole) -> bool {
-    matches!(role, FileRole::Source | FileRole::Library)
+    matches!(
+        role,
+        FileRole::Source | FileRole::Library | FileRole::IpStub
+    )
 }
 
 fn module_record(

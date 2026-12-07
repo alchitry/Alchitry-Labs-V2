@@ -663,3 +663,24 @@ Expose `.alp`, ACF and component-library functionality through the existing tool
 - Add LSP project discovery/reload, project info and component-source requests, virtual component documents, and ACF formatting/navigation/rename.
 - Add VS Code ACF grammar, project auto-detection/open command, project tree and board/project status UI.
 - Run targeted integration tests, workspace tests and Clippy; compile and package the extension where available.
+
+### ✓ Step 23: IP-core project model, metadata and navigation
+IP cores have a coherent project representation, their stubs are navigable and read-only, and VS Code presents them under one dedicated tree section.
+
+- Add `FileRole::IpStub`, IP-core information from `.alp`, XCI metadata parsing, simulation-source discovery, missing-file and part-mismatch diagnostics, and `Workspace::build_inputs()`.
+- Update LSP project information and VS Code tree grouping/navigation so IP stubs are not listed as external interfaces; support Ctrl+Click from a core instance to its stub.
+- Add project, XCI, navigation, read-only and tree-shape tests using a small GPU-style project fixture.
+
+### ! Step 24: Lucid-to-SystemVerilog translation and constraint export
+Generic parameterized Lucid modules translate to SystemVerilog with a stable Lucid↔SV name map, and format-neutral constraints export to vendor formats.
+
+- Add `module_types` and expression recording to `lucid_analysis`, including generic unknown-parameter handling and tests for expression/type coverage.
+- Add `lucid_sv` with Labs-style names, symbolic widths, expression/module/global translation, name-map serialization, diagnostics, corpus translation checks, SV re-analysis and differential width/name-map tests.
+- Add ACF `to_xdc`, `to_pcf` and `to_sdc` exports and fixture comparisons; add board toolchain/device metadata needed by builders.
+
+### ✓ Step 25: Vivado/iCEcube2 build pipeline and editor workflows
+`alchitry build` prepares and runs supported vendor flows, streams output through the LSP, and is exposed by VS Code.
+
+- Add `alchitry_build` with validation, safe build-directory preparation, source/constraint staging, Vivado and iCEcube2 scripts/processes, cancellation, and timing-summary parsing.
+- Add CLI `translate` and `build`, LSP build/output/finished/cancel requests, VS Code build/cancel commands and tool-path settings, and documentation.
+- Test script generation and timing parsers; run workspace tests, Clippy, extension compile/package, CLI smoke tests, and vendor-tool builds only in scratch copies where the installed tools are available.

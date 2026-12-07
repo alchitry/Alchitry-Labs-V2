@@ -32,7 +32,10 @@
         "stub": {
           "type": "DiskFile",
           "path": "ip/clk_wiz_0.luc"
-        }
+        },
+        "files": [
+          { "path": "ip/clk_wiz_0.xci" }
+        ]
       }
     ]
   }

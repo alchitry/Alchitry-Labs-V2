@@ -1,0 +1,1 @@
+clk_wiz_0 instance_name ();

@@ -1,0 +1,89 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct TestDirectory(PathBuf);
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_directory() -> TestDirectory {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target")
+        .join(format!(
+            "cli-build-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&root).unwrap();
+    TestDirectory(root)
+}
+
+fn write_project(root: &Path, source: &str) -> PathBuf {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/top.luc"), source).unwrap();
+    let path = root.join("project.alp");
+    fs::write(
+        &path,
+        r#"{"project":{"type":"V1.3","projectName":"CLI Test","board":"Alchitry Au","sourceFiles":[{"file":{"type":"DiskFile","path":"src/top.luc"},"top":true}]}}"#,
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn translate_command_writes_systemverilog_and_name_map() {
+    let directory = test_directory();
+    let project = write_project(&directory.0, "module top () {}\n");
+    let output_directory = directory.0.join("translated");
+
+    let result = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args([
+            "translate",
+            project.to_str().unwrap(),
+            "--out",
+            output_directory.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let translated = fs::read_to_string(output_directory.join("M_top.sv")).unwrap();
+    assert!(translated.contains("module M_top"));
+    let name_map = fs::read_to_string(output_directory.join("name_map.json")).unwrap();
+    assert!(name_map.contains("top"));
+}
+
+#[test]
+fn build_command_refuses_semantic_errors_before_creating_build_files() {
+    let directory = test_directory();
+    let project = write_project(
+        &directory.0,
+        "module top (output result) {\n    always {\n        result = missing\n    }\n}\n",
+    );
+
+    let result = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args(["build", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("error(s)"));
+    assert!(!directory.0.join("build").exists());
+}

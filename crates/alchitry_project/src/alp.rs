@@ -22,6 +22,10 @@ const MISSING_TOP: &str = "P0006";
 const MULTIPLE_TOPS: &str = "P0007";
 const TOP_WITHOUT_MODULE: &str = "P0008";
 const UNKNOWN_TOP: &str = "P0009";
+const MISSING_IP_STUB: &str = "P0010";
+const MISSING_IP_XCI: &str = "P0011";
+const IP_PART_MISMATCH: &str = "P0012";
+const INVALID_XCI: &str = "P0013";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectFileInfo {
@@ -34,7 +38,13 @@ pub struct ProjectFileInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpCoreInfo {
     pub name: String,
-    pub files: Vec<FileId>,
+    pub stub: Option<FileId>,
+    pub xci: Option<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub vlnv: Option<String>,
+    pub part: Option<String>,
+    pub sim_sources: Vec<PathBuf>,
+    pub generated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,32 +214,138 @@ impl Workspace {
                     .and_then(Value::as_str)
                     .unwrap_or("IP core")
                     .to_owned();
-                let mut core_files = Vec::new();
-                if let Some(stub) = core.get("stub")
-                    && let Some(file) =
-                        self.load_reference(stub, base, FileRole::Extern, index, &text, alp_file)
-                {
-                    core_files.push(file.id);
-                    files.push(project_file_info(&file));
+                let core_range = string_value_range(&text, &name);
+                let stub = core
+                    .get("stub")
+                    .and_then(|stub| {
+                        self.load_reference(stub, base, FileRole::IpStub, index, &text, alp_file)
+                    })
+                    .map(|file| {
+                        files.push(project_file_info(&file));
+                        file.id
+                    });
+                if stub.is_none() {
+                    self.project_load_diagnostics.push(project_diagnostic(
+                        Severity::Error,
+                        MISSING_IP_STUB,
+                        format!("IP core \"{name}\" is missing its stub file."),
+                        alp_file,
+                        core_range,
+                    ));
                 }
-                if let Some(core_sources) = core.get("files").and_then(Value::as_array) {
-                    for (source_index, source) in core_sources.iter().enumerate() {
-                        if let Some(file) = self.load_reference(
-                            source,
-                            base,
-                            FileRole::Extern,
-                            index.saturating_mul(1000).saturating_add(source_index),
-                            &text,
-                            alp_file,
-                        ) {
-                            core_files.push(file.id);
-                            files.push(project_file_info(&file));
-                        }
+
+                let mut core_files = Vec::new();
+                let mut xci = None;
+                let mut vlnv = None;
+                let mut part = None;
+                if let Some(stub) = core.get("stub")
+                    && let (_, Some(stub_path), _) = file_reference(stub)
+                {
+                    let stub_path = resolve_path(base, &stub_path);
+                    if !stub_path
+                        .to_string_lossy()
+                        .starts_with("alchitry-component:")
+                    {
+                        core_files.push(stub_path);
                     }
                 }
+                if let Some(core_sources) = core.get("files").and_then(Value::as_array) {
+                    for source in core_sources {
+                        let (_, Some(source_path), _) = file_reference(source) else {
+                            continue;
+                        };
+                        let source_path = resolve_path(base, &source_path);
+                        if source_path
+                            .extension()
+                            .is_some_and(|extension| extension == "xci")
+                            && xci.is_none()
+                        {
+                            xci = Some(source_path.clone());
+                        }
+                        core_files.push(source_path);
+                    }
+                }
+                if let Some(xci_path) = &xci {
+                    match fs::read_to_string(xci_path) {
+                        Ok(xci_text) => match super::xci::parse(&xci_text) {
+                            Ok(metadata) => {
+                                vlnv = metadata.vlnv;
+                                part = metadata.part;
+                            }
+                            Err(error) => self.project_load_diagnostics.push(project_diagnostic(
+                                Severity::Error,
+                                INVALID_XCI,
+                                format!(
+                                    "Unable to parse IP core XCI {}: {error}",
+                                    xci_path.display()
+                                ),
+                                alp_file,
+                                reference_path_range_for_path(&text, base, xci_path),
+                            )),
+                        },
+                        Err(error) => self.project_load_diagnostics.push(project_diagnostic(
+                            Severity::Error,
+                            MISSING_FILE,
+                            format!("Unable to read IP core XCI {}: {error}", xci_path.display()),
+                            alp_file,
+                            reference_path_range_for_path(&text, base, xci_path),
+                        )),
+                    }
+                } else {
+                    self.project_load_diagnostics.push(project_diagnostic(
+                        Severity::Error,
+                        MISSING_IP_XCI,
+                        format!("IP core \"{name}\" is missing its XCI file."),
+                        alp_file,
+                        core_range,
+                    ));
+                }
+                let search_directory = xci
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .or_else(|| core_files.iter().find_map(|file| file.parent()));
+                let discovered = search_directory
+                    .map(|directory| super::xci::inspect_simulation_files(directory, &name))
+                    .unwrap_or_default();
+                let sim_sources = discovered
+                    .iter()
+                    .filter(|file| {
+                        file.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|file_name| {
+                                file_name.eq_ignore_ascii_case(&format!("{name}_sim_netlist.v"))
+                            })
+                            || file
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .is_some_and(|extension| {
+                                    matches!(
+                                        extension.to_ascii_lowercase().as_str(),
+                                        "v" | "sv" | "vh" | "svh"
+                                    )
+                                })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let generated = sim_sources.iter().any(|file| {
+                    file.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|file_name| {
+                            file_name.eq_ignore_ascii_case(&format!("{name}_sim_netlist.v"))
+                        })
+                });
+                core_files.extend(discovered);
+                core_files.sort();
+                core_files.dedup();
                 ip_cores.push(IpCoreInfo {
                     name,
+                    stub,
+                    xci,
                     files: core_files,
+                    vlnv,
+                    part,
+                    sim_sources,
+                    generated,
                 });
             }
         }
@@ -350,13 +466,13 @@ impl Workspace {
         let (kind, path, content) = file_reference(reference);
         let source_path = path.clone().unwrap_or_default();
         let range = string_value_range(alp_text, &source_path);
-        let role = if default_role == FileRole::Extern {
-            FileRole::Extern
-        } else {
-            default_role
-        };
+        let role = default_role;
         let loaded = match kind.as_deref() {
             Some("Component") => {
+                let role = match default_role {
+                    FileRole::Extern | FileRole::IpStub => default_role,
+                    FileRole::Source | FileRole::Library => FileRole::Library,
+                };
                 let Some(component) = self.component_library.find(&source_path) else {
                     self.project_load_diagnostics.push(project_diagnostic(
                         Severity::Error,
@@ -368,11 +484,6 @@ impl Workspace {
                         range,
                     ));
                     return None;
-                };
-                let role = if role == FileRole::Extern {
-                    FileRole::Extern
-                } else {
-                    FileRole::Library
                 };
                 (PathBuf::from(component.path), component.text, role)
             }
@@ -520,6 +631,42 @@ impl Workspace {
             Some((file.id, candidate))
         })
     }
+
+    pub(super) fn ip_core_part_diagnostics(&self) -> Vec<Diagnostic> {
+        let (Some(board), Some(info)) = (self.board, self.project_info.as_ref()) else {
+            return Vec::new();
+        };
+        let Some(alp) = self.files.get(&info.path) else {
+            return Vec::new();
+        };
+        let alp_file = alp.id;
+        let alp_text = &alp.text;
+        let base = info.path.parent().unwrap_or_else(|| Path::new("."));
+        info.ip_cores
+            .iter()
+            .filter_map(|core| {
+                let part = core.part.as_deref()?;
+                (!same_part(board.fpga_part(), part)).then(|| Diagnostic {
+                    severity: Severity::Warning,
+                    code: IP_PART_MISMATCH,
+                    message: format!(
+                        "IP core \"{}\" targets FPGA part \"{part}\", but the selected board uses \"{}\".",
+                        core.name,
+                        board.fpga_part()
+                    ),
+                    file: alp_file,
+                    range: core
+                        .xci
+                        .as_deref()
+                        .map(|path| reference_path_range_for_path(alp_text, base, path))
+                        .unwrap_or_else(|| string_value_range(alp_text, &core.name)),
+                    labels: Vec::new(),
+                    notes: Vec::new(),
+                    origin: Origin::Project,
+                })
+            })
+            .collect()
+    }
 }
 
 fn project_file_info(file: &WorkspaceFile) -> ProjectFileInfo {
@@ -546,6 +693,30 @@ fn file_reference(reference: &Value) -> (Option<String>, Option<String>, Option<
             .and_then(Value::as_str)
             .map(str::to_owned),
     )
+}
+
+fn resolve_path(base: &Path, path: &str) -> PathBuf {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
+fn reference_path_range_for_path(text: &str, base: &Path, path: &Path) -> TextRange {
+    let path = path.strip_prefix(base).unwrap_or(path).to_string_lossy();
+    string_value_range(text, &path)
+}
+
+fn same_part(board_part: &str, core_part: &str) -> bool {
+    let normalize = |part: &str| {
+        part.chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    normalize(board_part) == normalize(core_part)
 }
 
 fn project_candidates(path: &Path) -> Vec<PathBuf> {

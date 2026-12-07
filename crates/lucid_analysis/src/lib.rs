@@ -14,7 +14,10 @@ mod signature;
 mod syntax;
 pub mod value;
 
-pub use check::{AlwaysFlow, ModuleFacts, SignalAccess, SignalFact, SignalKind, check_module};
+pub use check::{
+    AlwaysFlow, DeclarationType, ExpressionType, ModuleFacts, ModuleTypes, SignalAccess,
+    SignalFact, SignalKind, check_module, module_types,
+};
 pub use db::{
     AnalysisDatabase, Db, Direction, ExternalModule, GlobalId, ModuleId, ModuleInterface,
     ModuleRef, ParamEnv, ParamInfo, PortInfo, Project, QueryEvent, SourceFile,

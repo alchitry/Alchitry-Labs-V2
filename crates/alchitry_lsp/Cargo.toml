@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+alchitry_build = { path = "../alchitry_build" }
 alchitry_boards = { path = "../alchitry_boards" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_library = { path = "../alchitry_library" }

@@ -22,12 +22,27 @@ interface ProjectCandidate {
     uri?: string;
 }
 
+interface ProjectPath {
+    path: string;
+    uri: string;
+}
+
+interface IpCore {
+    name: string;
+    vlnv?: string | null;
+    part?: string | null;
+    stub?: ProjectPath | null;
+    xci?: ProjectPath | null;
+    files?: ProjectPath[];
+    simSources?: ProjectPath[];
+}
+
 interface ProjectInfo {
     name?: string | null;
     board?: string | null;
     top?: string | null;
     files?: ProjectFile[];
-    ipCores?: { name: string; files: number[] }[];
+    ipCores?: IpCore[];
     candidates?: (ProjectCandidate | string)[];
 }
 
@@ -36,10 +51,12 @@ class ProjectItem extends vscode.TreeItem {
         label: string,
         collapsibleState: vscode.TreeItemCollapsibleState,
         readonly children: ProjectItem[] = [],
-        resourceUri?: vscode.Uri
+        resourceUri?: vscode.Uri,
+        description?: string
     ) {
         super(label, collapsibleState);
         this.resourceUri = resourceUri;
+        this.description = description;
         if (resourceUri) {
             this.command = {
                 command: 'vscode.open',
@@ -75,11 +92,43 @@ class ProjectTreeProvider implements vscode.TreeDataProvider<ProjectItem> {
                     vscode.Uri.parse(file.uri)
                 ))
             ));
-        for (const core of info?.ipCores ?? []) {
+        const cores = info?.ipCores ?? [];
+        if (cores.length > 0) {
             this.items.push(new ProjectItem(
-                core.name,
+                'IP Cores',
                 vscode.TreeItemCollapsibleState.Collapsed,
-                core.files.map(id => new ProjectItem(`File ${id}`, vscode.TreeItemCollapsibleState.None))
+                cores.map(core => {
+                    const paths = new Map<string, { path: string; uri: string; kind: string }>();
+                    if (core.stub) {
+                        paths.set(core.stub.uri, { ...core.stub, kind: 'Stub' });
+                    }
+                    if (core.xci) {
+                        paths.set(core.xci.uri, { ...core.xci, kind: 'XCI' });
+                    }
+                    for (const file of core.files ?? []) {
+                        const kind = file.path.toLowerCase().endsWith('.veo') ? 'Instantiation template' : 'IP file';
+                        if (!paths.has(file.uri)) {
+                            paths.set(file.uri, { ...file, kind });
+                        }
+                    }
+                    for (const file of core.simSources ?? []) {
+                        paths.set(file.uri, { ...file, kind: 'Simulation source' });
+                    }
+                    const children = [...paths.values()].map(file => new ProjectItem(
+                        path.basename(file.path),
+                        vscode.TreeItemCollapsibleState.None,
+                        [],
+                        file.uri ? vscode.Uri.parse(file.uri) : undefined,
+                        file.kind
+                    ));
+                    const item = new ProjectItem(
+                        core.name,
+                        vscode.TreeItemCollapsibleState.Collapsed,
+                        children
+                    );
+                    item.description = core.vlnv ?? core.part ?? undefined;
+                    return item;
+                })
             ));
         }
         if (this.items.length === 0) {
@@ -128,7 +177,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const projectTree = new ProjectTreeProvider();
     const tree = vscode.window.createTreeView('alchitry.project', { treeDataProvider: projectTree });
     const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+    const buildStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+    const buildOutput = vscode.window.createOutputChannel('Alchitry Build');
     status.command = 'alchitry.openProject';
+    buildStatus.command = 'alchitry.build';
+    buildStatus.text = '$(tools) Build';
+    buildStatus.tooltip = 'Build the current Alchitry project';
+    buildStatus.show();
 
     const updateProject = async (info?: ProjectInfo): Promise<void> => {
         let projectInfo = info;
@@ -192,6 +247,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         );
     };
 
+    const build = async (): Promise<void> => {
+        if (!client) {
+            return;
+        }
+        buildOutput.clear();
+        buildOutput.show(true);
+        buildStatus.text = '$(sync~spin) Building';
+        try {
+            await client.sendRequest<{ started: boolean }>('alchitry/build');
+        } catch (error) {
+            buildStatus.text = '$(error) Build failed';
+            buildOutput.appendLine(String(error));
+            void vscode.window.showErrorMessage(`Alchitry build could not start: ${String(error)}`);
+        }
+    };
+
+    const cancelBuild = async (): Promise<void> => {
+        if (client) {
+            await client.sendNotification('alchitry/cancelBuild');
+        }
+    };
+
     const serverOptions: ServerOptions = {
         command,
         args: ['lsp'],
@@ -222,7 +299,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             externs: configuration.get<string[]>('externs', []),
             project: configuration.get<string>('project', '') || null,
             board: configuration.get<string>('board', '') || null,
-            componentPaths: configuration.get<string[]>('componentPaths', [])
+            componentPaths: configuration.get<string[]>('componentPaths', []),
+            vivadoPath: configuration.get<string>('vivadoPath', '') || null,
+            iceCubePath: configuration.get<string>('iceCubePath', '') || null,
+            iceCubeLicense: configuration.get<string>('iceCubeLicense', '') || null,
+            tclshPath: configuration.get<string>('tclshPath', 'tclsh'),
+            jobs: configuration.get<number>('jobs', 1)
         }
     };
 
@@ -234,12 +316,40 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     client.onNotification('alchitry/projectChanged', (info: ProjectInfo) => {
         void updateProject(info);
     });
+    client.onNotification('alchitry/buildOutput', (message: { text: string }) => {
+        buildOutput.appendLine(message.text);
+    });
+    client.onNotification('alchitry/buildFinished', (result: {
+        success: boolean;
+        error?: string;
+        directory?: string;
+        bitstream?: string;
+        timing?: { constraintsMet: boolean; wnsNs?: number; tnsNs?: number };
+    }) => {
+        buildStatus.text = result.success ? '$(check) Build complete' : '$(error) Build failed';
+        if (result.success) {
+            buildOutput.appendLine(`Build completed: ${result.directory ?? ''}`);
+            if (result.bitstream) {
+                buildOutput.appendLine(`Bitstream: ${result.bitstream}`);
+            }
+            if (result.timing) {
+                buildOutput.appendLine(`Timing constraints met: ${result.timing.constraintsMet}`);
+            }
+        } else {
+            buildOutput.appendLine(result.error ?? 'Build failed');
+            void vscode.window.showErrorMessage(`Alchitry build failed: ${result.error ?? 'unknown error'}`);
+        }
+    });
     context.subscriptions.push(
         watcher,
         tree,
         status,
+        buildStatus,
+        buildOutput,
         contentProvider,
         vscode.commands.registerCommand('alchitry.openProject', openProject),
+        vscode.commands.registerCommand('alchitry.build', build),
+        vscode.commands.registerCommand('alchitry.cancelBuild', cancelBuild),
         client
     );
     await client.start();

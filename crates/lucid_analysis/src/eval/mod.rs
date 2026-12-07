@@ -74,6 +74,10 @@ impl<'a, S: DiagnosticSink> Evaluator<'a, S> {
         result
     }
 
+    pub fn into_cache(self) -> HashMap<SyntaxNode, ExprInfo> {
+        self.cache
+    }
+
     pub(crate) fn emit(
         &mut self,
         range: TextRange,

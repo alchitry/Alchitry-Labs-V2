@@ -264,7 +264,10 @@ fn every_corpus_cst_node_has_a_typed_wrapper() {
         lucid_syntax::ast::TernaryExpr::can_cast,
         lucid_syntax::ast::ErrorNode::can_cast,
     ];
-    for file in luc_files(&corpus_directory()) {
+    for file in corpus_directories()
+        .into_iter()
+        .flat_map(|directory| luc_files(&directory))
+    {
         let source = fs::read_to_string(&file).unwrap();
         let parsed = parse(&source);
         for node in parsed.syntax_node().descendants() {
@@ -289,7 +292,10 @@ fn node_ranges_exclude_leading_trivia() {
         .unwrap();
     assert!(sig.text().to_string().starts_with("sig b"));
 
-    for path in luc_files(&corpus_directory()) {
+    for path in corpus_directories()
+        .into_iter()
+        .flat_map(|directory| luc_files(&directory))
+    {
         let text = fs::read_to_string(&path).unwrap();
         let root = parse(&text).syntax_node();
         for node in root.descendants().skip(1) {
@@ -306,8 +312,8 @@ fn node_ranges_exclude_leading_trivia() {
     }
 }
 
-fn corpus_directory() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/corpus")
+fn corpus_directories() -> [PathBuf; 1] {
+    [Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library")]
 }
 
 fn luc_files(directory: &Path) -> Vec<PathBuf> {

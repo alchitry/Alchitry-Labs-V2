@@ -100,6 +100,17 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
     assert_eq!(diagnostics["uri"], uri.as_str());
     assert!(!diagnostics["diagnostics"].as_array().unwrap().is_empty());
 
+    send_request(&client, 7, "alchitry/build", Value::Null);
+    let build = response(&client, 7);
+    assert!(build.error.is_some());
+    assert!(
+        build.error.unwrap().message.contains("error(s)"),
+        "build should refuse semantic errors before trying to launch a vendor tool"
+    );
+    send_request(&client, 8, "alchitry/cancelBuild", Value::Null);
+    let cancel = response(&client, 8);
+    assert_eq!(cancel.result.unwrap()["cancelled"], false);
+
     send_request(
         &client,
         2,
@@ -224,11 +235,38 @@ fn project_info_component_sources_and_acf_formatting_work_over_memory_connection
         "Alchitry Au"
     );
     assert!(
-        project_info.result.unwrap()["files"]
+        project_info.result.as_ref().unwrap()["files"]
             .as_array()
             .unwrap()
             .iter()
             .any(|file| file["language"] == "Acf")
+    );
+    let ip_core = &project_info.result.as_ref().unwrap()["ipCores"][0];
+    assert_eq!(ip_core["name"], "clk_wiz_0");
+    assert_eq!(ip_core["vlnv"], "xilinx.com:ip:clk_wiz:6.0");
+    assert!(
+        ip_core["stub"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("clk_wiz_0.luc")
+    );
+    assert!(
+        ip_core["xci"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("clk_wiz_0.xci")
+    );
+    assert!(
+        ip_core["simSources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| {
+                source["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("clk_wiz_0_sim_netlist.v")
+            })
     );
 
     send_request(

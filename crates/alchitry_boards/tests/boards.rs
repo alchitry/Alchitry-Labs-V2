@@ -1,5 +1,5 @@
 use alchitry_boards::{
-    ARTIX7_IO_STANDARDS, Board, BoardSide, ConverterVersion, FpgaFamily, PinDirection,
+    ARTIX7_IO_STANDARDS, Board, BoardSide, ConverterVersion, FpgaFamily, PinDirection, Toolchain,
 };
 
 #[test]
@@ -12,6 +12,17 @@ fn board_aliases_parts_and_families_match_the_catalog() {
     assert_eq!(Board::CuV2.family(), FpgaFamily::Ice40);
     assert_eq!(Board::PtV2T100.family(), FpgaFamily::Artix7);
     assert_eq!(alchitry_boards::BOARDS.len(), 8);
+}
+
+#[test]
+fn boards_select_their_vendor_flow_and_configuration_parts() {
+    assert_eq!(Board::Au.toolchain(), Toolchain::Vivado);
+    assert_eq!(Board::CuV2.toolchain(), Toolchain::IceCube2);
+    assert_eq!(Board::Cu.ice_device(), Some("iCE40HX8K"));
+    assert_eq!(Board::Cu.ice_package(), Some("CB132"));
+    assert_eq!(Board::Au.ice_device(), None);
+    assert_eq!(Board::Cu.spi_bus_width(), 1);
+    assert_eq!(Board::PtV2T100.spi_bus_width(), 4);
 }
 
 #[test]

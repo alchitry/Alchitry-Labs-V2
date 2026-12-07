@@ -6,43 +6,43 @@ use sv_adapter::{SvOptions, SvSource, analyze};
 const CORPUS: &[(&str, &str)] = &[
     (
         "library/components/Memory/simple_dual_port_ram.v",
-        include_str!("../test_data/corpus/library/components/Memory/simple_dual_port_ram.v"),
+        include_str!("../../alchitry_library/library/components/Memory/simple_dual_port_ram.v"),
     ),
     (
         "library/components/Memory/simple_ram.v",
-        include_str!("../test_data/corpus/library/components/Memory/simple_ram.v"),
+        include_str!("../../alchitry_library/library/components/Memory/simple_ram.v"),
     ),
     (
         "library/components/Primitives/bscane2.v",
-        include_str!("../test_data/corpus/library/components/Primitives/bscane2.v"),
+        include_str!("../../alchitry_library/library/components/Primitives/bscane2.v"),
     ),
     (
         "library/components/Primitives/ibufds.v",
-        include_str!("../test_data/corpus/library/components/Primitives/ibufds.v"),
+        include_str!("../../alchitry_library/library/components/Primitives/ibufds.v"),
     ),
     (
         "library/components/Primitives/idelayctrl.v",
-        include_str!("../test_data/corpus/library/components/Primitives/idelayctrl.v"),
+        include_str!("../../alchitry_library/library/components/Primitives/idelayctrl.v"),
     ),
     (
         "library/components/Primitives/obufds.v",
-        include_str!("../test_data/corpus/library/components/Primitives/obufds.v"),
+        include_str!("../../alchitry_library/library/components/Primitives/obufds.v"),
     ),
     (
         "library/components/Primitives/startupe2.v",
-        include_str!("../test_data/corpus/library/components/Primitives/startupe2.v"),
+        include_str!("../../alchitry_library/library/components/Primitives/startupe2.v"),
     ),
     (
         "library/components/Video/DVI/dvi_clocks.v",
-        include_str!("../test_data/corpus/library/components/Video/DVI/dvi_clocks.v"),
+        include_str!("../../alchitry_library/library/components/Video/DVI/dvi_clocks.v"),
     ),
     (
         "library/components/Video/TMDS/serdes_ddr_10_to_1.v",
-        include_str!("../test_data/corpus/library/components/Video/TMDS/serdes_ddr_10_to_1.v"),
+        include_str!("../../alchitry_library/library/components/Video/TMDS/serdes_ddr_10_to_1.v"),
     ),
     (
         "library/components/Video/TMDS/serdes_ddr_1_to_10.v",
-        include_str!("../test_data/corpus/library/components/Video/TMDS/serdes_ddr_1_to_10.v"),
+        include_str!("../../alchitry_library/library/components/Video/TMDS/serdes_ddr_1_to_10.v"),
     ),
     (
         "externs/unisim_stubs.v",

@@ -1,0 +1,2 @@
+module clk_wiz_0_sim_netlist;
+endmodule
