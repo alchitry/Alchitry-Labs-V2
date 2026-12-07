@@ -160,19 +160,22 @@ pub fn module_types<'db>(db: &'db dyn Db, project: Project, module: ModuleId<'db
         .map(|param| {
             (
                 param.name.clone(),
-                ExprInfo::undefined(
-                    param
-                        .default
-                        .as_ref()
-                        .map(ExprInfo::width)
-                        .unwrap_or(Width::Unknown),
-                    Constness::Fixed,
-                ),
+                ExprInfo::undefined(Width::Unknown, Constness::Fixed),
             )
         })
         .collect();
     let env = ParamEnv::new(db, values);
     check_module_inner(db, project, module, env, true, true).1
+}
+
+#[salsa::tracked]
+pub fn module_types_in<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    env: ParamEnv<'db>,
+) -> ModuleTypes {
+    check_module_inner(db, project, module, env, false, true).1
 }
 
 fn check_module_inner<'db>(

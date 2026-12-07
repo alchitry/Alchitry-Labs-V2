@@ -33,7 +33,7 @@ fn module_types_records_generic_params_declarations_and_nested_expressions() {
     assert_eq!(types.params.len(), 1);
     assert_eq!(types.params[0].0, "WIDTH");
     assert_eq!(types.params[0].1.constness, Constness::Fixed);
-    assert_eq!(types.params[0].1.width(), Width::Bits(4));
+    assert_eq!(types.params[0].1.width(), Width::Unknown);
     assert!(
         types.declarations.iter().any(|declaration| {
             declaration.name == "i"

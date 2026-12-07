@@ -989,11 +989,12 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             return ExprInfo::undefined(width, constness);
         }
         let selected = if condition.value.logical_truth() == Bit::B1 {
-            then_value.value
+            (&then_value.value, &else_value.value)
         } else {
-            else_value.value
+            (&else_value.value, &then_value.value)
         };
-        let value = selected.resize(&width).unwrap_or(selected);
+        let value =
+            resize_ternary(selected.0, selected.1, &width).unwrap_or_else(|| selected.0.clone());
         ExprInfo::new(value, constness)
     }
 
@@ -1469,6 +1470,28 @@ fn concat_width(widths: &[Width]) -> Option<Width> {
         });
     }
     Some(Width::Array(total, Box::new(element_width?)))
+}
+
+fn resize_ternary(selected: &Value, other: &Value, width: &Width) -> Option<Value> {
+    match (selected, other, width) {
+        (Value::Bits(selected), Value::Bits(other), Width::Bits(width)) => {
+            let mut selected = selected.clone();
+            selected.signed &= other.signed;
+            Some(Value::Bits(selected.resize(*width)))
+        }
+        (Value::Array(selected), Value::Array(other), Width::Array(size, element_width))
+            if selected.len() == *size as usize && selected.len() == other.len() =>
+        {
+            Some(Value::Array(
+                selected
+                    .iter()
+                    .zip(other)
+                    .map(|(selected, other)| resize_ternary(selected, other, element_width))
+                    .collect::<Option<Vec<_>>>()?,
+            ))
+        }
+        _ => selected.resize(width),
+    }
 }
 
 fn duplicate_width(width: &Width, count: usize) -> Width {

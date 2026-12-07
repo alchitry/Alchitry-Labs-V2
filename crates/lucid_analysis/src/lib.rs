@@ -16,7 +16,7 @@ pub mod value;
 
 pub use check::{
     AlwaysFlow, DeclarationType, ExpressionType, ModuleFacts, ModuleTypes, SignalAccess,
-    SignalFact, SignalKind, check_module, module_types,
+    SignalFact, SignalKind, check_module, module_types, module_types_in,
 };
 pub use db::{
     AnalysisDatabase, Db, Direction, ExternalModule, GlobalId, ModuleId, ModuleInterface,

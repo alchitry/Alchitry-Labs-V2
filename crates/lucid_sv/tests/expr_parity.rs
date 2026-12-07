@@ -1,0 +1,105 @@
+mod common;
+
+use common::{ExpressionCase, Input, assert_expression_result, check_expression_cases};
+
+fn cases() -> Vec<ExpressionCase> {
+    let values = [(13, 5, -3, -5, 1), (7, 3, -8, -16, 0), (0, 1, 6, 15, 1)];
+    let expressions = [
+        "a + b",
+        "a + 1",
+        "a - b",
+        "a - 1",
+        "a * b",
+        "a * 2",
+        "a / b",
+        "s + 1",
+        "a << 1",
+        "a << b",
+        "a >> 1",
+        "s >>> 1",
+        "s <<< 1",
+        "a & b",
+        "a ^ b",
+        "a | b",
+        "~a",
+        "~s",
+        "-a",
+        "-s",
+        "!a",
+        "|a",
+        "&a",
+        "^a",
+        "a < b",
+        "a > b",
+        "a <= b",
+        "s < t",
+        "s == t",
+        "s != a",
+        "s >= a",
+        "a == b",
+        "a != b",
+        "a && b",
+        "a || b",
+        "s && t",
+        "s || t",
+        "sel ? a : b",
+        "sel ? a : (b + 1)",
+        "sel ? s : t",
+        "sel ? s : a",
+        "sel ? a : s",
+        "sel ? s : b",
+        "sel ? b : t",
+        "sel ? t : a",
+        "sel ? (sel ? s : t) : a",
+        "sel ? a : (sel ? s : t)",
+        "(sel ? s : t) + a",
+        "(sel ? s : a) + t",
+        "sel ? $signed(a) : s",
+        "sel ? -s : b",
+        "(a + b) * 2",
+        "a + (b << 2)",
+        "c{a, b}",
+        "c{s, a}",
+        "2x{a}",
+        "a[2]",
+        "a[3:1]",
+        "$signed(a)",
+        "$unsigned(s)",
+        "$resize(a, 7)",
+        "$width(a)",
+        "$clog2(8d17)",
+        "$pow(3, 3)",
+        "$cdiv(17, 5)",
+        "$is_sim()",
+    ];
+    values
+        .iter()
+        .enumerate()
+        .flat_map(|(variant, &(a, b, s, t, sel))| {
+            expressions
+                .iter()
+                .enumerate()
+                .map(move |(index, expression)| ExpressionCase {
+                    name: format!("expr_case_{variant:02}_{index:03}"),
+                    expression: (*expression).to_owned(),
+                    inputs: vec![
+                        Input::new("a", 4, false, a),
+                        Input::new("b", 3, false, b),
+                        Input::new("s", 4, true, s),
+                        Input::new("t", 5, true, t),
+                        Input::new("sel", 1, false, sel),
+                    ],
+                })
+        })
+        .collect()
+}
+
+#[test]
+fn translated_expressions_match_lucid_values_and_systemverilog_context_widths() {
+    let cases = cases();
+    let results = check_expression_cases(&cases);
+    assert_eq!(results.len(), cases.len());
+    for (case, result) in cases.iter().zip(&results) {
+        assert_expression_result(case, result);
+    }
+}

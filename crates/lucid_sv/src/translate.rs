@@ -3,10 +3,12 @@ use std::collections::{HashMap, HashSet};
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
     Db, GlobalId, ModuleRef, ModuleTypes, Project, SourceFile, module_types, parse_file,
-    project_index, value::Value,
+    project_index,
+    value::{Constness, Value, Width},
 };
 use lucid_syntax::ast;
 use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 use text_size::TextRange;
 
 use crate::{
@@ -536,7 +538,12 @@ impl ModuleTranslator<'_> {
             .array_sizes()
             .filter_map(|size| size.expr())
             .filter_map(|size| WExpr::from_expr(&size))
-            .map(|size| format!(" [0:{}-1]", size.to_sv(&self.lucid_module)))
+            .map(|size| {
+                format!(
+                    " [0:{}-1]",
+                    size.to_sv_with_params(&self.lucid_module, &self.param_names)
+                )
+            })
             .collect::<String>();
         output.push_str(&format!(
             " {}{array_range} (\n",
@@ -769,11 +776,9 @@ impl ModuleTranslator<'_> {
     }
 
     fn expression(&mut self, expression: &ast::Expr) -> String {
-        if let Some(info) = self.types.expressions.iter().find(|info| {
-            info.start == u32::from(expression.syntax().text_range().start())
-                && info.end == u32::from(expression.syntax().text_range().end())
-                && info.info.constness == lucid_analysis::value::Constness::Constant
-        }) && let Value::Bits(bits) = &info.info.value
+        if let Some(info) = self.expression_info(expression)
+            && matches!(info.info.constness, Constness::Constant | Constness::Known)
+            && let Value::Bits(bits) = &info.info.value
         {
             let digits = bits
                 .bits
@@ -788,7 +793,25 @@ impl ModuleTranslator<'_> {
             ast::Expr::Signal(signal) => self.signal(signal, true),
             ast::Expr::Literal(literal) => literal
                 .token()
-                .map(|token| translate_literal(token.text(), token.kind()))
+                .map(|token| {
+                    if token.kind() == lucid_syntax::SyntaxKind::INT {
+                        let text = token.text().replace('_', "");
+                        let width = self
+                            .expression_info(expression)
+                            .and_then(|info| match info.info.width() {
+                                Width::Bits(width) => Some(width),
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                BigInt::parse_bytes(text.as_bytes(), 10)
+                                    .map(|value| value.bits().max(1) as u32)
+                            })
+                            .unwrap_or(32);
+                        format!("{width}'d{text}")
+                    } else {
+                        translate_literal(token.text(), token.kind())
+                    }
+                })
                 .unwrap_or_else(|| "'x".to_owned()),
             ast::Expr::Group(group) => group
                 .expr()
@@ -810,7 +833,15 @@ impl ModuleTranslator<'_> {
                     .expr()
                     .map(|value| self.expression(&value))
                     .unwrap_or_else(|| "'x".to_owned());
-                format!("{operator}({operand})")
+                let result = format!("{operator}({operand})");
+                match prefix.op() {
+                    Some(ast::PrefixOp::Invert) => self.cast_to_lucid_width(expression, &result),
+                    Some(ast::PrefixOp::Negate) => {
+                        let result = self.cast_to_lucid_width(expression, &result);
+                        format!("$signed({result})")
+                    }
+                    _ => result,
+                }
             }
             ast::Expr::Bin(binary) => {
                 let left = binary
@@ -845,21 +876,66 @@ impl ModuleTranslator<'_> {
                         ast::BinOp::LogicalOr => "||",
                     })
                     .unwrap_or("+");
-                format!("({left} {operator} {right})")
+                let result = format!("({left} {operator} {right})");
+                if matches!(
+                    binary.op(),
+                    Some(
+                        ast::BinOp::Multiply
+                            | ast::BinOp::Divide
+                            | ast::BinOp::Add
+                            | ast::BinOp::Subtract
+                            | ast::BinOp::ShiftRight
+                            | ast::BinOp::ShiftLeft
+                            | ast::BinOp::ShiftRightArithmetic
+                            | ast::BinOp::ShiftLeftArithmetic
+                    )
+                ) {
+                    self.cast_to_lucid_width(expression, &result)
+                } else {
+                    result
+                }
             }
             ast::Expr::Ternary(ternary) => {
                 let condition = ternary
                     .condition()
                     .map(|value| self.expression(&value))
                     .unwrap_or_else(|| "1'bx".to_owned());
-                let then_value = ternary
-                    .then_expr()
-                    .map(|value| self.expression(&value))
+                let then_expr = ternary.then_expr();
+                let else_expr = ternary.else_expr();
+                let then_signed = then_expr
+                    .as_ref()
+                    .is_some_and(|value| self.expression_signed(value));
+                let else_signed = else_expr
+                    .as_ref()
+                    .is_some_and(|value| self.expression_signed(value));
+                let mut then_value = then_expr
+                    .as_ref()
+                    .map(|value| self.expression(value))
                     .unwrap_or_else(|| "'x".to_owned());
-                let else_value = ternary
-                    .else_expr()
-                    .map(|value| self.expression(&value))
+                let mut else_value = else_expr
+                    .as_ref()
+                    .map(|value| self.expression(value))
                     .unwrap_or_else(|| "'x".to_owned());
+                if then_signed != else_signed {
+                    if then_signed {
+                        then_value = format!("$unsigned({then_value})");
+                    } else {
+                        else_value = format!("$unsigned({else_value})");
+                    }
+                } else if then_signed && let Some(width) = self.expression_width(expression) {
+                    let then_width = then_expr
+                        .as_ref()
+                        .and_then(|value| self.expression_width(value));
+                    let else_width = else_expr
+                        .as_ref()
+                        .and_then(|value| self.expression_width(value));
+                    if then_width.as_deref() != Some(width.as_str()) {
+                        then_value = self.cast_to_lucid_width(expression, &then_value);
+                    }
+                    if else_width.as_deref() != Some(width.as_str()) {
+                        else_value = self.cast_to_lucid_width(expression, &else_value);
+                    }
+                }
                 format!("({condition} ? {then_value} : {else_value})")
             }
             ast::Expr::Concat(concat) => {
@@ -889,7 +965,18 @@ impl ModuleTranslator<'_> {
                     .join(", ");
                 format!("'{{{elements}}}")
             }
-            ast::Expr::FunctionCall(call) => self.function(call),
+            ast::Expr::FunctionCall(call) => {
+                let result = self.function(call);
+                if matches!(
+                    call.function_id().as_ref().map(|name| name.text()),
+                    Some("$clog2" | "$width")
+                ) {
+                    let sized = self.cast_to_lucid_width(expression, &result);
+                    format!("$unsigned({sized})")
+                } else {
+                    result
+                }
+            }
             ast::Expr::StructConst(struct_const) => {
                 let members = struct_const
                     .members()
@@ -924,7 +1011,7 @@ impl ModuleTranslator<'_> {
                     .args()
                     .nth(1)
                     .and_then(|width| WExpr::from_expr(&width))
-                    .map(|width| width.to_sv(&self.lucid_module))
+                    .map(|width| width.to_sv_with_params(&self.lucid_module, &self.param_names))
                     .unwrap_or_else(|| width.clone());
                 format!("{width}'({value})")
             }
@@ -934,7 +1021,12 @@ impl ModuleTranslator<'_> {
                     .args()
                     .nth(1)
                     .and_then(|dimension| WExpr::from_expr(&dimension))
-                    .map(|dimension| format!("({} + 1)", dimension.to_sv(&self.lucid_module)))
+                    .map(|dimension| {
+                        format!(
+                            "({} + 1)",
+                            dimension.to_sv_with_params(&self.lucid_module, &self.param_names)
+                        )
+                    })
                     .unwrap_or_else(|| "1".to_owned());
                 format!("$size({value}, {dimension})")
             }
@@ -960,6 +1052,185 @@ impl ModuleTranslator<'_> {
         }
     }
 
+    fn expression_info(&self, expression: &ast::Expr) -> Option<&lucid_analysis::ExpressionType> {
+        let range = expression.syntax().text_range();
+        self.types.expressions.iter().find(|info| {
+            info.start == u32::from(range.start()) && info.end == u32::from(range.end())
+        })
+    }
+
+    fn expression_signed(&self, expression: &ast::Expr) -> bool {
+        if let Some(info) = self.expression_info(expression)
+            && let Value::Bits(bits) = &info.info.value
+        {
+            return bits.signed;
+        }
+        match expression {
+            ast::Expr::Signal(signal) => {
+                let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+                signal.bit_selection().is_none()
+                    && self.types.declarations.iter().any(|declaration| {
+                        declaration.name == names.join(".") && declaration.signed
+                    })
+            }
+            ast::Expr::Group(group) => group
+                .expr()
+                .is_some_and(|value| self.expression_signed(&value)),
+            ast::Expr::Prefix(prefix) => match prefix.op() {
+                Some(ast::PrefixOp::Invert) => prefix
+                    .expr()
+                    .is_some_and(|value| self.expression_signed(&value)),
+                Some(ast::PrefixOp::Negate) => true,
+                _ => false,
+            },
+            ast::Expr::Bin(binary) => match binary.op() {
+                Some(
+                    ast::BinOp::ShiftRight
+                    | ast::BinOp::ShiftLeft
+                    | ast::BinOp::ShiftRightArithmetic
+                    | ast::BinOp::ShiftLeftArithmetic,
+                ) => binary
+                    .lhs()
+                    .is_some_and(|value| self.expression_signed(&value)),
+                Some(
+                    ast::BinOp::Multiply
+                    | ast::BinOp::Divide
+                    | ast::BinOp::Add
+                    | ast::BinOp::Subtract
+                    | ast::BinOp::BitAnd
+                    | ast::BinOp::BitXor
+                    | ast::BinOp::BitOr,
+                ) => {
+                    binary
+                        .lhs()
+                        .is_some_and(|value| self.expression_signed(&value))
+                        && binary
+                            .rhs()
+                            .is_some_and(|value| self.expression_signed(&value))
+                }
+                _ => false,
+            },
+            ast::Expr::Ternary(ternary) => {
+                ternary
+                    .then_expr()
+                    .is_some_and(|value| self.expression_signed(&value))
+                    && ternary
+                        .else_expr()
+                        .is_some_and(|value| self.expression_signed(&value))
+            }
+            ast::Expr::FunctionCall(call) => {
+                match call.function_id().as_ref().map(|name| name.text()) {
+                    Some("$signed") => true,
+                    Some("$unsigned") => false,
+                    Some("$resize" | "$reverse") => call
+                        .args()
+                        .next()
+                        .is_some_and(|value| self.expression_signed(&value)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn cast_to_lucid_width(&mut self, expression: &ast::Expr, value: &str) -> String {
+        let Some(width) = self.expression_width(expression) else {
+            return value.to_owned();
+        };
+        format!("{width}'({value})")
+    }
+
+    fn expression_width(&mut self, expression: &ast::Expr) -> Option<String> {
+        if let ast::Expr::FunctionCall(call) = expression
+            && matches!(
+                call.function_id().as_ref().map(|name| name.text()),
+                Some("$clog2" | "$width")
+            )
+        {
+            let value = self.function(call);
+            return Some(minimum_unsigned_width(&value));
+        }
+        if let Some(info) = self.expression_info(expression) {
+            match info.info.width() {
+                Width::Bits(width) if width > 0 => return Some(width.to_string()),
+                Width::Unknown => {}
+                _ => return None,
+            }
+        }
+        self.symbolic_width(expression)
+    }
+
+    fn symbolic_width(&mut self, expression: &ast::Expr) -> Option<String> {
+        match expression {
+            ast::Expr::Literal(literal) => literal
+                .token()
+                .and_then(|token| literal_width(token.text(), token.kind())),
+            ast::Expr::Signal(signal) => {
+                let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+                let value = match names.as_slice() {
+                    [parameter] if self.param_names.contains(parameter) => {
+                        parameter_name(&self.lucid_module, parameter)
+                    }
+                    [namespace, name] if self.global_names.contains(namespace) => {
+                        format!("lucid_globals::G_{namespace}_{name}")
+                    }
+                    _ => signal_name(&names),
+                };
+                let selection = signal
+                    .bit_selection()
+                    .map(|selection| self.selection(&selection))
+                    .unwrap_or_default();
+                Some(format!("$bits({value}{selection})"))
+            }
+            ast::Expr::Group(group) => self.expression_width(&group.expr()?),
+            ast::Expr::Prefix(prefix) => self.expression_width(&prefix.expr()?),
+            ast::Expr::Bin(binary) => {
+                let left = self.expression_width(&binary.lhs()?)?;
+                let right = self.expression_width(&binary.rhs()?)?;
+                Some(match binary.op()? {
+                    ast::BinOp::Add | ast::BinOp::Subtract => {
+                        format!("({} + 1)", symbolic_max(&left, &right))
+                    }
+                    ast::BinOp::Multiply => format!("({left} + {right})"),
+                    ast::BinOp::Divide
+                    | ast::BinOp::ShiftRight
+                    | ast::BinOp::ShiftRightArithmetic => left,
+                    ast::BinOp::ShiftLeft | ast::BinOp::ShiftLeftArithmetic => {
+                        let amount = self
+                            .expression_info(&binary.rhs()?)
+                            .and_then(|info| info.info.value.integer())
+                            .and_then(|value| value.to_u32());
+                        amount
+                            .map(|amount| format!("({left} + {amount})"))
+                            .unwrap_or(left)
+                    }
+                    _ => symbolic_max(&left, &right),
+                })
+            }
+            ast::Expr::Ternary(ternary) => Some(symbolic_max(
+                &self.expression_width(&ternary.then_expr()?)?,
+                &self.expression_width(&ternary.else_expr()?)?,
+            )),
+            ast::Expr::FunctionCall(call) => {
+                let args = call.args().collect::<Vec<_>>();
+                match (call.function_id()?.text(), args.as_slice()) {
+                    ("$signed" | "$unsigned" | "$reverse", [value]) => self.expression_width(value),
+                    ("$resize", [_, width]) => self
+                        .expression_info(width)
+                        .and_then(|info| info.info.value.integer())
+                        .and_then(|value| value.to_u32())
+                        .map(|width| width.to_string()),
+                    ("$clog2" | "$width", _) => {
+                        let value = self.function(call);
+                        Some(minimum_unsigned_width(&value))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn signal(&mut self, signal: &ast::Signal, read: bool) -> String {
         let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
         let mut value = if names.len() >= 2 && self.global_names.contains(&names[0]) {
@@ -982,7 +1253,7 @@ impl ModuleTranslator<'_> {
             signal_name(&names)
         };
         if let Some(selection) = signal.bit_selection() {
-            value.push_str(&selection.syntax().text().to_string());
+            value.push_str(&self.selection(&selection));
         }
         if read
             && self
@@ -994,6 +1265,44 @@ impl ModuleTranslator<'_> {
             value = format!("$signed({value})");
         }
         value
+    }
+
+    fn selection(&mut self, selection: &ast::BitSelection) -> String {
+        let mut result = String::new();
+        for child in selection.syntax().children() {
+            if let Some(index) = ast::ArrayIndex::cast(child.clone()) {
+                if let Some(expression) = index.expr() {
+                    result.push('[');
+                    result.push_str(&self.expression(&expression));
+                    result.push(']');
+                }
+            } else if let Some(selector) = ast::BitSelectorConst::cast(child.clone()) {
+                let expressions = selector.exprs().collect::<Vec<_>>();
+                if let [high, low] = expressions.as_slice() {
+                    result.push('[');
+                    result.push_str(&self.expression(high));
+                    result.push(':');
+                    result.push_str(&self.expression(low));
+                    result.push(']');
+                }
+            } else if let Some(selector) = ast::BitSelectorFixWidth::cast(child) {
+                let expressions = selector.exprs().collect::<Vec<_>>();
+                if let [start, width] = expressions.as_slice() {
+                    result.push('[');
+                    result.push_str(&self.expression(start));
+                    result.push_str(
+                        &selector
+                            .direction()
+                            .map(|direction| direction.text().to_string())
+                            .unwrap_or_else(|| "+".to_owned()),
+                    );
+                    result.push(':');
+                    result.push_str(&self.expression(width));
+                    result.push(']');
+                }
+            }
+        }
+        result
     }
 
     fn declaration_type(
@@ -1037,7 +1346,12 @@ impl ModuleTranslator<'_> {
             .last()
             .and_then(|dimension| dimension.expr())
             .and_then(|expression| WExpr::from_expr(&expression));
-        let packed = packed.map(|width| format!(" [{}-1:0]", width.to_sv(&self.lucid_module)));
+        let packed = packed.map(|width| {
+            format!(
+                " [{}-1:0]",
+                width.to_sv_with_params(&self.lucid_module, &self.param_names)
+            )
+        });
         if packed.is_none() {
             self.diagnostics.push(Diagnostic {
                 severity: Severity::Error,
@@ -1057,7 +1371,12 @@ impl ModuleTranslator<'_> {
             .take(dimensions.len().saturating_sub(1))
             .filter_map(|dimension| dimension.expr())
             .filter_map(|expression| WExpr::from_expr(&expression))
-            .map(|size| format!(" [0:{}-1]", size.to_sv(&self.lucid_module)))
+            .map(|size| {
+                format!(
+                    " [0:{}-1]",
+                    size.to_sv_with_params(&self.lucid_module, &self.param_names)
+                )
+            })
             .collect::<String>();
         (
             format!("{base_type}{}", packed.unwrap_or_default()),
@@ -1121,6 +1440,24 @@ fn translate_literal(text: &str, kind: lucid_syntax::SyntaxKind) -> String {
     format!("{width}'{marker}{digits}")
 }
 
+fn symbolic_max(left: &str, right: &str) -> String {
+    format!("((({left}) > ({right})) ? ({left}) : ({right}))")
+}
+
+fn minimum_unsigned_width(value: &str) -> String {
+    format!("(({value}) == 0 ? 1 : $clog2(({value}) + 1))")
+}
+
+fn literal_width(text: &str, kind: lucid_syntax::SyntaxKind) -> Option<String> {
+    if kind == lucid_syntax::SyntaxKind::INT {
+        return BigInt::parse_bytes(text.replace('_', "").as_bytes(), 10)
+            .map(|value| value.bits().max(1).to_string());
+    }
+    translate_literal(text, kind)
+        .split_once('\'')
+        .map(|(width, _)| width.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1151,10 +1488,18 @@ mod tests {
         assert_eq!(translated.files.len(), 1);
         assert!(translated.files[0].text.contains("module M_counter"));
         assert!(translated.files[0].text.contains("_MP_counter_WIDTH"));
+        assert!(translated.files[0].text.contains("_MP_counter_DEPTH = "));
         assert!(
             translated.files[0]
                 .text
-                .contains("_MP_counter_DEPTH = (_MP_counter_WIDTH + 1)")
+                .contains("$bits(_MP_counter_WIDTH)"),
+            "{}",
+            translated.files[0].text
+        );
+        assert!(
+            translated.files[0]
+                .text
+                .contains("_MP_counter_WIDTH + 1'd1")
         );
         assert!(translated.files[0].text.contains("always_comb"));
         assert!(
@@ -1389,7 +1734,7 @@ mod tests {
         );
         let text = &translated.files[0].text;
         assert!(text.contains("reversed = {<<{data}}"));
-        assert!(text.contains("size = $bits(data)"));
+        assert!(text.contains("size = 4'b1000"), "{text}");
         assert!(text.contains("resized = 4'(data)"));
         let analysis = sv_adapter::analyze(
             &[sv_adapter::SvSource {

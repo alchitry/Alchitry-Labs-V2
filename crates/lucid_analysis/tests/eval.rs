@@ -91,6 +91,53 @@ fn arithmetic_width_and_value_rules_match_lucid_expression_sizing() {
 }
 
 #[test]
+fn ternary_signedness_requires_both_branches_to_be_signed() {
+    let signed = ExprInfo::new(
+        Value::Bits(BitList::from_bigint(&BigInt::from(-3), 4, true)),
+        Constness::Dynamic,
+    );
+    let unsigned = ExprInfo::new(
+        Value::Bits(BitList::from_bigint(&BigInt::from(1), 5, false)),
+        Constness::Dynamic,
+    );
+    let mut scope = TestScope::default();
+    scope.signals.insert(vec!["s".to_owned()], signed.clone());
+    scope.signals.insert(vec!["u".to_owned()], unsigned.clone());
+    scope.signals.insert(
+        vec!["sel".to_owned()],
+        ExprInfo::new(
+            Value::Bits(BitList::from_bigint(&BigInt::from(1), 1, false)),
+            Constness::Dynamic,
+        ),
+    );
+
+    let (mixed, errors) = evaluate("sel ? s : u", &scope);
+    assert!(errors.is_empty());
+    assert_eq!(mixed.width(), Width::Bits(5));
+    assert_eq!(mixed.value.integer(), Some(BigInt::from(13)));
+    let Value::Bits(mixed_bits) = mixed.value else {
+        panic!("mixed ternary should produce bits");
+    };
+    assert!(!mixed_bits.signed);
+
+    scope.signals.insert(
+        vec!["t".to_owned()],
+        ExprInfo::new(
+            Value::Bits(BitList::from_bigint(&BigInt::from(1), 5, true)),
+            Constness::Dynamic,
+        ),
+    );
+    let (both_signed, errors) = evaluate("sel ? s : t", &scope);
+    assert!(errors.is_empty());
+    assert_eq!(both_signed.width(), Width::Bits(5));
+    assert_eq!(both_signed.value.integer(), Some(BigInt::from(-3)));
+    let Value::Bits(signed_bits) = both_signed.value else {
+        panic!("signed ternary should produce bits");
+    };
+    assert!(signed_bits.signed);
+}
+
+#[test]
 fn concat_dup_and_array_expressions_preserve_dimensions_and_order() {
     let (concat, errors) = number("c{2b10, 2b01}");
     assert!(errors.is_empty());
