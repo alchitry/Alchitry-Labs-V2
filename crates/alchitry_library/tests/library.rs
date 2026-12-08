@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use alchitry_boards::FpgaFamily;
 use alchitry_library::{ComponentLibrary, ComponentOrigin};
 
 #[test]
@@ -62,5 +63,40 @@ fn component_lookup_rejects_parent_directory_traversal() {
         ComponentLibrary::default()
             .find("../resetConditioner.luc")
             .is_none()
+    );
+}
+
+#[test]
+fn primitive_stubs_are_family_scoped_and_separate_from_components() {
+    let library = ComponentLibrary::default();
+    let xilinx = library.primitive_stubs(Some(FpgaFamily::Artix7));
+    let ice40 = library.primitive_stubs(Some(FpgaFamily::Ice40));
+    let all = library.primitive_stubs(None);
+
+    assert_eq!(xilinx.len(), 1);
+    assert_eq!(ice40.len(), 1);
+    assert_eq!(all.len(), 2);
+    assert!(
+        xilinx[0]
+            .path
+            .ends_with("/primitives/xilinx_7series/stubs.v")
+    );
+    assert!(ice40[0].path.ends_with("/primitives/ice40/stubs.v"));
+    assert!(xilinx[0].text.contains("module OBUFDS"));
+    assert!(ice40[0].text.contains("module SB_IO"));
+    assert!(library.list().iter().all(|component| {
+        !component.path.contains("/primitives/") && !component.path.contains("/_stubs/")
+    }));
+    assert_eq!(
+        library
+            .find("alchitry-component:/primitives/xilinx_7series/stubs.v")
+            .unwrap(),
+        xilinx[0]
+    );
+    assert_eq!(
+        library
+            .find("alchitry-component:/primitives/ice40/stubs.v")
+            .unwrap(),
+        ice40[0]
     );
 }

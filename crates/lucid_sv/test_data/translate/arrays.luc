@@ -1,0 +1,30 @@
+module arrays (
+    input pick[2],
+    signed input offset[3],
+    input words[4][8],
+    output packed[3][8],
+    output joined[5][8],
+    output flat[32],
+    output rebuilt[2][16],
+    output reversed[4][8],
+    output text[2][8],
+    output last[8],
+    output chosen
+) {
+    struct point { x[8], y[8] }
+    sig points[2]<point>
+
+    always {
+        packed = {8d1, 2b11, words[pick]}
+        joined = c{words, {8hAA}}
+        flat = $flatten(words)
+        rebuilt = $build(flat, 2)
+        reversed = $reverse(words)
+        text = "hi"
+        points[0].x = words[0]
+        points[0].y = words[1]
+        points[1] = points[0]
+        last = points[1].x + words[-1]
+        chosen = words[1][offset]
+    }
+}

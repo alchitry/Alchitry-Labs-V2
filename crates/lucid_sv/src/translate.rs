@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
-    Db, GlobalId, ModuleRef, ModuleTypes, Project, SourceFile, module_types, parse_file,
-    project_index,
+    Db, GlobalId, ModuleRef, ModuleTypes, Project, SourceFile, global_scope, module_types,
+    parse_file, project_index,
     value::{Constness, Value, Width},
 };
 use lucid_syntax::ast;
@@ -12,13 +12,15 @@ use num_traits::ToPrimitive;
 use text_size::TextRange;
 
 use crate::{
-    ModuleName, SignalName, SvFile, Translation, module_name, parameter_name, signal_name,
+    ModuleName, SignalName, SvFile, Translation,
+    names::{
+        dff_name, instance_parameter_name, instance_port_name, legal_name, module_name,
+        parameter_name, signal_name,
+    },
     width::WExpr,
 };
 
 const UNSUPPORTED: &str = "T0001";
-const INVALID_WIDTH: &str = "T0002";
-type ConnectionValues = HashMap<String, String>;
 
 pub fn translate(db: &dyn Db, project: Project) -> Translation {
     let index = project_index(db, project);
@@ -36,17 +38,22 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
         .map(|(name, _)| name.clone())
         .collect::<HashSet<_>>();
     let mut result = Translation::default();
-    let (global_file, global_struct_types, global_diagnostics) =
-        translate_globals(db, &index.globals, &global_names);
+    let (global_file, global_struct_types, global_enum_widths, global_diagnostics) =
+        translate_globals(db, project, &index.globals, &global_names);
     if let Some(global_file) = global_file {
         result.files.push(global_file);
     }
     result.diagnostics.extend(global_diagnostics);
+    let extern_files = project.extern_files(db);
     for (name, module_ref) in &index.modules {
         let ModuleRef::Lucid(module) = module_ref else {
             continue;
         };
         let source = module.file(db);
+        // Header-only stubs describe modules implemented elsewhere (IP cores, Verilog).
+        if extern_files.contains(&source) {
+            continue;
+        }
         let parsed = parse_file(db, source);
         let Some(ast_module) = parsed.tree().items().find_map(|item| match item {
             ast::Item::Module(ast_module)
@@ -62,7 +69,7 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
         };
         let facts = module_types(db, project, *module);
         let file_id = source.id(db);
-        let param_names = ast_module
+        let param_names: HashSet<String> = ast_module
             .param_list()
             .map(|parameters| {
                 parameters
@@ -71,7 +78,28 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
                     .collect()
             })
             .unwrap_or_default();
+        let param_map = param_names
+            .iter()
+            .map(|name| (name.clone(), parameter_name(name)))
+            .collect();
         let mut struct_types = global_struct_types.clone();
+        let mut enum_widths = global_enum_widths.clone();
+        enum_widths.extend(
+            ast_module
+                .body()
+                .map(|body| {
+                    body.stats()
+                        .filter_map(|stat| match stat {
+                            ast::Stat::Enum(enum_dec) => {
+                                let name = enum_dec.name()?.text();
+                                Some((name, enum_bit_width(enum_dec.variants().count())))
+                            }
+                            _ => None,
+                        })
+                        .collect::<HashMap<_, _>>()
+                })
+                .unwrap_or_default(),
+        );
         struct_types.extend(
             ast_module
                 .body()
@@ -87,47 +115,38 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
                 })
                 .collect::<HashMap<_, _>>(),
         );
-        let struct_vars = ast_module
-            .port_list()
-            .map(|ports| ports.ports().collect::<Vec<_>>())
-            .into_iter()
-            .flatten()
-            .filter_map(|port| {
-                port.width()
-                    .and_then(|width| width.struct_type())
-                    .and_then(|_| port.name().map(|name| name.text()))
-            })
-            .chain(
-                ast_module
-                    .body()
-                    .map(|body| body.stats().collect::<Vec<_>>())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|stat| match stat {
-                        ast::Stat::Sig(signal)
-                            if signal
-                                .width()
-                                .is_some_and(|width| width.struct_type().is_some()) =>
-                        {
-                            signal.name().map(|name| name.text())
-                        }
-                        _ => None,
-                    }),
-            )
-            .collect();
+        let instance_types = instance_port_types(
+            db,
+            &ast_module,
+            &index.modules,
+            &struct_types,
+            &global_names,
+        );
         let mut translator = ModuleTranslator {
+            db,
+            project,
+            modules: &index.modules,
             file_id,
-            lucid_module: name.clone(),
             sv_module: names
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| module_name(name)),
             types: facts,
             param_names,
+            param_map,
             struct_types,
+            enum_widths,
+            instance_types,
+            current_global: None,
             global_names: global_names.clone(),
-            struct_vars,
             module_names: &names,
+            dffs: HashSet::new(),
+            instances: HashSet::new(),
+            local_enums: HashSet::new(),
+            local_names: Vec::new(),
+            always_locals: HashMap::new(),
+            bound_inouts: HashSet::new(),
+            sequential: Vec::new(),
             diagnostics: Vec::new(),
         };
         let text = translator.module(&ast_module);
@@ -162,18 +181,28 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
 }
 
 fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
+    use lucid_analysis::SignalKind;
     let mut result = types
         .declarations
         .iter()
         .map(|declaration| SignalName {
             lucid_name: declaration.name.clone(),
-            sv_name: signal_name(
-                &declaration
-                    .name
-                    .split('.')
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-            ),
+            sv_name: match (declaration.kind, declaration.name.split_once('.')) {
+                (SignalKind::DffD | SignalKind::DffQ, Some((dff, field))) => dff_name(dff, field),
+                (
+                    SignalKind::InstanceInput
+                    | SignalKind::InstanceOutput
+                    | SignalKind::InstanceInOut,
+                    Some((instance, port)),
+                ) => instance_port_name(instance, port),
+                _ => signal_name(
+                    &declaration
+                        .name
+                        .split('.')
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                ),
+            },
             kind: format!("{:?}", declaration.kind),
             start: declaration.start,
             end: declaration.end,
@@ -184,13 +213,91 @@ fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
     result
 }
 
+fn instance_port_types<'db>(
+    db: &'db dyn Db,
+    module: &ast::Module,
+    modules: &[(String, ModuleRef<'db>)],
+    struct_types: &HashMap<String, String>,
+    global_names: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut result = HashMap::new();
+    for instance in module
+        .syntax()
+        .descendants()
+        .filter_map(ast::ModuleInst::cast)
+    {
+        let Some(module_name) = instance.module_name().map(|name| name.text()) else {
+            continue;
+        };
+        let Some(instance_name) = instance.name().map(|name| name.text()) else {
+            continue;
+        };
+        let Some(ModuleRef::Lucid(child)) = modules
+            .iter()
+            .find(|(name, _)| name == &module_name)
+            .map(|(_, module)| module)
+        else {
+            continue;
+        };
+        let parsed = parse_file(db, child.file(db));
+        let Some(child_module) = parsed.tree().items().find_map(|item| match item {
+            ast::Item::Module(child_module)
+                if child_module
+                    .name()
+                    .is_some_and(|name| name.text() == module_name) =>
+            {
+                Some(child_module)
+            }
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(ports) = child_module.port_list() else {
+            continue;
+        };
+        for port in ports.ports() {
+            let Some(name) = port.name().map(|name| name.text()) else {
+                continue;
+            };
+            let Some(struct_type) = port.width().and_then(|width| width.struct_type()) else {
+                continue;
+            };
+            let names = struct_type
+                .names()
+                .map(|name| name.text())
+                .collect::<Vec<_>>();
+            let Some(type_name) = names.last() else {
+                continue;
+            };
+            let type_key = if names.len() > 1 && global_names.contains(&names[0]) {
+                format!("{}.{}", names[0], type_name)
+            } else {
+                type_name.clone()
+            };
+            let sv_type = struct_types
+                .get(&type_key)
+                .cloned()
+                .unwrap_or_else(|| format!("T_{type_key}"));
+            result.insert(format!("{instance_name}.{name}"), sv_type);
+        }
+    }
+    result
+}
+
 fn translate_globals(
     db: &dyn Db,
+    project: Project,
     globals: &[(String, GlobalId<'_>)],
     global_names: &HashSet<String>,
-) -> (Option<SvFile>, HashMap<String, String>, Vec<Diagnostic>) {
-    let mut entries: Vec<(String, SourceFile, ast::Global)> = Vec::new();
+) -> (
+    Option<SvFile>,
+    HashMap<String, String>,
+    HashMap<String, u32>,
+    Vec<Diagnostic>,
+) {
+    let mut entries: Vec<(String, SourceFile, ast::Global, GlobalId<'_>)> = Vec::new();
     let mut struct_types = HashMap::new();
+    let mut enum_widths = HashMap::new();
     for (namespace, global_id) in globals {
         let source = global_id.file(db);
         let parsed = parse_file(db, source);
@@ -213,43 +320,77 @@ fn translate_globals(
                     format!("T_{namespace}_{name}"),
                 );
             }
+            if let ast::GlobalStat::Enum(enum_dec) = &stat
+                && let Some(name) = enum_dec.name().map(|name| name.text())
+            {
+                enum_widths.insert(
+                    format!("{namespace}.{name}"),
+                    enum_bit_width(enum_dec.variants().count()),
+                );
+            }
         }
-        entries.push((namespace.clone(), source, global));
+        entries.push((namespace.clone(), source, global, *global_id));
     }
     if entries.is_empty() {
-        return (None, struct_types, Vec::new());
+        return (None, struct_types, enum_widths, Vec::new());
     }
     let empty_types = ModuleTypes::default();
     let empty_modules = HashMap::new();
     let mut translator = ModuleTranslator {
+        db,
+        project,
+        modules: &[],
         file_id: entries[0].1.id(db),
-        lucid_module: "lucid_globals".to_owned(),
         sv_module: "lucid_globals".to_owned(),
         types: &empty_types,
         param_names: HashSet::new(),
+        param_map: HashMap::new(),
         struct_types: struct_types.clone(),
+        enum_widths: enum_widths.clone(),
+        instance_types: HashMap::new(),
+        current_global: None,
         global_names: global_names.clone(),
-        struct_vars: HashSet::new(),
         module_names: &empty_modules,
+        dffs: HashSet::new(),
+        instances: HashSet::new(),
+        local_enums: HashSet::new(),
+        local_names: Vec::new(),
+        always_locals: HashMap::new(),
+        bound_inouts: HashSet::new(),
+        sequential: Vec::new(),
         diagnostics: Vec::new(),
     };
     let mut output = String::from("package lucid_globals;\n");
-    for (namespace, _, global) in entries {
+    for (namespace, _, global, global_id) in entries {
+        let scope = global_scope(db, project, global_id);
+        translator.current_global = Some(namespace.clone());
         for stat in global.stats() {
             match stat {
                 ast::GlobalStat::Const(constant) => {
                     let name = constant.name().map(|name| name.text()).unwrap_or_default();
-                    let value = constant
-                        .value()
-                        .map(|value| translator.expression(&value))
+                    let folded = scope
+                        .constants
+                        .iter()
+                        .find(|(path, _)| path.last() == Some(&name))
+                        .map(|(_, info)| info);
+                    let value = folded
+                        .and_then(|info| constant_literal(&info.value))
+                        .or_else(|| constant.value().map(|value| translator.expression(&value)))
                         .unwrap_or_else(|| "'x".to_owned());
-                    output.push_str(&format!("    localparam G_{namespace}_{name} = {value};\n"));
+                    let ty = folded
+                        .and_then(|info| translator.localparam_type(&info.width()))
+                        .unwrap_or_default();
+                    output.push_str(&format!(
+                        "    localparam {ty}G_{namespace}_{name} = {value};\n"
+                    ));
                 }
                 ast::GlobalStat::Enum(enum_dec) => {
                     let name = enum_dec.name().map(|name| name.text()).unwrap_or_default();
+                    let width = enum_bit_width(enum_dec.variants().count());
                     for (index, variant) in enum_dec.variants().enumerate() {
                         output.push_str(&format!(
-                            "    localparam integer G_{namespace}_{name}_{} = {index};\n",
+                            "    localparam logic [{}:0] G_{namespace}_{name}_{} = {width}'d{index};\n",
+                            width - 1,
                             variant.text()
                         ));
                     }
@@ -270,26 +411,135 @@ fn translate_globals(
             text: output,
         }),
         struct_types,
+        enum_widths,
         translator.diagnostics,
     )
 }
 
+#[derive(Clone)]
+struct Connection {
+    /// `None` is the `.name` shorthand that connects the same-named parent signal.
+    expr: Option<ast::Expr>,
+    /// Declared in the instance's own connection list rather than an enclosing block.
+    local: bool,
+}
+
+type Connections = BTreeMap<String, Connection>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignalMode {
+    Read,
+    Write,
+    /// The plain net name, used for port connections that must not be wrapped.
+    Raw,
+}
+
+struct ChildPort {
+    name: String,
+    direction: lucid_analysis::Direction,
+    base: String,
+    dims: Vec<String>,
+}
+
+struct SequentialDff {
+    clock: String,
+    reset: Option<String>,
+    async_reset: bool,
+    q: String,
+    d: String,
+    init: String,
+}
+
+/// Text sections of a module that must appear in declaration-before-use order.
+#[derive(Default)]
+struct ModuleSections {
+    declarations: String,
+    instance_declarations: String,
+    instances: String,
+    assigns: String,
+    always: String,
+}
+
 struct ModuleTranslator<'a> {
+    db: &'a dyn Db,
+    project: Project,
+    modules: &'a [(String, ModuleRef<'a>)],
     file_id: alchitry_diagnostics::FileId,
-    lucid_module: String,
     sv_module: String,
     types: &'a ModuleTypes,
     param_names: HashSet<String>,
+    /// Lucid parameter name to the SystemVerilog name used in this context.
+    param_map: HashMap<String, String>,
     struct_types: HashMap<String, String>,
+    enum_widths: HashMap<String, u32>,
+    instance_types: HashMap<String, String>,
+    current_global: Option<String>,
     global_names: HashSet<String>,
-    struct_vars: HashSet<String>,
     module_names: &'a HashMap<String, String>,
+    dffs: HashSet<String>,
+    instances: HashSet<String>,
+    local_enums: HashSet<String>,
+    /// Repeat variables and always-block signals currently in scope.
+    local_names: Vec<(String, String)>,
+    always_locals: HashMap<u32, String>,
+    bound_inouts: HashSet<String>,
+    sequential: Vec<SequentialDff>,
     diagnostics: Vec<Diagnostic>,
 }
 
-impl ModuleTranslator<'_> {
+impl<'a> ModuleTranslator<'a> {
+    /// A translator for expressions of a child module, with its parameters renamed.
+    fn derived(
+        &self,
+        types: &'a ModuleTypes,
+        lucid_module: &str,
+        param_map: HashMap<String, String>,
+    ) -> ModuleTranslator<'a> {
+        ModuleTranslator {
+            db: self.db,
+            project: self.project,
+            modules: self.modules,
+            file_id: self.file_id,
+            sv_module: module_name(lucid_module),
+            types,
+            param_names: param_map.keys().cloned().collect(),
+            param_map,
+            struct_types: self.struct_types.clone(),
+            enum_widths: self.enum_widths.clone(),
+            instance_types: HashMap::new(),
+            current_global: None,
+            global_names: self.global_names.clone(),
+            module_names: self.module_names,
+            dffs: HashSet::new(),
+            instances: HashSet::new(),
+            local_enums: HashSet::new(),
+            local_names: Vec::new(),
+            always_locals: HashMap::new(),
+            bound_inouts: HashSet::new(),
+            sequential: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
     fn module(&mut self, module: &ast::Module) -> String {
         let body = module.body();
+        if let Some(body) = &body {
+            for node in body.syntax().descendants() {
+                if let Some(dff) = ast::DffDec::cast(node.clone())
+                    && let Some(name) = dff.name()
+                {
+                    self.dffs.insert(name.text());
+                } else if let Some(instance) = ast::ModuleInst::cast(node.clone())
+                    && let Some(name) = instance.name()
+                {
+                    self.instances.insert(name.text());
+                } else if let Some(enum_dec) = ast::EnumDec::cast(node)
+                    && let Some(name) = enum_dec.name()
+                {
+                    self.local_enums.insert(name.text());
+                }
+            }
+        }
         let mut output = String::new();
         if let Some(body) = &body {
             for structure in body.stats().filter_map(|stat| match stat {
@@ -300,6 +550,10 @@ impl ModuleTranslator<'_> {
             }
         }
         output.push_str(&format!("module {}", self.sv_module));
+        // Importing in the header makes global types and constants visible to ports and params.
+        if !self.global_names.is_empty() {
+            output.push_str(" import lucid_globals::*;");
+        }
         let params = module
             .param_list()
             .map(|parameters| parameters.params().collect::<Vec<_>>())
@@ -309,13 +563,13 @@ impl ModuleTranslator<'_> {
             for (index, parameter) in params.iter().enumerate() {
                 let name = parameter
                     .name()
-                    .map(|name| parameter_name(&self.lucid_module, &name.text()))
-                    .unwrap_or_else(|| "_MP_missing".to_owned());
+                    .map(|name| self.param_sv(&name.text()))
+                    .unwrap_or_else(|| "L_missing".to_owned());
                 let default = parameter
                     .default()
                     .and_then(|default| default.expr())
                     .map(|expression| self.expression(&expression))
-                    .unwrap_or_else(|| "'x".to_owned());
+                    .unwrap_or_else(|| "0".to_owned());
                 output.push_str(&format!(
                     "    parameter {name} = {default}{}\n",
                     if index + 1 == params.len() { "" } else { "," }
@@ -335,38 +589,77 @@ impl ModuleTranslator<'_> {
                 .and_then(|direction| direction.token())
                 .map(|token| token.text().to_owned())
                 .unwrap_or_else(|| "inout".to_owned());
-            let (ty, unpacked) =
-                self.declaration_type(port.width(), port.is_signed(), port.syntax().text_range());
+            let ty = self.declaration_type(port.width(), port.is_signed());
+            let ty = if direction == "inout" {
+                ty.replacen("logic", "wire", 1)
+            } else {
+                ty
+            };
             output.push_str(&format!(
-                "    {direction} {ty} {}{unpacked}{}\n",
+                "    {direction} {ty} {}{}\n",
                 signal_name(&[name]),
                 if index + 1 == ports.len() { "" } else { "," }
             ));
         }
         output.push_str(");\n");
-        if let Some(body) = body {
+
+        let mut sections = ModuleSections::default();
+        if let Some(body) = &body {
             for stat in body.stats() {
-                self.declaration_or_behavior(&mut output, stat);
+                self.declaration_or_behavior(&mut sections, stat);
             }
         }
+
+        for port in &ports {
+            let Some(name) = port.name().map(|name| name.text()) else {
+                continue;
+            };
+            if !port
+                .direction()
+                .and_then(|direction| direction.token())
+                .is_some_and(|token| token.text() == "inout")
+                || self.bound_inouts.contains(&name)
+            {
+                continue;
+            }
+            let ty = self.declaration_type(port.width(), port.is_signed());
+            let sv_name = signal_name(std::slice::from_ref(&name));
+            output.push_str(&format!(
+                "    {ty} IO_{name};\n    assign {sv_name} = IO_{name};\n"
+            ));
+        }
+        output.push_str(&sections.declarations);
+        output.push_str(&sections.instance_declarations);
+        output.push_str(&sections.instances);
+        output.push_str(&sections.assigns);
+        output.push_str(&sections.always);
+        self.sequential_blocks(&mut output);
         output.push_str("endmodule\n");
         output
     }
 
-    fn declaration_or_behavior(&mut self, output: &mut String, stat: ast::Stat) {
+    fn param_sv(&self, name: &str) -> String {
+        self.param_map
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| parameter_name(name))
+    }
+
+    fn declaration_or_behavior(&mut self, sections: &mut ModuleSections, stat: ast::Stat) {
         match stat {
             ast::Stat::Sig(signal) => {
                 let name = signal.name().map(|name| name.text()).unwrap_or_default();
-                let (ty, unpacked) = self.declaration_type(
-                    signal.width(),
-                    signal.is_signed(),
-                    signal.syntax().text_range(),
-                );
-                output.push_str(&format!("    {ty} {}{unpacked}", signal_name(&[name])));
+                let ty = self.declaration_type(signal.width(), signal.is_signed());
+                let sv_name = signal_name(&[name]);
+                sections
+                    .declarations
+                    .push_str(&format!("    {ty} {sv_name};\n"));
                 if let Some(initializer) = signal.init() {
-                    output.push_str(&format!(" = {}", self.expression(&initializer)));
+                    let value = self.expression(&initializer);
+                    sections
+                        .assigns
+                        .push_str(&format!("    assign {sv_name} = {value};\n"));
                 }
-                output.push_str(";\n");
             }
             ast::Stat::Const(constant) => {
                 let name = constant.name().map(|name| name.text()).unwrap_or_default();
@@ -374,49 +667,43 @@ impl ModuleTranslator<'_> {
                     .value()
                     .map(|value| self.expression(&value))
                     .unwrap_or_else(|| "'x".to_owned());
-                output.push_str(&format!(
-                    "    localparam {} = {value};\n",
+                let ty = constant
+                    .value()
+                    .and_then(|value| self.expression_info(&value))
+                    .map(|info| info.info.width())
+                    .and_then(|width| self.localparam_type(&width))
+                    .unwrap_or_default();
+                sections.declarations.push_str(&format!(
+                    "    localparam {ty}{} = {value};\n",
                     signal_name(&[name])
                 ));
             }
             ast::Stat::Enum(enum_dec) => {
                 let name = enum_dec.name().map(|name| name.text()).unwrap_or_default();
+                let width = enum_bit_width(enum_dec.variants().count());
                 for (index, variant) in enum_dec.variants().enumerate() {
-                    output.push_str(&format!(
-                        "    localparam integer {} = {index};\n",
-                        signal_name(&[format!("{name}_{}", variant.text())])
+                    sections.declarations.push_str(&format!(
+                        "    localparam logic [{}:0] {} = {width}'d{index};\n",
+                        width - 1,
+                        enum_member_name(&name, &variant.text())
                     ));
                 }
             }
             ast::Stat::Dff(dff) => {
-                self.dff(
-                    output,
-                    &dff,
-                    &ConnectionValues::new(),
-                    &ConnectionValues::new(),
-                );
+                self.dff(sections, &dff, &Connections::new(), &Connections::new());
             }
-            ast::Stat::Always(always) => {
-                output.push_str("    always_comb begin\n");
-                if let Some(block) = always.block() {
-                    self.block(output, &block, 2);
-                }
-                output.push_str("    end\n");
-            }
+            ast::Stat::Always(always) => self.always_block(sections, &always),
             ast::Stat::ModuleInst(instance) => {
                 self.instance(
-                    output,
+                    sections,
                     &instance,
-                    &ConnectionValues::new(),
-                    &ConnectionValues::new(),
+                    &Connections::new(),
+                    &Connections::new(),
                 );
             }
-            ast::Stat::AssignBlock(block) => self.assign_block(
-                output,
-                &block,
-                &ConnectionValues::new(),
-                &ConnectionValues::new(),
-            ),
+            ast::Stat::AssignBlock(block) => {
+                self.assign_block(sections, &block, &Connections::new(), &Connections::new())
+            }
             ast::Stat::Struct(_) => {}
         }
     }
@@ -440,189 +727,650 @@ impl ModuleTranslator<'_> {
         output.push_str("typedef struct packed {\n");
         for member in structure.members() {
             let member_name = member.name().map(|name| name.text()).unwrap_or_default();
-            let (ty, unpacked) = self.declaration_type(
-                member.width(),
-                member.is_signed(),
-                member.syntax().text_range(),
-            );
-            output.push_str(&format!("    {ty} {member_name}{unpacked};\n"));
+            let ty = self.declaration_type(member.width(), member.is_signed());
+            output.push_str(&format!("    {ty} {member_name};\n"));
         }
         output.push_str(&format!("}} {sv_name};\n\n"));
     }
 
     fn dff(
         &mut self,
-        output: &mut String,
+        sections: &mut ModuleSections,
         dff: &ast::DffDec,
-        inherited_ports: &ConnectionValues,
-        inherited_params: &ConnectionValues,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
     ) {
         let name = dff.name().map(|name| name.text()).unwrap_or_default();
-        let (ty, _) =
-            self.declaration_type(dff.width(), dff.is_signed(), dff.syntax().text_range());
-        let q = signal_name(&[name.clone(), "q".to_owned()]);
-        let d = signal_name(&[name.clone(), "d".to_owned()]);
-        output.push_str(&format!("    {ty} {q};\n"));
-        output.push_str(&format!("    {ty} {d};\n"));
-        let (params, ports) = dff
-            .inst_cons()
-            .map(|connections| {
-                self.connection_values(connections.connections(), inherited_ports, inherited_params)
-            })
-            .unwrap_or_else(|| (inherited_params.clone(), inherited_ports.clone()));
-        let Some(clock) = ports.get("clk").cloned() else {
+        let ty = self.declaration_type(dff.width(), dff.is_signed());
+        let q = dff_name(&name, "q");
+        let d = dff_name(&name, "d");
+        let (params, ports) = self.collect_connections(
+            dff.inst_cons()
+                .map(|connections| connections.connections().collect())
+                .unwrap_or_default(),
+            inherited_params,
+            inherited_ports,
+        );
+        let init = params
+            .get("INIT")
+            .map(|connection| self.connection_value(connection, "INIT", true, SignalMode::Read))
+            .unwrap_or_else(|| "'0".to_owned());
+        sections
+            .declarations
+            .push_str(&format!("    {ty} {d}, {q} = {init};\n"));
+        let Some(clock) = ports
+            .get("clk")
+            .map(|connection| self.connection_value(connection, "clk", false, SignalMode::Read))
+        else {
             self.unsupported(
                 dff.syntax().text_range(),
                 "A dff without a clock cannot be translated",
             );
             return;
         };
-        let async_reset = ports.get("arst").cloned();
-        let reset = async_reset.clone().or_else(|| ports.get("rst").cloned());
-        let init = params.get("INIT").cloned();
-        if let Some(async_reset) = async_reset {
-            output.push_str(&format!(
-                "    always_ff @(posedge {clock} or posedge {async_reset}) begin\n"
-            ));
-        } else {
-            output.push_str(&format!("    always_ff @(posedge {clock}) begin\n"));
+        let async_reset = ports
+            .get("arst")
+            .map(|connection| self.connection_value(connection, "arst", false, SignalMode::Read));
+        let reset = async_reset.clone().or_else(|| {
+            ports
+                .get("rst")
+                .map(|connection| self.connection_value(connection, "rst", false, SignalMode::Read))
+        });
+        self.sequential.push(SequentialDff {
+            clock,
+            reset,
+            async_reset: async_reset.is_some(),
+            q,
+            d,
+            init,
+        });
+    }
+
+    fn sequential_blocks(&self, output: &mut String) {
+        let mut groups: Vec<(&str, Option<&str>, bool, Vec<&SequentialDff>)> = Vec::new();
+        for dff in &self.sequential {
+            if let Some(group) = groups.iter_mut().find(|group| {
+                group.0 == dff.clock
+                    && group.1 == dff.reset.as_deref()
+                    && group.2 == dff.async_reset
+            }) {
+                group.3.push(dff);
+            } else {
+                groups.push((&dff.clock, dff.reset.as_deref(), dff.async_reset, vec![dff]));
+            }
         }
-        if let Some(reset) = reset {
-            output.push_str(&format!(
-                "        if ({reset}) {q} <= {};\n",
-                init.unwrap_or_else(|| "'0".to_owned())
-            ));
-            output.push_str(&format!("        else {q} <= {d};\n"));
-        } else {
-            output.push_str(&format!("        {q} <= {d};\n"));
+        for (clock, reset, async_reset, dffs) in groups {
+            match (reset, async_reset) {
+                (Some(reset), true) => output.push_str(&format!(
+                    "    always_ff @(posedge {clock} or posedge {reset}) begin\n"
+                )),
+                _ => output.push_str(&format!("    always_ff @(posedge {clock}) begin\n")),
+            }
+            if let Some(reset) = reset {
+                output.push_str(&format!("        if ({reset}) begin\n"));
+                for dff in &dffs {
+                    output.push_str(&format!("            {} <= {};\n", dff.q, dff.init));
+                }
+                output.push_str("        end else begin\n");
+                for dff in &dffs {
+                    output.push_str(&format!("            {} <= {};\n", dff.q, dff.d));
+                }
+                output.push_str("        end\n");
+            } else {
+                for dff in &dffs {
+                    output.push_str(&format!("        {} <= {};\n", dff.q, dff.d));
+                }
+            }
+            output.push_str("    end\n");
         }
-        output.push_str("    end\n");
+    }
+
+    fn child_module(&self, name: &str) -> Option<ChildModule<'a>> {
+        let (_, module_ref) = self.modules.iter().find(|(module, _)| module == name)?;
+        match *module_ref {
+            ModuleRef::Lucid(module) => {
+                let parsed = parse_file(self.db, module.file(self.db));
+                let ast_module = parsed.tree().items().find_map(|item| match item {
+                    ast::Item::Module(ast_module)
+                        if ast_module
+                            .name()
+                            .is_some_and(|module_name| module_name.text() == name) =>
+                    {
+                        Some(ast_module)
+                    }
+                    _ => None,
+                })?;
+                let types = module_types(self.db, self.project, module);
+                Some(ChildModule::Lucid(ast_module, types))
+            }
+            ModuleRef::External(module) => {
+                Some(ChildModule::External(module.interface(self.db).clone()))
+            }
+        }
     }
 
     fn instance(
         &mut self,
-        output: &mut String,
+        sections: &mut ModuleSections,
         instance: &ast::ModuleInst,
-        inherited_ports: &ConnectionValues,
-        inherited_params: &ConnectionValues,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
     ) {
         let module = instance
             .module_name()
             .map(|name| name.text())
             .unwrap_or_default();
         let instance_name = instance.name().map(|name| name.text()).unwrap_or_default();
-        let sv_module = self
-            .module_names
-            .get(&module)
-            .cloned()
-            .unwrap_or_else(|| module.clone());
-        let (params, ports) = instance
-            .inst_cons()
-            .map(|connections| {
-                self.connection_values(connections.connections(), inherited_ports, inherited_params)
-            })
-            .unwrap_or_else(|| (inherited_params.clone(), inherited_ports.clone()));
-        output.push_str(&format!("    {sv_module}"));
-        if !params.is_empty() {
-            output.push_str(" #(\n");
-            for (index, (param, value)) in params.iter().enumerate() {
-                let name = parameter_name(&module, param);
-                output.push_str(&format!(
-                    "        .{name}({value}){}\n",
-                    if index + 1 == params.len() { "" } else { "," }
-                ));
-            }
-            output.push_str("    )");
-        }
-        let array_range = instance
+        let Some(child) = self.child_module(&module) else {
+            self.unsupported(
+                instance.syntax().text_range(),
+                "Instances of unknown modules cannot be translated",
+            );
+            return;
+        };
+        let (params, ports) = self.collect_connections(
+            instance
+                .inst_cons()
+                .map(|connections| connections.connections().collect())
+                .unwrap_or_default(),
+            inherited_params,
+            inherited_ports,
+        );
+        let sizes = instance
             .array_sizes()
             .filter_map(|size| size.expr())
-            .filter_map(|size| WExpr::from_expr(&size))
-            .map(|size| {
-                format!(
-                    " [0:{}-1]",
-                    size.to_sv_with_params(&self.lucid_module, &self.param_names)
-                )
-            })
+            .collect::<Vec<_>>();
+        let counts = sizes
+            .iter()
+            .map(|size| self.dimension_value(size))
+            .collect::<Vec<_>>();
+        let array_dims = counts
+            .iter()
+            .map(|count| packed_dimension(count))
+            .collect::<Vec<_>>();
+        let index_names = (0..counts.len())
+            .map(|index| format!("idx_{index}_{instance_name}"))
+            .collect::<Vec<_>>();
+        let index_suffix = index_names
+            .iter()
+            .map(|index| format!("[{index}]"))
             .collect::<String>();
-        output.push_str(&format!(
-            " {}{array_range} (\n",
-            signal_name(&[instance_name])
+        let arrayed = !counts.is_empty();
+
+        // Parameter values are evaluated in the parent, as Labs does with `_MP_` localparams.
+        let mut rename = HashMap::new();
+        let mut overrides = Vec::new();
+        let child_params: Vec<(String, String, Option<String>)> = match &child {
+            ChildModule::Lucid(child_module, _) => child_module
+                .param_list()
+                .map(|list| {
+                    list.params()
+                        .filter_map(|param| {
+                            let name = param.name()?.text();
+                            Some((name.clone(), parameter_name(&name), None))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ChildModule::External(interface) => interface
+                .params
+                .iter()
+                .map(|param| {
+                    (
+                        param.name.clone(),
+                        param.name.clone(),
+                        param.default.as_ref().and_then(value_literal),
+                    )
+                })
+                .collect(),
+        };
+        for (name, sv_name, external_default) in child_params {
+            let local_name = instance_parameter_name(&instance_name, &name);
+            let connection = params.get(&name);
+            let value = if let Some(connection) = connection {
+                self.connection_value(connection, &name, true, SignalMode::Read)
+            } else if let ChildModule::Lucid(child_module, child_types) = &child {
+                let default = child_module
+                    .param_list()
+                    .and_then(|list| {
+                        list.params()
+                            .find(|param| param.name().is_some_and(|param| param.text() == name))
+                    })
+                    .and_then(|param| param.default())
+                    .and_then(|default| default.expr());
+                match default {
+                    Some(default) => {
+                        let mut child_translator =
+                            self.derived(child_types, &module, rename.clone());
+                        child_translator.expression(&default)
+                    }
+                    None => "0".to_owned(),
+                }
+            } else {
+                external_default.unwrap_or_else(|| "0".to_owned())
+            };
+            let ty = connection
+                .and_then(|connection| connection.expr.as_ref())
+                .and_then(|expression| self.expression_info(expression))
+                .map(|info| info.info.width())
+                .and_then(|width| self.localparam_type(&width))
+                .unwrap_or_default();
+            sections
+                .instance_declarations
+                .push_str(&format!("    localparam {ty}{local_name} = {value};\n"));
+            rename.insert(name.clone(), local_name.clone());
+            let per_instance = arrayed && connection.is_some_and(|connection| connection.local);
+            if connection.is_some() || matches!(child, ChildModule::Lucid(..)) {
+                overrides.push((
+                    sv_name,
+                    if per_instance {
+                        format!("{local_name}{index_suffix}")
+                    } else {
+                        local_name
+                    },
+                ));
+            }
+        }
+
+        let child_ports = self.child_ports(&child, &module, &instance_name, &rename);
+        let mut port_connections = Vec::new();
+        for port in &child_ports {
+            let net = instance_port_name(&instance_name, &port.name);
+            let full_dims = array_dims
+                .iter()
+                .chain(port.dims.iter())
+                .cloned()
+                .collect::<String>();
+            let net_declaration = format!("    {}{} {net};\n", port.base, spaced(&full_dims));
+            let value = match ports.get(&port.name) {
+                None => {
+                    sections.instance_declarations.push_str(&net_declaration);
+                    format!("{net}{index_suffix}")
+                }
+                Some(connection) if arrayed && connection.local => match port.direction {
+                    lucid_analysis::Direction::InOut => format!(
+                        "{}{index_suffix}",
+                        self.connection_value(connection, &port.name, false, SignalMode::Raw)
+                    ),
+                    lucid_analysis::Direction::Input => {
+                        sections.instance_declarations.push_str(&net_declaration);
+                        let value =
+                            self.connection_value(connection, &port.name, false, SignalMode::Read);
+                        sections
+                            .assigns
+                            .push_str(&format!("    assign {net} = {value};\n"));
+                        format!("{net}{index_suffix}")
+                    }
+                    lucid_analysis::Direction::Output => {
+                        sections.instance_declarations.push_str(&net_declaration);
+                        let target =
+                            self.connection_value(connection, &port.name, false, SignalMode::Write);
+                        sections
+                            .assigns
+                            .push_str(&format!("    assign {target} = {net};\n"));
+                        format!("{net}{index_suffix}")
+                    }
+                },
+                Some(connection) => {
+                    let mode = match port.direction {
+                        lucid_analysis::Direction::Input => SignalMode::Read,
+                        lucid_analysis::Direction::Output => SignalMode::Write,
+                        lucid_analysis::Direction::InOut => SignalMode::Raw,
+                    };
+                    let value = self.connection_value(connection, &port.name, false, mode);
+                    if port.direction == lucid_analysis::Direction::InOut {
+                        self.bound_inouts.insert(value.clone());
+                    }
+                    value
+                }
+            };
+            let port_name = match &child {
+                ChildModule::Lucid(..) => signal_name(std::slice::from_ref(&port.name)),
+                ChildModule::External(_) => port.name.clone(),
+            };
+            port_connections.push((port_name, value));
+        }
+
+        let indent = "    ".repeat(counts.len() + if arrayed { 2 } else { 1 });
+        let mut text = String::new();
+        let sv_module = match &child {
+            ChildModule::Lucid(..) => self
+                .module_names
+                .get(&module)
+                .cloned()
+                .unwrap_or_else(|| module_name(&module)),
+            ChildModule::External(_) => module.clone(),
+        };
+        text.push_str(&format!("{indent}{sv_module}"));
+        if !overrides.is_empty() {
+            text.push_str(" #(\n");
+            for (index, (name, value)) in overrides.iter().enumerate() {
+                text.push_str(&format!(
+                    "{indent}    .{name}({value}){}\n",
+                    if index + 1 == overrides.len() {
+                        ""
+                    } else {
+                        ","
+                    }
+                ));
+            }
+            text.push_str(&format!("{indent})"));
+        }
+        text.push_str(&format!(
+            " {} (\n",
+            signal_name(std::slice::from_ref(&instance_name))
         ));
-        for (index, (name, value)) in ports.iter().enumerate() {
-            output.push_str(&format!(
-                "        .{name}({value}){}\n",
-                if index + 1 == ports.len() { "" } else { "," }
+        for (index, (name, value)) in port_connections.iter().enumerate() {
+            text.push_str(&format!(
+                "{indent}    .{name}({value}){}\n",
+                if index + 1 == port_connections.len() {
+                    ""
+                } else {
+                    ","
+                }
             ));
         }
-        output.push_str("    );\n");
+        text.push_str(&format!("{indent});\n"));
+
+        if arrayed {
+            sections.instances.push_str(&format!(
+                "    genvar {};\n    generate\n",
+                index_names.join(", ")
+            ));
+            for (depth, (index, count)) in index_names.iter().zip(&counts).enumerate() {
+                let padding = "    ".repeat(depth + 2);
+                sections.instances.push_str(&format!(
+                    "{padding}for ({index} = 0; {index} < {count}; {index} = {index} + 1) begin: forLoop_{index}\n"
+                ));
+            }
+            sections.instances.push_str(&text);
+            for depth in (0..counts.len()).rev() {
+                sections
+                    .instances
+                    .push_str(&format!("{}end\n", "    ".repeat(depth + 2)));
+            }
+            sections.instances.push_str("    endgenerate\n");
+        } else {
+            sections.instances.push_str(&text);
+        }
+    }
+
+    fn child_ports(
+        &self,
+        child: &ChildModule<'a>,
+        module: &str,
+        instance_name: &str,
+        rename: &HashMap<String, String>,
+    ) -> Vec<ChildPort> {
+        match child {
+            ChildModule::Lucid(child_module, child_types) => {
+                let mut child_translator = self.derived(child_types, module, rename.clone());
+                child_module
+                    .port_list()
+                    .map(|ports| ports.ports().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|port| {
+                        let name = port.name()?.text();
+                        let direction = match port
+                            .direction()
+                            .and_then(|direction| direction.token())
+                            .map(|token| token.text().to_owned())
+                            .as_deref()
+                        {
+                            Some("input") => lucid_analysis::Direction::Input,
+                            Some("output") => lucid_analysis::Direction::Output,
+                            _ => lucid_analysis::Direction::InOut,
+                        };
+                        let (mut base, dims) =
+                            child_translator.declaration_parts(port.width(), port.is_signed());
+                        if let Some(struct_type) =
+                            self.instance_types.get(&format!("{instance_name}.{name}"))
+                        {
+                            base = struct_type.clone();
+                        }
+                        Some(ChildPort {
+                            name,
+                            direction,
+                            base,
+                            dims,
+                        })
+                    })
+                    .collect()
+            }
+            ChildModule::External(interface) => interface
+                .ports
+                .iter()
+                .map(|port| {
+                    let dims = match &port.sv_dims {
+                        Some(dims) => dims
+                            .iter()
+                            .map(|dimension| packed_dimension(&replace_words(dimension, rename)))
+                            .collect(),
+                        None => width_dimensions(&port.width).unwrap_or_default(),
+                    };
+                    ChildPort {
+                        name: port.name.clone(),
+                        direction: port.direction,
+                        base: format!("logic{}", if port.signed { " signed" } else { "" }),
+                        dims,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Labs only types localparams whose values are arrays or structs.
+    fn localparam_type(&self, width: &Width) -> Option<String> {
+        let (Width::Array(..) | Width::Struct(_)) = width else {
+            return None;
+        };
+        width_dimensions(width)?;
+        Some(format!("{} ", self.width_type(width, false, false, None)))
+    }
+
+    fn width_type(
+        &self,
+        width: &Width,
+        signed: bool,
+        net: bool,
+        base_type: Option<&str>,
+    ) -> String {
+        let mut result = if let Some(base_type) = base_type {
+            base_type.to_owned()
+        } else {
+            format!(
+                "{}{}",
+                if net { "wire" } else { "logic" },
+                if signed { " signed" } else { "" }
+            )
+        };
+        if let Some(dims) = width_dimensions(width) {
+            result.push_str(&spaced(&dims.concat()));
+        }
+        result
     }
 
     fn assign_block(
         &mut self,
-        output: &mut String,
+        sections: &mut ModuleSections,
         block: &ast::AssignBlock,
-        inherited_ports: &ConnectionValues,
-        inherited_params: &ConnectionValues,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
     ) {
-        let (params, ports) = block
-            .con_list()
-            .map(|connections| {
-                self.connection_values(connections.connections(), inherited_ports, inherited_params)
+        let (params, ports) = self.collect_connections(
+            block
+                .con_list()
+                .map(|connections| connections.connections().collect())
+                .unwrap_or_default(),
+            inherited_params,
+            inherited_ports,
+        );
+        // Connection-block values are broadcast to every instance of an array.
+        let params = params
+            .into_iter()
+            .map(|(name, connection)| {
+                (
+                    name,
+                    Connection {
+                        local: false,
+                        ..connection
+                    },
+                )
             })
-            .unwrap_or_else(|| (inherited_params.clone(), inherited_ports.clone()));
-        for instance in block.module_instances() {
-            self.instance(output, &instance, &ports, &params);
-        }
-        for dff in block.dff_declarations() {
-            self.dff(output, &dff, &ports, &params);
-        }
-        for nested in block.nested_blocks() {
-            self.assign_block(output, &nested, &ports, &params);
+            .collect::<Connections>();
+        let ports = ports
+            .into_iter()
+            .map(|(name, connection)| {
+                (
+                    name,
+                    Connection {
+                        local: false,
+                        ..connection
+                    },
+                )
+            })
+            .collect::<Connections>();
+        for child in block.syntax().children() {
+            if let Some(instance) = ast::ModuleInst::cast(child.clone()) {
+                self.instance(sections, &instance, &params, &ports);
+            } else if let Some(dff) = ast::DffDec::cast(child.clone()) {
+                self.dff(sections, &dff, &params, &ports);
+            } else if let Some(nested) = ast::AssignBlock::cast(child) {
+                self.assign_block(sections, &nested, &params, &ports);
+            }
         }
     }
 
-    fn connection_values(
+    fn collect_connections(
         &mut self,
-        connections: impl Iterator<Item = ast::Connection>,
-        inherited_ports: &ConnectionValues,
-        inherited_params: &ConnectionValues,
-    ) -> (ConnectionValues, ConnectionValues) {
-        let mut ports = inherited_ports.clone();
+        connections: Vec<ast::Connection>,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
+    ) -> (Connections, Connections) {
         let mut params = inherited_params.clone();
+        let mut ports = inherited_ports.clone();
         for connection in connections {
             match connection {
                 ast::Connection::Sig(connection) => {
                     let Some(name) = connection.name().map(|name| name.text()) else {
                         continue;
                     };
-                    let value = if connection.has_parens() {
-                        connection
-                            .value()
-                            .map(|value| self.expression(&value))
-                            .unwrap_or_default()
-                    } else {
-                        signal_name(std::slice::from_ref(&name))
-                    };
-                    ports.insert(name, value);
+                    ports.insert(
+                        name,
+                        Connection {
+                            expr: connection.value(),
+                            local: true,
+                        },
+                    );
                 }
                 ast::Connection::Param(connection) => {
                     let Some(name) = connection.name().map(|name| name.text()) else {
                         continue;
                     };
-                    let value = if connection.has_parens() {
-                        connection
-                            .value()
-                            .map(|value| self.expression(&value))
-                            .unwrap_or_else(|| "'x".to_owned())
-                    } else {
-                        signal_name(std::slice::from_ref(&name))
-                    };
-                    params.insert(name, value);
+                    params.insert(
+                        name,
+                        Connection {
+                            expr: connection.value(),
+                            local: true,
+                        },
+                    );
                 }
             }
         }
         (params, ports)
+    }
+
+    fn connection_value(
+        &mut self,
+        connection: &Connection,
+        name: &str,
+        parameter: bool,
+        mode: SignalMode,
+    ) -> String {
+        match &connection.expr {
+            Some(ast::Expr::Signal(signal)) if mode != SignalMode::Read => {
+                self.signal_with(signal, mode)
+            }
+            Some(expression) => self.expression(expression),
+            None if parameter => self.param_sv(name),
+            None => self.named_signal(&[name.to_owned()], mode),
+        }
+    }
+
+    fn dimension_value(&mut self, expression: &ast::Expr) -> String {
+        if let Some(info) = self.expression_info(expression)
+            && info.info.constness.is_known()
+            && let Some(size) = info.info.value.integer()
+        {
+            return size.to_string();
+        }
+        if let Some(width) = self.enum_width(expression) {
+            return width.to_string();
+        }
+        WExpr::from_expr(expression)
+            .map(|width| width.to_sv_with_context(&self.param_map, self.current_global.as_deref()))
+            .unwrap_or_else(|| self.expression(expression))
+    }
+
+    fn always_block(&mut self, sections: &mut ModuleSections, always: &ast::AlwaysBlock) {
+        for node in always.syntax().descendants() {
+            if let Some(signal) = ast::SigDec::cast(node)
+                && let Some(name) = signal.name()
+            {
+                let mut sv_name = format!("L_{}", name.text());
+                let mut suffix = 1;
+                while self
+                    .always_locals
+                    .values()
+                    .any(|existing| existing == &sv_name)
+                {
+                    sv_name = format!("L_{}_{suffix}", name.text());
+                    suffix += 1;
+                }
+                let ty = self.declaration_type(signal.width(), signal.is_signed());
+                sections
+                    .declarations
+                    .push_str(&format!("    {ty} {sv_name};\n"));
+                self.always_locals
+                    .insert(u32::from(signal.syntax().text_range().start()), sv_name);
+            }
+        }
+        let mut driven = Vec::new();
+        for assign in always
+            .syntax()
+            .descendants()
+            .filter_map(ast::AssignStat::cast)
+        {
+            let names = assign
+                .target()
+                .map(|target| target.names().map(|name| name.text()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if let [dff, field, ..] = names.as_slice()
+                && field == "d"
+                && self.dffs.contains(dff)
+                && !driven.contains(dff)
+            {
+                driven.push(dff.clone());
+            }
+        }
+        let scope = self.local_names.len();
+        let output = &mut sections.always;
+        output.push_str("    always_comb begin\n");
+        for dff in &driven {
+            output.push_str(&format!(
+                "        {} = {};\n",
+                dff_name(dff, "d"),
+                dff_name(dff, "q")
+            ));
+        }
+        let mut body = String::new();
+        if let Some(block) = always.block() {
+            self.block(&mut body, &block, 2);
+        }
+        sections.always.push_str(&body);
+        sections.always.push_str("    end\n");
+        self.local_names.truncate(scope);
     }
 
     fn block(&mut self, output: &mut String, block: &ast::Block, indent: usize) {
@@ -646,26 +1394,8 @@ impl ModuleTranslator<'_> {
                 output.push_str(&format!("{padding}{target} = {value};\n"));
             }
             ast::AlwaysStat::If(if_stat) => {
-                let condition = if_stat
-                    .condition()
-                    .map(|value| self.expression(&value))
-                    .unwrap_or_else(|| "1'bx".to_owned());
-                output.push_str(&format!("{padding}if ({condition}) begin\n"));
-                if let Some(block) = if_stat.then_block() {
-                    self.block(output, &block, indent + 1);
-                }
-                if let Some(otherwise) = if_stat.else_stat() {
-                    if let Some(next) = otherwise.if_stat() {
-                        output.push_str(&format!("{padding}end else "));
-                        self.if_stat(output, &next, indent);
-                    } else if let Some(block) = otherwise.block() {
-                        output.push_str(&format!("{padding}end else begin\n"));
-                        self.block(output, &block, indent + 1);
-                        output.push_str(&format!("{padding}end\n"));
-                    }
-                } else {
-                    output.push_str(&format!("{padding}end\n"));
-                }
+                output.push_str(&padding);
+                self.if_stat(output, &if_stat, indent);
             }
             ast::AlwaysStat::Case(case) => {
                 let value = case
@@ -700,16 +1430,21 @@ impl ModuleTranslator<'_> {
                 }
             }
             ast::AlwaysStat::Sig(signal) => {
-                let name = signal.name().map(|name| name.text()).unwrap_or_default();
-                let (ty, unpacked) = self.declaration_type(
-                    signal.width(),
-                    signal.is_signed(),
-                    signal.syntax().text_range(),
-                );
-                output.push_str(&format!(
-                    "{padding}{ty} {}{unpacked};\n",
-                    signal_name(&[name])
-                ));
+                let Some(name) = signal.name().map(|name| name.text()) else {
+                    return;
+                };
+                let Some(sv_name) = self
+                    .always_locals
+                    .get(&u32::from(signal.syntax().text_range().start()))
+                    .cloned()
+                else {
+                    return;
+                };
+                if let Some(initializer) = signal.init() {
+                    let value = self.expression(&initializer);
+                    output.push_str(&format!("{padding}{sv_name} = {value};\n"));
+                }
+                self.local_names.push((name, sv_name));
             }
         }
     }
@@ -722,7 +1457,9 @@ impl ModuleTranslator<'_> {
             .unwrap_or_else(|| "1'bx".to_owned());
         output.push_str(&format!("if ({condition}) begin\n"));
         if let Some(block) = if_stat.then_block() {
+            let scope = self.local_names.len();
             self.block(output, &block, indent + 1);
+            self.local_names.truncate(scope);
         }
         if let Some(otherwise) = if_stat.else_stat() {
             if let Some(next) = otherwise.if_stat() {
@@ -730,7 +1467,9 @@ impl ModuleTranslator<'_> {
                 self.if_stat(output, &next, indent);
             } else if let Some(block) = otherwise.block() {
                 output.push_str(&format!("{padding}end else begin\n"));
+                let scope = self.local_names.len();
                 self.block(output, &block, indent + 1);
+                self.local_names.truncate(scope);
                 output.push_str(&format!("{padding}end\n"));
             }
         } else {
@@ -745,7 +1484,7 @@ impl ModuleTranslator<'_> {
         }
         let loop_name = if expressions.len() > 1 {
             match &expressions[0] {
-                ast::Expr::Signal(signal) => signal.name().map(|name| signal_name(&[name.text()])),
+                ast::Expr::Signal(signal) => signal.name().map(|name| name.text()),
                 _ => None,
             }
         } else {
@@ -754,23 +1493,36 @@ impl ModuleTranslator<'_> {
         let count = self.expression(&expressions[usize::from(loop_name.is_some())]);
         let start = expressions
             .get(2)
-            .map(|value| self.expression(value))
-            .unwrap_or_else(|| "0".to_owned());
+            .map(|value| format!("32'({})", self.expression(value)))
+            .unwrap_or_else(|| "32'd0".to_owned());
         let step = expressions
             .get(3)
-            .map(|value| self.expression(value))
-            .unwrap_or_else(|| "1".to_owned());
-        let variable = loop_name.unwrap_or_else(|| {
-            format!(
-                "_repeat_{}",
-                u32::from(repeat.syntax().text_range().start())
-            )
-        });
+            .map(|value| format!("32'({})", self.expression(value)))
+            .unwrap_or_else(|| "32'd1".to_owned());
+        let suffix = loop_name
+            .clone()
+            .unwrap_or_else(|| u32::from(repeat.syntax().text_range().start()).to_string());
+        let counter = format!("RC_{suffix}");
         let padding = "    ".repeat(indent);
-        let counter = format!("{variable}_n");
-        output.push_str(&format!("{padding}for (integer {variable} = {start}, {counter} = 0; {counter} < {count}; {variable} = {variable} + ({step}), {counter} = {counter} + 1) begin\n"));
+        // Lucid repeat variables are unsigned 32-bit values, as in Labs.
+        if let Some(name) = &loop_name {
+            let variable = format!("R_{name}");
+            output.push_str(&format!(
+                "{padding}for (logic [31:0] {variable} = {start}, {counter} = 32'd0; {counter} < {count}; {variable} = {variable} + {step}, {counter} = {counter} + 32'd1) begin\n"
+            ));
+            self.local_names.push((name.clone(), variable));
+        } else {
+            output.push_str(&format!(
+                "{padding}for (logic [31:0] {counter} = 32'd0; {counter} < {count}; {counter} = {counter} + 32'd1) begin\n"
+            ));
+        }
+        let scope = self.local_names.len();
         if let Some(block) = repeat.block() {
             self.block(output, &block, indent + 1);
+        }
+        self.local_names.truncate(scope);
+        if loop_name.is_some() {
+            self.local_names.pop();
         }
         output.push_str(&format!("{padding}end\n"));
     }
@@ -778,16 +1530,9 @@ impl ModuleTranslator<'_> {
     fn expression(&mut self, expression: &ast::Expr) -> String {
         if let Some(info) = self.expression_info(expression)
             && matches!(info.info.constness, Constness::Constant | Constness::Known)
-            && let Value::Bits(bits) = &info.info.value
+            && let Some(literal) = constant_literal(&info.info.value)
         {
-            let digits = bits
-                .bits
-                .iter()
-                .rev()
-                .map(|bit| bit.as_char())
-                .collect::<String>();
-            let signed = if bits.signed { "s" } else { "" };
-            return format!("{}'{signed}b{digits}", bits.width());
+            return literal;
         }
         match expression {
             ast::Expr::Signal(signal) => self.signal(signal, true),
@@ -958,12 +1703,33 @@ impl ModuleTranslator<'_> {
                 format!("{{{count}{{{value}}}}}")
             }
             ast::Expr::Array(array) => {
+                // Lucid resizes elements to the merged element width before packing them.
+                let element_width =
+                    self.expression_info(expression)
+                        .and_then(|info| match info.info.width() {
+                            Width::Array(_, element) => match *element {
+                                Width::Bits(bits) => Some(bits),
+                                _ => None,
+                            },
+                            _ => None,
+                        });
                 let elements = array
                     .elements()
-                    .map(|value| self.expression(&value))
+                    .map(|value| {
+                        let translated = self.expression(&value);
+                        match element_width {
+                            Some(width)
+                                if self.expression_info(&value).map(|info| info.info.width())
+                                    != Some(Width::Bits(width)) =>
+                            {
+                                format!("{width}'({translated})")
+                            }
+                            _ => translated,
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("'{{{elements}}}")
+                format!("{{{elements}}}")
             }
             ast::Expr::FunctionCall(call) => {
                 let result = self.function(call);
@@ -1005,17 +1771,38 @@ impl ModuleTranslator<'_> {
             .collect::<Vec<_>>();
         match (name.as_str(), args.as_slice()) {
             ("$is_sim", []) => "1'b0".to_owned(),
-            ("$reverse", [value]) => format!("{{<<{{{value}}}}}"),
+            ("$reverse", [value]) => {
+                let slice_width = call
+                    .args()
+                    .next()
+                    .and_then(|argument| self.expression_info(&argument))
+                    .and_then(|info| match info.info.value.width() {
+                        Width::Array(_, element) => element.bit_count(),
+                        _ => Some(1),
+                    })
+                    .filter(|width| *width > 1);
+                match slice_width {
+                    Some(width) => format!("{{<<{width}{{{value}}}}}"),
+                    None => format!("{{<<{{{value}}}}}"),
+                }
+            }
             ("$resize", [value, width]) => {
                 let width = call
                     .args()
                     .nth(1)
                     .and_then(|width| WExpr::from_expr(&width))
-                    .map(|width| width.to_sv_with_params(&self.lucid_module, &self.param_names))
+                    .map(|width| {
+                        width.to_sv_with_context(&self.param_map, self.current_global.as_deref())
+                    })
                     .unwrap_or_else(|| width.clone());
                 format!("{width}'({value})")
             }
-            ("$width", [value]) => format!("$bits({value})"),
+            ("$width", [value]) => call
+                .args()
+                .next()
+                .and_then(|expression| self.enum_width(&expression))
+                .map(|width| width.to_string())
+                .unwrap_or_else(|| format!("$bits({value})")),
             ("$width", [value, _dimension]) => {
                 let dimension = call
                     .args()
@@ -1024,7 +1811,10 @@ impl ModuleTranslator<'_> {
                     .map(|dimension| {
                         format!(
                             "({} + 1)",
-                            dimension.to_sv_with_params(&self.lucid_module, &self.param_names)
+                            dimension.to_sv_with_context(
+                                &self.param_map,
+                                self.current_global.as_deref()
+                            )
                         )
                     })
                     .unwrap_or_else(|| "1".to_owned());
@@ -1034,6 +1824,17 @@ impl ModuleTranslator<'_> {
                 format!("((({numerator}) + ({denominator}) - 1) / ({denominator}))")
             }
             ("$pow", [base, exponent]) => format!("(({base}) ** ({exponent}))"),
+            ("$build" | "$flatten", [value, ..]) => value.clone(),
+            ("$fixed_point" | "$c_fixed_point" | "$f_fixed_point", [value, width, fractional]) => {
+                let scaled = format!("({value}) * (2 ** ({fractional}))");
+                match name.as_str() {
+                    // Nearest with ties rounding up, ceiling and floor, as in Labs.
+                    "$fixed_point" => format!("({width})'($rtoi($floor({scaled} + 0.5)))"),
+                    "$c_fixed_point" => format!("({width})'($rtoi($ceil({scaled})))"),
+                    "$f_fixed_point" => format!("({width})'($rtoi($floor({scaled})))"),
+                    _ => unreachable!("matched fixed-point function name"),
+                }
+            }
             ("$build" | "$flatten" | "$fixed_point" | "$c_fixed_point" | "$f_fixed_point", _) => {
                 self.unsupported(
                     call.syntax().text_range(),
@@ -1153,11 +1954,29 @@ impl ModuleTranslator<'_> {
         if let Some(info) = self.expression_info(expression) {
             match info.info.width() {
                 Width::Bits(width) if width > 0 => return Some(width.to_string()),
-                Width::Unknown => {}
+                Width::Unknown | Width::UnknownBits => {}
                 _ => return None,
             }
         }
+        // Loop variables change every iteration, so they cannot size a SystemVerilog cast.
+        if self.references_locals(expression) {
+            return None;
+        }
         self.symbolic_width(expression)
+    }
+
+    fn references_locals(&self, expression: &ast::Expr) -> bool {
+        expression
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_node())
+            .filter_map(ast::Signal::cast)
+            .chain(match expression {
+                ast::Expr::Signal(signal) => Some(signal.clone()),
+                _ => None,
+            })
+            .filter_map(|signal| signal.name().map(|name| name.text()))
+            .any(|name| self.local_names.iter().any(|(local, _)| *local == name))
     }
 
     fn symbolic_width(&mut self, expression: &ast::Expr) -> Option<String> {
@@ -1166,21 +1985,8 @@ impl ModuleTranslator<'_> {
                 .token()
                 .and_then(|token| literal_width(token.text(), token.kind())),
             ast::Expr::Signal(signal) => {
-                let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
-                let value = match names.as_slice() {
-                    [parameter] if self.param_names.contains(parameter) => {
-                        parameter_name(&self.lucid_module, parameter)
-                    }
-                    [namespace, name] if self.global_names.contains(namespace) => {
-                        format!("lucid_globals::G_{namespace}_{name}")
-                    }
-                    _ => signal_name(&names),
-                };
-                let selection = signal
-                    .bit_selection()
-                    .map(|selection| self.selection(&selection))
-                    .unwrap_or_default();
-                Some(format!("$bits({value}{selection})"))
+                let value = self.signal_with(signal, SignalMode::Raw);
+                Some(format!("$bits({value})"))
             }
             ast::Expr::Group(group) => self.expression_width(&group.expr()?),
             ast::Expr::Prefix(prefix) => self.expression_width(&prefix.expr()?),
@@ -1196,13 +2002,21 @@ impl ModuleTranslator<'_> {
                     | ast::BinOp::ShiftRight
                     | ast::BinOp::ShiftRightArithmetic => left,
                     ast::BinOp::ShiftLeft | ast::BinOp::ShiftLeftArithmetic => {
-                        let amount = self
-                            .expression_info(&binary.rhs()?)
+                        let rhs = binary.rhs()?;
+                        let info = self.expression_info(&rhs);
+                        let amount = info
                             .and_then(|info| info.info.value.integer())
                             .and_then(|value| value.to_u32());
-                        amount
-                            .map(|amount| format!("({left} + {amount})"))
-                            .unwrap_or(left)
+                        let dynamic =
+                            info.is_some_and(|info| info.info.constness == Constness::Dynamic);
+                        match amount {
+                            Some(amount) => format!("({left} + {amount})"),
+                            None if !dynamic => {
+                                let amount = self.expression(&rhs);
+                                format!("({left} + ({amount}))")
+                            }
+                            None => left,
+                        }
                     }
                     _ => symbolic_max(&left, &right),
                 })
@@ -1232,90 +2046,208 @@ impl ModuleTranslator<'_> {
     }
 
     fn signal(&mut self, signal: &ast::Signal, read: bool) -> String {
+        self.signal_with(
+            signal,
+            if read {
+                SignalMode::Read
+            } else {
+                SignalMode::Write
+            },
+        )
+    }
+
+    fn signal_with(&mut self, signal: &ast::Signal, mode: SignalMode) -> String {
         let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
-        let mut value = if names.len() >= 2 && self.global_names.contains(&names[0]) {
-            let name = format!("G_{}", names[1..].join("_"));
-            format!("lucid_globals::{name}")
-        } else if let [base, members @ ..] = names.as_slice()
-            && !members.is_empty()
-            && self.struct_vars.contains(base)
-        {
-            format!(
-                "{}.{}",
-                signal_name(std::slice::from_ref(base)),
-                members.join(".")
-            )
-        } else if let [parameter] = names.as_slice()
-            && self.param_names.contains(parameter)
-        {
-            parameter_name(&self.lucid_module, parameter)
-        } else {
-            signal_name(&names)
-        };
-        if let Some(selection) = signal.bit_selection() {
-            value.push_str(&self.selection(&selection));
+        // Names and selections may alternate, as in `points[2].x`.
+        let mut head = Vec::new();
+        let mut rest = Vec::new();
+        for child in signal.syntax().children() {
+            if let Some(name) = ast::Name::cast(child.clone()) {
+                if rest.is_empty() {
+                    head.push(name.text());
+                } else {
+                    rest.push(Ok(name.text()));
+                }
+            } else if let Some(selection) = ast::BitSelection::cast(child) {
+                rest.push(Err(selection));
+            }
         }
-        if read
-            && self
-                .types
-                .declarations
-                .iter()
-                .any(|declaration| declaration.name == names.join(".") && declaration.signed)
-        {
+        let mut value = self.named_signal(&head, mode);
+        for segment in rest {
+            match segment {
+                Ok(member) => {
+                    value.push('.');
+                    value.push_str(&member);
+                }
+                Err(selection) => {
+                    let base = value.clone();
+                    value.push_str(&self.selection(&selection, &base));
+                }
+            }
+        }
+        if mode == SignalMode::Read && self.signal_signed(signal, &names) {
             value = format!("$signed({value})");
         }
         value
     }
 
-    fn selection(&mut self, selection: &ast::BitSelection) -> String {
+    /// Uses the checker's signedness so translated reads agree with Lucid evaluation.
+    fn signal_signed(&self, signal: &ast::Signal, names: &[String]) -> bool {
+        let range = signal.syntax().text_range();
+        if let Some(info) = self.types.expressions.iter().find(|info| {
+            info.start == u32::from(range.start()) && info.end == u32::from(range.end())
+        }) && let Value::Bits(bits) = &info.info.value
+        {
+            return bits.signed;
+        }
+        signal.bit_selection().is_none()
+            && self
+                .types
+                .declarations
+                .iter()
+                .any(|declaration| declaration.name == names.join(".") && declaration.signed)
+    }
+
+    fn named_signal(&self, names: &[String], mode: SignalMode) -> String {
+        let with_members = |base: String, members: &[String]| {
+            if members.is_empty() {
+                base
+            } else {
+                format!("{base}.{}", members.join("."))
+            }
+        };
+        let [first, rest @ ..] = names else {
+            return "L_missing".to_owned();
+        };
+        if let Some((_, local)) = self
+            .local_names
+            .iter()
+            .rev()
+            .find(|(name, _)| name == first)
+        {
+            return with_members(local.clone(), rest);
+        }
+        if mode == SignalMode::Write
+            && rest.is_empty()
+            && self.types.declarations.iter().any(|declaration| {
+                declaration.name == *first && declaration.kind == lucid_analysis::SignalKind::InOut
+            })
+        {
+            return format!("IO_{first}");
+        }
+        if !rest.is_empty() && self.global_names.contains(first) {
+            return format!("lucid_globals::G_{first}_{}", rest.join("_"));
+        }
+        if rest.is_empty()
+            && let Some(namespace) = &self.current_global
+        {
+            return format!("G_{namespace}_{first}");
+        }
+        match rest {
+            [member] if self.local_enums.contains(first) => {
+                return enum_member_name(first, member);
+            }
+            [field, members @ ..]
+                if self.dffs.contains(first) && matches!(field.as_str(), "d" | "q") =>
+            {
+                return with_members(dff_name(first, field), members);
+            }
+            [port, members @ ..] if self.instances.contains(first) => {
+                return with_members(instance_port_name(first, port), members);
+            }
+            [] if self.param_names.contains(first) || self.param_map.contains_key(first) => {
+                return self.param_sv(first);
+            }
+            _ => {}
+        }
+        signal_name(names)
+    }
+
+    fn enum_width(&self, expression: &ast::Expr) -> Option<u32> {
+        let ast::Expr::Signal(signal) = expression else {
+            return None;
+        };
+        let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+        let name = match names.as_slice() {
+            [name] => name.clone(),
+            [namespace, name] if self.global_names.contains(namespace) => {
+                format!("{namespace}.{name}")
+            }
+            _ => return None,
+        };
+        self.enum_widths.get(&name).copied()
+    }
+
+    fn selection(&mut self, selection: &ast::BitSelection, base: &str) -> String {
         let mut result = String::new();
+        // SystemVerilog dimension numbers for `$size`, counted from the outermost dimension.
+        let mut dimension = 1;
         for child in selection.syntax().children() {
             if let Some(index) = ast::ArrayIndex::cast(child.clone()) {
                 if let Some(expression) = index.expr() {
-                    result.push('[');
-                    result.push_str(&self.expression(&expression));
-                    result.push(']');
+                    let value = self.selection_index(&expression, base, dimension);
+                    result.push_str(&format!("[{value}]"));
                 }
+                dimension += 1;
             } else if let Some(selector) = ast::BitSelectorConst::cast(child.clone()) {
                 let expressions = selector.exprs().collect::<Vec<_>>();
                 if let [high, low] = expressions.as_slice() {
-                    result.push('[');
-                    result.push_str(&self.expression(high));
-                    result.push(':');
-                    result.push_str(&self.expression(low));
-                    result.push(']');
+                    let high = self.selection_index(high, base, dimension);
+                    let low = self.selection_index(low, base, dimension);
+                    result.push_str(&format!("[{high}:{low}]"));
                 }
             } else if let Some(selector) = ast::BitSelectorFixWidth::cast(child) {
                 let expressions = selector.exprs().collect::<Vec<_>>();
                 if let [start, width] = expressions.as_slice() {
-                    result.push('[');
-                    result.push_str(&self.expression(start));
-                    result.push_str(
-                        &selector
-                            .direction()
-                            .map(|direction| direction.text().to_string())
-                            .unwrap_or_else(|| "+".to_owned()),
-                    );
-                    result.push(':');
-                    result.push_str(&self.expression(width));
-                    result.push(']');
+                    let start = self.selection_index(start, base, dimension);
+                    let direction = selector
+                        .direction()
+                        .map(|direction| direction.text().to_string())
+                        .unwrap_or_else(|| "+".to_owned());
+                    let width = self.expression(width);
+                    result.push_str(&format!("[{start}{direction}:{width}]"));
                 }
             }
         }
         result
     }
 
-    fn declaration_type(
+    /// Lucid counts negative signed indices from the end, like Labs' `absString`.
+    fn selection_index(&mut self, expression: &ast::Expr, base: &str, dimension: usize) -> String {
+        let signed = self.expression_signed(expression);
+        if signed
+            && let Some(info) = self.expression_info(expression)
+            && info.info.constness.is_known()
+            && let Some(value) = info.info.value.integer()
+        {
+            return if value < BigInt::from(0) {
+                format!("($size({base}, {dimension}) - {})", -value)
+            } else {
+                value.to_string()
+            };
+        }
+        let value = self.expression(expression);
+        if signed {
+            format!("(({value}) < 0 ? $size({base}, {dimension}) + ({value}) : ({value}))")
+        } else {
+            value
+        }
+    }
+
+    fn declaration_type(&mut self, width: Option<ast::SignalWidth>, signed: bool) -> String {
+        let (base, dims) = self.declaration_parts(width, signed);
+        format!("{base}{}", spaced(&dims.concat()))
+    }
+
+    /// The element type and packed dimensions (outermost first) of a declaration.
+    fn declaration_parts(
         &mut self,
         width: Option<ast::SignalWidth>,
         signed: bool,
-        range: TextRange,
-    ) -> (String, String) {
+    ) -> (String, Vec<String>) {
+        let logic = format!("logic{}", if signed { " signed" } else { "" });
         let Some(width) = width else {
-            return (
-                format!("logic{}", if signed { " signed" } else { "" }),
-                String::new(),
-            );
+            return (logic, Vec::new());
         };
         let base_type = width
             .struct_type()
@@ -1337,51 +2269,13 @@ impl ModuleTranslator<'_> {
                         .unwrap_or_else(|| format!("T_{key}")),
                 )
             })
-            .unwrap_or_else(|| format!("logic{}", if signed { " signed" } else { "" }));
-        let dimensions = width.array_sizes().collect::<Vec<_>>();
-        if dimensions.is_empty() {
-            return (base_type, String::new());
-        }
-        let packed = dimensions
-            .last()
-            .and_then(|dimension| dimension.expr())
-            .and_then(|expression| WExpr::from_expr(&expression));
-        let packed = packed.map(|width| {
-            format!(
-                " [{}-1:0]",
-                width.to_sv_with_params(&self.lucid_module, &self.param_names)
-            )
-        });
-        if packed.is_none() {
-            self.diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                code: INVALID_WIDTH,
-                message:
-                    "Signal width cannot be represented as a parameterized SystemVerilog expression"
-                        .to_owned(),
-                file: self.file_id,
-                range,
-                labels: Vec::new(),
-                notes: Vec::new(),
-                origin: Origin::Translator,
-            });
-        }
-        let unpacked = dimensions
-            .iter()
-            .take(dimensions.len().saturating_sub(1))
+            .unwrap_or(logic);
+        let dims = width
+            .array_sizes()
             .filter_map(|dimension| dimension.expr())
-            .filter_map(|expression| WExpr::from_expr(&expression))
-            .map(|size| {
-                format!(
-                    " [0:{}-1]",
-                    size.to_sv_with_params(&self.lucid_module, &self.param_names)
-                )
-            })
-            .collect::<String>();
-        (
-            format!("{base_type}{}", packed.unwrap_or_default()),
-            unpacked,
-        )
+            .map(|expression| packed_dimension(&self.dimension_value(&expression)))
+            .collect();
+        (base_type, dims)
     }
 
     fn unsupported(&mut self, range: TextRange, message: &str) {
@@ -1396,6 +2290,101 @@ impl ModuleTranslator<'_> {
             origin: Origin::Translator,
         });
     }
+}
+
+enum ChildModule<'a> {
+    Lucid(ast::Module, &'a ModuleTypes),
+    External(lucid_analysis::ModuleInterface),
+}
+
+/// A packed `[msb:0]` range for a dimension size, folding numeric sizes as Labs does.
+fn packed_dimension(size: &str) -> String {
+    match size.trim().parse::<u64>() {
+        Ok(size) if size > 0 => format!("[{}:0]", size - 1),
+        _ => format!("[({size})-1:0]"),
+    }
+}
+
+fn spaced(dims: &str) -> String {
+    if dims.is_empty() {
+        String::new()
+    } else {
+        format!(" {dims}")
+    }
+}
+
+/// Every Lucid dimension is packed, outermost first, matching Labs' `verilogArrayWidths`.
+fn width_dimensions(width: &Width) -> Option<Vec<String>> {
+    match width {
+        Width::Bits(1) | Width::Struct(_) => Some(Vec::new()),
+        Width::Bits(bits) => Some(vec![packed_dimension(&bits.to_string())]),
+        Width::Array(size, element) => {
+            let mut dims = vec![packed_dimension(&size.to_string())];
+            dims.extend(width_dimensions(element)?);
+            Some(dims)
+        }
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+    }
+}
+
+/// Folds constant bits and arrays; arrays list their highest index first, as Labs does.
+fn constant_literal(value: &Value) -> Option<String> {
+    match value {
+        Value::Bits(_) => value_literal(value),
+        Value::Array(values) => Some(format!(
+            "{{{}}}",
+            values
+                .iter()
+                .rev()
+                .map(constant_literal)
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        )),
+        _ => None,
+    }
+}
+
+fn value_literal(value: &Value) -> Option<String> {
+    let Value::Bits(bits) = value else {
+        return None;
+    };
+    let digits = bits
+        .bits
+        .iter()
+        .rev()
+        .map(|bit| bit.as_char())
+        .collect::<String>();
+    Some(format!(
+        "{}'{}b{digits}",
+        bits.width(),
+        if bits.signed { "s" } else { "" }
+    ))
+}
+
+/// Replaces whole identifiers, used for parameter names inside SystemVerilog width text.
+fn replace_words(text: &str, replacements: &HashMap<String, String>) -> String {
+    let mut output = String::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, output: &mut String| {
+        if !word.is_empty() {
+            output.push_str(replacements.get(word.as_str()).unwrap_or(word));
+            word.clear();
+        }
+    };
+    for character in text.chars() {
+        if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
+            word.push(character);
+        } else {
+            flush(&mut word, &mut output);
+            output.push(character);
+        }
+    }
+    flush(&mut word, &mut output);
+    output
+}
+
+fn enum_member_name(enum_name: &str, member: &str) -> String {
+    legal_name(format!("E_{enum_name}_{member}"))
 }
 
 fn translate_literal(text: &str, kind: lucid_syntax::SyntaxKind) -> String {
@@ -1448,6 +2437,10 @@ fn minimum_unsigned_width(value: &str) -> String {
     format!("(({value}) == 0 ? 1 : $clog2(({value}) + 1))")
 }
 
+fn enum_bit_width(variants: usize) -> u32 {
+    variants.max(2).next_power_of_two().trailing_zeros()
+}
+
 fn literal_width(text: &str, kind: lucid_syntax::SyntaxKind) -> Option<String> {
     if kind == lucid_syntax::SyntaxKind::INT {
         return BigInt::parse_bytes(text.replace('_', "").as_bytes(), 10)
@@ -1486,27 +2479,17 @@ mod tests {
             translated.diagnostics
         );
         assert_eq!(translated.files.len(), 1);
-        assert!(translated.files[0].text.contains("module M_counter"));
-        assert!(translated.files[0].text.contains("_MP_counter_WIDTH"));
-        assert!(translated.files[0].text.contains("_MP_counter_DEPTH = "));
+        assert!(translated.files[0].text.contains("module counter #("));
+        assert!(translated.files[0].text.contains("parameter WIDTH = "));
+        assert!(translated.files[0].text.contains("parameter DEPTH = "));
         assert!(
-            translated.files[0]
-                .text
-                .contains("$bits(_MP_counter_WIDTH)"),
+            translated.files[0].text.contains("$bits(WIDTH)"),
             "{}",
             translated.files[0].text
         );
-        assert!(
-            translated.files[0]
-                .text
-                .contains("_MP_counter_WIDTH + 1'd1")
-        );
+        assert!(translated.files[0].text.contains("WIDTH + 1'd1"));
         assert!(translated.files[0].text.contains("always_comb"));
-        assert!(
-            translated.files[0]
-                .text
-                .contains("out = (next + _MP_counter_DEPTH)")
-        );
+        assert!(translated.files[0].text.contains("(next + DEPTH)"));
         let analysis = sv_adapter::analyze(
             &[sv_adapter::SvSource {
                 file: FileId(12),
@@ -1525,7 +2508,7 @@ mod tests {
             analysis.diagnostics
         );
         let names = translated.name_map_json().unwrap();
-        assert!(names.contains("M_counter"));
+        assert!(names.contains("\"sv_module\": \"counter\""));
         assert!(names.contains("next"));
         assert_eq!(
             serde_json::from_str::<crate::NameMap>(&names).unwrap(),
@@ -1540,7 +2523,7 @@ mod tests {
             &db,
             FileId(7),
             PathBuf::from("src/hierarchy.luc"),
-            "module child (input clk, input a[4], output out[4]) {\n    always {\n        out = a\n    }\n}\nmodule top #(COUNT = 4) (input clk, input a[4], output out[4]) {\n    .clk(clk) {\n        child connected(.a(a), .out(out))\n        child arrayed[COUNT](.a(a), .out(out))\n    }\n}\n".to_owned(),
+            "module child (input clk, input a[4], output out[4]) {\n    always {\n        out = a\n    }\n}\nmodule top #(COUNT = 4) (input clk, input a[4], output out[4], input many[COUNT][4], output outs[COUNT][4]) {\n    .clk(clk) {\n        child connected(.a(a), .out(out))\n        child arrayed[COUNT](.a(many), .out(outs))\n    }\n}\n".to_owned(),
         );
         let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
@@ -1554,14 +2537,26 @@ mod tests {
         let top = translated
             .files
             .iter()
-            .find(|file| file.name == "M_top.sv")
+            .find(|file| file.name == "top.sv")
             .unwrap();
-        assert!(top.text.contains(".clk(clk)"));
-        assert!(
-            top.text.contains("arrayed [0:_MP_top_COUNT-1]"),
-            "{}",
-            top.text
-        );
+        for expected in [
+            ".clk(clk)",
+            ".a(a)",
+            ".out(out)",
+            "genvar idx_0_arrayed;",
+            "for (idx_0_arrayed = 0; idx_0_arrayed < COUNT; idx_0_arrayed = idx_0_arrayed + 1)",
+            "logic [(COUNT)-1:0][3:0] M_arrayed_a;",
+            "assign M_arrayed_a = many;",
+            ".a(M_arrayed_a[idx_0_arrayed])",
+            "assign outs = M_arrayed_out;",
+            ".out(M_arrayed_out[idx_0_arrayed])",
+        ] {
+            assert!(
+                top.text.contains(expected),
+                "missing {expected}:\n{}",
+                top.text
+            );
+        }
         let analysis = sv_adapter::analyze(
             &[
                 sv_adapter::SvSource {
@@ -1608,7 +2603,7 @@ mod tests {
         );
         let text = &translated.files[0].text;
         assert!(text.contains("typedef struct packed"));
-        assert!(text.contains("logic signed [8-1:0] header"));
+        assert!(text.contains("logic signed [7:0] header"));
         assert!(text.contains("input T_Packet input_data"), "{text}");
         assert!(text.contains("input_data.header"));
         assert!(text.contains("'{header: input_data.header, payload: input_data.payload}"));
@@ -1666,9 +2661,14 @@ mod tests {
         let module = translated
             .files
             .iter()
-            .find(|file| file.name == "M_app.sv")
+            .find(|file| file.name == "app.sv")
             .unwrap();
-        assert!(module.text.contains("lucid_globals::G_Config_WIDTH"));
+        // Constant global values fold to sized literals, as Labs does for constant expressions.
+        assert!(
+            module.text.contains("input logic [7:0] data"),
+            "{}",
+            module.text
+        );
         let sources = translated
             .files
             .iter()
@@ -1836,7 +2836,12 @@ mod tests {
         );
         let text = &translated.files[0].text;
         assert!(text.contains("always_ff @(posedge clk)"));
-        assert!(text.contains("if (rst) D_sync_q <="));
+        assert!(
+            text.contains("logic [7:0] D_sync_d, D_sync_q = 8'b00000011;"),
+            "{text}"
+        );
+        assert!(text.contains("D_sync_d = D_sync_q;"));
+        assert!(text.contains("if (rst) begin\n            D_sync_q <= 8'b00000011;"));
         assert!(text.contains("D_sync_q <= D_sync_d"));
         assert!(text.contains("always_ff @(posedge clk or posedge arst)"));
         assert!(text.contains("D_async_q <= D_async_d"));

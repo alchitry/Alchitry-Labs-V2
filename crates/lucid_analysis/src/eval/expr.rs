@@ -299,7 +299,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             .strip_prefix('"')
             .and_then(|text| text.strip_suffix('"'))
             .unwrap_or_default();
-        let chars = unescape_string(text);
+        let mut chars = unescape_string(text);
+        // The last character is index 0, matching Labs and packed SystemVerilog strings.
+        chars.reverse();
         if chars.is_empty() {
             self.emit(
                 range,
@@ -438,8 +440,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
             Value::Bits(BitList::new(bits, false))
         } else {
+            // The last operand occupies the lowest indices, as with bit concatenation.
             let mut values = Vec::new();
-            for info in &infos {
+            for info in infos.iter().rev() {
                 match &info.value {
                     Value::Array(array) => values.extend(array.iter().cloned()),
                     Value::Undefined(_) => {
@@ -755,8 +758,16 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             operator,
             ast::BinOp::ShiftLeft | ast::BinOp::ShiftLeftArithmetic
         );
-        let constant_shift = amount.constness == Constness::Constant;
-        let shift_count = if constant_shift {
+        // Labs grows left shifts whenever the amount is a known number; a parameter amount
+        // whose value is unknown leaves the generic width unknown.
+        let constant_shift = amount.constness != Constness::Dynamic;
+        if is_left && constant_shift && shift_value.is_none() {
+            return ExprInfo::undefined(
+                Width::UnknownBits,
+                value.constness.combine(amount.constness),
+            );
+        }
+        let shift_count = if constant_shift && shift_value.is_some() {
             match shift_value.as_ref().and_then(ToPrimitive::to_i32) {
                 Some(count) if count >= 0 => count,
                 Some(_) => {
@@ -1027,8 +1038,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
             element_width = element_width.merge(&other).unwrap_or(Width::Unknown);
         }
+        // Array builders index from the last element, like `{a, b, c}` in SystemVerilog.
         let values = infos
             .iter()
+            .rev()
             .map(|info| {
                 info.value
                     .resize(&element_width)

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use alchitry_boards::Board;
-use alchitry_diagnostics::{FileId, Origin, Severity};
+use alchitry_diagnostics::{Origin, Severity};
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Language, Workspace};
 use text_size::TextSize;
@@ -454,13 +454,17 @@ fn bare_project_data_and_systemverilog_top_files_are_supported() {
 fn malformed_project_json_reports_a_positioned_diagnostic() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/broken.alp");
     let mut workspace = Workspace::new();
-    workspace.load_project(path, "{\n  \"project\": [\n", &ComponentLibrary::default());
+    workspace.load_project(
+        path.clone(),
+        "{\n  \"project\": [\n",
+        &ComponentLibrary::default(),
+    );
     let diagnostics = workspace.diagnostics();
     let diagnostic = diagnostics
         .iter()
         .find(|diagnostic| diagnostic.code == "P0001")
         .unwrap();
-    assert_eq!(diagnostic.file, FileId(0));
+    assert_eq!(workspace.file(diagnostic.file).unwrap().path, path);
     assert_eq!(diagnostic.range.start(), TextSize::from(17));
     assert!(diagnostic.range.is_empty());
 }

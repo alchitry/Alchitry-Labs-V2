@@ -1,0 +1,32 @@
+module registers (
+    input clk,
+    input rst,
+    input arst,
+    input load,
+    input data[8],
+    output value[8],
+    output state[2]
+) {
+    struct pair { low[4], high[4] }
+
+    .clk(clk) {
+        .rst(rst) {
+            dff counter[8]
+            dff saved<pair>
+        }
+        dff loose[8]
+        dff guarded[2](.arst(arst), #INIT(2b10))
+    }
+
+    always {
+        if (load) {
+            counter.d = data
+            saved.d.low = data[3:0]
+            saved.d.high = data[7:4]
+        }
+        loose.d = counter.q
+        guarded.d = guarded.q + 1
+        value = loose.q ^ c{saved.q.high, saved.q.low}
+        state = guarded.q
+    }
+}

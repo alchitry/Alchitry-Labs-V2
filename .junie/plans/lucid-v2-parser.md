@@ -671,7 +671,7 @@ IP cores have a coherent project representation, their stubs are navigable and r
 - Update LSP project information and VS Code tree grouping/navigation so IP stubs are not listed as external interfaces; support Ctrl+Click from a core instance to its stub.
 - Add project, XCI, navigation, read-only and tree-shape tests using a small GPU-style project fixture.
 
-### ! Step 24: Lucid-to-SystemVerilog translation and constraint export
+### ✓ Step 24: Lucid-to-SystemVerilog translation and constraint export
 Generic parameterized Lucid modules translate to SystemVerilog with a stable Lucid↔SV name map, and format-neutral constraints export to vendor formats.
 
 - Add `module_types` and expression recording to `lucid_analysis`, including generic unknown-parameter handling and tests for expression/type coverage.

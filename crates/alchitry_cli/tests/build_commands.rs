@@ -64,8 +64,8 @@ fn translate_command_writes_systemverilog_and_name_map() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let translated = fs::read_to_string(output_directory.join("M_top.sv")).unwrap();
-    assert!(translated.contains("module M_top"));
+    let translated = fs::read_to_string(output_directory.join("top.sv")).unwrap();
+    assert!(translated.contains("module top"));
     let name_map = fs::read_to_string(output_directory.join("name_map.json")).unwrap();
     assert!(name_map.contains("top"));
 }

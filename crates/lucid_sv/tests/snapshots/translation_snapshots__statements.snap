@@ -1,0 +1,60 @@
+---
+source: crates/lucid_sv/tests/translation_snapshots.rs
+expression: "translate_fixture(\"statements\")"
+---
+// ---- lucid_globals.sv ----
+package lucid_globals;
+    localparam G_Codes_BASE = 8'b00001010;
+    localparam logic [1:0] G_Codes_Mode_IDLE = 2'd0;
+    localparam logic [1:0] G_Codes_Mode_RUN = 2'd1;
+    localparam logic [1:0] G_Codes_Mode_STOP = 2'd2;
+typedef struct packed {
+    logic [1:0] kind;
+    logic [5:0] payload;
+} T_Codes_packet;
+
+endpackage
+
+// ---- statements.sv ----
+module statements import lucid_globals::*; (
+    input logic [1:0] mode,
+    input logic [7:0] bits,
+    input T_Codes_packet request,
+    output logic [7:0] total,
+    output T_Codes_packet reply,
+    output logic parity
+);
+    logic [7:0] L_sum;
+    always_comb begin
+        L_sum = 8'b00001010;
+        total = 1'b0;
+        for (logic [31:0] R_i = 32'(1'b1), RC_i = 32'd0; RC_i < 3'b100; R_i = R_i + 32'(2'b10), RC_i = RC_i + 32'd1) begin
+            L_sum = 9'((L_sum + bits[R_i]));
+        end
+        for (logic [31:0] RC_439 = 32'd0; RC_439 < 3'b100; RC_439 = RC_439 + 32'd1) begin
+            L_sum = 9'((L_sum + 1'b1));
+        end
+        case (mode)
+            2'b00: begin
+                total = 1'b0;
+            end
+            2'b01: begin
+                total = L_sum;
+            end
+            default: begin
+                total = 8'b11111111;
+            end
+        endcase
+        if (bits[1'b0]) begin
+            parity = ^(bits);
+        end else begin
+            if (bits[1'b1]) begin
+                parity = |(bits);
+            end else begin
+                parity = &(bits);
+            end
+        end
+        reply = request;
+        reply.payload = L_sum[3'b101:1'b0];
+    end
+endmodule

@@ -483,8 +483,8 @@ mod tests {
 
         let prepared = prepare(&mut workspace, &directory).unwrap();
 
-        assert_eq!(prepared.sv_top, "M_top");
-        assert!(prepared.source_directory.join("M_top.sv").is_file());
+        assert_eq!(prepared.sv_top, "top");
+        assert!(prepared.source_directory.join("top.sv").is_file());
         assert!(prepared.source_directory.join("name_map.json").is_file());
         assert!(prepared.constraint_directory.join("alchitry.xdc").is_file());
         assert!(prepared.script.is_file());

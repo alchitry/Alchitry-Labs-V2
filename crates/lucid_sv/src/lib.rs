@@ -49,4 +49,4 @@ impl Translation {
     }
 }
 
-pub(crate) use names::{module_name, parameter_name, signal_name};
+pub(crate) use names::signal_name;

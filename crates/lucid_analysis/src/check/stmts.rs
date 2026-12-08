@@ -608,7 +608,8 @@ impl CheckContext<'_> {
                     self.scope.add_local(
                         vec![name.clone()],
                         ExprInfo::new(
-                            Value::Bits(BitList::from_bigint(&BigInt::from(value), width, true)),
+                            // Labs repeat variables are unsigned values of at least 32 bits.
+                            Value::Bits(BitList::from_bigint(&BigInt::from(value), width, false)),
                             Constness::Known,
                         ),
                     );

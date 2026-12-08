@@ -1,0 +1,22 @@
+module widths #(
+    BUS = 32 : BUS >= 8,
+    ENTRIES = 4 : ENTRIES > 0,
+    SHIFT = 3 : SHIFT >= 0
+) (
+    input data[BUS],
+    output lanes[BUS / 8],
+    output index[ENTRIES > 1 ? $clog2(ENTRIES) : 1],
+    output mask[c{1, SHIFTx{1b0}}],
+    output shifted[BUS + SHIFT],
+    output scaled[16]
+) {
+    const HALF = $fixed_point(2.5, 16, 4)
+
+    always {
+        lanes = data[BUS / 8 - 1:0]
+        index = 0
+        mask = c{1, SHIFTx{1b0}} - 1
+        shifted = data << SHIFT
+        scaled = HALF
+    }
+}

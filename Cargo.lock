@@ -58,6 +58,7 @@ dependencies = [
  "acf_syntax",
  "alchitry_boards",
  "alchitry_diagnostics",
+ "insta",
  "text-size",
 ]
 
@@ -72,6 +73,7 @@ dependencies = [
 name = "alchitry_library"
 version = "0.1.0"
 dependencies = [
+ "alchitry_boards",
  "include_dir",
  "serde",
  "serde_json",
@@ -787,6 +789,7 @@ name = "lucid_sv"
 version = "0.1.0"
 dependencies = [
  "alchitry_diagnostics",
+ "insta",
  "lucid_analysis",
  "lucid_syntax",
  "num-bigint",

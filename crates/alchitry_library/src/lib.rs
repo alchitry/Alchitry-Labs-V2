@@ -3,10 +3,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use alchitry_boards::FpgaFamily;
 use include_dir::{Dir, DirEntry, include_dir};
 use serde::Deserialize;
 
 static COMPONENTS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/library/components");
+const XILINX_STUBS: &str = include_str!("../library/primitives/xilinx_7series/stubs.v");
+const ICE40_STUBS: &str = include_str!("../library/primitives/ice40/stubs.v");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComponentSource {
@@ -70,6 +73,9 @@ impl ComponentLibrary {
 
     pub fn find(&self, requested: &str) -> Option<Component> {
         let requested = normalize_requested_path(requested)?;
+        if let Some(component) = primitive_component(&requested) {
+            return Some(component);
+        }
         for (path, bytes) in builtin_files() {
             if matches_component_path(&path, &requested)
                 && let Some(component) =
@@ -135,6 +141,32 @@ impl ComponentLibrary {
         }
         components
     }
+
+    pub fn primitive_stubs(&self, family: Option<FpgaFamily>) -> Vec<Component> {
+        let mut stubs = Vec::new();
+        if family.is_none() || family == Some(FpgaFamily::Artix7) {
+            stubs.push(
+                primitive_component("primitives/xilinx_7series/stubs.v")
+                    .expect("embedded Xilinx stubs are valid UTF-8"),
+            );
+        }
+        if family.is_none() || family == Some(FpgaFamily::Ice40) {
+            stubs.push(
+                primitive_component("primitives/ice40/stubs.v")
+                    .expect("embedded iCE40 stubs are valid UTF-8"),
+            );
+        }
+        stubs
+    }
+}
+
+fn primitive_component(path: &str) -> Option<Component> {
+    let text = match path {
+        "primitives/xilinx_7series/stubs.v" => XILINX_STUBS,
+        "primitives/ice40/stubs.v" => ICE40_STUBS,
+        _ => return None,
+    };
+    component_from_bytes(path, text.as_bytes(), ComponentOrigin::Builtin)
 }
 
 fn builtin_files() -> Vec<(String, &'static [u8])> {

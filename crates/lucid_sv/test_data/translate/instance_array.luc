@@ -1,0 +1,25 @@
+module adder #(STEP = 1) (
+    input clk,
+    input value[8],
+    output next[8]
+) {
+    always {
+        next = value + STEP
+    }
+}
+
+module top (
+    input clk,
+    input values[3][8],
+    output nexts[3][8],
+    output first[8]
+) {
+    .clk(clk) {
+        adder adders[3](#STEP({8d3, 8d2, 8d1}), .value(values))
+    }
+
+    always {
+        nexts = adders.next
+        first = adders.next[0]
+    }
+}

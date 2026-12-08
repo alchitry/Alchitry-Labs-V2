@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use lucid_syntax::ast;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
-use crate::{parameter_name, signal_name};
+use crate::signal_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WExpr {
@@ -107,61 +107,54 @@ impl WExpr {
         }
     }
 
-    pub fn to_sv(&self, module: &str) -> String {
-        self.to_sv_with_params(module, &HashSet::new())
+    /// Renders the width with Lucid parameters mapped to their SystemVerilog names.
+    pub fn to_sv(&self, params: &HashMap<String, String>) -> String {
+        self.to_sv_inner(params, None)
     }
 
-    pub fn to_sv_with_params(&self, module: &str, params: &HashSet<String>) -> String {
+    pub fn to_sv_with_context(
+        &self,
+        params: &HashMap<String, String>,
+        global_namespace: Option<&str>,
+    ) -> String {
+        self.to_sv_inner(params, global_namespace)
+    }
+
+    fn to_sv_inner(
+        &self,
+        params: &HashMap<String, String>,
+        global_namespace: Option<&str>,
+    ) -> String {
+        let render = |expression: &Self| expression.to_sv_inner(params, global_namespace);
+        let name_of = |name: &String| {
+            if let Some(mapped) = params.get(name) {
+                mapped.clone()
+            } else if let Some(namespace) = global_namespace {
+                format!("G_{namespace}_{name}")
+            } else {
+                signal_name(std::slice::from_ref(name))
+            }
+        };
         match self {
             Self::Const(value) => value.to_string(),
-            Self::Param(name) => parameter_name(module, name),
+            Self::Param(name) => name_of(name),
             Self::Global(namespace, name) => {
                 format!("lucid_globals::G_{namespace}_{name}")
             }
-            Self::Add(left, right) => format!(
-                "({} + {})",
-                left.to_sv_with_params(module, params),
-                right.to_sv_with_params(module, params)
-            ),
-            Self::Sub(left, right) => format!(
-                "({} - {})",
-                left.to_sv_with_params(module, params),
-                right.to_sv_with_params(module, params)
-            ),
-            Self::Mul(left, right) => format!(
-                "({} * {})",
-                left.to_sv_with_params(module, params),
-                right.to_sv_with_params(module, params)
-            ),
-            Self::Max(left, right) => format!(
-                "(({}) > ({}) ? ({}) : ({}))",
-                left.to_sv_with_params(module, params),
-                right.to_sv_with_params(module, params),
-                left.to_sv_with_params(module, params),
-                right.to_sv_with_params(module, params)
-            ),
-            Self::Clog2(value) => format!("$clog2({})", value.to_sv_with_params(module, params)),
-            Self::Pow(base, exponent) => {
-                format!(
-                    "({} ** {})",
-                    base.to_sv_with_params(module, params),
-                    exponent.to_sv_with_params(module, params)
-                )
+            Self::Add(left, right) => format!("({} + {})", render(left), render(right)),
+            Self::Sub(left, right) => format!("({} - {})", render(left), render(right)),
+            Self::Mul(left, right) => format!("({} * {})", render(left), render(right)),
+            Self::Max(left, right) => {
+                let (left, right) = (render(left), render(right));
+                format!("(({left}) > ({right}) ? ({left}) : ({right}))")
             }
-            Self::CDiv(numerator, denominator) => format!(
-                "(({} + {} - 1) / {})",
-                numerator.to_sv_with_params(module, params),
-                denominator.to_sv_with_params(module, params),
-                denominator.to_sv_with_params(module, params)
-            ),
-            Self::BitsOf(name) => {
-                let value = if params.contains(name) {
-                    parameter_name(module, name)
-                } else {
-                    signal_name(std::slice::from_ref(name))
-                };
-                format!("$bits({value})")
+            Self::Clog2(value) => format!("$clog2({})", render(value)),
+            Self::Pow(base, exponent) => format!("({} ** {})", render(base), render(exponent)),
+            Self::CDiv(numerator, denominator) => {
+                let (numerator, denominator) = (render(numerator), render(denominator));
+                format!("(({numerator} + {denominator} - 1) / {denominator})")
             }
+            Self::BitsOf(name) => format!("$bits({})", name_of(name)),
         }
     }
 }
@@ -182,7 +175,7 @@ fn parse_number(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use lucid_syntax::{ast, parse};
 
@@ -198,7 +191,8 @@ mod tests {
             expression.eval(&HashMap::from([("WIDTH".to_owned(), 8)])),
             Some(9)
         );
-        assert_eq!(expression.to_sv("counter"), "(_MP_counter_WIDTH + 1)");
+        let params = HashMap::from([("WIDTH".to_owned(), "_MP_ctr_WIDTH".to_owned())]);
+        assert_eq!(expression.to_sv(&params), "(_MP_ctr_WIDTH + 1)");
     }
 
     #[test]
@@ -225,18 +219,14 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(sizes.len(), 2);
-        let parameters = HashSet::from(["WIDTH".to_owned()]);
+        let parameters = HashMap::from([("WIDTH".to_owned(), "WIDTH".to_owned())]);
         assert_eq!(
-            WExpr::from_expr(&sizes[0])
-                .unwrap()
-                .to_sv_with_params("widths", &parameters),
+            WExpr::from_expr(&sizes[0]).unwrap().to_sv(&parameters),
             "$bits(data)"
         );
         assert_eq!(
-            WExpr::from_expr(&sizes[1])
-                .unwrap()
-                .to_sv_with_params("widths", &parameters),
-            "$bits(_MP_widths_WIDTH)"
+            WExpr::from_expr(&sizes[1]).unwrap().to_sv(&parameters),
+            "$bits(WIDTH)"
         );
     }
 }

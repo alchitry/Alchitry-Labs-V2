@@ -39,7 +39,7 @@ fn module_types_records_generic_params_declarations_and_nested_expressions() {
             declaration.name == "i"
                 && declaration.kind == SignalKind::Temporary
                 && declaration.width == Width::Bits(32)
-                && declaration.signed
+                && !declaration.signed
         }),
         "{types:#?}"
     );

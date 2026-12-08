@@ -204,12 +204,42 @@ fn builtins_evaluate_constant_math_width_and_shape() {
     let (flattened, errors) = number("$flatten({2b10, 2b01})");
     assert!(errors.is_empty());
     assert_eq!(flattened.width(), Width::Bits(4));
-    assert_eq!(bigint(&flattened), Some(BigInt::from(6)));
+    // The last array-builder element is index 0, so it occupies the low bits (4b10_01).
+    assert_eq!(bigint(&flattened), Some(BigInt::from(9)));
 
-    let (fixed, errors) = number("$fixed_point(1.5, 4, 4)");
+    let element = |info: &ExprInfo, index: usize| match &info.value {
+        Value::Array(values) => values[index].to_bigint(false),
+        _ => None,
+    };
+    let (array, errors) = number("{2b10, 2b01}");
+    assert!(errors.is_empty());
+    assert_eq!(element(&array, 0), Some(BigInt::from(1)));
+    assert_eq!(element(&array, 1), Some(BigInt::from(2)));
+
+    let (characters, errors) = number("\"ab\"");
+    assert!(errors.is_empty());
+    assert_eq!(element(&characters, 0), Some(BigInt::from(u32::from(b'b'))));
+
+    let (joined, errors) = number("c{{2b11}, {2b10, 2b01}}");
+    assert!(errors.is_empty());
+    assert_eq!(element(&joined, 0), Some(BigInt::from(1)));
+    assert_eq!(element(&joined, 2), Some(BigInt::from(3)));
+
+    // Labs: the second argument is the total width, and only negative results are signed.
+    let (fixed, errors) = number("$fixed_point(1.5, 8, 4)");
     assert!(errors.is_empty());
     assert_eq!(fixed.width(), Width::Bits(8));
     assert_eq!(bigint(&fixed), Some(BigInt::from(24)));
+    let (ceiling, _) = number("$c_fixed_point(1.03, 8, 2)");
+    assert_eq!(bigint(&ceiling), Some(BigInt::from(5)));
+    let (floor, _) = number("$f_fixed_point(1.97, 8, 2)");
+    assert_eq!(bigint(&floor), Some(BigInt::from(7)));
+    let (tie, errors) = number("$fixed_point(-0.625, 8, 2)");
+    assert!(errors.is_empty());
+    assert_eq!(tie.value.integer(), Some(BigInt::from(-2)));
+    let (truncated, errors) = number("$fixed_point(1.5, 4, 4)");
+    assert_eq!(errors.len(), 1, "values that do not fit warn as in Labs");
+    assert_eq!(truncated.width(), Width::Bits(4));
 
     let (dimension, errors) = number("$width({2b10, 2b01}, 0)");
     assert!(errors.is_empty());

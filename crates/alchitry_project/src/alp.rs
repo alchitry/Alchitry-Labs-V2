@@ -86,6 +86,7 @@ impl Workspace {
         }
         self.project_load_diagnostics.clear();
         self.component_library = component_library.clone();
+        self.sync_primitive_stubs();
 
         let alp_file = self
             .upsert_file(path.clone(), text.clone(), FileRole::Source)
@@ -169,6 +170,7 @@ impl Workspace {
             ));
         }
         self.board = board;
+        self.sync_primitive_stubs();
 
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         let mut files = Vec::new();
@@ -446,7 +448,13 @@ impl Workspace {
         let removed = self
             .files
             .keys()
-            .filter(|path| !keep.contains(*path))
+            .filter(|path| {
+                !keep.contains(*path)
+                    && self
+                        .files
+                        .get(*path)
+                        .is_some_and(|file| file.role != FileRole::Primitive)
+            })
             .cloned()
             .collect::<Vec<_>>();
         for path in removed {
@@ -470,7 +478,7 @@ impl Workspace {
         let loaded = match kind.as_deref() {
             Some("Component") => {
                 let role = match default_role {
-                    FileRole::Extern | FileRole::IpStub => default_role,
+                    FileRole::Extern | FileRole::IpStub | FileRole::Primitive => default_role,
                     FileRole::Source | FileRole::Library => FileRole::Library,
                 };
                 let Some(component) = self.component_library.find(&source_path) else {

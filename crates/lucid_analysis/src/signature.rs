@@ -356,6 +356,7 @@ pub fn module_interface<'db>(
             direction: port.direction,
             signed: port.signed,
             width: resolve_width(&port.width, env.values(db), &globals),
+            sv_dims: None,
         })
         .collect();
     ModuleInterface {

@@ -45,8 +45,12 @@ const CORPUS: &[(&str, &str)] = &[
         include_str!("../../alchitry_library/library/components/Video/TMDS/serdes_ddr_1_to_10.v"),
     ),
     (
-        "externs/unisim_stubs.v",
-        include_str!("../test_data/externs/unisim_stubs.v"),
+        "library/primitives/xilinx_7series/stubs.v",
+        include_str!("../../alchitry_library/library/primitives/xilinx_7series/stubs.v"),
+    ),
+    (
+        "library/primitives/ice40/stubs.v",
+        include_str!("../../alchitry_library/library/primitives/ice40/stubs.v"),
     ),
 ];
 

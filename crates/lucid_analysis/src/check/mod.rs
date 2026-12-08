@@ -424,7 +424,7 @@ impl<'db> CheckContext<'db> {
                 name: name.text(),
                 kind: SignalKind::Temporary,
                 width: Width::Bits(32),
-                signed: true,
+                signed: false,
                 start: u32::from(range.start()),
                 end: u32::from(range.end()),
             });

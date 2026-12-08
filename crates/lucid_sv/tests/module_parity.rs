@@ -136,12 +136,12 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
         let actual_module = sv
             .modules
             .iter()
-            .filter(|module| module.name == "M_parameter_child")
+            .filter(|module| module.name == "parameter_child")
             .find(|module| {
                 module
                     .params
                     .iter()
-                    .find(|param| param.name == "_MP_parameter_child_P")
+                    .find(|param| param.name == "P")
                     .and_then(|param| param.default.as_ref())
                     .is_some_and(|bits| matches_bits(expected_param, bits))
             })
@@ -150,7 +150,7 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
         let sv_param = actual_module
             .params
             .iter()
-            .find(|param| param.name == "_MP_parameter_child_P")
+            .find(|param| param.name == "P")
             .unwrap()
             .default
             .as_ref()
@@ -275,14 +275,14 @@ fn library_counter_defaults_and_interface_match_its_translated_module() {
     let sv_module = sv
         .modules
         .iter()
-        .find(|module| module.name == "M_counter")
+        .find(|module| module.name == "counter")
         .expect("translated counter module");
 
     for (name, value) in &types.params {
         let actual = sv_module
             .params
             .iter()
-            .find(|param| param.name == format!("_MP_counter_{name}"))
+            .find(|param| param.name == *name)
             .and_then(|param| param.default.as_ref())
             .unwrap_or_else(|| panic!("missing SV parameter {name}"));
         assert_bits(value, actual, &format!("counter parameter {name}"));
@@ -415,14 +415,14 @@ fn library_bin_to_dec_parameters_and_multidimensional_ports_match_sv() {
     let sv_module = sv
         .modules
         .iter()
-        .find(|module| module.name == "M_bin_to_dec")
+        .find(|module| module.name == "bin_to_dec")
         .expect("translated bin_to_dec module");
 
     for (name, value) in &types.params {
         let actual = sv_module
             .params
             .iter()
-            .find(|param| param.name == format!("_MP_bin_to_dec_{name}"))
+            .find(|param| param.name == *name)
             .and_then(|param| param.default.as_ref())
             .unwrap_or_else(|| panic!("missing SV parameter {name}"));
         assert_bits(value, actual, &format!("bin_to_dec parameter {name}"));
@@ -468,7 +468,7 @@ fn reverse_expression_retains_width_and_parses_as_systemverilog() {
     let file = translation
         .files
         .iter()
-        .find(|file| file.name == "M_reverse_test.sv")
+        .find(|file| file.name == "reverse_test.sv")
         .unwrap();
     assert!(file.text.contains("{<<{data}}"), "{}", file.text);
     let analysis = analyze(
@@ -495,7 +495,7 @@ fn reverse_expression_retains_width_and_parses_as_systemverilog() {
         analysis
             .modules
             .iter()
-            .find(|module| module.name == "M_reverse_test")
+            .find(|module| module.name == "reverse_test")
             .is_some_and(|module| { module.ports.iter().all(|port| port.ty == SvType::Bits(8)) })
     );
 }

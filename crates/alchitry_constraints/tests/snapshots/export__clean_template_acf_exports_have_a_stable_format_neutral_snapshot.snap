@@ -1,0 +1,18 @@
+---
+source: crates/alchitry_constraints/tests/export.rs
+expression: rendered
+---
+XDC:
+set_property PACKAGE_PIN {T8} [get_ports {clk}]
+set_property IOSTANDARD {LVCMOS33} [get_ports {clk}]
+
+    set port [clk]
+
+PCF:
+set_io clk T8
+
+    set port [clk]
+
+SDC:
+
+    set port [clk]

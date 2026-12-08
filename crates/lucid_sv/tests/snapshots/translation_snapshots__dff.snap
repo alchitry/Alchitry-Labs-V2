@@ -1,0 +1,58 @@
+---
+source: crates/lucid_sv/tests/translation_snapshots.rs
+expression: "translate_fixture(\"dff\")"
+---
+// ---- registers.sv ----
+typedef struct packed {
+    logic [3:0] low;
+    logic [3:0] high;
+} T_pair;
+
+module registers (
+    input logic clk,
+    input logic rst,
+    input logic arst,
+    input logic load,
+    input logic [7:0] data,
+    output logic [7:0] value,
+    output logic [1:0] state
+);
+    logic [7:0] D_counter_d, D_counter_q = '0;
+    T_pair D_saved_d, D_saved_q = '0;
+    logic [7:0] D_loose_d, D_loose_q = '0;
+    logic [1:0] D_guarded_d, D_guarded_q = 2'b10;
+    always_comb begin
+        D_counter_d = D_counter_q;
+        D_saved_d = D_saved_q;
+        D_loose_d = D_loose_q;
+        D_guarded_d = D_guarded_q;
+        if (load) begin
+            D_counter_d = data;
+            D_saved_d.low = data[2'b11:1'b0];
+            D_saved_d.high = data[3'b111:3'b100];
+        end
+        D_loose_d = D_counter_q;
+        D_guarded_d = 3'((D_guarded_q + 1'b1));
+        value = (D_loose_q ^ {D_saved_q.high, D_saved_q.low});
+        state = D_guarded_q;
+    end
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            D_counter_q <= '0;
+            D_saved_q <= '0;
+        end else begin
+            D_counter_q <= D_counter_d;
+            D_saved_q <= D_saved_d;
+        end
+    end
+    always_ff @(posedge clk) begin
+        D_loose_q <= D_loose_d;
+    end
+    always_ff @(posedge clk or posedge arst) begin
+        if (arst) begin
+            D_guarded_q <= 2'b10;
+        end else begin
+            D_guarded_q <= D_guarded_d;
+        end
+    end
+endmodule

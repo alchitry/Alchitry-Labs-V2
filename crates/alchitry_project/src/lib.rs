@@ -45,6 +45,7 @@ pub enum FileRole {
     Extern,
     Library,
     IpStub,
+    Primitive,
 }
 
 #[derive(Clone)]
@@ -118,7 +119,7 @@ impl Workspace {
     pub fn new() -> Self {
         let db = AnalysisDatabase::default();
         let project = Project::new(&db, Vec::new(), Vec::new(), Vec::new(), None);
-        Self {
+        let mut workspace = Self {
             db,
             project,
             files: BTreeMap::new(),
@@ -135,7 +136,9 @@ impl Workspace {
             project_load_diagnostics: Vec::new(),
             component_library: ComponentLibrary::default(),
             constraint_cache: None,
-        }
+        };
+        workspace.sync_primitive_stubs();
+        workspace
     }
 
     pub fn upsert_file(
@@ -201,6 +204,7 @@ impl Workspace {
 
     pub fn set_board(&mut self, board: Option<Board>) {
         self.board = board;
+        self.sync_primitive_stubs();
         if let Some(info) = self.project_info.as_mut() {
             info.board = board;
         }
@@ -279,7 +283,12 @@ impl Workspace {
             self.cached_sv_analysis
                 .diagnostics
                 .iter()
-                .filter(|diagnostic| !is_known_lucid_module_diagnostic(diagnostic, &known_modules))
+                .filter(|diagnostic| {
+                    !self
+                        .file(diagnostic.file)
+                        .is_some_and(|file| file.role == FileRole::Primitive)
+                        && !is_known_lucid_module_diagnostic(diagnostic, &known_modules)
+                })
                 .cloned(),
         );
         diagnostics.extend(self.project_load_diagnostics.iter().cloned());
@@ -618,6 +627,28 @@ impl Workspace {
             .collect()
     }
 
+    fn sync_primitive_stubs(&mut self) {
+        let family = self.board.map(Board::family);
+        let stubs = self.component_library.primitive_stubs(family);
+        let desired_paths: HashSet<_> = stubs
+            .iter()
+            .map(|component| PathBuf::from(&component.path))
+            .collect();
+        let obsolete: Vec<_> = self
+            .files
+            .values()
+            .filter(|file| file.role == FileRole::Primitive && !desired_paths.contains(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+        for path in obsolete {
+            self.remove_file(path);
+        }
+        for stub in stubs {
+            self.upsert_file(stub.path, stub.text, FileRole::Primitive)
+                .expect("embedded primitive stubs use supported source extensions");
+        }
+    }
+
     fn sync_external_modules(&mut self) -> Vec<ExternalModule> {
         let mut modules = self.cached_sv_analysis.modules.clone();
         modules.sort_by(|left, right| {
@@ -661,7 +692,9 @@ impl Workspace {
         {
             match file.role {
                 FileRole::Source | FileRole::Library => files.push(file.source),
-                FileRole::Extern | FileRole::IpStub => extern_files.push(file.source),
+                FileRole::Extern | FileRole::IpStub | FileRole::Primitive => {
+                    extern_files.push(file.source)
+                }
             }
         }
         if self.project.files(&self.db).as_slice() != files.as_slice() {
@@ -744,6 +777,7 @@ fn module_interface(module: &SvModule) -> ModuleInterface {
                 } else {
                     concrete_width(&port.ty)
                 },
+                sv_dims: port.param_dependent.then(|| port.dims.clone()),
             })
             .collect(),
     }

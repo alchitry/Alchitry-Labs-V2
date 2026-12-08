@@ -1,0 +1,43 @@
+module child #(
+    WIDTH = 4 : WIDTH > 0,
+    DEPTH = WIDTH * 2
+) (
+    input clk,
+    input rst,
+    input data[WIDTH],
+    output result[DEPTH],
+    output count[$clog2(DEPTH)]
+) {
+    .clk(clk), .rst(rst) {
+        dff total[DEPTH]
+    }
+
+    always {
+        total.d = total.q + data
+        result = total.q
+        count = total.q[$clog2(DEPTH)-1:0]
+    }
+}
+
+module top #(SIZE = 6 : SIZE > 1) (
+    input clk,
+    input rst,
+    input data[SIZE],
+    output result[SIZE * 2],
+    output small[3]
+) {
+    sig narrow[3]
+
+    .clk(clk) {
+        .rst(rst) {
+            child wide(#WIDTH(SIZE), .data(data))
+            child fixed(.data(narrow))
+        }
+    }
+
+    always {
+        narrow = data[2:0]
+        result = wide.result
+        small = fixed.count
+    }
+}

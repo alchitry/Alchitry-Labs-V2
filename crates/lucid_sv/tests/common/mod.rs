@@ -149,7 +149,7 @@ pub fn check_expression_cases(cases: &[ExpressionCase]) -> Vec<ExpressionResult>
         let translated_module = translated
             .files
             .iter()
-            .find(|file| file.name == format!("M_{}.sv", case.name))
+            .find(|file| file.name == format!("{}.sv", case.name))
             .unwrap_or_else(|| panic!("no translated module for {}", case.name));
         let expression_start = translated_module
             .text

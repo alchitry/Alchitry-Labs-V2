@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+alchitry_boards = { path = "../alchitry_boards" }
 include_dir.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -47,6 +47,9 @@ fn extracts_ansi_parameters_signed_ports_arrays_and_parameter_dependent_widths()
     assert!(data.signed);
     assert!(data.param_dependent);
     assert_eq!(data.ty, SvType::Bits(8));
+    assert_eq!(data.dims.len(), 1);
+    assert!(data.dims[0].contains("WIDTH"));
+    assert!(data.dims[0].contains("+ 1"));
 
     let result = port(module, "result");
     assert!(!result.param_dependent);
@@ -54,6 +57,10 @@ fn extracts_ansi_parameters_signed_ports_arrays_and_parameter_dependent_widths()
 
     let words = port(module, "words");
     assert_eq!(words.ty, SvType::Array(3, Box::new(SvType::Bits(2))));
+    assert_eq!(words.dims.len(), 2);
+    assert!(words.dims[0].contains("(1)"));
+    assert!(words.dims[0].contains("(0)"));
+    assert!(words.dims[1].contains("+ 1"));
 }
 
 #[test]

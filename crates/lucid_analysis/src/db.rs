@@ -94,6 +94,7 @@ pub struct PortInfo {
     pub direction: Direction,
     pub signed: bool,
     pub width: Width,
+    pub sv_dims: Option<Vec<String>>,
 }
 
 #[salsa::input]

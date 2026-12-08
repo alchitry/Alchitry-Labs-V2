@@ -11,7 +11,6 @@ use alchitry_project::{FileRole, Workspace};
 fn component_library_with_vendored_sv_and_vivado_stubs_has_no_errors() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let components = manifest.join("../alchitry_library/library/components");
-    let unisim_stubs = manifest.join("../sv_adapter/test_data/externs/unisim_stubs.v");
     let vivado_stubs = manifest.join("test_data/externs/vivado_ip_stubs.sv");
     let mut sv_files = Vec::new();
     collect_files(&components, "v", &mut sv_files).unwrap();
@@ -36,7 +35,6 @@ fn component_library_with_vendored_sv_and_vivado_stubs_has_no_errors() {
     for path in sv_files {
         add_file(&mut workspace, &path, FileRole::Source);
     }
-    add_file(&mut workspace, &unisim_stubs, FileRole::Source);
     add_file(&mut workspace, &vivado_stubs, FileRole::Source);
 
     let diagnostics = workspace.diagnostics();

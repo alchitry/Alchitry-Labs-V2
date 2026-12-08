@@ -12,8 +12,8 @@ use astli::{
     parse::{SyntaxTree, parse_expanded},
     preproc::{Build, Session},
     sema::{
-        Bit, Design, Dim, Elaboration, ExprId, Hierarchy, Hir, ParameterValue, PortEntry,
-        Resolution, ScopeKind, SiteKind, Sites, SymbolKind, SymbolRef, Ty, Type, Value,
+        Bit, Design, Dim, Elaboration, ExprId, Hierarchy, Hir, Packed, ParameterValue, PortEntry,
+        Resolution, ScopeKind, Shape, SiteKind, Sites, SymbolKind, SymbolRef, Ty, Type, Value,
     },
     text::{
         Diagnostic as AstDiagnostic, Disk, Origins, Reader, Severity as AstSeverity, Span, clean,
@@ -94,6 +94,7 @@ pub struct SvPort {
     pub direction: SvDirection,
     pub signed: bool,
     pub ty: SvType,
+    pub dims: Vec<String>,
     pub param_dependent: bool,
 }
 
@@ -497,6 +498,7 @@ fn extract_modules(
 ) -> Vec<SvModule> {
     let mut bodies = Vec::new();
     let mut parameter_dependent_ports = HashSet::new();
+    let mut port_dimensions = HashMap::new();
     for (file, hir) in design.files() {
         for (_, scope) in hir.scopes() {
             if scope.kind != ScopeKind::Definition {
@@ -528,12 +530,17 @@ fn extract_modules(
                 let SymbolKind::Port(port) = &hir[port_id].kind else {
                     continue;
                 };
+                let key = (
+                    file.index(),
+                    definition_name.clone(),
+                    hir[port_id].name.text.to_string(),
+                );
+                port_dimensions.insert(
+                    key.clone(),
+                    sv_port_dimensions(hir, &port.ty, origins).unwrap_or_default(),
+                );
                 if port_type_is_parameter_dependent(hir, &port.ty, origins, &parameter_names) {
-                    parameter_dependent_ports.insert((
-                        file.index(),
-                        definition_name.clone(),
-                        hir[port_id].name.text.to_string(),
-                    ));
+                    parameter_dependent_ports.insert(key);
                 }
             }
         }
@@ -578,21 +585,25 @@ fn extract_modules(
                         name,
                         direction,
                         ty,
-                    } => Some(SvPort {
-                        param_dependent: parameter_dependent_ports.contains(&(
+                    } => {
+                        let key = (
                             ast_file.index(),
                             definition.name.to_string(),
                             name.to_string(),
-                        )),
-                        name: name.into(),
-                        direction: match direction {
-                            Some("input") => SvDirection::Input,
-                            Some("output") => SvDirection::Output,
-                            _ => SvDirection::InOut,
-                        },
-                        signed: ty_is_signed(&ty),
-                        ty: sv_type(&ty),
-                    }),
+                        );
+                        Some(SvPort {
+                            param_dependent: parameter_dependent_ports.contains(&key),
+                            name: name.into(),
+                            direction: match direction {
+                                Some("input") => SvDirection::Input,
+                                Some("output") => SvDirection::Output,
+                                _ => SvDirection::InOut,
+                            },
+                            signed: ty_is_signed(&ty),
+                            ty: sv_type(&ty),
+                            dims: port_dimensions.get(&key).cloned().unwrap_or_default(),
+                        })
+                    }
                 })
                 .collect();
             Some(SvModule {
@@ -602,6 +613,23 @@ fn extract_modules(
                 params,
                 ports,
             })
+        })
+        .collect()
+}
+
+fn sv_port_dimensions(hir: &Hir, ty: &Type, origins: &Origins) -> Option<Vec<String>> {
+    ty.dims
+        .iter()
+        .map(|dimension| match dimension {
+            Dim::Range(msb, lsb) => {
+                let msb = origins.slice(hir[*msb].span);
+                let lsb = origins.slice(hir[*lsb].span);
+                Some(format!(
+                    "(({msb}) >= ({lsb}) ? ({msb}) - ({lsb}) + 1 : ({lsb}) - ({msb}) + 1)"
+                ))
+            }
+            Dim::Single(_) => Some("1".to_owned()),
+            Dim::Empty | Dim::Wildcard => None,
         })
         .collect()
 }
@@ -645,7 +673,7 @@ fn contains_identifier(text: &str, identifier: &str) -> bool {
 
 fn sv_type(ty: &Ty) -> SvType {
     match ty {
-        Ty::Packed(packed) => SvType::Bits(packed.width),
+        Ty::Packed(packed) => packed_sv_type(packed),
         Ty::Array(array) => {
             let Some(length) = array
                 .left
@@ -658,6 +686,26 @@ fn sv_type(ty: &Ty) -> SvType {
             SvType::Array(length, Box::new(sv_type(&array.element)))
         }
         _ => SvType::Unknown,
+    }
+}
+
+fn packed_sv_type(packed: &Packed) -> SvType {
+    match &packed.shape {
+        Shape::Array {
+            left,
+            right,
+            element,
+        } => {
+            let Some(length) = left
+                .abs_diff(*right)
+                .checked_add(1)
+                .and_then(|length| u32::try_from(length).ok())
+            else {
+                return SvType::Unknown;
+            };
+            SvType::Array(length, Box::new(packed_sv_type(element)))
+        }
+        _ => SvType::Bits(packed.width),
     }
 }
 

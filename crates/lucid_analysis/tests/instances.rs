@@ -97,6 +97,7 @@ fn external_interfaces_participate_in_connection_checks() {
                 direction: Direction::Input,
                 signed: false,
                 width: lucid_analysis::value::Width::Bits(8),
+                sv_dims: None,
             }],
         },
         None,

@@ -15,4 +15,5 @@ serde_json.workspace = true
 text-size.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 sv_adapter = { path = "../sv_adapter" }

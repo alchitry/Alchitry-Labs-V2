@@ -98,7 +98,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             "resize" => self.resize(&args, &expressions, range, constness),
             "width" => self.width(&args, &expressions, range, constness),
             "fixed_point" | "c_fixed_point" | "f_fixed_point" => {
-                self.fixed_point(&args, &expressions, range, constness)
+                self.fixed_point(name, &args, &expressions, range, constness)
             }
             "is_sim" => ExprInfo::new(
                 Value::Bits(BitList::from_bigint(&BigInt::zero(), 1, false)),
@@ -534,8 +534,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         int_result(BigInt::from(size), constness)
     }
 
+    /// Mirrors Labs' `ExprParser` fixed-point functions: the second argument is the total
+    /// width, and the result is signed only when the rounded value is negative.
     fn fixed_point(
         &mut self,
+        name: &str,
         args: &[FunctionArg],
         expressions: &[ast::Expr],
         range: rowan::TextRange,
@@ -548,6 +551,53 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 None => f64::NAN,
             },
         };
+        let Some(total_size) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
+        else {
+            if matches!(&args[1], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+            {
+                return ExprInfo::undefined(Width::UnknownBits, constness);
+            }
+            return ExprInfo::poison();
+        };
+        let Some(width) = total_size.to_u32() else {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "Fixed-point width must fit in 32 bits",
+            );
+            return ExprInfo::poison();
+        };
+        if width == 0 {
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "Fixed-point width must be greater than zero",
+            );
+            return ExprInfo::poison();
+        }
+        let Some(fraction_size) = self.constant_arg(&args[2], expressions[2].syntax().text_range())
+        else {
+            if matches!(&args[2], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+            {
+                return ExprInfo::undefined(Width::Bits(width), constness);
+            }
+            return ExprInfo::poison();
+        };
+        let Some(fractional_bits) = fraction_size.to_u32().filter(|bits| *bits <= width) else {
+            self.emit(
+                expressions[2].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "Fixed-point fractional width must be between zero and the total width",
+            );
+            return ExprInfo::poison();
+        };
+        if matches!(&args[0], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
+        {
+            return ExprInfo::undefined(Width::Bits(width), constness);
+        }
         if !number.is_finite() {
             self.emit(
                 expressions[0].syntax().text_range(),
@@ -557,60 +607,15 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             );
             return ExprInfo::poison();
         }
-        let Some(integer_size) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
-        else {
-            if matches!(&args[1], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
-            {
-                return ExprInfo::undefined(Width::UnknownBits, constness);
-            }
-            return ExprInfo::poison();
+        let adjusted = number * 2f64.powi(i32::try_from(fractional_bits).unwrap_or(i32::MAX));
+        let (ceiling, floor) = (adjusted.ceil(), adjusted.floor());
+        let scaled = match name {
+            "c_fixed_point" => ceiling,
+            "f_fixed_point" => floor,
+            // Nearest, with ties rounding up, exactly as Labs compares the two errors.
+            _ if (adjusted - floor).abs() < (adjusted - ceiling).abs() => floor,
+            _ => ceiling,
         };
-        let Some(integer_bits) = integer_size.to_u32() else {
-            self.emit(
-                expressions[1].syntax().text_range(),
-                Severity::Error,
-                "L0202",
-                "Fixed-point integer width must fit in 32 bits",
-            );
-            return ExprInfo::poison();
-        };
-        let Some(fraction_size) = self.constant_arg(&args[2], expressions[2].syntax().text_range())
-        else {
-            if matches!(&args[2], FunctionArg::Value(info) if matches!(info.value, Value::Undefined(_)))
-            {
-                return ExprInfo::undefined(Width::UnknownBits, constness);
-            }
-            return ExprInfo::poison();
-        };
-        let Some(fractional_bits) = fraction_size.to_u32() else {
-            self.emit(
-                expressions[2].syntax().text_range(),
-                Severity::Error,
-                "L0202",
-                "Fixed-point fractional width must fit in 32 bits",
-            );
-            return ExprInfo::poison();
-        };
-        let Some(width) = integer_bits.checked_add(fractional_bits) else {
-            self.emit(
-                range,
-                Severity::Error,
-                "L0202",
-                "Fixed-point width is too large",
-            );
-            return ExprInfo::poison();
-        };
-        if width == 0 {
-            self.emit(
-                range,
-                Severity::Error,
-                "L0202",
-                "Fixed-point width must be greater than zero",
-            );
-            return ExprInfo::poison();
-        }
-        let scale = 2f64.powi(i32::try_from(fractional_bits).unwrap_or(i32::MAX));
-        let scaled = (number * scale).round();
         if !scaled.is_finite() || scaled < i128::MIN as f64 || scaled > i128::MAX as f64 {
             self.emit(
                 range,
@@ -621,8 +626,17 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             return ExprInfo::poison();
         }
         let value = BigInt::from(scaled as i128);
+        let signed = value.sign() == num_bigint::Sign::Minus;
+        if BitList::minimum_bits(&value) > width {
+            self.emit(
+                range,
+                Severity::Warning,
+                "L0202",
+                "This value is bigger than can fit in the specified width. It will be truncated!",
+            );
+        }
         ExprInfo::new(
-            Value::Bits(BitList::from_bigint(&value, width, true)),
+            Value::Bits(BitList::from_bigint(&value, width, signed)),
             constness,
         )
     }

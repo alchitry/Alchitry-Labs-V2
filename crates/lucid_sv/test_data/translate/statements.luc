@@ -1,0 +1,39 @@
+global Codes {
+    const BASE = 8d10
+    enum Mode { IDLE, RUN, STOP }
+    struct packet { kind[2], payload[6] }
+}
+
+module statements (
+    input mode[Codes.Mode.WIDTH],
+    input bits[8],
+    input request<Codes.packet>,
+    output total[8],
+    output reply<Codes.packet>,
+    output parity
+) {
+    always {
+        sig sum[8] = Codes.BASE
+        total = 0
+        repeat(i, 4, 1, 2) {
+            sum = sum + bits[i]
+        }
+        repeat(4) {
+            sum = sum + 1
+        }
+        case (mode) {
+            Codes.Mode.IDLE: total = 0
+            Codes.Mode.RUN: total = sum
+            default: total = 8hFF
+        }
+        if (bits[0]) {
+            parity = ^bits
+        } else if (bits[1]) {
+            parity = |bits
+        } else {
+            parity = &bits
+        }
+        reply = request
+        reply.payload = sum[5:0]
+    }
+}
