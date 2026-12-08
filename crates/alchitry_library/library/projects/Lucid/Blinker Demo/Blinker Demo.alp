@@ -1,0 +1,43 @@
+{
+    "template": {
+        "name": "Blinker Demo",
+        "description": "Blinks all the LEDs",
+        "boards": ["All"],
+        "priority": 2
+    },
+    "project": {
+        "type": "V1.3",
+        "projectName": "Blinker Demo",
+        "board": "Alchitry Cu",
+        "sourceFiles": [
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/alchitry_top.luc"
+                },
+                "top": true
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Conditioning/reset_conditioner.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/blinker.luc"
+                }
+            }
+        ],
+        "constraintFiles": [
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Constraints/alchitry.acf"
+                }
+            }
+        ],
+        "ipCores": []
+    }
+}
