@@ -1,0 +1,9 @@
+testbench playground {
+    sig cumulative[10]
+
+    test my_test {
+        cumulative = 0
+        cumulative = cumulative + 1
+        $assert(&cumulative == 0)
+    }
+}

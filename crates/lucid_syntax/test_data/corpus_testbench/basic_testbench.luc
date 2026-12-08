@@ -1,0 +1,16 @@
+testbench my_test_bench {
+    sig clk
+
+    counter dut (.clk(clk))
+
+    test simple_test {
+        repeat(i, 100) {
+            clk = 0
+            $tick()
+            $assert(dut.count == i)
+            clk = 1
+            $tick()
+        }
+        $assert(dut.count == 100)
+    }
+}

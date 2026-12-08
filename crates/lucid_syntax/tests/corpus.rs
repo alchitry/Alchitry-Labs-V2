@@ -6,10 +6,12 @@ use std::{
 use lucid_syntax::parse;
 
 fn luc_files(directory: &Path) -> Vec<PathBuf> {
+    assert!(
+        directory.is_dir(),
+        "{} is not a directory",
+        directory.display()
+    );
     let mut files = Vec::new();
-    if !directory.exists() {
-        return files;
-    }
     for entry in fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
@@ -28,19 +30,25 @@ fn corpus_directory(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn corpus_files(name: &str) -> Vec<PathBuf> {
-    let mut files = luc_files(&corpus_directory(name));
-    if name == "corpus" {
-        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library");
-        files.extend(luc_files(&library));
-        files.sort();
-    }
+fn library_files() -> Vec<PathBuf> {
+    let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library");
+    luc_files(&library)
+}
+
+fn testbench_files() -> Vec<PathBuf> {
+    let directory = corpus_directory("corpus_testbench");
+    let files = luc_files(&directory);
+    assert!(
+        !files.is_empty(),
+        "{} must contain at least one testbench corpus file",
+        directory.display()
+    );
     files
 }
 
 #[test]
 fn vendored_non_testbench_corpus_parses_losslessly() {
-    let files = corpus_files("corpus");
+    let files = library_files();
     assert_eq!(files.len(), 102, "vendored corpus file count changed");
     let mut failures = Vec::new();
     for file in files {
@@ -61,13 +69,18 @@ fn vendored_non_testbench_corpus_parses_losslessly() {
 
 #[test]
 fn testbench_corpus_has_only_targeted_errors_and_is_lossless() {
-    for file in corpus_files("corpus_testbench") {
+    for file in testbench_files() {
         let input = fs::read_to_string(&file).unwrap();
         let parsed = parse(&input);
         assert_eq!(
             parsed.syntax_node().text().to_string(),
             input,
             "{}",
+            file.display()
+        );
+        assert!(
+            !parsed.errors().is_empty(),
+            "{} produced no errors",
             file.display()
         );
         assert!(
@@ -84,7 +97,7 @@ fn testbench_corpus_has_only_targeted_errors_and_is_lossless() {
 
 #[test]
 fn truncation_and_byte_mutation_never_panic_or_lose_source() {
-    let mut samples: Vec<_> = corpus_files("corpus")
+    let mut samples: Vec<_> = library_files()
         .into_iter()
         .map(|file| (fs::read_to_string(&file).unwrap(), file))
         .collect();

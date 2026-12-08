@@ -1,0 +1,32 @@
+testbench my_test_bench {
+    sig clk
+
+    counter dut (.clk(clk))
+
+    fun tick_clock(times[32]) {
+        repeat(times) {
+            clk = 1
+            $tick()
+            clk = 0
+            $tick()
+        }
+    }
+
+    test simple_test {
+        clk = 0
+        $tick()
+        $assert(dut.count == 0)
+        $tick_clock(100)
+
+        $assert(dut.count == 100)
+    }
+
+    test simple_test2 {
+        clk = 0
+        $tick()
+        $assert(dut.count == 0)
+        $tick_clock(200)
+
+        $assert(dut.count == 200)
+    }
+}
