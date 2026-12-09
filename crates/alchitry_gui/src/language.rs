@@ -20,7 +20,7 @@ use lsp_types::{
 use text_size::{TextRange, TextSize};
 use url::Url;
 
-use super::workspace::{EditorPanel, SharedWorkspace};
+use super::workspace::{SharedWorkspace, WorkspaceShell};
 
 #[derive(Clone)]
 pub(super) struct WorkspaceLanguageProvider {
@@ -148,12 +148,13 @@ fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
                 Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
                 Kind::REAL => Some("real"),
                 Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
-                Kind::TYPE_ID => Some("type"),
                 Kind::FUNCTION_ID => Some("function"),
                 Kind::CONST_ID => Some("constant"),
                 Kind::SPACE_ID => Some("namespace"),
                 Kind::SEMICOLON => Some("punctuation"),
-                Kind::DOT
+                Kind::HASH
+                | Kind::HASH_PAREN
+                | Kind::DOT
                 | Kind::COMMA
                 | Kind::L_PAREN
                 | Kind::R_PAREN
@@ -202,13 +203,20 @@ fn acf_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
         .filter_map(|token| {
             let start = offset;
             offset += u32::from(token.len) as usize;
+            let lexeme = &text[start..offset];
             let kind = match token.kind {
                 Kind::PIN_KW => Some("declaration"),
                 Kind::NATIVE_BLOCK => Some("string"),
                 Kind::FREQ_UNIT | Kind::INT => Some("number"),
                 Kind::REAL => Some("real"),
                 Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
-                Kind::BASIC_NAME => Some("type"),
+                Kind::BASIC_NAME => match lexeme {
+                    "SIDE" | "PINOUT" | "PULL" | "STANDARD" | "DRIVE" | "SLEW" | "FREQUENCY"
+                    | "DIFF_TERM" => Some("keyword"),
+                    "TOP" | "BOTTOM" | "V1" | "V2" | "PT_ALPHA" | "UP" | "DOWN" | "KEEP"
+                    | "FAST" | "SLOW" | "TRUE" | "FALSE" => Some("constant"),
+                    _ => None,
+                },
                 Kind::DOT | Kind::COMMA | Kind::SEMICOLON => Some("operator"),
                 _ => None,
             }?;
@@ -232,10 +240,10 @@ fn generic_tokens(text: &str, python: bool) -> Vec<(ByteRange<usize>, &'static s
             offset = rest
                 .find(['\n', '\r'])
                 .map_or(text.len(), |end| start + end);
-            "comment"
+            Some("comment")
         } else if !python && rest.starts_with("/*") {
             offset = rest.find("*/").map_or(text.len(), |end| start + end + 2);
-            "comment"
+            Some("comment")
         } else if matches!(character, '\'' | '"') {
             let quote = character;
             offset += character.len_utf8();
@@ -254,7 +262,7 @@ fn generic_tokens(text: &str, python: bool) -> Vec<(ByteRange<usize>, &'static s
                     break;
                 }
             }
-            "string"
+            Some("string")
         } else if character.is_ascii_digit() {
             offset += character.len_utf8();
             while offset < text.len() {
@@ -268,7 +276,7 @@ fn generic_tokens(text: &str, python: bool) -> Vec<(ByteRange<usize>, &'static s
                     break;
                 }
             }
-            "number"
+            Some("number")
         } else if character.is_ascii_alphabetic() || character == '_' || character == '$' {
             offset += character.len_utf8();
             while offset < text.len() {
@@ -284,17 +292,21 @@ fn generic_tokens(text: &str, python: bool) -> Vec<(ByteRange<usize>, &'static s
             }
             let word = &text[start..offset];
             if (python && is_python_keyword(word)) || (!python && is_sv_keyword(word)) {
-                "keyword"
+                Some("keyword")
+            } else if !python && word.starts_with('$') {
+                Some("function")
             } else if !python && word.chars().next().is_some_and(char::is_uppercase) {
-                "type"
+                Some("type")
             } else {
-                "function"
+                None
             }
         } else {
             offset += character.len_utf8();
-            "operator"
+            Some("operator")
         };
-        if start < offset {
+        if start < offset
+            && let Some(kind) = kind
+        {
             tokens.push((start..offset, kind));
         }
     }
@@ -576,7 +588,7 @@ fn closed_receiver<T: Send + 'static>() -> async_channel::Receiver<Result<T, Str
 
 pub(super) fn show_document_handler(
     shared: SharedWorkspace,
-    editor_panel: WeakEntity<EditorPanel>,
+    shell: WeakEntity<WorkspaceShell>,
 ) -> ShowDocumentHandler {
     let generation = shared.generation.get();
     Rc::new(move |params, window, cx| {
@@ -592,12 +604,12 @@ pub(super) fn show_document_handler(
         let Some(file) = file else {
             return false;
         };
-        if editor_panel.upgrade().is_none() {
+        if shell.upgrade().is_none() {
             return false;
         }
         let selection = params.selection;
         let shared = shared.clone();
-        let editor_panel = editor_panel.clone();
+        let shell = shell.clone();
         // GPUI calls this handler while the originating editor is leased. The
         // destination can be that same editor, so navigate after it is released.
         window.defer(cx, move |window, cx| {
@@ -607,17 +619,17 @@ pub(super) fn show_document_handler(
             let Some(document) = shared.documents.borrow().get(file).cloned() else {
                 return;
             };
-            let _ = editor_panel.update(cx, |panel, cx| {
+            let _ = shell.update(cx, |shell, cx| {
                 *shared.active_file.borrow_mut() = Some(file);
-                panel.open_file(file, window, cx);
-                if let Some(selection) = selection.as_ref() {
+                if let Some(editor_panel) = shell.open_file(file, window, cx)
+                    && let Some(selection) = selection.as_ref()
+                {
                     let index = LineIndex::new(&document.text);
                     if let Some(offset) = index.offset_utf16(
                         selection.start.line as usize,
                         selection.start.character as usize,
-                    ) && let Some(editor) =
-                        panel.editors.get(&file).and_then(|editors| editors.first())
-                    {
+                    ) {
+                        let editor = editor_panel.read(cx).editor.clone();
                         editor.update(cx, |state, cx| {
                             let offset = usize::from(offset);
                             state.set_selected_range(offset..offset, cx);
@@ -700,33 +712,65 @@ mod tests {
 
     #[test]
     fn systemverilog_and_python_lexers_classify_language_tokens() {
-        let system_verilog = generic_tokens("module Top; logic ready; endmodule", false);
+        let sv_text = "module Top; logic ready; initial $display(\"ok\"); endmodule";
+        let system_verilog = generic_tokens(sv_text, false);
         assert!(system_verilog.iter().any(|(_, kind)| *kind == "keyword"));
         assert!(system_verilog.iter().any(|(_, kind)| *kind == "type"));
-        let python = generic_tokens("def test_value(): return 42 # test", true);
+        assert!(system_verilog.iter().any(|(_, kind)| *kind == "function"));
+        let ready = sv_text.find("ready").unwrap();
+        assert!(!system_verilog.iter().any(|(range, _)| range.start == ready));
+
+        let py_text = "def test_value(): return 42 # test";
+        let python = generic_tokens(py_text, true);
         assert!(python.iter().any(|(_, kind)| *kind == "keyword"));
         assert!(python.iter().any(|(_, kind)| *kind == "number"));
         assert!(python.iter().any(|(_, kind)| *kind == "comment"));
+        let test_value = py_text.find("test_value").unwrap();
+        assert!(!python.iter().any(|(range, _)| range.start == test_value));
     }
 
     #[test]
     fn lucid_uses_labs_declaration_and_value_categories() {
-        let text = "module top { input signed sig a; always { a = 1.5 + 2; } }";
+        let text = "module top #(STAGES = 4) { input signed sig a; counter ctr(#DIV(1)); always { a = 1.5 + 2; } }";
         let tokens = lucid_tokens(text);
         let kind_for = |word: &str| {
             let start = text.find(word).unwrap();
             tokens
                 .iter()
                 .find(|(range, _)| range.start == start)
-                .unwrap()
-                .1
+                .map(|(_, kind)| *kind)
         };
-        assert_eq!(kind_for("module"), "module");
-        assert_eq!(kind_for("input"), "declaration");
-        assert_eq!(kind_for("signed"), "signed");
-        assert_eq!(kind_for("always"), "keyword");
-        assert_eq!(kind_for("1.5"), "real");
-        assert_eq!(kind_for("2"), "number");
-        assert_eq!(kind_for(";"), "punctuation");
+        assert_eq!(kind_for("module"), Some("module"));
+        assert_eq!(kind_for("input"), Some("declaration"));
+        assert_eq!(kind_for("signed"), Some("signed"));
+        assert_eq!(kind_for("always"), Some("keyword"));
+        assert_eq!(kind_for("1.5"), Some("real"));
+        assert_eq!(kind_for("2"), Some("number"));
+        assert_eq!(kind_for(";"), Some("punctuation"));
+        assert_eq!(kind_for("#("), Some("operator"));
+        assert_eq!(kind_for("#DIV"), Some("operator"));
+        assert_eq!(kind_for("DIV"), Some("constant"));
+        assert_eq!(kind_for("top"), None);
+        assert_eq!(kind_for("a;"), None);
+        assert_eq!(kind_for("counter"), None);
+        assert_eq!(kind_for("ctr"), None);
+    }
+
+    #[test]
+    fn acf_keeps_port_names_unhighlighted() {
+        let text = "STANDARD(LVCMOS33), SIDE(TOP) { pin clk CLOCK FREQUENCY(100MHz); }";
+        let tokens = acf_tokens(text);
+        let kind_for = |word: &str| {
+            let start = text.find(word).unwrap();
+            tokens
+                .iter()
+                .find(|(range, _)| range.start == start)
+                .map(|(_, kind)| *kind)
+        };
+        assert_eq!(kind_for("pin"), Some("declaration"));
+        assert_eq!(kind_for("SIDE"), Some("keyword"));
+        assert_eq!(kind_for("TOP"), Some("constant"));
+        assert_eq!(kind_for("100MHz"), Some("number"));
+        assert_eq!(kind_for("clk"), None);
     }
 }

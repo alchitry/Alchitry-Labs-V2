@@ -19,10 +19,12 @@ alchitry_library = { path = "../alchitry_library" }
 alchitry_project = { path = "../alchitry_project" }
 alchitry_sim = { path = "../alchitry_sim" }
 alchitry_toolchain = { path = "../alchitry_toolchain" }
+dirs.workspace = true
 gpui-kit = "0.13.0"
 lucid_syntax = { path = "../lucid_syntax" }
 rfd = "0.18"
 lsp-types.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 text-size.workspace = true
 url.workspace = true

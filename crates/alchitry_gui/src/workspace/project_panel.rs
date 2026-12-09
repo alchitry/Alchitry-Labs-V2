@@ -3,17 +3,17 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
-        dock::{BasePanel, Panel, PanelEvent},
+        dock::{BasePanel, Panel, PanelControl, PanelEvent},
     },
     *,
 };
 
-use super::{EditorPanel, SharedWorkspace};
+use super::{SharedWorkspace, WorkspaceShell};
 
 pub(crate) struct ProjectPanel {
     pub(super) focus_handle: FocusHandle,
     pub(super) shared: SharedWorkspace,
-    pub(super) editor_panel: Entity<EditorPanel>,
+    pub(super) shell: WeakEntity<WorkspaceShell>,
 }
 
 impl EventEmitter<PanelEvent> for ProjectPanel {}
@@ -28,11 +28,23 @@ impl BasePanel for ProjectPanel {
     fn panel_name(&self) -> &'static str {
         "ProjectPanel"
     }
+
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
 }
 
 impl Panel for ProjectPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         "Project"
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
     }
 }
 
@@ -70,8 +82,8 @@ impl Render for ProjectPanel {
                             .label(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 *this.shared.active_file.borrow_mut() = Some(id);
-                                this.editor_panel.update(cx, |panel, cx| {
-                                    panel.open_file(id, window, cx);
+                                let _ = this.shell.update(cx, |shell, cx| {
+                                    shell.open_file(id, window, cx);
                                 });
                             })),
                     );
@@ -100,6 +112,8 @@ impl Render for ProjectPanel {
         div()
             .id("project-region")
             .size_full()
+            .overflow_hidden()
+            .bg(cx.theme().tab_active)
             .child(content)
             .test_support()
     }

@@ -1,71 +1,75 @@
 use crate::jobs::{JobEvent, JobHandle};
-use gpui_kit::Context;
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use gpui_kit::{Context, Window, component::dock::PanelId};
 
 use super::shell::WorkspaceShell;
 
 impl WorkspaceShell {
-    pub(super) fn start_build(&mut self, cx: &mut Context<Self>) {
+    fn focus_output_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let output_id = PanelId::from(self.output_panel.entity_id());
+        self.output_dock_area.update(cx, |area, cx| {
+            area.select_panel(output_id, window, cx);
+        });
+    }
+
+    pub(super) fn start_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_job.is_some() {
             *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
             cx.notify();
             return;
         }
-        if !self.confirm_save_before_job(cx) {
-            return;
-        }
-        let Some(project) = self
-            .shared
-            .session
-            .borrow()
-            .as_ref()
-            .map(|session| session.info.path.clone())
-        else {
-            *self.shared.status.borrow_mut() = "Open a project before building.".to_owned();
-            cx.notify();
-            return;
-        };
-        self.launch_job(JobHandle::build(project), "Building project", cx);
+        self.with_unsaved_confirmation(
+            "run the build".to_owned(),
+            false,
+            window,
+            cx,
+            |shell, window, cx| {
+                let Some(project) = shell
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .map(|session| session.info.path.clone())
+                else {
+                    *shell.shared.status.borrow_mut() =
+                        "Open a project before building.".to_owned();
+                    cx.notify();
+                    return;
+                };
+                let config = shell.settings_store.settings().to_build_config();
+                shell.focus_output_panel(window, cx);
+                shell.launch_job(JobHandle::build(project, config), "Building project", cx);
+            },
+        );
     }
 
-    pub(super) fn start_simulation(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_simulation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_job.is_some() {
             *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
             cx.notify();
             return;
         }
-        if !self.confirm_save_before_job(cx) {
-            return;
-        }
-        let Some(project) = self
-            .shared
-            .session
-            .borrow()
-            .as_ref()
-            .map(|session| session.info.path.clone())
-        else {
-            *self.shared.status.borrow_mut() = "Open a project before simulating.".to_owned();
-            cx.notify();
-            return;
-        };
-        self.launch_job(JobHandle::simulation(project), "Running simulations", cx);
-    }
-
-    fn confirm_save_before_job(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.shared.documents.borrow().has_unsaved_changes() {
-            return true;
-        }
-        let result = MessageDialog::new()
-            .set_level(MessageLevel::Warning)
-            .set_title("Unsaved changes")
-            .set_description("Save all open files before starting this job?")
-            .set_buttons(MessageButtons::YesNoCancel)
-            .show();
-        if result != MessageDialogResult::Yes {
-            return false;
-        }
-        self.save_all(cx);
-        !self.shared.documents.borrow().has_unsaved_changes()
+        self.with_unsaved_confirmation(
+            "run simulation".to_owned(),
+            false,
+            window,
+            cx,
+            |shell, window, cx| {
+                let Some(project) = shell
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .map(|session| session.info.path.clone())
+                else {
+                    *shell.shared.status.borrow_mut() =
+                        "Open a project before simulating.".to_owned();
+                    cx.notify();
+                    return;
+                };
+                shell.focus_output_panel(window, cx);
+                shell.launch_job(JobHandle::simulation(project), "Running simulations", cx);
+            },
+        );
     }
 
     fn launch_job(&mut self, job: JobHandle, title: &str, cx: &mut Context<Self>) {

@@ -1,169 +1,199 @@
-use std::{collections::HashMap, rc::Rc};
+use std::rc::Rc;
 
 use crate::language::{WorkspaceLanguageProvider, highlighter_factory, show_document_handler};
 use alchitry_diagnostics::FileId;
 use alchitry_project::Language;
 use gpui_kit::{
+    base::TestSupportExt,
     component::{
-        ActiveTheme,
+        ActiveTheme, IconName, Sizable,
         button::{Button, ButtonVariants},
-        dock::{BasePanel, Panel, PanelEvent},
+        dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Editor, EditorState, InputEvent, TabSize},
     },
     *,
 };
 
-use super::shared::{SharedWorkspace, SplitOrientation};
+use super::{SharedWorkspace, WorkspaceShell};
 
-pub(crate) struct EditorPanel {
-    pub(crate) focus_handle: FocusHandle,
+pub(crate) struct EditorTabPanel {
     pub(crate) shared: SharedWorkspace,
-    pub(crate) editors: HashMap<FileId, Vec<Entity<EditorState>>>,
-    pub(crate) subscriptions: HashMap<FileId, Vec<Subscription>>,
-    pub(crate) open_tabs: Vec<FileId>,
-    pub(crate) split: Option<SplitOrientation>,
+    pub(crate) file: FileId,
+    pub(crate) editor: Entity<EditorState>,
+    shell: WeakEntity<WorkspaceShell>,
+    tab_group: Option<WeakEntity<TabGroup>>,
+    _subscription: Subscription,
 }
-impl EventEmitter<PanelEvent> for EditorPanel {}
-impl EventEmitter<DocumentChanged> for EditorPanel {}
 
-#[derive(Clone, Debug)]
-pub(crate) struct DocumentChanged;
+impl EventEmitter<PanelEvent> for EditorTabPanel {}
+impl EventEmitter<DocumentChanged> for EditorTabPanel {}
 
-impl Focusable for EditorPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DocumentChanged {
+    pub(crate) file: FileId,
+}
+
+impl Focusable for EditorTabPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
     }
 }
 
-impl BasePanel for EditorPanel {
+impl BasePanel for EditorTabPanel {
     fn panel_name(&self) -> &'static str {
-        "EditorPanel"
+        "EditorTabPanel"
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, _: &mut Context<Self>) {
+        if active {
+            *self.shared.active_file.borrow_mut() = Some(self.file);
+        }
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
+        self.tab_group = Some(group);
     }
 }
 
-impl Panel for EditorPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.shared
-            .active_file
+impl Panel for EditorTabPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self
+            .shared
+            .documents
             .borrow()
-            .and_then(|id| {
-                self.shared.documents.borrow().get(id).map(|document| {
-                    format!(
-                        "{}{}",
-                        document
-                            .path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy(),
-                        if document.dirty { " *" } else { "" }
-                    )
-                })
+            .get(self.file)
+            .map(|document| {
+                format!(
+                    "{}{}",
+                    document
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                    if document.dirty { " *" } else { "" }
+                )
             })
-            .unwrap_or_else(|| "Editor".to_owned())
+            .unwrap_or_else(|| "Untitled".to_owned());
+        let entity_id = cx.entity_id();
+        div()
+            .id(format!("editor-tab-{}", self.file.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .test_support()
+            .child(label)
+            .child(
+                Button::new(("close-tab", entity_id.as_u64()))
+                    .icon(IconName::Close)
+                    .xsmall()
+                    .ghost()
+                    .tab_stop(false)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let shell = this.shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.close_editor_panel(entity_id, window, cx);
+                            });
+                        });
+                    })),
+            )
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
     }
 }
 
-impl EditorPanel {
-    pub(crate) fn reset(&mut self) {
-        self.subscriptions.clear();
-        self.editors.clear();
-        self.open_tabs.clear();
-        self.split = None;
+impl EditorTabPanel {
+    pub(crate) fn create(
+        shared: SharedWorkspace,
+        file: FileId,
+        shell: WeakEntity<WorkspaceShell>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<Self>> {
+        shared.documents.borrow().get(file)?;
+        Some(cx.new(|cx| {
+            Self::new(shared, file, shell, window, cx).expect("document checked before creation")
+        }))
     }
 
-    pub(crate) fn open_file(&mut self, file: FileId, window: &mut Window, cx: &mut Context<Self>) {
-        *self.shared.active_file.borrow_mut() = Some(file);
-        if !self.open_tabs.contains(&file) {
-            self.open_tabs.push(file);
-        }
-        let Some(document) = self.shared.documents.borrow().get(file).cloned() else {
-            cx.notify();
-            return;
-        };
-        let wanted = if self.split.is_some() { 2 } else { 1 };
-        while self.editors.get(&file).map_or(0, Vec::len) < wanted {
-            let language = editor_language(document.language);
-            let editor = cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language(language)
-                    .line_number(true)
-                    .folding(true)
-                    .tab_size(TabSize {
-                        tab_size: 4,
-                        hard_tabs: false,
-                    })
-                    .default_value(document.text.clone())
-            });
-            let provider = Rc::new(WorkspaceLanguageProvider::new(self.shared.clone(), file));
-            let shared = self.shared.clone();
-            let editor_panel = cx.entity().downgrade();
-            let show_document = show_document_handler(shared, editor_panel);
-            editor.update(cx, |state, cx| {
-                state.set_highlighter_factory(highlighter_factory(), cx);
-                state.set_highlighter(language, cx);
-                state.lsp_mut().completion_provider = Some(provider.clone());
-                state.lsp_mut().hover_provider = Some(provider.clone());
-                state.lsp_mut().definition_provider = Some(provider);
-                state.lsp_mut().show_document = Some(show_document);
-            });
-            let subscription = cx.subscribe(&editor, move |this, state, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.update_document(file, state.read(cx).value().to_string(), cx);
-                }
-            });
-            self.editors.entry(file).or_default().push(editor);
-            self.subscriptions
-                .entry(file)
-                .or_default()
-                .push(subscription);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn split(
-        &mut self,
-        orientation: SplitOrientation,
+    pub(crate) fn new(
+        shared: SharedWorkspace,
+        file: FileId,
+        shell: WeakEntity<WorkspaceShell>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(file) = *self.shared.active_file.borrow() else {
-            return;
-        };
-        self.split = Some(orientation);
-        self.open_file(file, window, cx);
+    ) -> Option<Self> {
+        let document = shared.documents.borrow().get(file)?.clone();
+        let language = editor_language(document.language);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .folding(false)
+                .indent_guides(false)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+                .default_value(document.text.clone())
+        });
+        let provider = Rc::new(WorkspaceLanguageProvider::new(shared.clone(), file));
+        let show_document = show_document_handler(shared.clone(), shell.clone());
+        editor.update(cx, |state, cx| {
+            state.set_highlighter_factory(highlighter_factory(), cx);
+            state.set_highlighter(language, cx);
+            state.lsp_mut().completion_provider = Some(provider.clone());
+            state.lsp_mut().hover_provider = Some(provider.clone());
+            state.lsp_mut().definition_provider = Some(provider);
+            state.lsp_mut().show_document = Some(show_document);
+        });
+        let subscription = cx.subscribe(&editor, move |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.update_document(state.read(cx).value().to_string(), cx);
+            }
+        });
+        Some(Self {
+            shared,
+            file,
+            editor,
+            shell,
+            tab_group: None,
+            _subscription: subscription,
+        })
     }
 
-    pub(crate) fn close_split(&mut self, cx: &mut Context<Self>) {
-        self.split = None;
-        for editors in self.editors.values_mut() {
-            editors.truncate(1);
+    pub(crate) fn notify_tab_group(&self, cx: &mut App) {
+        if let Some(group) = &self.tab_group {
+            let _ = group.update(cx, |_, cx| cx.notify());
         }
-        for subscriptions in self.subscriptions.values_mut() {
-            subscriptions.truncate(1);
-        }
-        cx.notify();
     }
 
-    fn close_tab(&mut self, file: FileId, cx: &mut Context<Self>) {
-        self.open_tabs.retain(|candidate| *candidate != file);
-        self.editors.remove(&file);
-        self.subscriptions.remove(&file);
-        if *self.shared.active_file.borrow() == Some(file) {
-            *self.shared.active_file.borrow_mut() = self.open_tabs.last().copied();
-        }
-        cx.notify();
-    }
-
-    fn update_document(&mut self, file: FileId, text: String, cx: &mut Context<Self>) {
+    fn update_document(&mut self, text: String, cx: &mut Context<Self>) {
         if !self
             .shared
             .documents
             .borrow_mut()
-            .update_text(file, text.clone())
+            .update_text(self.file, text.clone())
         {
             return;
         }
-        let Some(document) = self.shared.documents.borrow().get(file).cloned() else {
+        let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
             return;
         };
         if let Some(session) = self.shared.session.borrow().as_ref() {
@@ -186,163 +216,107 @@ impl EditorPanel {
                 }
             }
         }
-        cx.emit(DocumentChanged);
+        self.notify_tab_group(cx);
+        cx.emit(DocumentChanged { file: self.file });
         cx.notify();
     }
+
+    pub(crate) fn synchronize_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
+            return;
+        };
+        let current = self.editor.read(cx).value().to_string();
+        if current == document.text {
+            return;
+        }
+        let Some((range, replacement)) = minimal_text_edit(&current, &document.text) else {
+            return;
+        };
+        self.editor.update(cx, |state, cx| {
+            state.replace_text_in_range(Some(range), &replacement, window, cx);
+        });
+    }
 }
-impl Render for EditorPanel {
+
+impl Render for EditorTabPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(file) = *self.shared.active_file.borrow() else {
-            return div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .child("Open or create a project, then select a source file.");
-        };
-        self.synchronize_views(window, cx);
-        let Some(editors) = self.editors.get(&file) else {
-            return div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .child("Select a project file to open it.");
-        };
+        self.synchronize_view(window, cx);
         let read_only = self
             .shared
             .documents
             .borrow()
-            .get(file)
+            .get(self.file)
             .is_some_and(|document| document.read_only);
-        let mut tabs = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(34.))
-            .bg(cx.theme().tab_bar);
-        for tab in self.open_tabs.clone() {
-            let Some(document) = self.shared.documents.borrow().get(tab).cloned() else {
-                continue;
-            };
-            let label = format!(
-                "{}{}",
-                document
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-                if document.dirty { " *" } else { "" }
-            );
-            tabs = tabs.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        Button::new(format!("editor-tab-{}", tab.0))
-                            .ghost()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                *this.shared.active_file.borrow_mut() = Some(tab);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("close-editor-tab-{}", tab.0))
-                            .ghost()
-                            .label("×")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_tab(tab, cx);
-                            })),
-                    ),
-            );
-        }
-        let mut editor_content = div()
-            .flex()
+        div()
             .size_full()
             .font_family("JetBrains Mono")
-            .text_size(px(13.));
-        match (self.split, editors.as_slice()) {
-            (Some(SplitOrientation::Horizontal), [first, second, ..]) => {
-                editor_content = editor_content
-                    .flex_row()
-                    .child(
-                        Editor::new(first)
-                            .aria_label("Primary source editor")
-                            .size_full()
-                            .readonly(read_only),
-                    )
-                    .child(
-                        Editor::new(second)
-                            .aria_label("Secondary source editor")
-                            .size_full()
-                            .readonly(read_only),
-                    );
-            }
-            (Some(SplitOrientation::Vertical), [first, second, ..]) => {
-                editor_content = editor_content
-                    .flex_col()
-                    .child(
-                        Editor::new(first)
-                            .aria_label("Primary source editor")
-                            .size_full()
-                            .readonly(read_only),
-                    )
-                    .child(
-                        Editor::new(second)
-                            .aria_label("Secondary source editor")
-                            .size_full()
-                            .readonly(read_only),
-                    );
-            }
-            (_, [editor, ..]) => {
-                editor_content = editor_content.child(
-                    Editor::new(editor)
-                        .aria_label("Primary source editor")
-                        .size_full()
-                        .readonly(read_only),
-                );
-            }
-            _ => {}
-        }
+            .text_size(px(13.))
+            .child(
+                Editor::new(&self.editor)
+                    .aria_label("Source editor")
+                    .size_full()
+                    .readonly(read_only),
+            )
+    }
+}
+
+pub(crate) struct EmptyEditorPanel {
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) shared: SharedWorkspace,
+}
+
+impl EventEmitter<PanelEvent> for EmptyEditorPanel {}
+
+impl Focusable for EmptyEditorPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BasePanel for EmptyEditorPanel {
+    fn panel_name(&self) -> &'static str {
+        "EmptyEditorPanel"
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for EmptyEditorPanel {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "No File Open"
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Render for EmptyEditorPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let message = if self.shared.session.borrow().is_some() {
+            "Select a project file to open it."
+        } else {
+            "Open or create a project, then select a source file."
+        };
         div()
             .flex()
             .flex_col()
             .size_full()
-            .child(tabs)
-            .child(editor_content)
-    }
-}
-impl EditorPanel {
-    fn synchronize_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let documents = self
-            .shared
-            .documents
-            .borrow()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        for document in documents {
-            let Some(editors) = self.editors.get(&document.id) else {
-                continue;
-            };
-            for editor in editors {
-                let current = editor.read(cx).value().to_string();
-                if current == document.text {
-                    continue;
-                }
-                let Some((range, replacement)) = minimal_text_edit(&current, &document.text) else {
-                    continue;
-                };
-                editor.update(cx, |state, cx| {
-                    state.replace_text_in_range(Some(range), &replacement, window, cx);
-                });
-            }
-        }
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(message)
     }
 }
 pub(super) fn minimal_text_edit(

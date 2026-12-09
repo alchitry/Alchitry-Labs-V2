@@ -44,13 +44,13 @@ pub(super) enum JobEvent {
 }
 
 enum JobKind {
-    Build,
+    Build(BuildConfig),
     Simulation,
 }
 
 impl JobHandle {
-    pub fn build(project: PathBuf) -> Self {
-        Self::start(project, JobKind::Build)
+    pub fn build(project: PathBuf, config: BuildConfig) -> Self {
+        Self::start(project, JobKind::Build(config))
     }
 
     pub fn simulation(project: PathBuf) -> Self {
@@ -73,7 +73,9 @@ impl JobHandle {
                     return;
                 }
                 match kind {
-                    JobKind::Build => run_build(&project, &worker_control.cancelled, &sender),
+                    JobKind::Build(config) => {
+                        run_build(&project, &config, &worker_control.cancelled, &sender)
+                    }
                     JobKind::Simulation => {
                         run_simulation(&project, &worker_control.cancelled, &sender)
                     }
@@ -84,7 +86,12 @@ impl JobHandle {
     }
 }
 
-fn run_build(project: &Path, cancelled: &AtomicBool, events: &async_channel::Sender<JobEvent>) {
+fn run_build(
+    project: &Path,
+    config: &BuildConfig,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) {
     let result = (|| {
         let (mut workspace, info) = load_saved_workspace(project)?;
         let directory = info
@@ -92,15 +99,9 @@ fn run_build(project: &Path, cancelled: &AtomicBool, events: &async_channel::Sen
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("build");
-        let result = build(
-            &mut workspace,
-            &directory,
-            &BuildConfig::default(),
-            cancelled,
-            |line| {
-                let _ = events.send_blocking(JobEvent::Output(line.to_owned()));
-            },
-        )
+        let result = build(&mut workspace, &directory, config, cancelled, |line| {
+            let _ = events.send_blocking(JobEvent::Output(line.to_owned()));
+        })
         .map_err(|error| error.to_string())?;
         let mut message = format!("Build completed: {}", result.prepared.directory.display());
         if let Some(bitstream) = result.bitstream {
@@ -227,6 +228,8 @@ fn format_summary(summary: &RunSummary) -> String {
 mod tests {
     use std::{path::PathBuf, sync::atomic::Ordering};
 
+    use alchitry_build::BuildConfig;
+
     use super::{JobEvent, JobHandle};
 
     #[test]
@@ -236,7 +239,7 @@ mod tests {
             std::process::id()
         ));
         assert!(!project.exists());
-        let job = JobHandle::build(project);
+        let job = JobHandle::build(project, BuildConfig::default());
         let control = job.control.clone();
         control.cancel();
         assert!(control.cancelled.load(Ordering::Acquire));
@@ -254,5 +257,54 @@ mod tests {
             job.events.recv_blocking(),
             Ok(JobEvent::Failed(_))
         ));
+    }
+
+    #[test]
+    fn build_job_uses_configured_tool_path_and_reports_actionable_missing_tool_error() {
+        use alchitry_library::{create_project, list_templates};
+
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-build-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let template = list_templates()
+            .unwrap()
+            .into_iter()
+            .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
+            .unwrap();
+        let board = template
+            .compatible_boards
+            .iter()
+            .copied()
+            .find(|board| board.family() == alchitry_boards::FpgaFamily::Artix7)
+            .unwrap();
+        let alp = create_project(&template.id, "BuildCfgTest", board, root.join("proj")).unwrap();
+
+        let missing_vivado = root.join("missing-vivado");
+        let config = BuildConfig {
+            vivado_path: Some(missing_vivado.clone()),
+            ..BuildConfig::default()
+        };
+        let job = JobHandle::build(alp, config);
+        let mut events = Vec::new();
+        while let Ok(event) = job.events.recv_blocking() {
+            let terminal = matches!(
+                event,
+                JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        let Some(JobEvent::Failed(error)) = events.last() else {
+            panic!("expected Failed event, got {events:?}");
+        };
+        assert!(error.contains("Vivado"), "error was: {error}");
+        assert!(
+            error.contains(&missing_vivado.display().to_string()),
+            "error was: {error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

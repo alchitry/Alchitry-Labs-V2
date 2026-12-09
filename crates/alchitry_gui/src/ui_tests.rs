@@ -5,20 +5,20 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext, Context, Entity, Focusable, Keystroke, TestAppContext, WindowHandle,
-    base::Root,
+    AppContext, Axis, Context, Entity, Focusable, Keystroke, MouseButton, TestAppContext,
+    VisualTestContext, WindowHandle,
+    base::{Placement, Root},
+    component::{
+        ActiveTheme,
+        dock::{BasePanel, DockPlacement, InsertTarget, PaneNode, PaneRef, Panel, PanelId},
+    },
     px, size,
-    test::{TestQueryExt, TestWindowExt},
+    test::{TestEventExt, TestQueryExt, TestWindowExt},
 };
 
-use crate::{
-    language,
-    project::ProjectSession,
-    workspace::{SplitOrientation, WorkspaceShell},
-};
+use crate::{language, project::ProjectSession, workspace::WorkspaceShell};
 use alchitry_library::list_templates;
-use alchitry_project::Language;
-use gpui_kit::component::ActiveTheme;
+use alchitry_project::{Language, NewFileKind};
 use lsp_types::{Position, Range, ShowDocumentParams};
 
 struct TestDirectory(PathBuf);
@@ -89,6 +89,40 @@ fn open_project_for_ui_test(
     shell.set_session(session, window, cx);
 }
 
+fn has_split_axis(node: &PaneNode, target: Axis, panels: &[PanelId]) -> bool {
+    match node.kind() {
+        PaneRef::Split { axis, children, .. } => {
+            (axis == target
+                && panels
+                    .iter()
+                    .all(|panel| children.iter().any(|child| contains_panel(child, *panel))))
+                || children
+                    .iter()
+                    .any(|child| has_split_axis(child, target, panels))
+        }
+        PaneRef::Tabs { .. } => false,
+    }
+}
+
+fn contains_panel(node: &PaneNode, target: PanelId) -> bool {
+    match node.kind() {
+        PaneRef::Tabs { panels, .. } => panels.contains(&target),
+        PaneRef::Split { children, .. } => {
+            children.iter().any(|child| contains_panel(child, target))
+        }
+    }
+}
+
+fn tab_group_panels(node: &PaneNode, target: PanelId) -> Option<Vec<PanelId>> {
+    match node.kind() {
+        PaneRef::Tabs { panels, .. } if panels.contains(&target) => Some(panels.to_vec()),
+        PaneRef::Tabs { .. } => None,
+        PaneRef::Split { children, .. } => children
+            .iter()
+            .find_map(|child| tab_group_panels(child, target)),
+    }
+}
+
 #[gpui_kit::test]
 fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext) {
     let (_directory, path) = project();
@@ -107,28 +141,55 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
             (document.id, document.path.clone(), document.text.clone())
         })
         .unwrap();
-    let (panel, editors) = cx
+    let editors = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let project_bounds = window.find("project-region").bounds();
             let output_bounds = window.find("output-region").bounds();
             assert!(output_bounds.origin.y > project_bounds.origin.y);
             assert!(output_bounds.size.width > project_bounds.size.width);
+            assert!(window.try_find_by_label("Editor").is_none());
+
             window.click(format!("project-file-{}", file.0), cx);
             assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file));
+            assert!(window.find(format!("editor-tab-{}", file.0)).visible());
+
             window.click("split-horizontal", cx);
-            let panel = shell.read(cx).editor_panel.clone();
-            let editors = panel.read(cx).editors.get(&file).unwrap().clone();
-            assert_eq!(editors.len(), 2);
-            assert!(panel.read(cx).split == Some(SplitOrientation::Horizontal));
-            assert!(window.find_by_label("Primary source editor").visible());
+            let matching_panels = shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .filter(|entry| entry.panel.read(cx).file == file)
+                .map(|entry| entry.panel.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(matching_panels.len(), 2);
+            let panel_ids = matching_panels
+                .iter()
+                .map(|panel| PanelId::from(panel.entity_id()))
+                .collect::<Vec<_>>();
+            assert!(has_split_axis(
+                shell
+                    .read(cx)
+                    .dock_area
+                    .read(cx)
+                    .layout(DockPlacement::Center)
+                    .unwrap()
+                    .root(),
+                Axis::Horizontal,
+                &panel_ids
+            ));
+            let editors = matching_panels
+                .iter()
+                .map(|panel| panel.read(cx).editor.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(window.find_all_by_label("Source editor").len(), 2);
             window.focus(&editors[0].focus_handle(cx), cx);
             window.render_frame(cx);
             assert_eq!(
-                window.find_by_label("Primary source editor").focused(),
+                window.find_all_by_label("Source editor")[0].focused(),
                 Some(true)
             );
-            (panel, editors)
+            editors
         })
         .unwrap();
     let os = cx.read(|cx| cx.platform_info().os);
@@ -180,10 +241,232 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 .unwrap()
                 .dirty
         );
-        window.click("split-vertical", cx);
-        assert!(panel.read(cx).split == Some(SplitOrientation::Vertical));
         window.click("close-split", cx);
-        assert_eq!(panel.read(cx).editors.get(&file).unwrap().len(), 1);
+        assert_eq!(
+            shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .filter(|entry| entry.panel.read(cx).file == file)
+                .count(),
+            1
+        );
+        window.click("split-vertical", cx);
+        let matching_panels = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .filter(|entry| entry.panel.read(cx).file == file)
+            .map(|entry| PanelId::from(entry.panel.entity_id()))
+            .collect::<Vec<_>>();
+        assert_eq!(matching_panels.len(), 2);
+        assert!(has_split_axis(
+            shell
+                .read(cx)
+                .dock_area
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .unwrap()
+                .root(),
+            Axis::Vertical,
+            &matching_panels
+        ));
+        window.click("close-split", cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .filter(|entry| entry.panel.read(cx).file == file)
+                .count(),
+            1
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let (source_file, source_path, original_text) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path.clone(), window, cx)
+            });
+            let documents = shell.read(cx).shared.documents.borrow();
+            let source = documents
+                .iter()
+                .find(|document| document.language == Language::Lucid && !document.read_only)
+                .unwrap();
+            (source.id, source.path.clone(), source.text.clone())
+        })
+        .unwrap();
+    let dirty_text = format!("{original_text}\n// keep this unsaved edit\n");
+    let (source_after, created_file, source_panel_id, created_panel_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_file(source_file, window, cx);
+                assert!(
+                    shell
+                        .shared
+                        .documents
+                        .borrow_mut()
+                        .update_text(source_file, dirty_text.clone())
+                );
+                shell.new_file_kind = Some(NewFileKind::Lucid);
+                shell.new_file_name_input.update(cx, |input, cx| {
+                    input.set_value("created_module", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            window.click("create-project-file", cx);
+            window.render_frame(cx);
+
+            let project_directory = path.parent().unwrap();
+            let created_path = project_directory.join("source/created_module.luc");
+            assert!(created_path.exists());
+            assert!(fs::read_to_string(&source_path).unwrap() == original_text);
+
+            let (source_after, created_file) = {
+                let documents = shell.read(cx).shared.documents.borrow();
+                let source = documents
+                    .iter()
+                    .find(|document| document.path == source_path)
+                    .unwrap();
+                let created = documents
+                    .iter()
+                    .find(|document| document.path == created_path)
+                    .unwrap();
+                assert!(source.dirty);
+                assert_eq!(source.text, dirty_text);
+                assert!(!created.dirty);
+                (source.id, created.id)
+            };
+            let source_panel_id = shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == source_after)
+                .map(|entry| PanelId::from(entry.panel.entity_id()))
+                .unwrap();
+            let created_panel_id = shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == created_file)
+                .map(|entry| PanelId::from(entry.panel.entity_id()))
+                .unwrap();
+            let group_panels = tab_group_panels(
+                shell
+                    .read(cx)
+                    .dock_area
+                    .read(cx)
+                    .layout(DockPlacement::Center)
+                    .unwrap()
+                    .root(),
+                source_panel_id,
+            )
+            .unwrap();
+            assert_eq!(group_panels, vec![source_panel_id, created_panel_id]);
+            assert_eq!(
+                *shell.read(cx).shared.active_file.borrow(),
+                Some(created_file)
+            );
+            assert!(
+                window
+                    .find(format!("editor-tab-{}", source_after.0))
+                    .visible()
+            );
+            assert!(
+                window
+                    .find(format!("editor-tab-{}", created_file.0))
+                    .visible()
+            );
+
+            window.click(format!("editor-tab-{}", source_after.0), cx);
+            (
+                source_after,
+                created_file,
+                source_panel_id,
+                created_panel_id,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(source_after)
+        );
+        window.click(format!("editor-tab-{}", created_file.0), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(created_file)
+        );
+        // Dragging the second file tab onto the first rearranges tabs in the dock tab bar.
+        window.render_frame(cx);
+        let source_bounds = window
+            .find(format!("editor-tab-{}", source_after.0))
+            .bounds();
+        let created_bounds = window
+            .find(format!("editor-tab-{}", created_file.0))
+            .bounds();
+        let from = created_bounds.center();
+        let to = source_bounds.center();
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(
+            gpui_kit::point(from.x - px(10.), from.y),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let group_panels = tab_group_panels(
+            shell
+                .read(cx)
+                .dock_area
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .unwrap()
+                .root(),
+            source_panel_id,
+        )
+        .unwrap();
+        assert_eq!(group_panels, vec![created_panel_id, source_panel_id]);
+
+        shell.update(cx, |shell, cx| {
+            shell.new_file_kind = Some(NewFileKind::Lucid);
+            shell.new_file_name_input.update(cx, |input, cx| {
+                input.set_value("created_module", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("create-project-file", cx);
+        assert!(
+            shell
+                .read(cx)
+                .new_file_error
+                .as_deref()
+                .is_some_and(|error| error.contains("already registered")),
+            "duplicate creation error was {:?}",
+            shell.read(cx).new_file_error
+        );
+        assert_eq!(
+            fs::read_to_string(path.parent().unwrap().join("source/created_module.luc")).unwrap(),
+            "module created_module () {\n}\n"
+        );
     })
     .unwrap();
 }
@@ -209,8 +492,16 @@ fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
                 .id;
             window.render_frame(cx);
             window.click(format!("project-file-{}", file.0), cx);
-            let panel = shell.read(cx).editor_panel.clone();
-            let editor = panel.read(cx).editors.get(&file).unwrap()[0].clone();
+            let editor = shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == file)
+                .unwrap()
+                .panel
+                .read(cx)
+                .editor
+                .clone();
             let uri = url::Url::from_file_path(&shared.documents.borrow().get(file).unwrap().path)
                 .unwrap()
                 .as_str()
@@ -222,7 +513,7 @@ fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
                 take_focus: None,
                 selection: Some(Range::new(Position::new(0, 7), Position::new(0, 7))),
             };
-            let handler = language::show_document_handler(shared.clone(), panel.downgrade());
+            let handler = language::show_document_handler(shared.clone(), shell.downgrade());
             editor.update(cx, |_, cx| assert!(handler(&params, window, cx)));
             (editor, handler, shared, params)
         })
@@ -234,6 +525,52 @@ fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
     });
     cx.update_window(window_handle.into(), |_, window, cx| {
         editor.update(cx, |_, cx| assert!(!handler(&params, window, cx)));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn closing_all_file_tabs_restores_placeholder_and_reopening_replaces_it(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let file = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx)
+            });
+            let documents = shell.read(cx).shared.documents.borrow();
+            documents
+                .iter()
+                .find(|document| document.language == Language::Lucid && !document.read_only)
+                .unwrap()
+                .id
+        })
+        .unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(shell.read(cx).editor_panels.len(), 1);
+        assert!(window.find(format!("editor-tab-{}", file.0)).visible());
+        let panel_id = shell.read(cx).editor_panels[0].panel.entity_id().as_u64();
+        window.click(("close-tab", panel_id), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).editor_panels.is_empty());
+        assert_eq!(*shell.read(cx).shared.active_file.borrow(), None);
+        let empty_id = PanelId::from(shell.read(cx).empty_editor_panel.entity_id());
+        assert!(shell.read(cx).dock_area.read(cx).panel(empty_id).is_some());
+        window.click(format!("project-file-{}", file.0), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(shell.read(cx).editor_panels.len(), 1);
+        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file));
+        let empty_id = PanelId::from(shell.read(cx).empty_editor_panel.entity_id());
+        assert!(shell.read(cx).dock_area.read(cx).panel(empty_id).is_none());
     })
     .unwrap();
 }
@@ -261,4 +598,517 @@ fn project_creation_validation_and_theme_actions_are_visible(cx: &mut TestAppCon
     cx.update(|cx| {
         assert_eq!(cx.theme().background, gpui_kit::rgb(0xcccccc).into());
     });
+}
+
+#[gpui_kit::test]
+fn moving_and_splitting_editor_tabs_preserves_project_panel_width(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let (first_file, second_file) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx)
+            });
+            let documents = shell.read(cx).shared.documents.borrow();
+            let mut ids = documents
+                .iter()
+                .filter(|document| document.language == Language::Lucid)
+                .map(|document| document.id);
+            (ids.next().unwrap(), ids.next().unwrap())
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let initial_project_width = window.find("project-region").bounds().size.width;
+        assert_eq!(initial_project_width, px(260.));
+
+        window.click(format!("project-file-{}", second_file.0), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("project-region").bounds().size.width,
+            initial_project_width
+        );
+
+        let first_panel_id = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == first_file)
+            .map(|entry| PanelId::from(entry.panel.entity_id()))
+            .unwrap();
+        let second_panel_id = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == second_file)
+            .map(|entry| PanelId::from(entry.panel.entity_id()))
+            .unwrap();
+
+        let dock_area = shell.read(cx).dock_area.clone();
+        let target_node = dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .find_panel_node(first_panel_id)
+            .unwrap();
+
+        // Split side-by-side (Right) and then rearrange top-and-bottom (Bottom) and back.
+        dock_area.update(cx, |area, cx| {
+            area.move_panel(
+                second_panel_id,
+                InsertTarget::Split {
+                    node: target_node,
+                    placement: Placement::Right,
+                    size: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("project-region").bounds().size.width,
+            initial_project_width
+        );
+        assert!(has_split_axis(
+            dock_area
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .unwrap()
+                .root(),
+            Axis::Horizontal,
+            &[first_panel_id, second_panel_id]
+        ));
+
+        let first_node = dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .find_panel_node(first_panel_id)
+            .unwrap();
+        dock_area.update(cx, |area, cx| {
+            area.move_panel(
+                second_panel_id,
+                InsertTarget::Split {
+                    node: first_node,
+                    placement: Placement::Bottom,
+                    size: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("project-region").bounds().size.width,
+            initial_project_width
+        );
+        assert!(has_split_axis(
+            dock_area
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .unwrap()
+                .root(),
+            Axis::Vertical,
+            &[first_panel_id, second_panel_id]
+        ));
+
+        let first_node = dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .find_panel_node(first_panel_id)
+            .unwrap();
+        dock_area.update(cx, |area, cx| {
+            area.move_panel(
+                second_panel_id,
+                InsertTarget::Tabs {
+                    node: first_node,
+                    ix: None,
+                    activate: true,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("project-region").bounds().size.width,
+            initial_project_width
+        );
+        let editor_width = dock_area.read(cx).bounds().size.width;
+        assert!(
+            editor_width > px(1000.),
+            "editor width was {editor_width:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_and_summary_tabs_hide_zoom_and_close_menus(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let second_file = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx)
+            });
+            let active = *shell.read(cx).shared.active_file.borrow();
+            let documents = shell.read(cx).shared.documents.borrow();
+            documents
+                .iter()
+                .find(|document| {
+                    document.language == Language::Lucid && Some(document.id) != active
+                })
+                .unwrap()
+                .id
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        let shell_read = shell.read(cx);
+        let editor_panel = &shell_read.editor_panels[0].panel;
+        assert!(!editor_panel.read(cx).closable(cx));
+        assert!(!editor_panel.read(cx).zoomable(cx));
+        assert!(editor_panel.read(cx).zoom_control(cx).is_none());
+
+        let summary_panel = &shell_read.summary_panel;
+        assert!(!summary_panel.read(cx).closable(cx));
+        assert!(!summary_panel.read(cx).zoomable(cx));
+        assert!(summary_panel.read(cx).zoom_control(cx).is_none());
+
+        let output_panel = &shell_read.output_panel;
+        assert!(!output_panel.read(cx).closable(cx));
+        assert!(!output_panel.read(cx).zoomable(cx));
+        assert!(output_panel.read(cx).zoom_control(cx).is_none());
+
+        let project_panel = &shell_read.project_panel;
+        assert!(!project_panel.read(cx).closable(cx));
+        assert!(!project_panel.read(cx).zoomable(cx));
+        assert!(project_panel.read(cx).zoom_control(cx).is_none());
+    })
+    .unwrap();
+
+    let mut visual = VisualTestContext::from_window(window_handle.into(), cx);
+    assert!(visual.debug_bounds("dock-tab-bar-menu-button").is_none());
+    assert!(visual.debug_bounds("dock-tab-bar-zoom-control").is_none());
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        // Open a second editor tab and switch the output dock to Project Summary.
+        window.click(format!("project-file-{}", second_file.0), cx);
+        let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
+        let output_dock = shell.read(cx).output_dock_area.clone();
+        output_dock.update(cx, |area, cx| area.select_panel(summary_id, window, cx));
+        window.render_frame(cx);
+
+        assert_eq!(shell.read(cx).editor_panels.len(), 2);
+    })
+    .unwrap();
+
+    assert!(visual.debug_bounds("dock-tab-0").is_some());
+    assert!(visual.debug_bounds("dock-tab-bar-menu-button").is_none());
+    assert!(visual.debug_bounds("dock-tab-bar-zoom-control").is_none());
+
+    cx.update_window(window_handle.into(), |_, window, _| {
+        let tab_panels = window.find_all("tab-panel");
+        let empty_spaces = window.find_all("tab-bar-empty-space");
+        assert_eq!(tab_panels.len(), 2);
+        assert_eq!(empty_spaces.len(), 2);
+        for (panel, empty_space) in tab_panels.iter().zip(empty_spaces.iter()) {
+            let gap = panel.bounds().right() - empty_space.bounds().right();
+            assert!(
+                gap <= px(2.),
+                "expected no trailing empty suffix box in tab bar, right gap was {gap:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAppContext) {
+    use crate::settings::SettingsStore;
+
+    let directory = TestDirectory::new();
+    let vivado_dir = directory.0.join("Vivado");
+    let vivado_exe = vivado_dir.join("bin").join(if cfg!(windows) {
+        "vivado.bat"
+    } else {
+        "vivado"
+    });
+    fs::create_dir_all(vivado_exe.parent().unwrap()).unwrap();
+    fs::write(&vivado_exe, "").unwrap();
+
+    let icecube_dir = directory.0.join("iCEcube2");
+    let synpwrap = if cfg!(windows) {
+        icecube_dir.join("sbt_backend/bin/win32/opt/synpwrap/synpwrap.exe")
+    } else {
+        icecube_dir.join("sbt_backend/bin/linux/opt/synpwrap/synpwrap")
+    };
+    fs::create_dir_all(synpwrap.parent().unwrap()).unwrap();
+    fs::write(&synpwrap, "").unwrap();
+    fs::create_dir_all(icecube_dir.join("synpbase")).unwrap();
+
+    let license = directory.0.join("license.dat");
+    fs::write(&license, "FEATURE").unwrap();
+
+    let settings_file = directory.0.join("gui_settings.json");
+    let (_proj_dir, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        assert!(shell.read(cx).show_settings);
+        assert!(window.try_find("settings-form").is_some());
+
+        // Invalid path should surface a validation error and keep settings open.
+        shell.update(cx, |shell, cx| {
+            shell.vivado_path_input.update(cx, |input, cx| {
+                input.set_value(
+                    directory
+                        .0
+                        .join("missing-vivado")
+                        .to_string_lossy()
+                        .into_owned(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+        assert!(shell.read(cx).show_settings);
+        assert!(shell.read(cx).settings_error.is_some());
+
+        // Valid paths should save, persist to disk, and close the form.
+        shell.update(cx, |shell, cx| {
+            shell.vivado_path_input.update(cx, |input, cx| {
+                input.set_value(vivado_dir.to_string_lossy().into_owned(), window, cx);
+            });
+            shell.icecube_path_input.update(cx, |input, cx| {
+                input.set_value(icecube_dir.to_string_lossy().into_owned(), window, cx);
+            });
+            shell.icecube_license_input.update(cx, |input, cx| {
+                input.set_value(license.to_string_lossy().into_owned(), window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+        assert!(!shell.read(cx).show_settings);
+        assert!(shell.read(cx).settings_error.is_none());
+
+        let reloaded = SettingsStore::load_from(settings_file.clone());
+        let config = reloaded.settings().to_build_config();
+        assert_eq!(config.vivado_path.as_deref(), Some(vivado_dir.as_path()));
+        assert_eq!(config.icecube_path.as_deref(), Some(icecube_dir.as_path()));
+        assert_eq!(config.icecube_license.as_deref(), Some(license.as_path()));
+
+        // Reopening Settings populates fields, and Clear empties them.
+        window.click("open-settings", cx);
+        assert_eq!(
+            shell.read(cx).vivado_path_input.read(cx).value().as_str(),
+            vivado_dir.to_string_lossy().as_ref()
+        );
+        window.click("settings-vivado-clear", cx);
+        assert_eq!(
+            shell.read(cx).vivado_path_input.read(cx).value().as_str(),
+            ""
+        );
+        window.click("cancel-settings", cx);
+        assert!(!shell.read(cx).show_settings);
+        // Cancelling did not overwrite the saved Vivado path.
+        assert_eq!(
+            shell
+                .read(cx)
+                .settings_store
+                .settings()
+                .vivado_path
+                .as_deref(),
+            Some(vivado_dir.as_path())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppContext) {
+    let (window_handle, shell) = workspace(cx);
+    let mod_key = |key: &str| -> String {
+        if cfg!(target_os = "macos") {
+            format!("cmd-{key}")
+        } else {
+            format!("ctrl-{key}")
+        }
+    };
+
+    let output_editor = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                *shell.shared.status.borrow_mut() = "Build complete".to_owned();
+                let mut lines = Vec::new();
+                for index in 0..80 {
+                    if index == 5 || index == 60 {
+                        lines.push(format!("line {index:02}: needle match"));
+                    } else {
+                        lines.push(format!("line {index:02}: normal output message"));
+                    }
+                }
+                *shell.shared.job_output.borrow_mut() = lines;
+                shell.output_panel.update(cx, |_, cx| cx.notify());
+            });
+            window.render_frame(cx);
+            shell.read(cx).output_panel.read(cx).editor.clone()
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let output_snapshot = window.find_by_label("Output");
+        assert!(output_snapshot.visible());
+
+        // Focus output and verify read-only rejects typed edits.
+        let focus_handle = output_editor.focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        window.render_frame(cx);
+        let before = output_editor.read(cx).value().to_string();
+        assert!(before.starts_with("Build complete\nline 00:"));
+        window.input("should-not-edit", cx);
+        window.render_frame(cx);
+        assert_eq!(output_editor.read(cx).value().as_ref(), before);
+
+        // Scrolling via mouse wheel moves viewport down and back up.
+        assert_eq!(output_editor.read(cx).scroll_y_f64(), 0.0);
+        window.scroll(
+            "output-region",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-300.))),
+            cx,
+        );
+        window.render_frame(cx);
+        let scrolled_y = output_editor.read(cx).scroll_y_f64();
+        assert!(
+            scrolled_y < -10.0,
+            "expected output to scroll vertically, got {scrolled_y}"
+        );
+
+        // Selection and copy write selected text to the clipboard.
+        let needle_start = before.find("line 05: needle match").unwrap();
+        let needle_end = needle_start + "line 05: needle match".len();
+        output_editor.update(cx, |state, cx| {
+            state.set_selected_range(needle_start..needle_end, cx);
+        });
+        window.render_frame(cx);
+        window.press(&mod_key("c"), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("line 05: needle match".to_owned())
+        );
+
+        // Status or job output updates preserve non-empty selection and scrolled-up viewport.
+        output_editor.update(cx, |state, cx| {
+            state.set_scroll_y_f64(-200.0, cx);
+        });
+        window.render_frame(cx);
+        let pinned_scroll = output_editor.read(cx).scroll_y_f64();
+        shell.update(cx, |shell, cx| {
+            *shell.shared.status.borrow_mut() = "Analyzing top.luc".to_owned();
+            shell
+                .shared
+                .job_output
+                .borrow_mut()
+                .push("line 80: appended".to_owned());
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            output_editor.read(cx).selected_value().as_ref(),
+            "line 05: needle match"
+        );
+        assert!((output_editor.read(cx).scroll_y_f64() - pinned_scroll).abs() < 2.0);
+
+        // Search opens in find-only mode, highlights matches, advances, and closes on Escape.
+        output_editor.update(cx, |state, cx| {
+            state.set_selected_range(0..0, cx);
+            state.set_scroll_y_f64(0.0, cx);
+        });
+        window.focus(&focus_handle, cx);
+        window.render_frame(cx);
+        window.press(&mod_key("f"), cx);
+        assert!(output_editor.read(cx).search_session().open);
+        assert!(!output_editor.read(cx).search_session().replace_mode);
+
+        // Replace shortcut must not enable replace mode on read-only output.
+        let replace_shortcut = if cfg!(target_os = "macos") {
+            "cmd-shift-f"
+        } else {
+            "ctrl-h"
+        };
+        window.press(replace_shortcut, cx);
+        assert!(!output_editor.read(cx).search_session().replace_mode);
+
+        window.input("needle", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let session = output_editor.read(cx).search_session().clone();
+        assert_eq!(session.query, "needle");
+        assert_eq!(session.matcher.len(), 2);
+        assert_eq!(session.matcher.current_match_index(), 0);
+
+        // Pressing Enter jumps to the second match on line 60 and scrolls down to it.
+        window.press("enter", cx);
+        assert_eq!(
+            output_editor
+                .read(cx)
+                .search_session()
+                .matcher
+                .current_match_index(),
+            1
+        );
+        assert!(output_editor.read(cx).scroll_y_f64() < -100.0);
+
+        window.press("escape", cx);
+        assert!(!output_editor.read(cx).search_session().open);
+
+        // Select All + Copy copies the full output text.
+        window.press(&mod_key("a"), cx);
+        window.press(&mod_key("c"), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(output_editor.read(cx).value().to_string())
+        );
+
+        // When scrolled to the bottom without a selection, appended job output tails the bottom.
+        output_editor.update(cx, |state, cx| {
+            state.set_selected_range(0..0, cx);
+            state.set_scroll_y_f64(-10_000.0, cx);
+        });
+        window.render_frame(cx);
+        let bottom_before = output_editor.read(cx).scroll_y_f64();
+        shell.update(cx, |shell, cx| {
+            let mut output = shell.shared.job_output.borrow_mut();
+            for extra in 81..90 {
+                output.push(format!("line {extra:02}: trailing line"));
+            }
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        let bottom_after = output_editor.read(cx).scroll_y_f64();
+        assert!(
+            bottom_after < bottom_before,
+            "expected appended output to tail bottom ({bottom_after} < {bottom_before})"
+        );
+    })
+    .unwrap();
 }

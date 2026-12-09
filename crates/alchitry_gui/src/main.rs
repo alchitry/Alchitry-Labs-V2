@@ -3,6 +3,7 @@ mod document;
 mod jobs;
 mod language;
 mod project;
+mod settings;
 mod workspace;
 
 fn main() {

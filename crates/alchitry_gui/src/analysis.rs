@@ -22,6 +22,7 @@ pub(super) struct AnalysisController {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, allow(dead_code))]
 pub(super) struct AnalysisEvent {
     pub generation: u64,
     pub sequence: u64,
@@ -105,6 +106,7 @@ impl AnalysisController {
         self.generation
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn current_sequence(&self) -> u64 {
         self.sequence.load(Ordering::Acquire)
     }

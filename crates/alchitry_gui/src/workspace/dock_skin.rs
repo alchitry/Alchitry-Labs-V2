@@ -1,0 +1,320 @@
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use gpui_kit::{
+    base::TestSupportExt,
+    component::{
+        ActiveTheme, Selectable,
+        dock::{
+            AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockPlacement,
+            DockSkin, DragPanel, DropIndicator, NodeId, PanelHandle, PanelState, TabGroupContext,
+            TabGroupRenderer,
+        },
+        tab::{Tab, TabBar},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+
+const TAB_SELECTOR: &str = "dock-tab";
+const DRAG_PREVIEW_SIZE: Size<Pixels> = size(px(96.), px(30.));
+
+struct DragTabPreview {
+    panel: Arc<dyn BasePanelView>,
+}
+
+impl Render for DragTabPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = match PanelHandle::of(&self.panel) {
+            Some(handle) => handle.title(window, cx),
+            None => SharedString::from(self.panel.panel_name(cx)).into_any_element(),
+        };
+        div()
+            .id("drag-panel")
+            .cursor_grab()
+            .py_1()
+            .px_3()
+            .max_w_48()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .text_color(cx.theme().tab_foreground)
+            .bg(cx.theme().tab_active)
+            .opacity(0.75)
+            .child(title)
+    }
+}
+
+pub(crate) struct AlchitryDockRenderer {
+    inner: Rc<DockSkin>,
+}
+
+impl AlchitryDockRenderer {
+    pub(crate) fn dock_area(
+        id: impl Into<SharedString>,
+        version: Option<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Entity<DockArea>, Rc<DockSkin>) {
+        let mut skin = None;
+        let area = cx.new(|cx| {
+            let base = DockSkin::new(cx);
+            skin = Some(base.clone());
+            DockArea::new(id, version, window, cx).with_renderer(Rc::new(Self { inner: base }))
+        });
+        (
+            area,
+            skin.expect("DockSkin::new ran inside the constructor"),
+        )
+    }
+}
+
+impl DockAreaRenderer for AlchitryDockRenderer {
+    fn frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.inner.frame(window, cx)
+    }
+
+    fn split_frame(
+        &self,
+        node: NodeId,
+        axis: Axis,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        self.inner.split_frame(node, axis, window, cx)
+    }
+
+    fn center_frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.inner.center_frame(window, cx)
+    }
+
+    fn render_split_handle(
+        &self,
+        handle: &gpui_kit::base::ResizeHandleContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.inner.render_split_handle(handle, window, cx)
+    }
+
+    fn closed_dock_extent(&self, placement: DockPlacement) -> Pixels {
+        self.inner.closed_dock_extent(placement)
+    }
+
+    fn render_dock(
+        &self,
+        dock: &DockContext,
+        content: AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.inner.render_dock(dock, content, window, cx)
+    }
+
+    fn build_placeholder(
+        &self,
+        state: &PanelState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<dyn BasePanelView>> {
+        self.inner.build_placeholder(state, window, cx)
+    }
+
+    fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
+        Rc::new(AlchitryTabGroupRenderer {
+            inner: self.inner.tab_group_renderer(),
+            scroll_handle: ScrollHandle::default(),
+            last_active_ix: Rc::new(Cell::new(None)),
+        })
+    }
+}
+
+struct AlchitryTabGroupRenderer {
+    inner: Rc<dyn TabGroupRenderer>,
+    scroll_handle: ScrollHandle,
+    last_active_ix: Rc<Cell<Option<usize>>>,
+}
+
+impl TabGroupRenderer for AlchitryTabGroupRenderer {
+    fn frame(&self, group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+        self.inner.frame(group, window, cx)
+    }
+
+    fn content_frame(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        self.inner.content_frame(group, window, cx)
+    }
+
+    fn render_tab_bar(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let visible: Vec<usize> = group
+            .panels()
+            .iter()
+            .enumerate()
+            .filter(|(_, panel)| panel.visible(cx))
+            .map(|(ix, _)| ix)
+            .collect();
+        if visible.is_empty() {
+            return Empty.into_any_element();
+        }
+
+        let collapsed = group.is_collapsed();
+        let droppable = group.is_droppable();
+        let tabs_count = group.panels().len();
+        let active_ix = group.active_ix();
+        let displayed = group.active_panel().map(|panel| panel.panel_id(cx));
+        let displayed_ix = displayed.and_then(|displayed| {
+            group
+                .panels()
+                .iter()
+                .position(|panel| panel.panel_id(cx) == displayed)
+        });
+
+        if self.last_active_ix.replace(Some(active_ix)) != Some(active_ix)
+            && let Some(visible_ix) = visible.iter().position(|ix| *ix == active_ix)
+        {
+            self.scroll_handle.scroll_to_item(visible_ix);
+        }
+
+        TabBar::new("tab-bar")
+            .track_scroll(&self.scroll_handle)
+            .children(visible.into_iter().map(|ix| {
+                let panel = &group.panels()[ix];
+                let handle = PanelHandle::of(panel);
+                let drag = group
+                    .is_draggable()
+                    .then(|| group.drag_panel(ix, cx))
+                    .flatten();
+                let title = match handle.and_then(|handle| handle.tab_name(cx)) {
+                    Some(tab_name) => tab_name.into_any_element(),
+                    None => match handle {
+                        Some(handle) => handle.title(window, cx),
+                        None => SharedString::from(panel.panel_name(cx)).into_any_element(),
+                    },
+                };
+
+                Tab::new()
+                    .debug_selector(move || format!("{TAB_SELECTOR}-{ix}"))
+                    .child(title)
+                    .selected(!collapsed && Some(ix) == displayed_ix)
+                    .on_click({
+                        let group = group.clone();
+                        let last_active_ix = self.last_active_ix.clone();
+                        move |_, window, cx| {
+                            last_active_ix.set(Some(ix));
+                            group.select_tab(ix, window, cx);
+                        }
+                    })
+                    .when(!collapsed, |this| {
+                        this.when_some(drag, |this, drag| {
+                            this.on_drag(drag, {
+                                let panel = panel.clone();
+                                move |drag, offset, _, cx| {
+                                    cx.stop_propagation();
+                                    drag.set_drag_offset(offset);
+                                    drag.set_preview_size(DRAG_PREVIEW_SIZE);
+                                    cx.new(|_| DragTabPreview {
+                                        panel: panel.clone(),
+                                    })
+                                }
+                            })
+                        })
+                        .when(droppable, |this| {
+                            this.drag_over::<DragPanel>(|this, _, _, cx| {
+                                this.rounded_l(px(0.))
+                                    .border_l_2()
+                                    .border_r_0()
+                                    .border_color(cx.theme().drag_border)
+                            })
+                            .on_drop({
+                                let group = group.clone();
+                                move |drag: &DragPanel, window, cx| {
+                                    group.drop_panel(drag.clone(), Some(ix), true, window, cx);
+                                }
+                            })
+                            .drag_over::<AnyDrag>(|this, _, _, cx| {
+                                this.rounded_l(px(0.))
+                                    .border_l_2()
+                                    .border_r_0()
+                                    .border_color(cx.theme().drag_border)
+                            })
+                            .on_drop({
+                                let group = group.clone();
+                                move |item: &AnyDrag, window, cx| {
+                                    group.drop_item(item.clone(), None, window, cx);
+                                }
+                            })
+                        })
+                    })
+            }))
+            .last_empty_space(
+                div()
+                    .id("tab-bar-empty-space")
+                    .h_full()
+                    .flex_grow_1()
+                    .min_w_16()
+                    .test_support()
+                    .when(droppable, |this| {
+                        this.drag_over::<DragPanel>(|this, _, _, cx| {
+                            this.bg(cx.theme().drop_target)
+                        })
+                        .on_drop({
+                            let group = group.clone();
+                            let node = group.node();
+                            move |drag: &DragPanel, window, cx| {
+                                let ix = (drag.source() == node).then(|| tabs_count - 1);
+                                group.drop_panel(drag.clone(), ix, false, window, cx);
+                            }
+                        })
+                        .drag_over::<AnyDrag>(|this, _, _, cx| this.bg(cx.theme().drop_target))
+                        .on_drop({
+                            let group = group.clone();
+                            move |item: &AnyDrag, window, cx| {
+                                group.drop_item(item.clone(), None, window, cx);
+                            }
+                        })
+                    }),
+            )
+            // Keep `suffix` present so TabBar still renders `last_empty_space`
+            // as a drop target, without drawing an empty bordered toolbar box.
+            .when(!collapsed, |this| this.suffix(Empty))
+            .into_any_element()
+    }
+
+    fn render_active_panel(
+        &self,
+        panel: AnyView,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        self.inner.render_active_panel(panel, group, window, cx)
+    }
+
+    fn render_drop_indicator(
+        &self,
+        indicator: DropIndicator,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.inner.render_drop_indicator(indicator, window, cx)
+    }
+
+    fn render_empty(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.inner.render_empty(group, window, cx)
+    }
+}
