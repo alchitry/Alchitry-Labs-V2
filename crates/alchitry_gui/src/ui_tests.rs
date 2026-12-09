@@ -1112,3 +1112,189 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn editor_and_console_smooth_scroll_on_wheel_input(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    let (source_editor, output_editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let source_tab = shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                let top_file = shell
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .info
+                    .top_file
+                    .unwrap();
+                let tab = shell
+                    .open_file(top_file, window, cx)
+                    .expect("expected open editor tab");
+
+                *shell.shared.status.borrow_mut() = "Build running".to_owned();
+                *shell.shared.job_output.borrow_mut() = (0..100)
+                    .map(|index| format!("console line {index:03}"))
+                    .collect();
+                shell.output_panel.update(cx, |_, cx| cx.notify());
+                tab
+            });
+            window.render_frame(cx);
+
+            let source_editor = source_tab.read(cx).editor.clone();
+            let long_source = (0..120)
+                .map(|index| format!("    sig line_{index:03} = 0;"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            shell.update(cx, |shell, cx| {
+                let top_file = shell
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .info
+                    .top_file
+                    .unwrap();
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(top_file, long_source);
+                source_tab.update(cx, |_, cx| cx.notify());
+            });
+            window.render_frame(cx);
+            source_editor.update(cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+                state.set_scroll_y_f64(0.0, cx);
+            });
+            window.render_frame(cx);
+
+            let output_editor = shell.read(cx).output_panel.read(cx).editor.clone();
+            (source_editor, output_editor)
+        })
+        .unwrap();
+
+    for (label, editor) in [("editor", &source_editor), ("console", &output_editor)] {
+        let (target_pos, target_y) = cx
+            .update_window(window_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(editor.read(cx).scroll_y_f64(), 0.0);
+                let bounds = editor.read(cx).input_bounds();
+                let line_height = f64::from(f32::from(
+                    editor
+                        .read(cx)
+                        .line_height()
+                        .unwrap_or_else(|| window.line_height()),
+                ));
+                let pos = bounds.center();
+                window.dispatch_event(
+                    gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                        position: pos,
+                        delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                        modifiers: window.modifiers(),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.render_frame(cx);
+
+                let first_y = editor.read(cx).scroll_y_f64();
+                let target_y = -3.0 * line_height;
+                assert!(
+                    first_y < 0.0 && first_y > target_y + 1.0,
+                    "{label}: expected smooth partial first step between 0 and {target_y}, got {first_y}"
+                );
+                (pos, target_y)
+            })
+            .unwrap();
+
+        let mut prev_y = cx
+            .update_window(window_handle.into(), |_, _, cx| {
+                editor.read(cx).scroll_y_f64()
+            })
+            .unwrap();
+        let mut saw_intermediate = false;
+        for step in 0..30 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            let current_y = cx
+                .update_window(window_handle.into(), |_, window, cx| {
+                    if label == "console" && step == 2 {
+                        shell.update(cx, |shell, cx| {
+                            shell
+                                .shared
+                                .job_output
+                                .borrow_mut()
+                                .push("console line 100".to_owned());
+                            shell.output_panel.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                    window.simulate_next_frame(cx);
+                    window.render_frame(cx);
+                    editor.read(cx).scroll_y_f64()
+                })
+                .unwrap();
+            assert!(
+                current_y <= prev_y + 0.01,
+                "{label}: scroll moved backwards ({current_y} > {prev_y})"
+            );
+            if current_y < prev_y - 0.5 && current_y > target_y + 0.5 {
+                saw_intermediate = true;
+            }
+            prev_y = current_y;
+            if (current_y - target_y).abs() < 0.3 {
+                break;
+            }
+        }
+        assert!(
+            saw_intermediate,
+            "{label}: expected multiple smooth animation steps"
+        );
+        assert!(
+            (prev_y - target_y).abs() < 0.5,
+            "{label}: expected smooth scroll to settle near {target_y}, got {prev_y}"
+        );
+
+        // External scroll (e.g., scrollbar drag or jump) cancels active wheel animation cleanly.
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                    position: target_pos,
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            editor.update(cx, |state, cx| {
+                state.set_scroll_y_f64(-400.0, cx);
+            });
+            window.render_frame(cx);
+            let after_jump = editor.read(cx).scroll_y_f64();
+            assert!(
+                (after_jump - (-400.0)).abs() < 1.0,
+                "{label}: expected immediate jump to -400.0, got {after_jump} (content_height={}, viewport_height={})",
+                editor.read(cx).content_height_f64(),
+                editor.read(cx).input_bounds().size.height
+            );
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let after_tick = editor.read(cx).scroll_y_f64();
+            assert!(
+                (after_tick - (-400.0)).abs() < 1.0,
+                "{label}: expected external scroll to stay at -400.0, got {after_tick}"
+            );
+        })
+        .unwrap();
+    }
+}

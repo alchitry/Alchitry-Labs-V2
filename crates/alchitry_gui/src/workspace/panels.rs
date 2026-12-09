@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
@@ -10,7 +10,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{SharedWorkspace, editor::minimal_text_edit};
+use super::{SharedWorkspace, SmoothScrollEditor, SmoothScrollState, editor::minimal_text_edit};
 
 pub(crate) struct ProjectSummaryPanel {
     pub(super) focus_handle: FocusHandle,
@@ -90,6 +90,7 @@ impl Render for ProjectSummaryPanel {
 pub(crate) struct OutputPanel {
     pub(super) shared: SharedWorkspace,
     pub(crate) editor: Entity<EditorState>,
+    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
     decorations: TextDecorationCollection,
     last_header_text: String,
     last_job_text: String,
@@ -116,6 +117,7 @@ impl OutputPanel {
         Self {
             shared,
             editor,
+            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
             decorations,
             last_header_text: String::new(),
             last_job_text: String::new(),
@@ -180,6 +182,7 @@ impl OutputPanel {
                     range.start == old_total_len && range.is_empty() && !replacement.is_empty()
                 });
 
+            let mut tailing_to_bottom = false;
             self.editor.update(cx, |state, cx| {
                 let prev_scroll = state.scroll_offset();
                 let prev_scroll_y = state.scroll_y_f64();
@@ -240,10 +243,23 @@ impl OutputPanel {
 
                 if !(is_pure_append && !had_selection && was_at_bottom) {
                     state.set_selections(selections, cx);
-                    state.set_scroll_offset(prev_scroll, cx);
-                    state.set_scroll_y_f64(prev_scroll_y, cx);
+                    let smooth = self.smooth_scroll.borrow();
+                    if smooth.is_animating() {
+                        let (scroll_x, scroll_y) = smooth.last_applied_offset();
+                        state
+                            .set_scroll_offset(point(px(scroll_x as f32), px(scroll_y as f32)), cx);
+                        state.set_scroll_y_f64(scroll_y, cx);
+                    } else {
+                        state.set_scroll_offset(prev_scroll, cx);
+                        state.set_scroll_y_f64(prev_scroll_y, cx);
+                    }
+                } else {
+                    tailing_to_bottom = true;
                 }
             });
+            if tailing_to_bottom {
+                self.smooth_scroll.borrow_mut().reset();
+            }
         }
         self.decorations.set(decorations, cx);
         self.last_header_text = header_text;
@@ -296,12 +312,15 @@ impl Render for OutputPanel {
             .font_family("JetBrains Mono")
             .text_size(px(13.))
             .test_support()
-            .child(
+            .child(SmoothScrollEditor::new(
+                "smooth-scroll-output",
+                &self.editor,
+                &self.smooth_scroll,
                 Editor::new(&self.editor)
                     .aria_label("Output")
                     .size_full()
                     .readonly(true),
-            )
+            ))
     }
 }
 

@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use crate::language::{WorkspaceLanguageProvider, highlighter_factory, show_document_handler};
 use alchitry_diagnostics::FileId;
@@ -14,12 +14,13 @@ use gpui_kit::{
     *,
 };
 
-use super::{SharedWorkspace, WorkspaceShell};
+use super::{SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell};
 
 pub(crate) struct EditorTabPanel {
     pub(crate) shared: SharedWorkspace,
     pub(crate) file: FileId,
     pub(crate) editor: Entity<EditorState>,
+    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
     shell: WeakEntity<WorkspaceShell>,
     tab_group: Option<WeakEntity<TabGroup>>,
     _subscription: Subscription,
@@ -172,6 +173,7 @@ impl EditorTabPanel {
             shared,
             file,
             editor,
+            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
             shell,
             tab_group: None,
             _subscription: subscription,
@@ -247,16 +249,20 @@ impl Render for EditorTabPanel {
             .borrow()
             .get(self.file)
             .is_some_and(|document| document.read_only);
+        let entity_id = cx.entity_id().as_u64();
         div()
             .size_full()
             .font_family("JetBrains Mono")
             .text_size(px(13.))
-            .child(
+            .child(SmoothScrollEditor::new(
+                ("smooth-scroll-editor", entity_id),
+                &self.editor,
+                &self.smooth_scroll,
                 Editor::new(&self.editor)
                     .aria_label("Source editor")
                     .size_full()
                     .readonly(read_only),
-            )
+            ))
     }
 }
 

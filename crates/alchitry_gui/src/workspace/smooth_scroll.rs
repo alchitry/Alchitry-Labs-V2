@@ -1,0 +1,439 @@
+use std::{cell::RefCell, rc::Rc, time::Instant};
+
+use gpui_kit::{
+    AnyElement, App, Context, DispatchPhase, Element, ElementId, Entity, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, ScrollDelta, ScrollEvent,
+    WeakEntity, Window, component::input::EditorState, point, px,
+};
+
+const SMOOTH_SCROLL_TAU_SECS: f64 = 0.048;
+const INITIAL_STEP_SECS: f64 = 1.0 / 60.0;
+const MAX_FRAME_DT_SECS: f64 = 0.05;
+const SETTLE_EPSILON_PX: f64 = 0.25;
+const EXTERNAL_SCROLL_EPSILON_PX: f64 = 0.75;
+
+#[derive(Default)]
+pub(crate) struct SmoothScrollState {
+    animating: bool,
+    scheduled_next_frame: bool,
+    pending_prepaint: bool,
+    last_step_at: Option<Instant>,
+    current_x: f64,
+    current_y: f64,
+    target_x: f64,
+    target_y: f64,
+    last_applied_x: f64,
+    last_applied_y: f64,
+}
+
+impl SmoothScrollState {
+    pub(crate) fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    pub(crate) fn last_applied_offset(&self) -> (f64, f64) {
+        (self.last_applied_x, self.last_applied_y)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.animating = false;
+        self.pending_prepaint = false;
+        self.last_step_at = None;
+    }
+
+    pub(crate) fn clear_pending_prepaint(&mut self) {
+        self.pending_prepaint = false;
+    }
+
+    fn has_remaining_distance(&self) -> bool {
+        (self.target_x - self.current_x).abs() >= SETTLE_EPSILON_PX
+            || (self.target_y - self.current_y).abs() >= SETTLE_EPSILON_PX
+    }
+
+    fn advance_by(&mut self, dt: f64) {
+        let alpha = 1.0 - (-dt / SMOOTH_SCROLL_TAU_SECS).exp();
+        self.current_x += (self.target_x - self.current_x) * alpha;
+        self.current_y += (self.target_y - self.current_y) * alpha;
+        if (self.target_x - self.current_x).abs() < SETTLE_EPSILON_PX {
+            self.current_x = self.target_x;
+        }
+        if (self.target_y - self.current_y).abs() < SETTLE_EPSILON_PX {
+            self.current_y = self.target_y;
+        }
+    }
+
+    pub(crate) fn accumulate_wheel_delta(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        actual_x: f64,
+        actual_y: f64,
+        min_y: f64,
+        now: Instant,
+    ) -> (f64, f64, bool) {
+        if !self.animating {
+            self.current_x = actual_x;
+            self.current_y = actual_y;
+            self.target_x = actual_x;
+            self.target_y = actual_y;
+        } else if !self.pending_prepaint {
+            if (actual_x - self.last_applied_x).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current_x = actual_x;
+                self.target_x = actual_x;
+            }
+            if (actual_y - self.last_applied_y).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current_y = actual_y;
+                self.target_y = actual_y;
+            }
+        }
+
+        self.target_x = (self.target_x + dx).min(0.0);
+        self.target_y = (self.target_y + dy).clamp(min_y, 0.0);
+        self.current_x = self.current_x.min(0.0);
+        self.current_y = self.current_y.clamp(min_y, 0.0);
+
+        let dt = if !self.animating {
+            INITIAL_STEP_SECS
+        } else {
+            self.last_step_at
+                .map(|last| now.saturating_duration_since(last).as_secs_f64())
+                .unwrap_or(0.0)
+                .clamp(0.0, MAX_FRAME_DT_SECS)
+        };
+        self.last_step_at = Some(now);
+
+        if dt > 0.0 {
+            self.advance_by(dt);
+        }
+        self.current_x = self.current_x.min(0.0);
+        self.current_y = self.current_y.clamp(min_y, 0.0);
+
+        self.animating = self.has_remaining_distance();
+        if !self.animating {
+            self.current_x = self.target_x;
+            self.current_y = self.target_y;
+            self.last_step_at = None;
+        }
+
+        self.last_applied_x = f64::from(f32::from(px(self.current_x as f32)));
+        self.last_applied_y = self.current_y;
+        self.pending_prepaint = true;
+        (self.current_x, self.current_y, self.animating)
+    }
+
+    pub(crate) fn step_editor(
+        &mut self,
+        state: &mut EditorState,
+        now: Instant,
+        cx: &mut Context<EditorState>,
+    ) -> bool {
+        if !self.animating {
+            return false;
+        }
+
+        let actual_x = f64::from(f32::from(state.scroll_offset().x));
+        let actual_y = state.scroll_y_f64();
+        let content_height = state.content_height_f64();
+        let viewport_height = f64::from(f32::from(state.input_bounds().size.height));
+        let min_y = -(content_height - viewport_height).max(0.0);
+
+        if !self.pending_prepaint {
+            if (actual_x - self.last_applied_x).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current_x = actual_x;
+                self.target_x = actual_x;
+            }
+            if (actual_y - self.last_applied_y).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current_y = actual_y;
+                self.target_y = actual_y;
+            }
+        }
+
+        self.target_x = self.target_x.min(0.0);
+        self.target_y = self.target_y.clamp(min_y, 0.0);
+        self.current_x = self.current_x.min(0.0);
+        self.current_y = self.current_y.clamp(min_y, 0.0);
+
+        if !self.has_remaining_distance() {
+            self.reset();
+            return false;
+        }
+
+        let dt = self
+            .last_step_at
+            .map(|last| now.saturating_duration_since(last).as_secs_f64())
+            .unwrap_or(INITIAL_STEP_SECS)
+            .clamp(0.0, MAX_FRAME_DT_SECS);
+        self.last_step_at = Some(now);
+
+        if dt > 0.0 {
+            self.advance_by(dt);
+            self.current_x = self.current_x.min(0.0);
+            self.current_y = self.current_y.clamp(min_y, 0.0);
+
+            state.set_scroll_offset(
+                point(px(self.current_x as f32), px(self.current_y as f32)),
+                cx,
+            );
+            state.set_scroll_y_f64(self.current_y, cx);
+            self.last_applied_x = f64::from(f32::from(px(self.current_x as f32)));
+            self.last_applied_y = self.current_y;
+            self.pending_prepaint = true;
+        }
+
+        if !self.has_remaining_distance() {
+            self.animating = false;
+            self.last_step_at = None;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+fn ensure_next_frame(
+    smooth: Rc<RefCell<SmoothScrollState>>,
+    editor: WeakEntity<EditorState>,
+    window: &Window,
+) {
+    {
+        let mut state = smooth.borrow_mut();
+        if !state.animating || state.scheduled_next_frame {
+            return;
+        }
+        state.scheduled_next_frame = true;
+    }
+
+    let smooth_for_cb = smooth.clone();
+    window.on_next_frame(move |window, cx| {
+        {
+            let mut state = smooth_for_cb.borrow_mut();
+            state.scheduled_next_frame = false;
+            if !state.animating {
+                return;
+            }
+        }
+        let Some(editor_entity) = editor.upgrade() else {
+            smooth_for_cb.borrow_mut().reset();
+            return;
+        };
+        if cx.reduce_motion() {
+            let (tx, ty) = {
+                let mut state = smooth_for_cb.borrow_mut();
+                let target = (state.target_x, state.target_y);
+                state.reset();
+                target
+            };
+            editor_entity.update(cx, |state, cx| {
+                state.set_scroll_offset(point(px(tx as f32), px(ty as f32)), cx);
+                state.set_scroll_y_f64(ty, cx);
+            });
+            return;
+        }
+
+        let now = cx.background_executor().now();
+        let keep_going = editor_entity.update(cx, |state, cx| {
+            smooth_for_cb.borrow_mut().step_editor(state, now, cx)
+        });
+        if keep_going {
+            ensure_next_frame(smooth_for_cb, editor, window);
+        }
+    });
+}
+
+pub(crate) struct SmoothScrollEditor {
+    id: ElementId,
+    editor: Entity<EditorState>,
+    smooth: Rc<RefCell<SmoothScrollState>>,
+    child: AnyElement,
+}
+
+impl SmoothScrollEditor {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        editor: &Entity<EditorState>,
+        smooth: &Rc<RefCell<SmoothScrollState>>,
+        child: impl IntoElement,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            editor: editor.clone(),
+            smooth: smooth.clone(),
+            child: child.into_any_element(),
+        }
+    }
+}
+
+impl Element for SmoothScrollEditor {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.child.prepaint(window, cx);
+        self.smooth.borrow_mut().clear_pending_prepaint();
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let editor = self.editor.clone();
+        let smooth = self.smooth.clone();
+        let hitbox_id = hitbox.id;
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || !hitbox_id.should_handle_scroll(window) {
+                return;
+            }
+            if matches!(event.delta, ScrollDelta::Pixels(_)) || cx.reduce_motion() {
+                smooth.borrow_mut().reset();
+                return;
+            }
+
+            let (input_bounds, line_height, content_height, current_offset, current_y) = {
+                let state = editor.read(cx);
+                (
+                    state.input_bounds(),
+                    state.line_height().unwrap_or_else(|| window.line_height()),
+                    state.content_height_f64(),
+                    state.scroll_offset(),
+                    state.scroll_y_f64(),
+                )
+            };
+            if input_bounds.size.width > px(0.)
+                && input_bounds.size.height > px(0.)
+                && !input_bounds.contains(&event.position)
+            {
+                return;
+            }
+
+            let delta = event.delta.pixel_delta(line_height);
+            if delta.x == px(0.) && delta.y == px(0.) {
+                return;
+            }
+            let viewport_height = f64::from(f32::from(input_bounds.size.height));
+            let min_y = -(content_height - viewport_height).max(0.0);
+            let overflows_v = content_height > viewport_height + 0.5;
+            if delta.y.abs() >= delta.x.abs() && !overflows_v {
+                return;
+            }
+
+            let now = cx.background_executor().now();
+            let current_x = f64::from(f32::from(current_offset.x));
+            let dx = f64::from(f32::from(delta.x));
+            let dy = f64::from(f32::from(delta.y));
+
+            let (next_x, next_y, needs_next_frame) = {
+                let mut state = smooth.borrow_mut();
+                state.accumulate_wheel_delta(dx, dy, current_x, current_y, min_y, now)
+            };
+
+            editor.update(cx, |state, cx| {
+                state.set_scroll_offset(point(px(next_x as f32), px(next_y as f32)), cx);
+                state.set_scroll_y_f64(next_y, cx);
+            });
+            cx.stop_propagation();
+
+            if needs_next_frame {
+                ensure_next_frame(smooth.clone(), editor.downgrade(), window);
+            }
+        });
+
+        self.child.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::SmoothScrollState;
+
+    #[test]
+    fn wheel_delta_converges_smoothly_and_clamps_to_bounds() {
+        let mut smooth = SmoothScrollState::default();
+        let t0 = Instant::now();
+
+        let (_, first_y, active) = smooth.accumulate_wheel_delta(0.0, -60.0, 0.0, 0.0, -200.0, t0);
+        assert!(active);
+        assert!(first_y < 0.0 && first_y > -60.0);
+
+        let (_, second_y, active) = smooth.accumulate_wheel_delta(
+            0.0,
+            -60.0,
+            0.0,
+            first_y,
+            -200.0,
+            t0 + Duration::from_millis(16),
+        );
+        assert!(active);
+        assert!(second_y < first_y && second_y > -120.0);
+
+        // Scrolling past the bottom clamps the target to min_y.
+        let (_, _, active) = smooth.accumulate_wheel_delta(
+            0.0,
+            -200.0,
+            0.0,
+            second_y,
+            -200.0,
+            t0 + Duration::from_millis(32),
+        );
+        assert!(active);
+        assert_eq!(smooth.target_y, -200.0);
+    }
+
+    #[test]
+    fn external_scroll_change_resets_when_not_pending_prepaint() {
+        let mut smooth = SmoothScrollState::default();
+        let t0 = Instant::now();
+
+        let (_, first_y, active) = smooth.accumulate_wheel_delta(0.0, -60.0, 0.0, 0.0, -500.0, t0);
+        assert!(active);
+        smooth.clear_pending_prepaint();
+
+        // Simulate user jumping via scrollbar or keyboard before another wheel event.
+        let (_, jumped_y, active) = smooth.accumulate_wheel_delta(
+            0.0,
+            -60.0,
+            0.0,
+            -300.0,
+            -500.0,
+            t0 + Duration::from_millis(16),
+        );
+        assert!(active);
+        assert!(jumped_y < -300.0 && jumped_y > -360.0);
+        assert!(first_y > -60.0);
+    }
+}
