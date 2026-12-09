@@ -18,7 +18,7 @@ use gpui_kit::{
 
 use crate::{language, project::ProjectSession, workspace::WorkspaceShell};
 use alchitry_library::list_templates;
-use alchitry_project::{Language, NewFileKind};
+use alchitry_project::{Language, NewFileKind, create_project_file};
 use lsp_types::{Position, Range, ShowDocumentParams};
 
 struct TestDirectory(PathBuf);
@@ -1297,4 +1297,183 @@ fn editor_and_console_smooth_scroll_on_wheel_input(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let mut last_file_path = None;
+    for index in 0..30 {
+        let relative = PathBuf::from(format!("source/extra_module_{index:02}.luc"));
+        let name = format!("extra_module_{index:02}");
+        let path = create_project_file(
+            &project_path,
+            relative,
+            NewFileKind::Lucid,
+            &format!("module {name} () {{\n}}\n"),
+        )
+        .unwrap();
+        last_file_path = Some(path);
+    }
+    let last_file_path = last_file_path.unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let scroll_handle = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            shell.read(cx).project_panel.read(cx).scroll_handle.clone()
+        })
+        .unwrap();
+
+    let (panel_center, target_y, max_y) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let max_y = f64::from(f32::from(scroll_handle.max_offset().y));
+            assert!(
+                max_y > 100.0,
+                "expected project panel to overflow vertically, got max_offset.y={max_y}"
+            );
+            assert_eq!(scroll_handle.offset().y, px(0.));
+
+            let bounds = window.find("project-region").bounds();
+            let pos = bounds.center();
+            let line_height = f64::from(f32::from(window.line_height()));
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                    position: pos,
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+
+            let first_y = f64::from(f32::from(scroll_handle.offset().y));
+            let target_y = (-3.0 * line_height).clamp(-max_y, 0.0);
+            assert!(
+                first_y < 0.0 && first_y > target_y + 1.0,
+                "project panel: expected smooth partial first step between 0 and {target_y}, got {first_y}"
+            );
+            (pos, target_y, max_y)
+        })
+        .unwrap();
+
+    let mut prev_y = f64::from(f32::from(scroll_handle.offset().y));
+    let mut saw_intermediate = false;
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let current_y = cx
+            .update_window(window_handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+                f64::from(f32::from(scroll_handle.offset().y))
+            })
+            .unwrap();
+        assert!(
+            current_y <= prev_y + 0.01,
+            "project panel: scroll moved backwards ({current_y} > {prev_y})"
+        );
+        if current_y < prev_y - 0.5 && current_y > target_y + 0.5 {
+            saw_intermediate = true;
+        }
+        prev_y = current_y;
+        if (current_y - target_y).abs() < 0.3 {
+            break;
+        }
+    }
+    assert!(
+        saw_intermediate,
+        "project panel: expected multiple smooth animation steps"
+    );
+    assert!(
+        (prev_y - target_y).abs() < 0.5,
+        "project panel: expected smooth scroll to settle near {target_y}, got {prev_y}"
+    );
+
+    // Scroll to the bottom, click the last file button, and verify it opens.
+    let last_file_id = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            scroll_handle.set_offset(gpui_kit::point(px(0.), px(-(max_y as f32))));
+            shell.update(cx, |shell, cx| {
+                shell.project_panel.update(cx, |_, cx| cx.notify());
+            });
+            window.render_frame(cx);
+            let last_file_id = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path == last_file_path)
+                .unwrap()
+                .id;
+            let button_id = format!("project-file-{}", last_file_id.0);
+            let button_bounds = window.find(button_id.clone()).bounds();
+            let panel_bounds = window.find("project-region").bounds();
+            assert!(
+                button_bounds.bottom() <= panel_bounds.bottom() + px(1.),
+                "expected bottom project file to scroll into view: button={button_bounds:?}, panel={panel_bounds:?}"
+            );
+            window.click(button_id, cx);
+            window.render_frame(cx);
+            last_file_id
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(last_file_id)
+        );
+
+        // External scroll (e.g., scrollbar drag or jump) cancels active wheel animation cleanly.
+        scroll_handle.set_offset(gpui_kit::point(px(0.), px(0.)));
+        shell.update(cx, |shell, cx| {
+            shell.project_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: panel_center,
+                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                modifiers: window.modifiers(),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+
+        let external_y = -(max_y as f32 * 0.75);
+        scroll_handle.set_offset(gpui_kit::point(px(0.), px(external_y)));
+        shell.update(cx, |shell, cx| {
+            shell.project_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        let after_jump = f32::from(scroll_handle.offset().y);
+        assert!(
+            (after_jump - external_y).abs() < 1.0,
+            "project panel: expected immediate jump to {external_y}, got {after_jump}"
+        );
+    })
+    .unwrap();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let external_y = -(max_y as f32 * 0.75);
+        let after_tick = f32::from(scroll_handle.offset().y);
+        assert!(
+            (after_tick - external_y).abs() < 1.0,
+            "project panel: expected external scroll to stay at {external_y}, got {after_tick}"
+        );
+    })
+    .unwrap();
 }

@@ -16,4 +16,4 @@ pub(crate) use project_panel::ProjectPanel;
 pub(crate) use shared::{SharedWorkspace, SplitOrientation};
 pub(crate) use shell::WorkspaceShell;
 pub(crate) use shell::run;
-pub(crate) use smooth_scroll::{SmoothScrollEditor, SmoothScrollState};
+pub(crate) use smooth_scroll::{SmoothScrollArea, SmoothScrollEditor, SmoothScrollState};

@@ -1,19 +1,45 @@
+use std::{cell::RefCell, rc::Rc};
+
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
+        scroll::ScrollableElement,
     },
     *,
 };
 
-use super::{SharedWorkspace, WorkspaceShell};
+use super::{SharedWorkspace, SmoothScrollArea, SmoothScrollState, WorkspaceShell};
 
 pub(crate) struct ProjectPanel {
     pub(super) focus_handle: FocusHandle,
     pub(super) shared: SharedWorkspace,
     pub(super) shell: WeakEntity<WorkspaceShell>,
+    pub(crate) scroll_handle: ScrollHandle,
+    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+}
+
+impl ProjectPanel {
+    pub(crate) fn new(
+        focus_handle: FocusHandle,
+        shared: SharedWorkspace,
+        shell: WeakEntity<WorkspaceShell>,
+    ) -> Self {
+        Self {
+            focus_handle,
+            shared,
+            shell,
+            scroll_handle: ScrollHandle::new(),
+            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+        }
+    }
+
+    pub(crate) fn reset_scroll(&self) {
+        self.smooth_scroll.borrow_mut().reset();
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
+    }
 }
 
 impl EventEmitter<PanelEvent> for ProjectPanel {}
@@ -109,12 +135,28 @@ impl Render for ProjectPanel {
                     .child("Open or create a project"),
             );
         }
+        let scroll_area = div()
+            .id("project-scroll-area")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.scroll_handle)
+            .child(content.flex_none().w_full().h_auto().min_h_full());
         div()
             .id("project-region")
             .size_full()
             .overflow_hidden()
+            .relative()
             .bg(cx.theme().tab_active)
-            .child(content)
+            .child(SmoothScrollArea::new(
+                "smooth-scroll-project",
+                &self.scroll_handle,
+                &self.smooth_scroll,
+                scroll_area,
+            ))
+            .vertical_scrollbar(&self.scroll_handle)
             .test_support()
     }
 }

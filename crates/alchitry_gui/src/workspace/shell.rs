@@ -112,11 +112,8 @@ impl WorkspaceShell {
             job_output: Rc::new(RefCell::new(Vec::new())),
         };
         let shell_weak = cx.entity().downgrade();
-        let project_panel = cx.new(|cx| ProjectPanel {
-            focus_handle: cx.focus_handle(),
-            shared: shared.clone(),
-            shell: shell_weak,
-        });
+        let project_panel =
+            cx.new(|cx| ProjectPanel::new(cx.focus_handle(), shared.clone(), shell_weak));
         let empty_editor_panel = cx.new(|cx| EmptyEditorPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
@@ -742,6 +739,10 @@ impl WorkspaceShell {
         self.shared.generation.set(generation);
         *self.shared.session.borrow_mut() = Some(session);
         self.reset_editor_tabs(window, cx);
+        if open_initial_file {
+            self.project_panel
+                .update(cx, |panel, _| panel.reset_scroll());
+        }
         if let Some(file) = active_file {
             self.open_file(file, window, cx);
         }
