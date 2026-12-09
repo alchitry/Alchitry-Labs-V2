@@ -150,10 +150,6 @@ fn dist(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&dist_dir)?;
     fs::copy(binary, dist_dir.join(binary_name))?;
 
-    let python = root.join("python/alchitry");
-    if python.is_dir() {
-        copy_dir(&python, &dist_dir.join("python/alchitry"))?;
-    }
     if toolchain_mode == "bundled" {
         let installed = Store::dev()
             .active()

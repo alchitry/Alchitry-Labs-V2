@@ -60,7 +60,7 @@ jobs:
         run: |
           py=$(find target/toolchain -path '*/libexec/python3.11' | head -n 1)
           root=$(dirname "$(dirname "$py")")
-          LD_LIBRARY_PATH="$root/lib" DYLD_FALLBACK_LIBRARY_PATH="$root/lib" PYTHONHOME="$root" PYTHONPATH="$PWD/python" "$py" -m unittest discover -s python/tests -v
+          LD_LIBRARY_PATH="$root/lib" DYLD_FALLBACK_LIBRARY_PATH="$root/lib" PYTHONHOME="$root" PYTHONPATH="$PWD/crates/alchitry_sim/python" "$py" -m unittest discover -s crates/alchitry_sim/python/tests -v
       - name: Run Python unit tests (Windows)
         if: matrix.platform == 'windows-x64'
         shell: pwsh
@@ -68,5 +68,5 @@ jobs:
           $py = (Get-ChildItem -Path target\toolchain -Recurse -Filter python.exe | Select-Object -First 1).FullName
           $root = Split-Path -Parent $py
           $env:PYTHONHOME = $root
-          $env:PYTHONPATH = "$PWD\python"
-          & $py -m unittest discover -s python/tests -v
+          $env:PYTHONPATH = "$PWD\crates\alchitry_sim\python"
+          & $py -m unittest discover -s crates\alchitry_sim\python\tests -v

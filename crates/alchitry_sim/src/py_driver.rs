@@ -3,7 +3,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::AtomicBool,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use alchitry_build::{
@@ -13,6 +16,7 @@ use alchitry_build::{
 use alchitry_project::Workspace;
 use alchitry_toolchain::{Profile, Tool, Toolchain};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     ManifestBuilder, SimError, SimOptions, Simulator, StagedDesign, TestRef, TestReport,
@@ -58,55 +62,113 @@ enum RunnerEvent {
     TestResult { report: TestReport },
 }
 
-pub fn python_package_dir(toolchain: &Toolchain) -> Option<PathBuf> {
+const EMBEDDED_PYTHON_FILES: &[(&str, &str)] = &[
+    (
+        "alchitry/__init__.py",
+        include_str!("../python/alchitry/__init__.py"),
+    ),
+    (
+        "alchitry/lucid.py",
+        include_str!("../python/alchitry/lucid.py"),
+    ),
+    (
+        "alchitry/runner.py",
+        include_str!("../python/alchitry/runner.py"),
+    ),
+    (
+        "alchitry/py.typed",
+        include_str!("../python/alchitry/py.typed"),
+    ),
+];
+
+fn embedded_python_hash() -> String {
+    let mut hasher = Sha256::new();
+    for (rel_path, content) in EMBEDDED_PYTHON_FILES {
+        hasher.update(rel_path.as_bytes());
+        hasher.update([0]);
+        hasher.update(content.as_bytes());
+        hasher.update([0]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn embedded_files_present(dir: &Path) -> bool {
+    EMBEDDED_PYTHON_FILES
+        .iter()
+        .all(|(rel_path, _)| dir.join(rel_path).is_file())
+}
+
+fn ensure_embedded_python_dir() -> Result<PathBuf, SimError> {
+    static EXTRACT_LOCK: Mutex<()> = Mutex::new(());
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let _guard = EXTRACT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let base = std::env::temp_dir();
+    let hash = embedded_python_hash();
+    let target = base.join(format!("alchitry-py-{hash}"));
+    if embedded_files_present(&target) {
+        return Ok(target);
+    }
+
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = base.join(format!(".alchitry-py-{hash}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    for (rel_path, content) in EMBEDDED_PYTHON_FILES {
+        let dest = staging.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, content)?;
+    }
+
+    match fs::rename(&staging, &target) {
+        Ok(()) => Ok(target),
+        Err(rename_error) => {
+            let _ = fs::remove_dir_all(&staging);
+            if embedded_files_present(&target) {
+                return Ok(target);
+            }
+            for (rel_path, content) in EMBEDDED_PYTHON_FILES {
+                let dest = target.join(rel_path);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !dest.is_file() {
+                    let tmp = dest.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+                    fs::write(&tmp, content)?;
+                    if fs::rename(&tmp, &dest).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                        if !dest.is_file() {
+                            return Err(SimError::Io(rename_error));
+                        }
+                    }
+                }
+            }
+            Ok(target)
+        }
+    }
+}
+
+pub fn python_package_dir() -> Result<PathBuf, SimError> {
     if let Some(env_dir) = std::env::var_os("ALCHITRY_PYTHON_PATH") {
         let candidate = PathBuf::from(env_dir);
         if candidate.join("alchitry/__init__.py").is_file() {
-            return Some(candidate);
+            return Ok(candidate);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("python");
-            if bundled.join("alchitry/__init__.py").is_file() {
-                return Some(bundled);
-            }
-        }
-        for ancestor in exe.ancestors() {
-            let candidate = ancestor.join("python");
-            if candidate.join("alchitry/__init__.py").is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let tc_python = toolchain.installed.root.join("python");
-    if tc_python.join("alchitry/__init__.py").is_file() {
-        return Some(tc_python);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            let candidate = ancestor.join("python");
-            if candidate.join("alchitry/__init__.py").is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for ancestor in manifest_dir.ancestors() {
-        let candidate = ancestor.join("python");
-        if candidate.join("alchitry/__init__.py").is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ensure_embedded_python_dir()
 }
 
 pub fn python_command(toolchain: &Toolchain) -> Result<Command, SimError> {
-    let package_dir = python_package_dir(toolchain).ok_or_else(|| {
-        SimError::InvalidManifest(
-            "could not locate the `alchitry` Python package (set ALCHITRY_PYTHON_PATH)".to_owned(),
-        )
-    })?;
+    let package_dir = python_package_dir()?;
     let mut command = toolchain.command(Tool::Python);
     let mut python_paths = vec![package_dir];
     for (key, value) in toolchain.env() {
@@ -510,5 +572,23 @@ fn trace_str(trace: Trace) -> &'static str {
         Trace::Fst => "fst",
         Trace::Vcd => "vcd",
         Trace::None => "none",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_python_files_materialize_and_match_sources() {
+        let dir = ensure_embedded_python_dir().unwrap();
+        let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
+        for (rel_path, embedded) in EMBEDDED_PYTHON_FILES {
+            let extracted = fs::read_to_string(dir.join(rel_path)).unwrap();
+            let on_disk = fs::read_to_string(src_root.join(rel_path)).unwrap();
+            assert_eq!(extracted, *embedded);
+            assert_eq!(extracted, on_disk);
+        }
+        assert_eq!(ensure_embedded_python_dir().unwrap(), dir);
     }
 }
