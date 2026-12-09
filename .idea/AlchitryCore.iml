@@ -27,6 +27,10 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/lucid_sv/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/sv_adapter/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/sv_adapter/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_sim/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_sim/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_toolchain/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/xtask/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

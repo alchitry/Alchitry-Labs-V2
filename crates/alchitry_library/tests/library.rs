@@ -100,3 +100,25 @@ fn primitive_stubs_are_family_scoped_and_separate_from_components() {
         ice40[0]
     );
 }
+
+#[test]
+fn primitive_models_are_compressed_embedded_and_dependency_closed() {
+    let library = ComponentLibrary::default();
+    let models = library.primitive_models(Some(FpgaFamily::Artix7), &["OBUFDS".to_owned()]);
+    assert!(
+        models
+            .iter()
+            .any(|(name, text)| { name == "OBUFDS.v" && text.contains("module OBUFDS") })
+    );
+    assert!(models.iter().any(|(name, _)| name == "glbl.v"));
+    assert!(
+        library
+            .primitive_model(FpgaFamily::Artix7, "OBUFDS")
+            .is_some()
+    );
+
+    let ice40 = library.primitive_models(Some(FpgaFamily::Ice40), &["SB_IO".to_owned()]);
+    assert_eq!(ice40.len(), 1);
+    assert_eq!(ice40[0].0, "cells_sim.v");
+    assert!(ice40[0].1.contains("module SB_IO"));
+}

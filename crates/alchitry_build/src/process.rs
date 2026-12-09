@@ -11,10 +11,27 @@ use std::{
 
 use crate::BuildError;
 
-pub(super) fn run(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+pub fn run(
     command: &mut Command,
     cancelled: &AtomicBool,
     output: &mut impl FnMut(&str),
+) -> Result<ExitStatus, BuildError> {
+    run_split(command, cancelled, &mut |stream, line| match stream {
+        OutputStream::Stdout => output(line),
+        OutputStream::Stderr => output(&format!("stderr: {line}")),
+    })
+}
+
+pub fn run_split(
+    command: &mut Command,
+    cancelled: &AtomicBool,
+    output: &mut impl FnMut(OutputStream, &str),
 ) -> Result<ExitStatus, BuildError> {
     #[cfg(unix)]
     {
@@ -25,39 +42,52 @@ pub(super) fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let (sender, receiver) = mpsc::channel::<String>();
+    #[cfg(windows)]
+    let job = WindowsJob::assign(&child).ok();
+    let (sender, receiver) = mpsc::channel::<(OutputStream, String)>();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let stdout_thread = stdout.map(|stdout| {
         let sender = sender.clone();
-        thread::spawn(move || forward_lines(stdout, sender, ""))
+        thread::spawn(move || forward_lines(stdout, sender, OutputStream::Stdout))
     });
     let stderr_thread = stderr.map(|stderr| {
         let sender = sender.clone();
-        thread::spawn(move || forward_lines(stderr, sender, "stderr: "))
+        thread::spawn(move || forward_lines(stderr, sender, OutputStream::Stderr))
     });
     drop(sender);
 
     let status = loop {
-        while let Ok(line) = receiver.try_recv() {
-            output(&line);
+        while let Ok((stream, line)) = receiver.try_recv() {
+            output(stream, &line);
         }
         if cancelled.load(Ordering::Relaxed) {
-            terminate(&mut child);
+            terminate(
+                &mut child,
+                #[cfg(windows)]
+                job.as_ref(),
+            );
+            #[cfg(windows)]
+            drop(job);
             join_readers(stdout_thread, stderr_thread);
-            while let Ok(line) = receiver.try_recv() {
-                output(&line);
+            while let Ok((stream, line)) = receiver.try_recv() {
+                output(stream, &line);
             }
             return Err(BuildError::Cancelled);
         }
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        thread::sleep(Duration::from_millis(40));
+        match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok((stream, line)) => output(stream, &line),
+            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
     };
+    #[cfg(windows)]
+    drop(job);
     join_readers(stdout_thread, stderr_thread);
-    while let Ok(line) = receiver.try_recv() {
-        output(&line);
+    while let Ok((stream, line)) = receiver.try_recv() {
+        output(stream, &line);
     }
     Ok(status)
 }
@@ -71,13 +101,35 @@ fn join_readers(stdout: Option<thread::JoinHandle<()>>, stderr: Option<thread::J
     }
 }
 
-fn forward_lines(reader: impl std::io::Read, sender: mpsc::Sender<String>, prefix: &'static str) {
-    for line in BufReader::new(reader).lines().map_while(Result::ok) {
-        let _ = sender.send(format!("{prefix}{line}"));
+fn forward_lines(
+    reader: impl std::io::Read,
+    sender: mpsc::Sender<(OutputStream, String)>,
+    stream: OutputStream,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {
+                if buffer.ends_with(b"\n") {
+                    buffer.pop();
+                }
+                if buffer.ends_with(b"\r") {
+                    buffer.pop();
+                }
+                let line = String::from_utf8_lossy(&buffer).into_owned();
+                if sender.send((stream, line)).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
     }
 }
 
-fn terminate(child: &mut Child) {
+fn terminate(child: &mut Child, #[cfg(windows)] job: Option<&WindowsJob>) {
     #[cfg(unix)]
     {
         use std::time::Instant;
@@ -97,17 +149,104 @@ fn terminate(child: &mut Child) {
             libc::kill(process_group, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.terminate();
+    } else {
+        let _ = child.kill();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = child.kill();
     let _ = child.wait();
 }
 
-#[cfg(all(test, unix))]
+#[cfg(windows)]
+struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl WindowsJob {
+    fn assign(child: &Child) -> std::io::Result<Self> {
+        use std::{
+            mem::{size_of, zeroed},
+            os::windows::io::AsRawHandle,
+        };
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        };
+
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            return Err(std::io::Error::last_os_error());
+        }
+        let assigned = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle() as HANDLE) };
+        if assigned == 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::{process::Command, sync::atomic::AtomicBool};
 
     use super::run;
 
+    #[test]
+    fn windows_and_unix_line_reading_normalizes_crlf() {
+        use std::sync::mpsc;
+
+        let (sender, receiver) = mpsc::channel();
+        super::forward_lines(
+            &b"first\r\nsecond\xff\r\n"[..],
+            sender,
+            super::OutputStream::Stdout,
+        );
+        assert_eq!(
+            receiver
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>(),
+            ["first", "second\u{FFFD}"]
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn forwards_final_stdout_and_stderr_lines_before_returning() {
         let mut command = Command::new("sh");
@@ -124,6 +263,7 @@ mod tests {
         assert!(lines.iter().any(|line| line == "stderr: last stderr"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancellation_terminates_a_process_group() {
         use std::{
@@ -148,5 +288,35 @@ mod tests {
 
         assert!(matches!(result, Err(BuildError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_terminates_a_windows_job_tree() {
+        use std::{
+            sync::{Arc, atomic::Ordering},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        use crate::BuildError;
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            signal.store(true, Ordering::Release);
+        });
+        let mut command = Command::new("cmd");
+        command.args([
+            "/C",
+            "start \"\" /B cmd /C \"ping -n 20 127.0.0.1 >NUL\" & ping -n 30 127.0.0.1 >NUL",
+        ]);
+        let started = Instant::now();
+        let result = run(&mut command, &cancelled, &mut |_| {});
+        let _ = cancel_thread.join();
+
+        assert!(matches!(result, Err(BuildError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

@@ -9,30 +9,37 @@ typedef struct packed {
 } T_point;
 
 module arrays (
-    input logic [1:0] pick,
-    input logic signed [2:0] offset,
-    input logic [3:0][7:0] words,
-    output logic [2:0][7:0] L_packed,
-    output logic [4:0][7:0] joined,
-    output logic [31:0] flat,
-    output logic [1:0][15:0] rebuilt,
-    output logic [3:0][7:0] reversed,
-    output logic [1:0][7:0] text,
-    output logic [7:0] last,
+    input logic [(2)-1:0] pick,
+    input logic [(3)-1:0] offset,
+    input logic [(32)-1:0] words,
+    output logic [(24)-1:0] L_packed,
+    output logic [(40)-1:0] joined,
+    output logic [(32)-1:0] flat,
+    output logic [(32)-1:0] rebuilt,
+    output logic [(32)-1:0] reversed,
+    output logic [(16)-1:0] text,
+    output logic [(8)-1:0] last,
     output logic chosen
 );
     T_point [1:0] points;
     always_comb begin
-        L_packed = {8'b00000001, 8'(2'b11), words[pick]};
+        L_packed = {8'b00000001, 8'(2'b11), words[(pick) * (8) +: (8)]};
         joined = {words, {8'b10101010}};
         flat = words;
         rebuilt = flat;
-        reversed = {<<8{words}};
+        reversed = _R_reverse_0(words);
         text = {8'b01101000, 8'b01101001};
-        points[1'b0].x = words[1'b0];
-        points[1'b0].y = words[1'b1];
+        points[1'b0].x = words[(1'b0) * (8) +: (8)];
+        points[1'b0].y = words[(1'b1) * (8) +: (8)];
         points[1'b1] = points[1'b0];
-        last = 9'((points[1'b1].x + words[($size(words, 1) - 1)]));
-        chosen = words[1'b1][(($signed(offset)) < 0 ? $size(words, 2) + ($signed(offset)) : ($signed(offset)))];
+        last = 9'((points[1'b1].x + words[(((4) - 1)) * (8) +: (8)]));
+        chosen = words[(1'b1) * (8) + ((($signed(offset)) < 0 ? (8) + ($signed(offset)) : ($signed(offset)))) * (1)];
     end
+    function automatic logic [((4) * (8))-1:0] _R_reverse_0(input logic [((4) * (8))-1:0] value);
+        integer i;
+        begin
+            for (i = 0; i < (4); i = i + 1)
+                _R_reverse_0[i * (8) +: (8)] = value[(((4) - 1 - i) * (8)) +: (8)];
+        end
+    endfunction
 endmodule

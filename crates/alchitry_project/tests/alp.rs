@@ -511,3 +511,51 @@ fn multiple_top_files_and_top_files_without_modules_are_reported() {
             .any(|diagnostic| diagnostic.code == "P0008")
     );
 }
+
+#[test]
+fn alp_test_files_are_tracked_and_excluded_from_build_inputs() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/python_tests.alp");
+    let text = r#"{
+      "project": {
+        "type": "V1.3",
+        "projectName": "Test Files",
+        "board": "Au",
+        "top": "top",
+        "sourceFiles": [{
+          "file": { "type": "StringFile", "path": "top.luc", "content": "module top (input led) {}" }
+        }],
+        "testFiles": [
+          { "file": { "type": "StringFile", "path": "tests/test_top.py", "content": "import alchitry\\n" } },
+          { "file": { "type": "StringFile", "path": "tests/top_tb.sv", "content": "module top_tb; initial $finish; endmodule" } }
+        ]
+      }
+    }"#;
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+
+    assert_eq!(workspace.test_files().len(), 2);
+    assert!(
+        info.files
+            .iter()
+            .any(|file| file.language == Language::Python && file.role == FileRole::Test)
+    );
+    assert!(
+        info.files
+            .iter()
+            .any(|file| file.language == Language::SystemVerilog && file.role == FileRole::Test)
+    );
+    assert!(
+        workspace
+            .build_inputs()
+            .source_files
+            .iter()
+            .all(|file| file.role != FileRole::Test)
+    );
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{diagnostics:#?}"
+    );
+}

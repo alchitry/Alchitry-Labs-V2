@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +9,12 @@ version = "0.1.0"
 
 [workspace.dependencies]
 astli = "0.10"
+ctrlc = "3.4"
+dirs = "6"
+flate2 = "1"
+fs4 = "0.13"
+globset = "0.4"
+goblin = "0.10"
 include_dir = "0.7"
 libc = "0.2"
 insta = "1.43"
@@ -19,7 +25,13 @@ num-bigint = "0.4"
 num-traits = "0.2"
 rowan = "0.16"
 salsa = "0.28"
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = "0.4"
 text-size = "1.1"
+toml = "0.8"
+ureq = { version = "2.12", features = ["json"] }
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }

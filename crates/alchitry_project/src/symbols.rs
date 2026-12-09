@@ -338,7 +338,7 @@ pub(super) fn valid_identifier(language: Language, name: &str) -> bool {
                 && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
                 && name != "pin"
         }
-        Language::NativeConstraint(_) | Language::Alp => false,
+        Language::Python | Language::NativeConstraint(_) | Language::Alp => false,
     }
 }
 

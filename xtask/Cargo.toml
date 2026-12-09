@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alchitry_toolchain = { path = "../crates/alchitry_toolchain" }
+ctrlc.workspace = true
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true

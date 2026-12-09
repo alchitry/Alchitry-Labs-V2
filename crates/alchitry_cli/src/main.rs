@@ -14,6 +14,9 @@ use alchitry_project::{FileRole, Workspace};
 use lucid_syntax::{lex, parse};
 use sv_adapter::debug_tree;
 
+mod sim;
+mod toolchain;
+
 fn main() {
     match run() {
         Ok(code) => std::process::exit(code),
@@ -39,6 +42,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
         Some(command) if command == OsStr::new("project") => run_project(&args[1..]),
         Some(command) if command == OsStr::new("translate") => run_translate(&args[1..]),
         Some(command) if command == OsStr::new("build") => run_build(&args[1..]),
+        Some(command) if command == OsStr::new("sim") => sim::run(&args[1..]),
+        Some(command) if command == OsStr::new("toolchain") => toolchain::run(&args[1..]),
         _ => Err(usage_error().into()),
     }
 }
@@ -387,7 +392,7 @@ fn run_build(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     Ok(0)
 }
 
-fn print_project_diagnostics(
+pub(crate) fn print_project_diagnostics(
     workspace: &Workspace,
     diagnostics: &[alchitry_diagnostics::Diagnostic],
 ) {
@@ -405,7 +410,7 @@ enum OutputFormat {
     Rich,
 }
 
-fn collect_source_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+pub(crate) fn collect_source_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let mut files = Vec::new();
     for path in paths {
         collect_source_path(path, &mut files)?;
@@ -415,7 +420,7 @@ fn collect_source_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, Box<dyn Error
     Ok(files)
 }
 
-fn find_project_file(paths: &[PathBuf]) -> Result<Option<PathBuf>, Box<dyn Error>> {
+pub(crate) fn find_project_file(paths: &[PathBuf]) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let mut projects = Vec::new();
     for path in paths {
         if path.is_file() && has_extension(path, "alp") {
@@ -500,7 +505,7 @@ fn is_supported_source(path: &Path) -> bool {
         .any(|extension| has_extension(path, extension))
 }
 
-fn has_extension(path: &Path, extension: &str) -> bool {
+pub(crate) fn has_extension(path: &Path, extension: &str) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
@@ -527,6 +532,6 @@ fn print_acf_tokens(text: &str) {
 fn usage_error() -> IoError {
     IoError::new(
         ErrorKind::InvalidInput,
-        "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--tclsh path] [--jobs n]",
+        "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--tclsh path] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove",
     )
 }

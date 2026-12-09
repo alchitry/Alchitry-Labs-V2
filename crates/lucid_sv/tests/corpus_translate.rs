@@ -5,19 +5,30 @@ use std::{
 };
 
 use alchitry_diagnostics::{FileId, Severity};
+use alchitry_library::ComponentLibrary;
+use alchitry_toolchain::{Profile, Tool, Toolchain};
 use lucid_analysis::{
     AnalysisDatabase, Direction, ExternalModule, InstanceNode, ModuleInterface, ModuleRef,
-    ParamInfo, PortInfo, Project, SourceFile, elaborate, module_interface, module_types_in,
-    parse_file, project_index,
+    ParamInfo, PortInfo, Project, SourceFile, elaborate, global_scope, module_interface,
+    module_types_in, parse_file, project_index,
     value::{Bit, BitList, Value, Width},
 };
 use lucid_sv::Translation;
-use sv_adapter::{SvAnalysis, SvBits, SvDirection, SvModule, SvOptions, SvSource, SvType, analyze};
+use sv_adapter::{
+    SvAnalysis, SvBits, SvDirection, SvModule, SvOptions, SvSource, SvSymbolKey, SvType, analyze,
+};
 
 struct CorpusProject {
     db: AnalysisDatabase,
     project: Project,
     translation: Translation,
+}
+
+struct ElaborationParity<'a> {
+    mapping: &'a [lucid_sv::ModuleName],
+    sv_modules: &'a [SvModule],
+    structs: &'a [lucid_analysis::value::StructType],
+    checked: usize,
 }
 
 fn collect_sources(root: &Path, output: &mut Vec<PathBuf>) {
@@ -242,20 +253,34 @@ fn assert_elaborated_parity(corpus: &CorpusProject, sv: &SvAnalysis) {
         return;
     };
     let index = project_index(&corpus.db, corpus.project);
-    let mapping = &corpus.translation.name_map.modules;
-    let mut checked = 0;
+    let structs = index
+        .globals
+        .first()
+        .map(|(_, global)| {
+            global_scope(&corpus.db, corpus.project, *global)
+                .structs
+                .clone()
+        })
+        .unwrap_or_default();
+    let mut parity = ElaborationParity {
+        mapping: &corpus.translation.name_map.modules,
+        sv_modules: &sv.modules,
+        structs: &structs,
+        checked: 0,
+    };
     for root in &elaboration.root.children {
         check_instance_tree(
             &corpus.db,
             corpus.project,
             root,
             &index.modules,
-            mapping,
-            &sv.modules,
-            &mut checked,
+            &mut parity,
         );
     }
-    assert!(checked > 0, "top elaboration contained no Lucid instances");
+    assert!(
+        parity.checked > 0,
+        "top elaboration contained no Lucid instances"
+    );
 }
 
 fn check_instance_tree(
@@ -263,9 +288,7 @@ fn check_instance_tree(
     project: Project,
     node: &InstanceNode,
     modules: &[(String, ModuleRef<'_>)],
-    mapping: &[lucid_sv::ModuleName],
-    sv_modules: &[SvModule],
-    checked: &mut usize,
+    parity: &mut ElaborationParity<'_>,
 ) {
     if let ModuleRef::Lucid(module_id) = node.module {
         let lucid_name = modules
@@ -273,13 +296,15 @@ fn check_instance_tree(
             .find(|(_, module)| matches!(module, ModuleRef::Lucid(id) if *id == module_id))
             .map(|(name, _)| name)
             .expect("elaborated module exists in the project index");
-        let sv_name = mapping
+        let sv_name = parity
+            .mapping
             .iter()
             .find(|module| module.lucid_module == *lucid_name)
             .map(|module| module.sv_module.as_str())
             .unwrap_or_else(|| panic!("no name-map entry for {lucid_name}"));
         let types = module_types_in(db, project, module_id, node.env);
-        let sv_module = sv_modules
+        let sv_module = parity
+            .sv_modules
             .iter()
             .filter(|module| module.name == sv_name)
             .find(|module| {
@@ -309,7 +334,7 @@ fn check_instance_tree(
                 node.path, port.name
             );
             assert!(
-                width_matches(&port.width, &actual.ty),
+                width_matches(&port.width, &actual.ty, parity.structs),
                 "{} port {}: Lucid={:?}, SystemVerilog={:?}",
                 node.path,
                 port.name,
@@ -364,10 +389,10 @@ fn check_instance_tree(
                 node.path
             );
         }
-        *checked += 1;
+        parity.checked += 1;
     }
     for child in &node.children {
-        check_instance_tree(db, project, child, modules, mapping, sv_modules, checked);
+        check_instance_tree(db, project, child, modules, parity);
     }
 }
 
@@ -393,17 +418,49 @@ fn bits_equal(expected: &BitList, actual: &SvBits) -> bool {
             })
 }
 
-fn width_matches(expected: &Width, actual: &SvType) -> bool {
+fn width_matches(
+    expected: &Width,
+    actual: &SvType,
+    structs: &[lucid_analysis::value::StructType],
+) -> bool {
     match (expected, actual) {
         (Width::Bits(expected), SvType::Bits(actual)) => expected == actual,
         (
             Width::Array(expected_size, expected_element),
             SvType::Array(actual_size, actual_element),
-        ) => expected_size == actual_size && width_matches(expected_element, actual_element),
-        (Width::Struct(_), SvType::Bits(_)) => true,
+        ) => {
+            expected_size == actual_size && width_matches(expected_element, actual_element, structs)
+        }
+        (Width::Struct(_), SvType::Bits(_)) => {
+            type_width_bits(expected, structs) == sv_type_bits(actual)
+        }
         (Width::Unknown | Width::UnknownBits | Width::UnknownArray(_), _) => true,
         (_, SvType::Unknown) => true,
-        _ => false,
+        _ => type_width_bits(expected, structs) == sv_type_bits(actual),
+    }
+}
+
+fn type_width_bits(width: &Width, structs: &[lucid_analysis::value::StructType]) -> Option<u32> {
+    match width {
+        Width::Bits(bits) => Some(*bits),
+        Width::Array(length, element) => type_width_bits(element, structs)?.checked_mul(*length),
+        Width::Struct(id) => structs
+            .iter()
+            .find(|structure| structure.id == *id)?
+            .members
+            .iter()
+            .try_fold(0u32, |total, member| {
+                total.checked_add(type_width_bits(&member.width, structs)?)
+            }),
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+    }
+}
+
+fn sv_type_bits(ty: &SvType) -> Option<u32> {
+    match ty {
+        SvType::Bits(bits) => Some(*bits),
+        SvType::Array(length, element) => sv_type_bits(element)?.checked_mul(*length),
+        SvType::Unknown => None,
     }
 }
 
@@ -445,6 +502,7 @@ fn every_example_project_translates_and_reanalyzes_without_errors() {
         .filter_map(|path| path.file_name().map(|name| name.to_os_string()))
         .collect();
     let projects_root = library_root.join("projects/Lucid");
+    let icarus = available_icarus();
     let mut projects: Vec<_> = fs::read_dir(&projects_root)
         .unwrap()
         .map(Result::unwrap)
@@ -487,6 +545,33 @@ fn every_example_project_translates_and_reanalyzes_without_errors() {
         assert_slang_compiles(&project_root, &generated, &systemverilog, &library_root);
         let sv = assert_sv_reanalyzes_without_errors(generated, &systemverilog, &library_root);
         assert_elaborated_parity(&corpus, &sv);
+
+        let simulation = lucid_sv::translate_with(
+            &corpus.db,
+            corpus.project,
+            &lucid_sv::TranslateOptions { simulation: true },
+        );
+        let errors = simulation
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect::<Vec<_>>();
+        assert!(
+            errors.is_empty(),
+            "simulation translator errors: {errors:#?}"
+        );
+        let generated = generated_sources(&simulation);
+        assert_sv_reanalyzes_without_errors(generated.clone(), &systemverilog, &library_root);
+        if let Some(toolchain) = &icarus {
+            assert_icarus_compiles(
+                &project_root,
+                &generated,
+                &systemverilog,
+                &lucids,
+                &library_root,
+                toolchain,
+            );
+        }
     }
 }
 
@@ -550,6 +635,128 @@ fn assert_slang_compiles(
         errors.join("\n")
     );
     let _ = fs::remove_dir_all(&directory);
+}
+
+fn assert_icarus_compiles(
+    project_root: &Path,
+    generated: &[(String, String)],
+    original_sv: &[PathBuf],
+    lucids: &[PathBuf],
+    library_root: &Path,
+    toolchain: &Toolchain,
+) {
+    let output_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/icarus-corpus")
+        .join(format!(
+            "{}-{}",
+            project_root.file_name().unwrap().to_string_lossy(),
+            std::process::id()
+        ));
+    fs::create_dir_all(&output_root).unwrap();
+    let mut sources = original_sv.to_vec();
+    sources.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../alchitry_project/test_data/externs/vivado_ip_stubs.sv"),
+    );
+    for (index, (name, text)) in generated.iter().enumerate() {
+        let path = output_root.join(format!("translated_{index}_{name}"));
+        fs::write(&path, text).unwrap();
+        sources.push(path);
+    }
+    let mut module_names = lucids
+        .iter()
+        .flat_map(|path| {
+            let text = fs::read_to_string(path).unwrap();
+            lucid_syntax::parse(&text)
+                .syntax_node()
+                .descendants()
+                .filter_map(lucid_syntax::ast::ModuleInst::cast)
+                .filter_map(|instance| instance.module_name().map(|name| name.text()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let sv_sources = original_sv
+        .iter()
+        .enumerate()
+        .map(|(index, path)| SvSource {
+            file: FileId(index as u32 + 1),
+            path: path.clone(),
+            text: fs::read_to_string(path).unwrap(),
+        })
+        .collect::<Vec<_>>();
+    let sv_analysis = analyze(&sv_sources, &[], &SvOptions::default());
+    module_names.extend(sv_analysis.occurrences.iter().filter_map(|occurrence| {
+        if occurrence.decl {
+            return None;
+        }
+        match &occurrence.key {
+            SvSymbolKey::Module(name) => Some(name.clone()),
+            _ => None,
+        }
+    }));
+    for (index, (name, text)) in ComponentLibrary::default()
+        .primitive_models(None, &module_names)
+        .into_iter()
+        .enumerate()
+    {
+        let path = output_root.join(format!("primitive_{index}_{name}"));
+        fs::write(&path, text).unwrap();
+        sources.push(path);
+    }
+
+    let executable = output_root.join("compile.out");
+    let mut command = toolchain.command(Tool::Iverilog);
+    command
+        .arg("-g2012")
+        .arg("-i")
+        .arg("-s")
+        .arg("alchitry_top")
+        .arg("-s")
+        .arg("glbl")
+        .arg("-o")
+        .arg(&executable)
+        .arg("-I")
+        .arg(library_root.join("primitives/xilinx_7series/unisims"));
+    command.args(&sources);
+    let result = command.output().expect("run Icarus compiler");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let errors = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|line| {
+            line.contains("error:")
+                || line.contains("syntax error")
+                || line.contains("Unable to bind")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        result.status.success(),
+        "Icarus failed to compile {}:\n{}\n{}\ncommand sources: {sources:#?}",
+        project_root.display(),
+        errors.join("\n"),
+        String::from_utf8_lossy(&result.stderr)
+            .lines()
+            .filter(|line| line.contains("warning:"))
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let _ = fs::remove_dir_all(output_root);
+}
+
+fn available_icarus() -> Option<Toolchain> {
+    match Toolchain::locate() {
+        Ok(toolchain) if toolchain.has(Profile::Sim) => Some(toolchain),
+        Ok(_) if std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() => {
+            panic!("the installed toolchain is missing the simulation profile")
+        }
+        Ok(_) => None,
+        Err(error) if std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() => {
+            panic!("required toolchain is missing: {}", error.hint)
+        }
+        Err(_) => None,
+    }
 }
 
 fn generated_sources(translation: &Translation) -> Vec<(String, String)> {

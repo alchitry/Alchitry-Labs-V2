@@ -4,7 +4,7 @@ use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
     Db, GlobalId, ModuleRef, ModuleTypes, Project, SourceFile, global_scope, module_types,
     parse_file, project_index,
-    value::{Constness, Value, Width},
+    value::{Constness, StructType, Value, Width},
 };
 use lucid_syntax::ast;
 use num_bigint::BigInt;
@@ -12,7 +12,7 @@ use num_traits::ToPrimitive;
 use text_size::TextRange;
 
 use crate::{
-    ModuleName, SignalName, SvFile, Translation,
+    ModuleName, SignalName, SvFile, TranslateOptions, Translation,
     names::{
         dff_name, instance_parameter_name, instance_port_name, legal_name, module_name,
         parameter_name, signal_name,
@@ -23,6 +23,10 @@ use crate::{
 const UNSUPPORTED: &str = "T0001";
 
 pub fn translate(db: &dyn Db, project: Project) -> Translation {
+    translate_with(db, project, &TranslateOptions::default())
+}
+
+pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions) -> Translation {
     let index = project_index(db, project);
     let names = index
         .modules
@@ -37,9 +41,23 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<HashSet<_>>();
+    let struct_layouts = index
+        .globals
+        .first()
+        .map(|(_, global)| global_scope(db, project, *global).structs.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|structure| (structure.id, structure))
+        .collect::<HashMap<_, _>>();
     let mut result = Translation::default();
     let (global_file, global_struct_types, global_enum_widths, global_diagnostics) =
-        translate_globals(db, project, &index.globals, &global_names);
+        translate_globals(
+            db,
+            project,
+            &index.globals,
+            &global_names,
+            options.simulation,
+        );
     if let Some(global_file) = global_file {
         result.files.push(global_file);
     }
@@ -125,6 +143,7 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
         let mut translator = ModuleTranslator {
             db,
             project,
+            simulation: options.simulation,
             modules: &index.modules,
             file_id,
             sv_module: names
@@ -135,6 +154,8 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
             param_names,
             param_map,
             struct_types,
+            struct_layouts: struct_layouts.clone(),
+            signal_widths: HashMap::new(),
             enum_widths,
             instance_types,
             current_global: None,
@@ -148,6 +169,10 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
             bound_inouts: HashSet::new(),
             sequential: Vec::new(),
             diagnostics: Vec::new(),
+            reverse_functions: BTreeMap::new(),
+            symbolic_dimensions: HashMap::new(),
+            struct_array_widths: HashMap::new(),
+            flattened_signals: HashSet::new(),
         };
         let text = translator.module(&ast_module);
         result.diagnostics.extend(translator.diagnostics);
@@ -289,6 +314,7 @@ fn translate_globals(
     project: Project,
     globals: &[(String, GlobalId<'_>)],
     global_names: &HashSet<String>,
+    simulation: bool,
 ) -> (
     Option<SvFile>,
     HashMap<String, String>,
@@ -339,6 +365,7 @@ fn translate_globals(
     let mut translator = ModuleTranslator {
         db,
         project,
+        simulation,
         modules: &[],
         file_id: entries[0].1.id(db),
         sv_module: "lucid_globals".to_owned(),
@@ -346,6 +373,8 @@ fn translate_globals(
         param_names: HashSet::new(),
         param_map: HashMap::new(),
         struct_types: struct_types.clone(),
+        struct_layouts: HashMap::new(),
+        signal_widths: HashMap::new(),
         enum_widths: enum_widths.clone(),
         instance_types: HashMap::new(),
         current_global: None,
@@ -359,6 +388,10 @@ fn translate_globals(
         bound_inouts: HashSet::new(),
         sequential: Vec::new(),
         diagnostics: Vec::new(),
+        reverse_functions: BTreeMap::new(),
+        symbolic_dimensions: HashMap::new(),
+        struct_array_widths: HashMap::new(),
+        flattened_signals: HashSet::new(),
     };
     let mut output = String::from("package lucid_globals;\n");
     for (namespace, _, global, global_id) in entries {
@@ -439,6 +472,7 @@ struct ChildPort {
     direction: lucid_analysis::Direction,
     base: String,
     dims: Vec<String>,
+    flat_width: Option<String>,
 }
 
 struct SequentialDff {
@@ -463,6 +497,7 @@ struct ModuleSections {
 struct ModuleTranslator<'a> {
     db: &'a dyn Db,
     project: Project,
+    simulation: bool,
     modules: &'a [(String, ModuleRef<'a>)],
     file_id: alchitry_diagnostics::FileId,
     sv_module: String,
@@ -471,6 +506,8 @@ struct ModuleTranslator<'a> {
     /// Lucid parameter name to the SystemVerilog name used in this context.
     param_map: HashMap<String, String>,
     struct_types: HashMap<String, String>,
+    struct_layouts: HashMap<u32, StructType>,
+    signal_widths: HashMap<String, Width>,
     enum_widths: HashMap<String, u32>,
     instance_types: HashMap<String, String>,
     current_global: Option<String>,
@@ -485,6 +522,10 @@ struct ModuleTranslator<'a> {
     bound_inouts: HashSet<String>,
     sequential: Vec<SequentialDff>,
     diagnostics: Vec<Diagnostic>,
+    reverse_functions: BTreeMap<(String, String), String>,
+    symbolic_dimensions: HashMap<String, Vec<String>>,
+    struct_array_widths: HashMap<String, String>,
+    flattened_signals: HashSet<String>,
 }
 
 impl<'a> ModuleTranslator<'a> {
@@ -498,6 +539,7 @@ impl<'a> ModuleTranslator<'a> {
         ModuleTranslator {
             db: self.db,
             project: self.project,
+            simulation: self.simulation,
             modules: self.modules,
             file_id: self.file_id,
             sv_module: module_name(lucid_module),
@@ -505,6 +547,8 @@ impl<'a> ModuleTranslator<'a> {
             param_names: param_map.keys().cloned().collect(),
             param_map,
             struct_types: self.struct_types.clone(),
+            struct_layouts: self.struct_layouts.clone(),
+            signal_widths: HashMap::new(),
             enum_widths: self.enum_widths.clone(),
             instance_types: HashMap::new(),
             current_global: None,
@@ -518,11 +562,21 @@ impl<'a> ModuleTranslator<'a> {
             bound_inouts: HashSet::new(),
             sequential: Vec::new(),
             diagnostics: Vec::new(),
+            reverse_functions: BTreeMap::new(),
+            symbolic_dimensions: HashMap::new(),
+            struct_array_widths: HashMap::new(),
+            flattened_signals: HashSet::new(),
         }
     }
 
     fn module(&mut self, module: &ast::Module) -> String {
         let body = module.body();
+        self.signal_widths = self
+            .types
+            .declarations
+            .iter()
+            .map(|declaration| (declaration.name.clone(), declaration.width.clone()))
+            .collect();
         if let Some(body) = &body {
             for node in body.syntax().descendants() {
                 if let Some(dff) = ast::DffDec::cast(node.clone())
@@ -540,6 +594,32 @@ impl<'a> ModuleTranslator<'a> {
                 }
             }
         }
+        self.collect_symbolic_dimensions(module);
+        self.collect_struct_widths(module);
+        self.struct_array_widths = self
+            .signal_widths
+            .iter()
+            .filter_map(|(name, width)| {
+                self.struct_array_size(name, width)
+                    .map(|size| (name.clone(), size))
+            })
+            .collect();
+        self.flattened_signals = self
+            .struct_array_widths
+            .keys()
+            .filter(|name| {
+                name.split('.')
+                    .next()
+                    .is_none_or(|root| !self.instances.contains(root))
+            })
+            .flat_map(|name| {
+                let mut names = vec![name.clone()];
+                if let Some(root) = name.strip_suffix(".d").or_else(|| name.strip_suffix(".q")) {
+                    names.push(root.to_owned());
+                }
+                names
+            })
+            .collect();
         let mut output = String::new();
         if let Some(body) = &body {
             for structure in body.stats().filter_map(|stat| match stat {
@@ -589,7 +669,7 @@ impl<'a> ModuleTranslator<'a> {
                 .and_then(|direction| direction.token())
                 .map(|token| token.text().to_owned())
                 .unwrap_or_else(|| "inout".to_owned());
-            let ty = self.declaration_type(port.width(), port.is_signed());
+            let ty = self.declaration_type_named(&name, port.width(), port.is_signed());
             let ty = if direction == "inout" {
                 ty.replacen("logic", "wire", 1)
             } else {
@@ -622,7 +702,7 @@ impl<'a> ModuleTranslator<'a> {
             {
                 continue;
             }
-            let ty = self.declaration_type(port.width(), port.is_signed());
+            let ty = self.declaration_type_named(&name, port.width(), port.is_signed());
             let sv_name = signal_name(std::slice::from_ref(&name));
             output.push_str(&format!(
                 "    {ty} IO_{name};\n    assign {sv_name} = IO_{name};\n"
@@ -634,8 +714,180 @@ impl<'a> ModuleTranslator<'a> {
         output.push_str(&sections.assigns);
         output.push_str(&sections.always);
         self.sequential_blocks(&mut output);
+        self.reverse_functions(&mut output);
         output.push_str("endmodule\n");
         output
+    }
+
+    fn collect_symbolic_dimensions(&mut self, module: &ast::Module) {
+        let mut declarations = Vec::new();
+        if let Some(ports) = module.port_list() {
+            declarations.extend(
+                ports
+                    .ports()
+                    .filter_map(|port| Some((port.name()?.text(), port.width()))),
+            );
+        }
+        if let Some(body) = module.body() {
+            for node in body.syntax().descendants() {
+                if let Some(signal) = ast::SigDec::cast(node.clone()) {
+                    if let Some(name) = signal.name()
+                        && let Some(width) = signal.width()
+                    {
+                        declarations.push((name.text(), Some(width)));
+                    }
+                } else if let Some(dff) = ast::DffDec::cast(node)
+                    && let Some(name) = dff.name()
+                {
+                    declarations.push((name.text(), dff.width()));
+                }
+            }
+        }
+        for (name, width) in declarations {
+            let sizes = width
+                .map(|width| width.array_sizes().collect::<Vec<_>>())
+                .unwrap_or_default();
+            let dimensions = sizes
+                .into_iter()
+                .filter_map(|dimension| dimension.expr())
+                .map(|expression| self.dimension_value(&expression))
+                .collect::<Vec<_>>();
+            if !dimensions.is_empty() {
+                self.symbolic_dimensions.entry(name).or_insert(dimensions);
+            }
+        }
+    }
+
+    fn collect_struct_widths(&mut self, module: &ast::Module) {
+        let mut declarations = Vec::new();
+        if let Some(ports) = module.port_list() {
+            declarations.extend(
+                ports
+                    .ports()
+                    .filter_map(|port| Some((port.name()?.text(), port.width()?, false))),
+            );
+        }
+        if let Some(body) = module.body() {
+            for node in body.syntax().descendants() {
+                if let Some(signal) = ast::SigDec::cast(node.clone()) {
+                    if let Some(name) = signal.name()
+                        && let Some(width) = signal.width()
+                    {
+                        declarations.push((name.text(), width, false));
+                    }
+                } else if let Some(dff) = ast::DffDec::cast(node)
+                    && let Some(name) = dff.name()
+                    && let Some(width) = dff.width()
+                {
+                    declarations.push((name.text(), width, true));
+                }
+            }
+        }
+        for (name, width, dff) in declarations {
+            let Some(struct_type) = width.struct_type() else {
+                continue;
+            };
+            let names = struct_type
+                .names()
+                .map(|name| name.text())
+                .collect::<Vec<_>>();
+            let Some(short_name) = names.last() else {
+                continue;
+            };
+            let qualified_name = names.join(".");
+            let Some(structure) = self.struct_layouts.values().find(|structure| {
+                structure.name == qualified_name || structure.name == *short_name
+            }) else {
+                continue;
+            };
+            let dimensions = width
+                .array_sizes()
+                .filter_map(|dimension| dimension.expr())
+                .collect::<Vec<_>>();
+            let mut shape = Width::Struct(structure.id);
+            for dimension in dimensions.into_iter().rev() {
+                let size = self
+                    .expression_info(&dimension)
+                    .and_then(|info| info.info.value.integer())
+                    .and_then(|value| value.to_u32());
+                shape = match size {
+                    Some(size) => Width::Array(size, Box::new(shape)),
+                    None => Width::UnknownArray(Box::new(shape)),
+                };
+            }
+            self.signal_widths.insert(name.clone(), shape.clone());
+            if dff {
+                self.signal_widths
+                    .insert(format!("{name}.d"), shape.clone());
+                self.signal_widths.insert(format!("{name}.q"), shape);
+            }
+        }
+    }
+
+    fn reverse_functions(&self, output: &mut String) {
+        for ((count, element_width), name) in &self.reverse_functions {
+            let width = format!("({count}) * ({element_width})");
+            output.push_str(&format!(
+                "    function automatic logic [({width})-1:0] {name}(input logic [({width})-1:0] value);\n"
+            ));
+            output.push_str("        integer i;\n        begin\n");
+            output.push_str(&format!(
+                "            for (i = 0; i < ({count}); i = i + 1)\n                {name}[i * ({element_width}) +: ({element_width})] = value[((({count}) - 1 - i) * ({element_width})) +: ({element_width})];\n"
+            ));
+            output.push_str("        end\n    endfunction\n");
+        }
+    }
+
+    fn reverse_shape(&mut self, expression: &ast::Expr, value: &str) -> (String, String) {
+        if let Some(info) = self.expression_info(expression) {
+            match info.info.width() {
+                Width::Bits(width) if width > 0 => return (width.to_string(), "1".to_owned()),
+                Width::Array(count, element) => {
+                    let element_width = element
+                        .bit_count()
+                        .map(|width| width.to_string())
+                        .unwrap_or_else(|| format!("$bits({value}) / {count}"));
+                    return (count.to_string(), element_width);
+                }
+                Width::UnknownArray(_) => {
+                    let signal_dimensions = if let ast::Expr::Signal(signal) = expression {
+                        let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+                        if let [name] = names.as_slice() {
+                            self.symbolic_dimensions.get(name).cloned()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(dimensions) = signal_dimensions {
+                        let count = dimensions[0].clone();
+                        let element_width = if dimensions.len() == 1 {
+                            "1".to_owned()
+                        } else {
+                            dimensions[1..].join(" * ")
+                        };
+                        return (count, element_width);
+                    }
+                }
+                Width::Bits(_) | Width::UnknownBits | Width::Unknown | Width::Struct(_) => {}
+            }
+        }
+        if let ast::Expr::Signal(signal) = expression {
+            let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+            if let [name] = names.as_slice()
+                && let Some(dimensions) = self.symbolic_dimensions.get(name)
+            {
+                let count = dimensions[0].clone();
+                let element_width = if dimensions.len() == 1 {
+                    "1".to_owned()
+                } else {
+                    dimensions[1..].join(" * ")
+                };
+                return (count, element_width);
+            }
+        }
+        (format!("$bits({value})"), "1".to_owned())
     }
 
     fn param_sv(&self, name: &str) -> String {
@@ -649,7 +901,7 @@ impl<'a> ModuleTranslator<'a> {
         match stat {
             ast::Stat::Sig(signal) => {
                 let name = signal.name().map(|name| name.text()).unwrap_or_default();
-                let ty = self.declaration_type(signal.width(), signal.is_signed());
+                let ty = self.declaration_type_named(&name, signal.width(), signal.is_signed());
                 let sv_name = signal_name(&[name]);
                 sections
                     .declarations
@@ -741,7 +993,7 @@ impl<'a> ModuleTranslator<'a> {
         inherited_ports: &Connections,
     ) {
         let name = dff.name().map(|name| name.text()).unwrap_or_default();
-        let ty = self.declaration_type(dff.width(), dff.is_signed());
+        let ty = self.declaration_type_named(&name, dff.width(), dff.is_signed());
         let q = dff_name(&name, "q");
         let d = dff_name(&name, "d");
         let (params, ports) = self.collect_connections(
@@ -972,20 +1224,24 @@ impl<'a> ModuleTranslator<'a> {
             }
         }
 
-        let child_ports = self.child_ports(&child, &module, &instance_name, &rename);
+        let child_ports = self.child_ports(&child, &module, &instance_name, &rename, &counts);
         let mut port_connections = Vec::new();
         for port in &child_ports {
             let net = instance_port_name(&instance_name, &port.name);
-            let full_dims = array_dims
-                .iter()
-                .chain(port.dims.iter())
-                .cloned()
-                .collect::<String>();
+            let full_dims = if port.flat_width.is_some() {
+                port.dims.iter().cloned().collect::<String>()
+            } else {
+                array_dims
+                    .iter()
+                    .chain(port.dims.iter())
+                    .cloned()
+                    .collect::<String>()
+            };
             let net_declaration = format!("    {}{} {net};\n", port.base, spaced(&full_dims));
             let value = match ports.get(&port.name) {
                 None => {
                     sections.instance_declarations.push_str(&net_declaration);
-                    format!("{net}{index_suffix}")
+                    child_net_slice(&net, port, &index_names, &counts, &index_suffix)
                 }
                 Some(connection) if arrayed && connection.local => match port.direction {
                     lucid_analysis::Direction::InOut => format!(
@@ -996,10 +1252,35 @@ impl<'a> ModuleTranslator<'a> {
                         sections.instance_declarations.push_str(&net_declaration);
                         let value =
                             self.connection_value(connection, &port.name, false, SignalMode::Read);
+                        let value_width = connection
+                            .expr
+                            .as_ref()
+                            .and_then(|expression| self.expression_info(expression))
+                            .and_then(|info| info.info.value.width().bit_count());
+                        let child_width = port
+                            .flat_width
+                            .as_deref()
+                            .and_then(|width| width.trim().parse::<u64>().ok());
+                        let copies = counts
+                            .iter()
+                            .map(|count| count.trim().parse::<u64>().ok())
+                            .collect::<Option<Vec<_>>>()
+                            .map(|counts| counts.into_iter().product::<u64>());
+                        let total_width = child_width
+                            .zip(copies)
+                            .and_then(|(width, count)| width.checked_mul(count));
+                        let value = if value_width == child_width
+                            && total_width != value_width
+                            && copies.is_some_and(|copies| copies > 1)
+                        {
+                            format!("{{{}{{{value}}}}}", product_expression(&counts))
+                        } else {
+                            value
+                        };
                         sections
                             .assigns
                             .push_str(&format!("    assign {net} = {value};\n"));
-                        format!("{net}{index_suffix}")
+                        child_net_slice(&net, port, &index_names, &counts, &index_suffix)
                     }
                     lucid_analysis::Direction::Output => {
                         sections.instance_declarations.push_str(&net_declaration);
@@ -1008,7 +1289,7 @@ impl<'a> ModuleTranslator<'a> {
                         sections
                             .assigns
                             .push_str(&format!("    assign {target} = {net};\n"));
-                        format!("{net}{index_suffix}")
+                        child_net_slice(&net, port, &index_names, &counts, &index_suffix)
                     }
                 },
                 Some(connection) => {
@@ -1096,11 +1377,12 @@ impl<'a> ModuleTranslator<'a> {
     }
 
     fn child_ports(
-        &self,
+        &mut self,
         child: &ChildModule<'a>,
         module: &str,
         instance_name: &str,
         rename: &HashMap<String, String>,
+        instance_dimensions: &[String],
     ) -> Vec<ChildPort> {
         match child {
             ChildModule::Lucid(child_module, child_types) => {
@@ -1112,6 +1394,7 @@ impl<'a> ModuleTranslator<'a> {
                     .into_iter()
                     .filter_map(|port| {
                         let name = port.name()?.text();
+                        let width = port.width();
                         let direction = match port
                             .direction()
                             .and_then(|direction| direction.token())
@@ -1122,10 +1405,46 @@ impl<'a> ModuleTranslator<'a> {
                             Some("output") => lucid_analysis::Direction::Output,
                             _ => lucid_analysis::Direction::InOut,
                         };
-                        let (mut base, dims) =
-                            child_translator.declaration_parts(port.width(), port.is_signed());
-                        if let Some(struct_type) =
-                            self.instance_types.get(&format!("{instance_name}.{name}"))
+                        let instance_port = format!("{instance_name}.{name}");
+                        let shape = child_translator.struct_array_info_for_ast(
+                            &name,
+                            width.clone(),
+                            !instance_dimensions.is_empty(),
+                        );
+                        let flat_width = if let Some((type_width, width, dimensions)) = shape {
+                            let mut all_dimensions = instance_dimensions.to_vec();
+                            all_dimensions.extend(dimensions.iter().cloned());
+                            let mut parent_width = type_width.clone();
+                            for dimension in instance_dimensions.iter().rev() {
+                                parent_width = match dimension.parse::<u32>() {
+                                    Ok(size) => Width::Array(size, Box::new(parent_width)),
+                                    Err(_) => Width::UnknownArray(Box::new(parent_width)),
+                                };
+                            }
+                            self.signal_widths
+                                .insert(instance_port.clone(), parent_width);
+                            self.symbolic_dimensions
+                                .insert(instance_port.clone(), all_dimensions);
+                            let mut total_dimensions = instance_dimensions.to_vec();
+                            total_dimensions.push(width.clone());
+                            let total_width = product_expression(&total_dimensions);
+                            self.struct_array_widths
+                                .insert(instance_port.clone(), total_width.clone());
+                            self.flattened_signals.insert(instance_port.clone());
+                            Some((width, total_width))
+                        } else {
+                            None
+                        };
+                        let (mut base, mut dims) =
+                            child_translator.declaration_parts(width, port.is_signed());
+                        let flat_width = flat_width.map(|(width, total_width)| {
+                            base = "logic".to_owned();
+                            dims = vec![packed_dimension(&total_width)];
+                            width
+                        });
+                        if flat_width.is_none()
+                            && let Some(struct_type) =
+                                self.instance_types.get(&format!("{instance_name}.{name}"))
                         {
                             base = struct_type.clone();
                         }
@@ -1134,6 +1453,7 @@ impl<'a> ModuleTranslator<'a> {
                             direction,
                             base,
                             dims,
+                            flat_width,
                         })
                     })
                     .collect()
@@ -1154,6 +1474,7 @@ impl<'a> ModuleTranslator<'a> {
                         direction: port.direction,
                         base: format!("logic{}", if port.signed { " signed" } else { "" }),
                         dims,
+                        flat_width: None,
                     }
                 })
                 .collect(),
@@ -1328,7 +1649,8 @@ impl<'a> ModuleTranslator<'a> {
                     sv_name = format!("L_{}_{suffix}", name.text());
                     suffix += 1;
                 }
-                let ty = self.declaration_type(signal.width(), signal.is_signed());
+                let ty =
+                    self.declaration_type_named(&name.text(), signal.width(), signal.is_signed());
                 sections
                     .declarations
                     .push_str(&format!("    {ty} {sv_name};\n"));
@@ -1499,36 +1821,58 @@ impl<'a> ModuleTranslator<'a> {
             .get(3)
             .map(|value| format!("32'({})", self.expression(value)))
             .unwrap_or_else(|| "32'd1".to_owned());
-        let suffix = loop_name
-            .clone()
-            .unwrap_or_else(|| u32::from(repeat.syntax().text_range().start()).to_string());
+        let suffix = format!(
+            "{}_{}",
+            loop_name.as_deref().unwrap_or("loop"),
+            u32::from(repeat.syntax().text_range().start())
+        );
         let counter = format!("RC_{suffix}");
         let padding = "    ".repeat(indent);
         // Lucid repeat variables are unsigned 32-bit values, as in Labs.
+        output.push_str(&format!("{padding}begin : repeatBlock_{suffix}\n"));
         if let Some(name) = &loop_name {
             let variable = format!("R_{name}");
             output.push_str(&format!(
-                "{padding}for (logic [31:0] {variable} = {start}, {counter} = 32'd0; {counter} < {count}; {variable} = {variable} + {step}, {counter} = {counter} + 32'd1) begin\n"
+                "{}logic [31:0] {variable}, {counter};\n",
+                "    ".repeat(indent + 1)
             ));
             self.local_names.push((name.clone(), variable));
         } else {
             output.push_str(&format!(
-                "{padding}for (logic [31:0] {counter} = 32'd0; {counter} < {count}; {counter} = {counter} + 32'd1) begin\n"
+                "{}logic [31:0] {counter};\n",
+                "    ".repeat(indent + 1)
+            ));
+        }
+        output.push_str(&format!(
+            "{}for ({counter} = 32'd0; {counter} < {count}; {counter} = {counter} + 32'd1) begin\n",
+            "    ".repeat(indent + 1)
+        ));
+        if let Some(name) = &loop_name {
+            let variable = format!("R_{name}");
+            output.push_str(&format!(
+                "{}{} = {start} + ({counter} * {step});\n",
+                "    ".repeat(indent + 2),
+                variable
             ));
         }
         let scope = self.local_names.len();
         if let Some(block) = repeat.block() {
-            self.block(output, &block, indent + 1);
+            self.block(output, &block, indent + 2);
         }
         self.local_names.truncate(scope);
         if loop_name.is_some() {
             self.local_names.pop();
         }
-        output.push_str(&format!("{padding}end\n"));
+        output.push_str(&format!("{}end\n{padding}end\n", "    ".repeat(indent + 1)));
     }
 
     fn expression(&mut self, expression: &ast::Expr) -> String {
-        if let Some(info) = self.expression_info(expression)
+        let laid_out_struct_constant = matches!(expression, ast::Expr::StructConst(_))
+            && self.expression_info(expression).is_some_and(|info| {
+                matches!(info.info.value.width(), Width::Struct(id) if self.struct_layouts.contains_key(&id))
+            });
+        if !laid_out_struct_constant
+            && let Some(info) = self.expression_info(expression)
             && matches!(info.info.constness, Constness::Constant | Constness::Known)
             && let Some(literal) = constant_literal(&info.info.value)
         {
@@ -1744,18 +2088,47 @@ impl<'a> ModuleTranslator<'a> {
                 }
             }
             ast::Expr::StructConst(struct_const) => {
-                let members = struct_const
+                let values = struct_const
                     .members()
-                    .filter_map(|member| {
-                        Some(format!(
-                            "{}: {}",
-                            member.name()?.text(),
-                            self.expression(&member.value()?)
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("'{{{members}}}")
+                    .filter_map(|member| Some((member.name()?.text(), member.value()?)))
+                    .collect::<HashMap<_, _>>();
+                let structure = self.expression_info(expression).and_then(|info| {
+                    match info.info.value.width() {
+                        Width::Struct(id) => self.struct_layouts.get(&id).cloned(),
+                        _ => None,
+                    }
+                });
+                if let Some(structure) = structure {
+                    let values = structure
+                        .members
+                        .iter()
+                        .map(|member| {
+                            values
+                                .get(&member.name)
+                                .map(|value| self.expression(value))
+                                .unwrap_or_else(|| {
+                                    type_bit_count(&member.width, &self.struct_layouts)
+                                        .map(|width| format!("{width}'('x)"))
+                                        .unwrap_or_else(|| "'x".to_owned())
+                                })
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{{{values}}}")
+                } else {
+                    let members = struct_const
+                        .members()
+                        .filter_map(|member| {
+                            Some(format!(
+                                "{}: {}",
+                                member.name()?.text(),
+                                self.expression(&member.value()?)
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("'{{{members}}}")
+                }
             }
         }
     }
@@ -1770,21 +2143,22 @@ impl<'a> ModuleTranslator<'a> {
             .map(|value| self.expression(&value))
             .collect::<Vec<_>>();
         match (name.as_str(), args.as_slice()) {
-            ("$is_sim", []) => "1'b0".to_owned(),
+            ("$is_sim", []) => if self.simulation { "1'b1" } else { "1'b0" }.to_owned(),
             ("$reverse", [value]) => {
-                let slice_width = call
+                let argument = call
                     .args()
                     .next()
-                    .and_then(|argument| self.expression_info(&argument))
-                    .and_then(|info| match info.info.value.width() {
-                        Width::Array(_, element) => element.bit_count(),
-                        _ => Some(1),
-                    })
-                    .filter(|width| *width > 1);
-                match slice_width {
-                    Some(width) => format!("{{<<{width}{{{value}}}}}"),
-                    None => format!("{{<<{{{value}}}}}"),
-                }
+                    .expect("$reverse has one argument after semantic validation");
+                let (count, element_width) = self.reverse_shape(&argument, value);
+                let key = (count, element_width);
+                let helper = if let Some(helper) = self.reverse_functions.get(&key) {
+                    helper.clone()
+                } else {
+                    let helper = format!("_R_reverse_{}", self.reverse_functions.len());
+                    self.reverse_functions.insert(key.clone(), helper.clone());
+                    helper
+                };
+                format!("{helper}({value})")
             }
             ("$resize", [value, width]) => {
                 let width = call
@@ -1804,21 +2178,38 @@ impl<'a> ModuleTranslator<'a> {
                 .map(|width| width.to_string())
                 .unwrap_or_else(|| format!("$bits({value})")),
             ("$width", [value, _dimension]) => {
-                let dimension = call
-                    .args()
-                    .nth(1)
-                    .and_then(|dimension| WExpr::from_expr(&dimension))
-                    .map(|dimension| {
-                        format!(
-                            "({} + 1)",
-                            dimension.to_sv_with_context(
-                                &self.param_map,
-                                self.current_global.as_deref()
-                            )
-                        )
-                    })
-                    .unwrap_or_else(|| "1".to_owned());
-                format!("$size({value}, {dimension})")
+                let expressions = call.args().collect::<Vec<_>>();
+                let [base, dimension_expr] = expressions.as_slice() else {
+                    return "1'bx".to_owned();
+                };
+                let dimension = self
+                    .expression_info(dimension_expr)
+                    .and_then(|info| info.info.value.integer())
+                    .and_then(|dimension| dimension.to_usize())
+                    .map(|dimension| dimension + 1);
+                if let Some(size) =
+                    dimension.and_then(|dimension| self.known_dimension_size(base, dimension))
+                {
+                    size
+                } else {
+                    let dimension = dimension.map_or_else(
+                        || {
+                            WExpr::from_expr(dimension_expr)
+                                .map(|dimension| {
+                                    format!(
+                                        "({} + 1)",
+                                        dimension.to_sv_with_context(
+                                            &self.param_map,
+                                            self.current_global.as_deref()
+                                        )
+                                    )
+                                })
+                                .unwrap_or_else(|| "1".to_owned())
+                        },
+                        |dimension| dimension.to_string(),
+                    );
+                    format!("$size({value}, {dimension})")
+                }
             }
             ("$cdiv", [numerator, denominator]) => {
                 format!("((({numerator}) + ({denominator}) - 1) / ({denominator}))")
@@ -2057,31 +2448,124 @@ impl<'a> ModuleTranslator<'a> {
     }
 
     fn signal_with(&mut self, signal: &ast::Signal, mode: SignalMode) -> String {
-        let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+        let names = signal
+            .names()
+            .flat_map(|name| {
+                name.text()
+                    .split('.')
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
         // Names and selections may alternate, as in `points[2].x`.
         let mut head = Vec::new();
         let mut rest = Vec::new();
         for child in signal.syntax().children() {
             if let Some(name) = ast::Name::cast(child.clone()) {
                 if rest.is_empty() {
-                    head.push(name.text());
+                    head.extend(name.text().split('.').map(str::to_owned));
                 } else {
-                    rest.push(Ok(name.text()));
+                    rest.extend(name.text().split('.').map(|name| Ok(name.to_owned())));
                 }
             } else if let Some(selection) = ast::BitSelection::cast(child) {
                 rest.push(Err(selection));
             }
         }
+        if let Some(prefix_len) = self.struct_member_prefix_len(&head) {
+            let members = head.split_off(prefix_len);
+            rest.splice(0..0, members.into_iter().map(Ok));
+        }
         let mut value = self.named_signal(&head, mode);
-        for segment in rest {
-            match segment {
+        let mut current_path = head.join(".");
+        let mut index = 0;
+        while index < rest.len() {
+            match &rest[index] {
                 Ok(member) => {
+                    self.resolve_struct_member_width(&current_path);
+                    let selection_count = rest[index + 1..]
+                        .iter()
+                        .take_while(|segment| segment.is_err())
+                        .count();
+                    let after = rest[index + 1..index + 1 + selection_count]
+                        .iter()
+                        .filter_map(|segment| segment.as_ref().err())
+                        .collect::<Vec<_>>();
+                    if self.flattened_signals.contains(&current_path)
+                        && let Some(flattened) = self.packed_struct_member_selection(
+                            &value,
+                            &current_path,
+                            member,
+                            &[],
+                            &after,
+                        )
+                    {
+                        value = flattened;
+                        current_path.push('.');
+                        current_path.push_str(member);
+                        index += selection_count + 1;
+                        continue;
+                    }
                     value.push('.');
-                    value.push_str(&member);
+                    value.push_str(member);
+                    current_path.push('.');
+                    current_path.push_str(member);
+                    index += 1;
                 }
-                Err(selection) => {
+                Err(_) => {
+                    self.resolve_struct_member_width(&current_path);
+                    let selection_count = rest[index..]
+                        .iter()
+                        .take_while(|segment| segment.is_err())
+                        .count();
+                    let selections = rest[index..index + selection_count]
+                        .iter()
+                        .filter_map(|segment| segment.as_ref().err())
+                        .collect::<Vec<_>>();
+                    let is_flat = self.flattened_signals.contains(&current_path);
+                    if is_flat && let Some(Ok(member)) = rest.get(index + selection_count) {
+                        let post_start = index + selection_count + 1;
+                        let post_count = rest[post_start..]
+                            .iter()
+                            .take_while(|segment| segment.is_err())
+                            .count();
+                        let post = rest[post_start..post_start + post_count]
+                            .iter()
+                            .filter_map(|segment| segment.as_ref().err())
+                            .collect::<Vec<_>>();
+                        if let Some(flattened) = self.packed_struct_member_selection(
+                            &value,
+                            &current_path,
+                            member,
+                            &selections,
+                            &post,
+                        ) {
+                            value = flattened;
+                            current_path.push('.');
+                            current_path.push_str(member);
+                            index += selection_count + 1 + post_count;
+                            continue;
+                        }
+                    }
+                    if is_flat
+                        && let Some(flattened) =
+                            self.packed_array_selection(&value, &selections, &current_path)
+                    {
+                        value = flattened;
+                        index += selection_count;
+                        continue;
+                    }
                     let base = value.clone();
-                    value.push_str(&self.selection(&selection, &base));
+                    let mut dimension = 1;
+                    for selection in &selections {
+                        value.push_str(&self.selection_with_dimension(
+                            selection,
+                            &base,
+                            &current_path,
+                            dimension,
+                        ));
+                        dimension += selection.array_indices().count();
+                    }
+                    index += selection_count;
                 }
             }
         }
@@ -2089,6 +2573,310 @@ impl<'a> ModuleTranslator<'a> {
             value = format!("$signed({value})");
         }
         value
+    }
+
+    fn struct_member_prefix_len(&self, names: &[String]) -> Option<usize> {
+        for prefix_len in (1..names.len()).rev() {
+            let name = names[..prefix_len].join(".");
+            let Some(width) = self.signal_widths.get(&name) else {
+                continue;
+            };
+            let mut element = width;
+            while let Width::Array(_, next) | Width::UnknownArray(next) = element {
+                element = next;
+            }
+            let Width::Struct(struct_id) = element else {
+                continue;
+            };
+            if self.struct_layouts.get(struct_id).is_some_and(|structure| {
+                structure
+                    .members
+                    .iter()
+                    .any(|member| member.name == names[prefix_len])
+            }) {
+                return Some(prefix_len);
+            }
+        }
+        None
+    }
+
+    fn resolve_struct_member_width(&mut self, path: &str) {
+        if self.signal_widths.contains_key(path) {
+            return;
+        }
+        let Some((parent, member_name)) = path.rsplit_once('.') else {
+            return;
+        };
+        let parent_is_flat = self.flattened_signals.contains(parent);
+        let Some(parent_width) = self.signal_widths.get(parent) else {
+            return;
+        };
+        let mut element = parent_width;
+        while let Width::Array(_, next) | Width::UnknownArray(next) = element {
+            element = next;
+        }
+        let Width::Struct(struct_id) = element else {
+            return;
+        };
+        let Some(member) = self.struct_layouts.get(struct_id).and_then(|structure| {
+            structure
+                .members
+                .iter()
+                .find(|member| member.name == member_name)
+        }) else {
+            return;
+        };
+        self.signal_widths
+            .insert(path.to_owned(), member.width.clone());
+        if parent_is_flat {
+            self.flattened_signals.insert(path.to_owned());
+        }
+    }
+
+    fn packed_struct_member_selection(
+        &mut self,
+        base: &str,
+        parent_path: &str,
+        member_name: &str,
+        before: &[&ast::BitSelection],
+        after: &[&ast::BitSelection],
+    ) -> Option<String> {
+        let parent_width = self.signal_widths.get(parent_path)?.clone();
+        let parent_dimensions = self.packed_dimensions(parent_path, &parent_width);
+        let mut leaf = &parent_width;
+        while let Width::Array(_, element) | Width::UnknownArray(element) = leaf {
+            leaf = element;
+        }
+        let Width::Struct(struct_id) = leaf else {
+            return None;
+        };
+        let struct_id = *struct_id;
+        let struct_width = type_bit_count(leaf, &self.struct_layouts)?;
+        let (parent_offset, parent_selection_width) = if parent_dimensions.is_empty() {
+            ("0".to_owned(), struct_width.to_string())
+        } else {
+            self.packed_array_offset(base, before, parent_path, &parent_width, &parent_dimensions)?
+        };
+        if parent_selection_width != struct_width.to_string() {
+            return None;
+        }
+        let (member_type, low_width) = {
+            let structure = self.struct_layouts.get(&struct_id)?;
+            let member_index = structure
+                .members
+                .iter()
+                .position(|member| member.name == member_name)?;
+            let member_type = structure.members[member_index].width.clone();
+            let low_width =
+                structure.members[member_index + 1..]
+                    .iter()
+                    .try_fold(0u32, |width, member| {
+                        type_bit_count(&member.width, &self.struct_layouts)
+                            .and_then(|member_width| width.checked_add(member_width))
+                    })?;
+            (member_type, low_width)
+        };
+        let member_path = format!("{parent_path}.{member_name}");
+        self.signal_widths
+            .insert(member_path.clone(), member_type.clone());
+        let dimensions = self.packed_dimensions(&member_path, &member_type);
+        let member_width = type_bit_count(&member_type, &self.struct_layouts)?;
+        let (member_offset, selected_width) = if after.is_empty() {
+            ("0".to_owned(), member_width.to_string())
+        } else {
+            self.packed_array_offset(base, after, &member_path, &member_type, &dimensions)?
+        };
+        let index = after
+            .iter()
+            .flat_map(|selection| selection.array_indices())
+            .count()
+            + 1;
+        let offset = [parent_offset, low_width.to_string(), member_offset]
+            .into_iter()
+            .filter(|offset| offset != "0")
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let offset = if offset.is_empty() {
+            "0".to_owned()
+        } else {
+            offset
+        };
+        if let Some(selector) = after
+            .iter()
+            .find_map(|selection| selection.fixed_width_selectors().next())
+        {
+            let expressions = selector.exprs().collect::<Vec<_>>();
+            let [start, width] = expressions.as_slice() else {
+                return None;
+            };
+            let start = self.selection_index(start, base, &member_path, index);
+            let width = self.expression(width);
+            let direction = selector
+                .direction()
+                .map(|direction| direction.text().to_owned())
+                .unwrap_or_else(|| "+".to_owned());
+            return Some(format!(
+                "{base}[(({offset}) + ({start})){direction}:({width})]"
+            ));
+        }
+        if let Some(selector) = after
+            .iter()
+            .find_map(|selection| selection.const_selectors().next())
+        {
+            let expressions = selector.exprs().collect::<Vec<_>>();
+            let [high, low] = expressions.as_slice() else {
+                return None;
+            };
+            let high = self.selection_index(high, base, &member_path, index);
+            let low = self.selection_index(low, base, &member_path, index);
+            let width = format!("(({high}) - ({low}) + 1)");
+            return Some(format!("{base}[(({offset}) + ({low})) +: {width}]"));
+        }
+        if selected_width == "1" {
+            Some(format!("{base}[{offset}]"))
+        } else {
+            Some(format!("{base}[({offset}) +: ({selected_width})]"))
+        }
+    }
+
+    fn packed_array_selection(
+        &mut self,
+        base: &str,
+        selections: &[&ast::BitSelection],
+        lucid_base: &str,
+    ) -> Option<String> {
+        let root = lucid_base;
+        let width = self.signal_widths.get(root)?.clone();
+        let dimensions = self.packed_dimensions(root, &width);
+        if dimensions.is_empty() {
+            return None;
+        }
+        let (index, selected_width) =
+            self.packed_array_offset(base, selections, lucid_base, &width, &dimensions)?;
+        if let Some(selector) = selections
+            .iter()
+            .find_map(|selection| selection.fixed_width_selectors().next())
+        {
+            let expressions = selector.exprs().collect::<Vec<_>>();
+            let [start, width] = expressions.as_slice() else {
+                return None;
+            };
+            let dimension = selections
+                .iter()
+                .map(|selection| selection.array_indices().count())
+                .sum::<usize>()
+                + 1;
+            let start = self.selection_index(start, base, lucid_base, dimension);
+            let width = self.expression(width);
+            let direction = selector
+                .direction()
+                .map(|direction| direction.text().to_owned())
+                .unwrap_or_else(|| "+".to_owned());
+            return Some(format!(
+                "{base}[(({index}) + ({start})){direction}:({width})]"
+            ));
+        }
+        if let Some(selector) = selections
+            .iter()
+            .find_map(|selection| selection.const_selectors().next())
+        {
+            let expressions = selector.exprs().collect::<Vec<_>>();
+            let [high, low] = expressions.as_slice() else {
+                return None;
+            };
+            let dimension = selections
+                .iter()
+                .map(|selection| selection.array_indices().count())
+                .sum::<usize>()
+                + 1;
+            let high = self.selection_index(high, base, lucid_base, dimension);
+            let low = self.selection_index(low, base, lucid_base, dimension);
+            let width = format!("(({high}) - ({low}) + 1)");
+            return Some(format!("{base}[(({index}) + ({low})) +: {width}]"));
+        }
+        if selected_width == "1" {
+            Some(format!("{base}[{index}]"))
+        } else {
+            Some(format!("{base}[{index} +: ({selected_width})]"))
+        }
+    }
+
+    fn packed_array_offset(
+        &mut self,
+        base: &str,
+        selections: &[&ast::BitSelection],
+        lucid_base: &str,
+        width: &Width,
+        dimensions: &[String],
+    ) -> Option<(String, String)> {
+        let indices = selections
+            .iter()
+            .flat_map(|selection| selection.array_indices())
+            .collect::<Vec<_>>();
+        let has_bit_selector = selections.iter().any(|selection| {
+            selection.const_selectors().next().is_some()
+                || selection.fixed_width_selectors().next().is_some()
+        });
+        if (indices.is_empty() && !has_bit_selector) || indices.len() > dimensions.len() {
+            return None;
+        }
+        let leaf_width = self.packed_leaf_width(width, dimensions.len())?;
+        let mut terms = Vec::with_capacity(indices.len());
+        for (index, expression) in indices.iter().enumerate() {
+            let expression = expression.expr()?;
+            let index_value = self.selection_index(&expression, base, lucid_base, index + 1);
+            let stride = product_width(&dimensions[index + 1..], leaf_width);
+            terms.push(format!("({index_value}) * ({stride})"));
+        }
+        let offset = if terms.is_empty() {
+            "0".to_owned()
+        } else {
+            terms.join(" + ")
+        };
+        let selected_width = product_width(&dimensions[indices.len()..], leaf_width);
+        Some((offset, selected_width))
+    }
+
+    fn packed_dimensions(&self, name: &str, width: &Width) -> Vec<String> {
+        let root = name
+            .strip_suffix(".d")
+            .or_else(|| name.strip_suffix(".q"))
+            .unwrap_or(name);
+        self.symbolic_dimensions
+            .get(root)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut dimensions = Vec::new();
+                let mut current = width;
+                loop {
+                    match current {
+                        Width::Array(length, element) => {
+                            dimensions.push(length.to_string());
+                            current = element;
+                        }
+                        Width::UnknownArray(_) | Width::UnknownBits | Width::Unknown => break,
+                        Width::Bits(bits) if *bits > 1 => {
+                            dimensions.push(bits.to_string());
+                            break;
+                        }
+                        Width::Bits(_) | Width::Struct(_) => break,
+                    }
+                }
+                dimensions
+            })
+    }
+
+    fn packed_leaf_width(&self, width: &Width, dimensions: usize) -> Option<u32> {
+        let mut current = width;
+        for _ in 0..dimensions {
+            current = match current {
+                Width::Array(_, element) | Width::UnknownArray(element) => element,
+                Width::Bits(_) | Width::UnknownBits | Width::Unknown => return Some(1),
+                Width::Struct(_) => return None,
+            };
+        }
+        type_bit_count(current, &self.struct_layouts)
+            .or_else(|| matches!(current, Width::UnknownBits | Width::Unknown).then_some(1))
     }
 
     /// Uses the checker's signedness so translated reads agree with Lucid evaluation.
@@ -2152,6 +2940,10 @@ impl<'a> ModuleTranslator<'a> {
             {
                 return with_members(dff_name(first, field), members);
             }
+            members if self.dffs.contains(first) && !members.is_empty() => {
+                let field = if mode == SignalMode::Write { "d" } else { "q" };
+                return with_members(dff_name(first, field), members);
+            }
             [port, members @ ..] if self.instances.contains(first) => {
                 return with_members(instance_port_name(first, port), members);
             }
@@ -2178,28 +2970,32 @@ impl<'a> ModuleTranslator<'a> {
         self.enum_widths.get(&name).copied()
     }
 
-    fn selection(&mut self, selection: &ast::BitSelection, base: &str) -> String {
+    fn selection_with_dimension(
+        &mut self,
+        selection: &ast::BitSelection,
+        base: &str,
+        lucid_base: &str,
+        mut dimension: usize,
+    ) -> String {
         let mut result = String::new();
-        // SystemVerilog dimension numbers for `$size`, counted from the outermost dimension.
-        let mut dimension = 1;
         for child in selection.syntax().children() {
             if let Some(index) = ast::ArrayIndex::cast(child.clone()) {
                 if let Some(expression) = index.expr() {
-                    let value = self.selection_index(&expression, base, dimension);
+                    let value = self.selection_index(&expression, base, lucid_base, dimension);
                     result.push_str(&format!("[{value}]"));
                 }
                 dimension += 1;
             } else if let Some(selector) = ast::BitSelectorConst::cast(child.clone()) {
                 let expressions = selector.exprs().collect::<Vec<_>>();
                 if let [high, low] = expressions.as_slice() {
-                    let high = self.selection_index(high, base, dimension);
-                    let low = self.selection_index(low, base, dimension);
+                    let high = self.selection_index(high, base, lucid_base, dimension);
+                    let low = self.selection_index(low, base, lucid_base, dimension);
                     result.push_str(&format!("[{high}:{low}]"));
                 }
             } else if let Some(selector) = ast::BitSelectorFixWidth::cast(child) {
                 let expressions = selector.exprs().collect::<Vec<_>>();
                 if let [start, width] = expressions.as_slice() {
-                    let start = self.selection_index(start, base, dimension);
+                    let start = self.selection_index(start, base, lucid_base, dimension);
                     let direction = selector
                         .direction()
                         .map(|direction| direction.text().to_string())
@@ -2213,30 +3009,155 @@ impl<'a> ModuleTranslator<'a> {
     }
 
     /// Lucid counts negative signed indices from the end, like Labs' `absString`.
-    fn selection_index(&mut self, expression: &ast::Expr, base: &str, dimension: usize) -> String {
+    fn selection_index(
+        &mut self,
+        expression: &ast::Expr,
+        base: &str,
+        lucid_base: &str,
+        dimension: usize,
+    ) -> String {
         let signed = self.expression_signed(expression);
+        let size = self.known_dimension_size_for_name(lucid_base, dimension);
         if signed
             && let Some(info) = self.expression_info(expression)
             && info.info.constness.is_known()
             && let Some(value) = info.info.value.integer()
         {
             return if value < BigInt::from(0) {
-                format!("($size({base}, {dimension}) - {})", -value)
+                let offset = -value;
+                match size {
+                    Some(size) => format!("(({size}) - {offset})"),
+                    None => format!("($size({base}, {dimension}) - {offset})"),
+                }
             } else {
                 value.to_string()
             };
         }
         let value = self.expression(expression);
         if signed {
-            format!("(({value}) < 0 ? $size({base}, {dimension}) + ({value}) : ({value}))")
+            size.map_or_else(
+                || format!("(({value}) < 0 ? $size({base}, {dimension}) + ({value}) : ({value}))"),
+                |size| format!("(({value}) < 0 ? ({size}) + ({value}) : ({value}))"),
+            )
         } else {
             value
         }
     }
 
+    fn known_dimension_size_for_name(&self, name: &str, dimension: usize) -> Option<String> {
+        let declaration_name = name
+            .strip_suffix(".q")
+            .or_else(|| name.strip_suffix(".d"))
+            .unwrap_or(name);
+        self.symbolic_dimensions
+            .get(declaration_name)
+            .and_then(|dimensions| dimensions.get(dimension.checked_sub(1)?))
+            .cloned()
+    }
+
+    fn known_dimension_size(&self, expression: &ast::Expr, dimension: usize) -> Option<String> {
+        if let ast::Expr::Signal(signal) = expression
+            && signal.bit_selection().is_none()
+        {
+            let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+            if let Some(size) = self.known_dimension_size_for_name(&names.join("."), dimension) {
+                return Some(size);
+            }
+        }
+        let width = self.expression_info(expression)?.info.value.width();
+        width_dimension_size(&width, dimension).map(|size| size.to_string())
+    }
+
     fn declaration_type(&mut self, width: Option<ast::SignalWidth>, signed: bool) -> String {
         let (base, dims) = self.declaration_parts(width, signed);
         format!("{base}{}", spaced(&dims.concat()))
+    }
+
+    fn declaration_type_named(
+        &mut self,
+        name: &str,
+        width: Option<ast::SignalWidth>,
+        signed: bool,
+    ) -> String {
+        let declaration_name = name
+            .strip_suffix(".d")
+            .or_else(|| name.strip_suffix(".q"))
+            .unwrap_or(name);
+        if let Some(width) = self
+            .struct_array_widths
+            .get(name)
+            .or_else(|| self.struct_array_widths.get(declaration_name))
+            .or_else(|| self.struct_array_widths.get(&format!("{name}.d")))
+            .or_else(|| self.struct_array_widths.get(&format!("{name}.q")))
+            .cloned()
+        {
+            format!("logic [({width})-1:0]")
+        } else if let Some((_, width, _)) =
+            self.struct_array_info_for_ast(name, width.clone(), false)
+        {
+            format!("logic [({width})-1:0]")
+        } else {
+            self.declaration_type(width, signed)
+        }
+    }
+
+    fn struct_array_info_for_ast(
+        &mut self,
+        name: &str,
+        syntax_width: Option<ast::SignalWidth>,
+        allow_scalar: bool,
+    ) -> Option<(Width, String, Vec<String>)> {
+        let typed_width = self
+            .types
+            .declarations
+            .iter()
+            .find(|declaration| declaration.name == name)
+            .map(|declaration| declaration.width.clone())?;
+        let dimensions = syntax_width?
+            .array_sizes()
+            .filter_map(|dimension| dimension.expr())
+            .map(|expression| self.dimension_value(&expression))
+            .collect::<Vec<_>>();
+        let mut element = &typed_width;
+        while let Width::Array(_, next) | Width::UnknownArray(next) = element {
+            element = next;
+        }
+        let is_struct = matches!(element, Width::Struct(_));
+        if dimensions.is_empty() && !is_struct && !allow_scalar {
+            return None;
+        }
+        let leaf_width = if is_struct {
+            type_bit_count(element, &self.struct_layouts)?
+        } else {
+            self.packed_leaf_width(&typed_width, dimensions.len())?
+        };
+        let total_width = type_bit_count(&typed_width, &self.struct_layouts)
+            .map(|width| width.to_string())
+            .unwrap_or_else(|| product_width(&dimensions, leaf_width));
+        Some((typed_width, total_width, dimensions))
+    }
+
+    fn struct_array_size(&self, name: &str, width: &Width) -> Option<String> {
+        let dimensions = self.packed_dimensions(name, width);
+        let mut element = width;
+        while let Width::Array(_, next) | Width::UnknownArray(next) = element {
+            element = next;
+        }
+        let is_struct = matches!(element, Width::Struct(_));
+        if dimensions.is_empty() && !is_struct {
+            return None;
+        }
+        if dimensions.len() <= 1 && !is_struct {
+            return None;
+        }
+        let leaf_width = if is_struct {
+            type_bit_count(element, &self.struct_layouts)?
+        } else {
+            self.packed_leaf_width(width, dimensions.len())?
+        };
+        type_bit_count(width, &self.struct_layouts)
+            .map(|width| width.to_string())
+            .or_else(|| Some(product_width(&dimensions, leaf_width)))
     }
 
     /// The element type and packed dimensions (outermost first) of a declaration.
@@ -2292,6 +3213,55 @@ impl<'a> ModuleTranslator<'a> {
     }
 }
 
+fn width_dimension_size(width: &Width, dimension: usize) -> Option<u32> {
+    if dimension == 0 {
+        return None;
+    }
+    match (width, dimension) {
+        (Width::Bits(bits), 1) => Some(*bits),
+        (Width::Array(length, _), 1) => Some(*length),
+        (Width::Array(_, element), dimension) => width_dimension_size(element, dimension - 1),
+        _ => None,
+    }
+}
+
+fn type_bit_count(width: &Width, structs: &HashMap<u32, StructType>) -> Option<u32> {
+    fn count(
+        width: &Width,
+        structs: &HashMap<u32, StructType>,
+        visiting: &mut HashSet<u32>,
+    ) -> Option<u32> {
+        match width {
+            Width::Bits(bits) => Some(*bits),
+            Width::Array(length, element) => {
+                count(element, structs, visiting)?.checked_mul(*length)
+            }
+            Width::Struct(id) => {
+                if !visiting.insert(*id) {
+                    return None;
+                }
+                let structure = structs.get(id)?;
+                let bits = structure.members.iter().try_fold(0u32, |total, member| {
+                    total.checked_add(count(&member.width, structs, visiting)?)
+                });
+                visiting.remove(id);
+                bits
+            }
+            Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+        }
+    }
+
+    count(width, structs, &mut HashSet::new())
+}
+
+fn product_width(dimensions: &[String], leaf_width: u32) -> String {
+    let mut factors = dimensions.to_vec();
+    if leaf_width != 1 || factors.is_empty() {
+        factors.push(leaf_width.to_string());
+    }
+    factors.join(" * ")
+}
+
 enum ChildModule<'a> {
     Lucid(ast::Module, &'a ModuleTypes),
     External(lucid_analysis::ModuleInterface),
@@ -2302,6 +3272,37 @@ fn packed_dimension(size: &str) -> String {
     match size.trim().parse::<u64>() {
         Ok(size) if size > 0 => format!("[{}:0]", size - 1),
         _ => format!("[({size})-1:0]"),
+    }
+}
+
+fn product_expression(factors: &[String]) -> String {
+    factors.join(" * ")
+}
+
+fn child_net_slice(
+    net: &str,
+    port: &ChildPort,
+    index_names: &[String],
+    counts: &[String],
+    index_suffix: &str,
+) -> String {
+    let Some(width) = &port.flat_width else {
+        return format!("{net}{index_suffix}");
+    };
+    if counts.is_empty() {
+        return net.to_owned();
+    }
+    let mut terms = Vec::new();
+    for (index, variable) in index_names.iter().enumerate() {
+        let mut stride = counts[index + 1..].to_vec();
+        stride.push(width.clone());
+        terms.push(format!("({variable}) * ({})", product_expression(&stride)));
+    }
+    let offset = terms.join(" + ");
+    if width == "1" {
+        format!("{net}[{offset}]")
+    } else {
+        format!("{net}[{offset} +: ({width})]")
     }
 }
 
@@ -2458,7 +3459,7 @@ mod tests {
     use alchitry_diagnostics::FileId;
     use lucid_analysis::{AnalysisDatabase, Project, SourceFile};
 
-    use crate::translate;
+    use crate::{TranslateOptions, translate, translate_with};
 
     #[test]
     fn translates_parameterized_module_and_round_trips_names() {
@@ -2545,11 +3546,11 @@ mod tests {
             ".out(out)",
             "genvar idx_0_arrayed;",
             "for (idx_0_arrayed = 0; idx_0_arrayed < COUNT; idx_0_arrayed = idx_0_arrayed + 1)",
-            "logic [(COUNT)-1:0][3:0] M_arrayed_a;",
+            "logic [(COUNT * 4)-1:0] M_arrayed_a;",
             "assign M_arrayed_a = many;",
-            ".a(M_arrayed_a[idx_0_arrayed])",
+            ".a(M_arrayed_a[(idx_0_arrayed) * (4) +: (4)])",
             "assign outs = M_arrayed_out;",
-            ".out(M_arrayed_out[idx_0_arrayed])",
+            ".out(M_arrayed_out[(idx_0_arrayed) * (4) +: (4)])",
         ] {
             assert!(
                 top.text.contains(expected),
@@ -2606,7 +3607,10 @@ mod tests {
         assert!(text.contains("logic signed [7:0] header"));
         assert!(text.contains("input T_Packet input_data"), "{text}");
         assert!(text.contains("input_data.header"));
-        assert!(text.contains("'{header: input_data.header, payload: input_data.payload}"));
+        assert!(
+            text.contains("'{header: input_data.header, payload: input_data.payload}"),
+            "{text}"
+        );
         let analysis = sv_adapter::analyze(
             &[sv_adapter::SvSource {
                 file: FileId(28),
@@ -2665,7 +3669,7 @@ mod tests {
             .unwrap();
         // Constant global values fold to sized literals, as Labs does for constant expressions.
         assert!(
-            module.text.contains("input logic [7:0] data"),
+            module.text.contains("input logic [(8)-1:0] data"),
             "{}",
             module.text
         );
@@ -2733,7 +3737,9 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("reversed = {<<{data}}"));
+        assert!(text.contains("reversed = _R_reverse_0(data)"), "{text}");
+        assert!(text.contains("for (i = 0; i < (8); i = i + 1)"), "{text}");
+        assert!(!text.contains("{<<"), "{text}");
         assert!(text.contains("size = 4'b1000"), "{text}");
         assert!(text.contains("resized = 4'(data)"));
         let analysis = sv_adapter::analyze(
@@ -2753,6 +3759,147 @@ mod tests {
             "{:#?}",
             analysis.diagnostics
         );
+    }
+
+    #[test]
+    fn translation_options_control_is_sim() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(63),
+            PathBuf::from("src/simulation.luc"),
+            "module simulation (output sim) {\n    always {\n        sim = $is_sim()\n    }\n}\n"
+                .to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let build = translate(&db, project);
+        let simulation = translate_with(&db, project, &TranslateOptions { simulation: true });
+
+        assert!(build.files[0].text.contains("sim = 1'b0"));
+        assert!(simulation.files[0].text.contains("sim = 1'b1"));
+    }
+
+    #[test]
+    fn reverse_uses_packed_array_shape_and_symbolic_dimensions() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(64),
+            PathBuf::from("src/reverse_array.luc"),
+            "module reverse_array #(COUNT = 3, WIDTH = 8) (input data[COUNT][WIDTH], output reversed[COUNT][WIDTH]) {\n    always {\n        reversed = $reverse(data)\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let text = &translated.files[0].text;
+        assert!(text.contains("reversed = _R_reverse_0(data)"), "{text}");
+        assert!(text.contains("(COUNT) * (WIDTH)"), "{text}");
+        assert!(text.contains("i < (COUNT)"), "{text}");
+        assert!(!text.contains("{<<"), "{text}");
+    }
+
+    #[test]
+    fn known_array_dimensions_are_used_for_widths_and_negative_selections() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(65),
+            PathBuf::from("src/dimensions.luc"),
+            "module dimensions #(COUNT = 3, WIDTH = 8) (input data[COUNT][WIDTH], signed input index[4], output size[4], output selected[WIDTH]) {\n    always {\n        size = $width(data, 0)\n        selected = data[index]\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let text = &translated.files[0].text;
+        assert!(text.contains("size = $unsigned("), "{text}");
+        assert!(text.contains("(COUNT) + ($signed(index))"), "{text}");
+        assert!(!text.contains("$size(data"), "{text}");
+    }
+
+    #[test]
+    fn packed_struct_member_after_dynamic_array_index_is_flattened() {
+        let db = AnalysisDatabase::default();
+        let global = SourceFile::new(
+            &db,
+            FileId(66),
+            PathBuf::from("src/structs.luc"),
+            "global Bus {\n    struct word {\n        high[4],\n        low[2]\n    }\n}\n"
+                .to_owned(),
+        );
+        let source = SourceFile::new(
+            &db,
+            FileId(67),
+            PathBuf::from("src/struct_array.luc"),
+            "module struct_array #(COUNT = 3) (input data[COUNT]<Bus.word>, signed input index[4], output value[4]) {\n    always {\n        value = data[index].high\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![global, source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let text = translated
+            .files
+            .iter()
+            .find(|file| file.name == "struct_array.sv")
+            .unwrap()
+            .text
+            .as_str();
+        assert!(text.contains("$signed(index)"), "{text}");
+        assert!(text.contains("(6) + 2) +: (4)]"), "{text}");
+        assert!(text.contains("logic [(COUNT * 6)-1:0] data"), "{text}");
+    }
+
+    #[test]
+    fn scalar_struct_ports_are_flattened_and_member_accesses_use_bit_offsets() {
+        let db = AnalysisDatabase::default();
+        let global = SourceFile::new(
+            &db,
+            FileId(68),
+            PathBuf::from("src/scalar_struct.luc"),
+            "global Bus {\n    struct word {\n        high[4],\n        low[2]\n    }\n}\n"
+                .to_owned(),
+        );
+        let source = SourceFile::new(
+            &db,
+            FileId(69),
+            PathBuf::from("src/scalar_struct_top.luc"),
+            "module scalar_struct_top (input data<Bus.word>, output high[4]) {\n    always { high = data.high }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![global, source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let text = translated
+            .files
+            .iter()
+            .find(|file| file.name == "scalar_struct_top.sv")
+            .unwrap()
+            .text
+            .as_str();
+        assert!(text.contains("logic [(6)-1:0] data"), "{text}");
+        assert!(text.contains("high = data[(2) +: (4)]"), "{text}");
     }
 
     #[test]

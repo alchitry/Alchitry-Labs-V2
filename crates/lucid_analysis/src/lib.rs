@@ -12,6 +12,7 @@ mod names;
 mod scope;
 mod signature;
 mod syntax;
+mod target;
 pub mod value;
 
 pub use check::{
@@ -33,6 +34,7 @@ pub use signature::{
     module_signature,
 };
 pub use syntax::parse_file;
+pub use target::target_interface;
 pub use top_interface::{TopInterface, top_interface};
 
 mod top_interface;

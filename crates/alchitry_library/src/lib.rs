@@ -1,15 +1,20 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use alchitry_boards::FpgaFamily;
+use flate2::read::GzDecoder;
 use include_dir::{Dir, DirEntry, include_dir};
 use serde::Deserialize;
+
+include!(concat!(env!("OUT_DIR"), "/primitive_models.rs"));
 
 static COMPONENTS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/library/components");
 const XILINX_STUBS: &str = include_str!("../library/primitives/xilinx_7series/stubs.v");
 const ICE40_STUBS: &str = include_str!("../library/primitives/ice40/stubs.v");
+const ICE40_MODELS: &str = include_str!("../library/primitives/ice40/cells_sim.v");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComponentSource {
@@ -158,6 +163,72 @@ impl ComponentLibrary {
         }
         stubs
     }
+
+    pub fn primitive_model(&self, family: FpgaFamily, module: &str) -> Option<String> {
+        match family {
+            FpgaFamily::Artix7 => decode_xilinx_model(module),
+            FpgaFamily::Ice40 if module.starts_with("SB_") => Some(ICE40_MODELS.to_owned()),
+            FpgaFamily::Ice40 => None,
+        }
+    }
+
+    pub fn primitive_models(
+        &self,
+        family: Option<FpgaFamily>,
+        modules: &[String],
+    ) -> Vec<(String, String)> {
+        let xilinx_names = XILINX_MODELS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<std::collections::HashSet<_>>();
+        let want_xilinx = family == Some(FpgaFamily::Artix7)
+            || (family.is_none()
+                && modules
+                    .iter()
+                    .any(|name| xilinx_names.contains(name.as_str())));
+        let want_ice40 = family == Some(FpgaFamily::Ice40)
+            || (family.is_none() && modules.iter().any(|name| name.starts_with("SB_")));
+        let mut result = Vec::new();
+
+        if want_xilinx {
+            let mut pending = modules
+                .iter()
+                .filter(|name| xilinx_names.contains(name.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            pending.push("glbl".to_owned());
+            let mut included = std::collections::HashSet::new();
+            while let Some(name) = pending.pop() {
+                if !included.insert(name.clone()) {
+                    continue;
+                }
+                let Some(text) = decode_xilinx_model(&name) else {
+                    continue;
+                };
+                for identifier in text.split(|character: char| {
+                    !(character == '_' || character.is_ascii_alphanumeric())
+                }) {
+                    if xilinx_names.contains(identifier) && !included.contains(identifier) {
+                        pending.push(identifier.to_owned());
+                    }
+                }
+                result.push((format!("{name}.v"), text));
+            }
+        }
+
+        if want_ice40 && modules.iter().any(|name| name.starts_with("SB_")) {
+            result.push(("cells_sim.v".to_owned(), ICE40_MODELS.to_owned()));
+        }
+        result.sort_by(|left, right| left.0.cmp(&right.0));
+        result
+    }
+}
+
+fn decode_xilinx_model(module: &str) -> Option<String> {
+    let (_, compressed) = XILINX_MODELS.iter().find(|(name, _)| *name == module)?;
+    let mut text = String::new();
+    GzDecoder::new(*compressed).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 fn primitive_component(path: &str) -> Option<Component> {

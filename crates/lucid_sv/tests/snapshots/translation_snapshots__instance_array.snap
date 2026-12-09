@@ -7,8 +7,8 @@ module adder #(
     parameter STEP = 1'd1
 ) (
     input logic clk,
-    input logic [7:0] value,
-    output logic [7:0] next
+    input logic [(8)-1:0] value,
+    output logic [(8)-1:0] next
 );
     always_comb begin
         next = ((((8) > ($bits(STEP))) ? (8) : ($bits(STEP))) + 1)'((value + STEP));
@@ -18,13 +18,13 @@ endmodule
 // ---- top.sv ----
 module top (
     input logic clk,
-    input logic [2:0][7:0] values,
-    output logic [2:0][7:0] nexts,
-    output logic [7:0] first
+    input logic [(24)-1:0] values,
+    output logic [(24)-1:0] nexts,
+    output logic [(8)-1:0] first
 );
     localparam logic [2:0][7:0] _MP_adders_STEP = {8'b00000011, 8'b00000010, 8'b00000001};
-    logic [2:0][7:0] M_adders_value;
-    logic [2:0][7:0] M_adders_next;
+    logic [(3 * 8)-1:0] M_adders_value;
+    logic [(3 * 8)-1:0] M_adders_next;
     genvar idx_0_adders;
     generate
         for (idx_0_adders = 0; idx_0_adders < 3; idx_0_adders = idx_0_adders + 1) begin: forLoop_idx_0_adders
@@ -32,14 +32,14 @@ module top (
                 .STEP(_MP_adders_STEP[idx_0_adders])
             ) adders (
                 .clk(clk),
-                .value(M_adders_value[idx_0_adders]),
-                .next(M_adders_next[idx_0_adders])
+                .value(M_adders_value[(idx_0_adders) * (8) +: (8)]),
+                .next(M_adders_next[(idx_0_adders) * (8) +: (8)])
             );
         end
     endgenerate
     assign M_adders_value = values;
     always_comb begin
         nexts = M_adders_next;
-        first = M_adders_next[1'b0];
+        first = M_adders_next[(1'b0) * (8) +: (8)];
     end
 endmodule

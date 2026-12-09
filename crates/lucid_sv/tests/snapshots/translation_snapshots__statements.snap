@@ -17,22 +17,29 @@ endpackage
 
 // ---- statements.sv ----
 module statements import lucid_globals::*; (
-    input logic [1:0] mode,
-    input logic [7:0] bits,
-    input T_Codes_packet request,
-    output logic [7:0] total,
-    output T_Codes_packet reply,
+    input logic [(2)-1:0] mode,
+    input logic [(8)-1:0] bits,
+    input logic [(8)-1:0] request,
+    output logic [(8)-1:0] total,
+    output logic [(8)-1:0] reply,
     output logic parity
 );
-    logic [7:0] L_sum;
+    logic [(8)-1:0] L_sum;
     always_comb begin
         L_sum = 8'b00001010;
         total = 1'b0;
-        for (logic [31:0] R_i = 32'(1'b1), RC_i = 32'd0; RC_i < 3'b100; R_i = R_i + 32'(2'b10), RC_i = RC_i + 32'd1) begin
-            L_sum = 9'((L_sum + bits[R_i]));
+        begin : repeatBlock_i_368
+            logic [31:0] R_i, RC_i_368;
+            for (RC_i_368 = 32'd0; RC_i_368 < 3'b100; RC_i_368 = RC_i_368 + 32'd1) begin
+                R_i = 32'(1'b1) + (RC_i_368 * 32'(2'b10));
+                L_sum = 9'((L_sum + bits[R_i]));
+            end
         end
-        for (logic [31:0] RC_439 = 32'd0; RC_439 < 3'b100; RC_439 = RC_439 + 32'd1) begin
-            L_sum = 9'((L_sum + 1'b1));
+        begin : repeatBlock_loop_439
+            logic [31:0] RC_loop_439;
+            for (RC_loop_439 = 32'd0; RC_loop_439 < 3'b100; RC_loop_439 = RC_loop_439 + 32'd1) begin
+                L_sum = 9'((L_sum + 1'b1));
+            end
         end
         case (mode)
             2'b00: begin
@@ -55,6 +62,6 @@ module statements import lucid_globals::*; (
             end
         end
         reply = request;
-        reply.payload = L_sum[3'b101:1'b0];
+        reply[(0) +: (6)] = L_sum[3'b101:1'b0];
     end
 endmodule

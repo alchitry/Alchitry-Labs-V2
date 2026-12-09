@@ -15,5 +15,7 @@ serde_json.workspace = true
 text-size.workspace = true
 
 [dev-dependencies]
+alchitry_library = { path = "../alchitry_library" }
+alchitry_toolchain = { path = "../alchitry_toolchain" }
 insta.workspace = true
 sv_adapter = { path = "../sv_adapter" }

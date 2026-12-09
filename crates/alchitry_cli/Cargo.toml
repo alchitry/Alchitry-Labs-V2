@@ -16,5 +16,10 @@ alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_library = { path = "../alchitry_library" }
 alchitry_lsp = { path = "../alchitry_lsp" }
 alchitry_project = { path = "../alchitry_project" }
+alchitry_sim = { path = "../alchitry_sim" }
+alchitry_toolchain = { path = "../alchitry_toolchain" }
+ctrlc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 lucid_syntax = { path = "../lucid_syntax" }
 sv_adapter = { path = "../sv_adapter" }

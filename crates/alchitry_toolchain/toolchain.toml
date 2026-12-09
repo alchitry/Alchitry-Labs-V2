@@ -1,0 +1,130 @@
+default_profiles = ["sim", "ice40"]
+
+[oss_cad]
+date = "2026-12-08"
+
+[platforms."linux-x64"]
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-linux-x64-20261208.tgz"
+sha256 = "bc7a32cd11a494863282267031187fea70ea00b1e5beb8b5554d18d5edec99c3"
+size = 704678000
+binary_format = "elf"
+exe_suffix = ""
+tool_dirs = { iverilog = "libexec", ivl = "libexec", ivlpp = "libexec", vvp = "libexec", verilator = "libexec", python = "libexec", yosys = "libexec", nextpnr-ice40 = "libexec", icepack = "libexec", icetime = "libexec", fst2vcd = "libexec" }
+lib_dirs = ["lib", "libexec"]
+lib_exts = [".so", ".so."]
+lib_env = "LD_LIBRARY_PATH"
+python = "oss-cad"
+
+[platforms."linux-arm64"]
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-linux-arm64-20261208.tgz"
+sha256 = "cff6d567377c4250957446e494120b6aa5f9b699c9f451623317197a469ab32f"
+size = 647387803
+binary_format = "elf"
+exe_suffix = ""
+tool_dirs = { iverilog = "libexec", ivl = "libexec", ivlpp = "libexec", vvp = "libexec", verilator = "libexec", python = "libexec", yosys = "libexec", nextpnr-ice40 = "libexec", icepack = "libexec", icetime = "libexec", fst2vcd = "libexec" }
+lib_dirs = ["lib", "libexec"]
+lib_exts = [".so", ".so."]
+lib_env = "LD_LIBRARY_PATH"
+python = "oss-cad"
+
+[platforms."darwin-arm64"]
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-darwin-arm64-20261208.tgz"
+sha256 = "3432a5e049dcaf4a69c1c76d7c0adc757816c1292a7a04eabf6ebb555e3348d2"
+size = 531634499
+binary_format = "macho"
+exe_suffix = ""
+tool_dirs = { iverilog = "libexec", ivl = "libexec", ivlpp = "libexec", vvp = "libexec", verilator = "libexec", python = "libexec", yosys = "libexec", nextpnr-ice40 = "libexec", icepack = "libexec", icetime = "libexec", fst2vcd = "libexec" }
+lib_dirs = ["lib", "libexec"]
+lib_exts = [".dylib"]
+lib_env = "DYLD_FALLBACK_LIBRARY_PATH"
+python = "oss-cad"
+
+[platforms."windows-x64"]
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-windows-x64-20261208.tgz"
+sha256 = "09590761bfdbda4016ba1a87b524efa0fc7217a2b33e71568c81e6d30d80914e"
+size = 589650310
+binary_format = "pe"
+exe_suffix = ".exe"
+tool_dirs = { iverilog = "bin", ivl = "lib/ivl", ivlpp = "bin", vvp = "bin", verilator = "bin", python = "python", yosys = "bin", nextpnr-ice40 = "bin", icepack = "bin", icetime = "bin", fst2vcd = "bin" }
+lib_dirs = ["bin", "lib"]
+lib_exts = [".dll"]
+lib_env = "PATH"
+python = "standalone"
+
+[python.standalone.windows-x64]
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+sha256 = "2d16757ea05436136798e235dd87ba3f92fc8691d77c9898e6746f26379430c3"
+size = 25494767
+
+[[python.standalone.windows-x64.wheels]]
+name = "cocotb"
+url = "https://files.pythonhosted.org/packages/5d/93/400a931296bcfe33483dfd0598c38d246e87204f109ce66fd775ad1c3535/cocotb-2.1.0-cp311-cp311-win_amd64.whl"
+sha256 = "53c1d90d6724ce776ea44fdbce0a8cd6dc66bd4232348ee3cbfdba938d40fe06"
+
+[[python.standalone.windows-x64.wheels]]
+name = "pytest"
+url = "https://files.pythonhosted.org/packages/a8/a4/20da314d277121d6534b3a980b29035dcd51e6744bd79075a6ce8fa4eb8d/pytest-8.4.2-py3-none-any.whl"
+sha256 = "872f880de3fc3a5bdc88a11b39c9710c3497a547cfa9320bc3c5e62fbf272e79"
+
+[[python.standalone.windows-x64.wheels]]
+name = "pluggy"
+url = "https://files.pythonhosted.org/packages/54/20/4d324d65cc6d9205fabedc306948156824eb9f0ee1633355a8f7ec5c66bf/pluggy-1.6.0-py3-none-any.whl"
+sha256 = "e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746"
+
+[[python.standalone.windows-x64.wheels]]
+name = "iniconfig"
+url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl"
+sha256 = "f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12"
+
+[[python.standalone.windows-x64.wheels]]
+name = "packaging"
+url = "https://files.pythonhosted.org/packages/20/12/38679034af332785aac8774540895e234f4d07f7545804097de4b666afd8/packaging-25.0-py3-none-any.whl"
+sha256 = "29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484"
+
+[[python.standalone.windows-x64.wheels]]
+name = "colorama"
+url = "https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl"
+sha256 = "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6"
+
+[[python.standalone.windows-x64.wheels]]
+name = "find_libpython"
+url = "https://files.pythonhosted.org/packages/34/1f/1d6079f4f0540aaa368aa20d89d98eda42f081c397a822c547340e32d1e3/find_libpython-0.5.1-py3-none-any.whl"
+sha256 = "723a8cfe6fed255a1f58b53c62ed556fb340ec0d456e9863ebc01a5cc047607d"
+
+[cocotb]
+version = "2.1.0.dev0"
+
+# Budgets are summed over the installed profiles. Measured on linux-x64 (2026-12-08):
+# sim + ice40 = 624.3 MiB (libexec 356 MiB, lib 216 MiB, share 61 MiB); nextpnr-ice40 alone is 237 MiB.
+# The other platforms are refined from the CI size reports.
+[profiles.sim]
+budget_mb = { "linux-x64" = 350, "linux-arm64" = 350, "darwin-arm64" = 400, "windows-x64" = 500 }
+keep_globs = [
+  "bin/iverilog*", "bin/vvp*", "bin/ivl*", "bin/verilator_bin*", "bin/fst2vcd*",
+  "libexec/iverilog*", "libexec/vvp*", "libexec/ivl*", "libexec/verilator_bin*", "libexec/fst2vcd*",
+  "lib/ivl/**", "lib/libvvp*", "share/iverilog/**", "share/verilator/**",
+  "lib/ld-linux*", "share/verilator/include/**", "share/verilator/include/verilated.mk",
+  "libexec/python3.11*", "bin/python3.11*", "lib/python3.11/**",
+  "lib/libpython3.11*", "lib/python3.11/site-packages/cocotb/**",
+  "lib/python3.11/site-packages/cocotb-*.egg/**", "lib/python3.11/site-packages/cocotb_tools/**",
+  "lib/python3.11/site-packages/find_libpython/**", "lib/python3.11/site-packages/find_libpython-*.dist-info/**",
+  "lib/python3.11/site-packages/pytest/**", "lib/python3.11/site-packages/_pytest/**", "lib/python3.11/site-packages/pytest-*.dist-info/**",
+  "lib/python3.11/site-packages/pluggy/**", "lib/python3.11/site-packages/pluggy-*.dist-info/**",
+  "lib/python3.11/site-packages/iniconfig/**", "lib/python3.11/site-packages/iniconfig-*.dist-info/**",
+  "lib/python3.11/site-packages/packaging/**", "lib/python3.11/site-packages/packaging-*.dist-info/**",
+  "lib/python3.11/site-packages/colorama/**", "lib/python3.11/site-packages/colorama-*.dist-info/**",
+  "lib/python3.11/site-packages/pygments/**", "lib/python3.11/site-packages/pygments-*.dist-info/**",
+  "lib/python3.11/site-packages/py/**", "lib/python3.11/site-packages/py-*.dist-info/**",
+  "bin/iverilog.exe", "bin/vvp.exe", "bin/ivlpp.exe", "lib/ivl/ivl.exe", "bin/verilator_bin.exe",
+  "bin/fst2vcd.exe", "bin/libcocotbvpi_*.dll"
+]
+python_keep = ["test", "idlelib", "tkinter", "ensurepip", "lib2to3"]
+
+[profiles.ice40]
+budget_mb = { "linux-x64" = 450, "linux-arm64" = 450, "darwin-arm64" = 450, "windows-x64" = 600 }
+keep_globs = [
+  "bin/yosys*", "libexec/yosys*", "bin/nextpnr-ice40*", "libexec/nextpnr-ice40*",
+  "bin/icepack*", "libexec/icepack*", "bin/icetime*", "libexec/icetime*",
+  "share/yosys/ice40/**", "share/yosys/include/**", "share/yosys/*.v",
+  "share/yosys/plugins/slang.*", "share/icebox/chipdb-8k.txt", "share/icebox/timings_hx8k.txt"
+]

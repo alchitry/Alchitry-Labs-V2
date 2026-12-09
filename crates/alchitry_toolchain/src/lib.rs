@@ -1,0 +1,67 @@
+mod catalog;
+mod cxx;
+mod install;
+mod locate;
+mod overlay;
+mod platform;
+mod shims;
+mod smoke;
+mod store;
+mod trim;
+mod update;
+
+pub use catalog::{OssCadLatest, Pinned, Release, ReleaseSource};
+pub use cxx::{CxxStatus, detect_cxx};
+pub use install::{CancelToken, InstallStage, Installer, NoopProgress, Progress};
+pub use locate::{Missing, Tool, Toolchain, require};
+pub use platform::{Artifact, BinaryFormat, Platform, PlatformSpec, Profile, profile_specs};
+pub use smoke::{SmokeReport, SmokeResult};
+pub use store::{InstallKind, InstallLock, Installed, Store};
+pub use update::check_updates;
+
+use std::{error::Error, fmt};
+
+#[derive(Debug)]
+pub enum ToolchainError {
+    Io(std::io::Error),
+    Http(String),
+    InvalidConfig(String),
+    InvalidArchive(String),
+    Checksum { expected: String, actual: String },
+    Cancelled,
+    Unsupported(String),
+    Smoke(String),
+    MissingProfile(Profile),
+    Busy,
+}
+
+impl fmt::Display for ToolchainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Http(error) => write!(f, "download failed: {error}"),
+            Self::InvalidConfig(error) => write!(f, "invalid toolchain configuration: {error}"),
+            Self::InvalidArchive(error) => write!(f, "invalid toolchain archive: {error}"),
+            Self::Checksum { expected, actual } => {
+                write!(f, "SHA-256 mismatch (expected {expected}, got {actual})")
+            }
+            Self::Cancelled => f.write_str("toolchain installation was cancelled"),
+            Self::Unsupported(error) => f.write_str(error),
+            Self::Smoke(error) => write!(f, "toolchain smoke test failed: {error}"),
+            Self::MissingProfile(profile) => {
+                write!(f, "the active toolchain is missing the `{profile}` profile")
+            }
+            Self::Busy => f.write_str("another toolchain installation is in progress"),
+        }
+    }
+}
+
+impl Error for ToolchainError {}
+
+impl From<std::io::Error> for ToolchainError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub(crate) const TOOLCHAIN_TOML: &str = include_str!("../toolchain.toml");

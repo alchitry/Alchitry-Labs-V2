@@ -5,7 +5,12 @@ pub mod width;
 use alchitry_diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 
-pub use translate::translate;
+pub use translate::{translate, translate_with};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranslateOptions {
+    pub simulation: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SvFile {

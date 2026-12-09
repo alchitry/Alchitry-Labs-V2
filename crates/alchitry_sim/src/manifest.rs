@@ -1,0 +1,444 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use alchitry_toolchain::{Profile, Tool, Toolchain};
+use lucid_analysis::value::{BitList, StructType, Value, Width};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{SimError, stage::StagedDesign};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Simulator {
+    #[default]
+    Icarus,
+    Verilator,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trace {
+    #[default]
+    Fst,
+    Vcd,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolchainPaths {
+    pub root: PathBuf,
+    pub iverilog: PathBuf,
+    pub vvp: PathBuf,
+    pub verilator: PathBuf,
+    pub python: PathBuf,
+}
+
+impl From<&Toolchain> for ToolchainPaths {
+    fn from(toolchain: &Toolchain) -> Self {
+        Self {
+            root: toolchain.installed.root.clone(),
+            iverilog: toolchain.path(Tool::Iverilog),
+            vvp: toolchain.path(Tool::Vvp),
+            verilator: toolchain.path(Tool::Verilator),
+            python: toolchain.path(Tool::Python),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimManifest {
+    pub version: u32,
+    #[serde(default)]
+    pub trace: Trace,
+    pub sources: Vec<PathBuf>,
+    pub includes: Vec<PathBuf>,
+    pub defines: BTreeMap<String, String>,
+    pub extra_toplevels: Vec<String>,
+    pub toolchain: ToolchainPaths,
+    pub name_map: PathBuf,
+    pub out_dir: PathBuf,
+    pub targets: Vec<SimTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimTarget {
+    pub id: String,
+    pub module: String,
+    pub sv_module: String,
+    pub simulator: Simulator,
+    pub parameters: BTreeMap<String, String>,
+    pub ports: Vec<PortShape>,
+    pub tests: Vec<TestRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortShape {
+    pub lucid_name: String,
+    pub sv_name: String,
+    pub direction: String,
+    pub signed: bool,
+    pub bits: u32,
+    pub layout: Layout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Layout {
+    Bits,
+    Array {
+        len: u32,
+        stride: u32,
+        elem: Box<Layout>,
+    },
+    Struct {
+        members: Vec<(String, u32, u32, bool, Layout)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestRef {
+    pub file: PathBuf,
+    pub module: String,
+    pub name: String,
+}
+
+pub struct ManifestBuilder {
+    manifest: SimManifest,
+    sources_hash: String,
+    module_port_names: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl ManifestBuilder {
+    pub fn new(
+        staged: &StagedDesign,
+        toolchain: &Toolchain,
+        out_dir: impl Into<PathBuf>,
+    ) -> Result<Self, SimError> {
+        if !toolchain.has(Profile::Sim) {
+            return Err(SimError::MissingProfile("sim"));
+        }
+        let sources_hash = hash_sources(&staged.sources)?;
+        let module_port_names = staged
+            .translation
+            .name_map
+            .modules
+            .iter()
+            .map(|module| {
+                (
+                    module.lucid_module.clone(),
+                    module
+                        .signals
+                        .iter()
+                        .map(|signal| (signal.lucid_name.clone(), signal.sv_name.clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        let manifest = SimManifest {
+            version: 1,
+            trace: Trace::Fst,
+            sources: staged.sources.clone(),
+            includes: Vec::new(),
+            defines: BTreeMap::new(),
+            extra_toplevels: staged.extra_toplevels.clone(),
+            toolchain: ToolchainPaths::from(toolchain),
+            name_map: staged.source_directory.join("name_map.json"),
+            out_dir: out_dir.into(),
+            targets: Vec::new(),
+        };
+        Ok(Self {
+            manifest,
+            sources_hash,
+            module_port_names,
+        })
+    }
+
+    pub fn with_trace(mut self, trace: Trace) -> Self {
+        self.manifest.trace = trace;
+        self
+    }
+
+    pub fn target(
+        &mut self,
+        workspace: &mut alchitry_project::Workspace,
+        module: &str,
+        params: &BTreeMap<String, serde_json::Value>,
+        simulator: Simulator,
+        tests: Vec<TestRef>,
+    ) -> Result<&SimTarget, SimError> {
+        let overrides = params
+            .iter()
+            .map(|(name, value)| {
+                let number = value
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| value.as_u64().map(i128::from));
+                let Some(number) = number else {
+                    return Err(SimError::InvalidTarget(vec![format!(
+                        "parameter '{name}' must be an integer"
+                    )]));
+                };
+                let integer = num_bigint::BigInt::from(number);
+                let signed = number < 0;
+                let bit_width = if (signed && number >= i32::MIN as i128)
+                    || (!signed && number <= u32::MAX as i128)
+                {
+                    32
+                } else {
+                    64
+                };
+                Ok((
+                    name.clone(),
+                    Value::Bits(BitList::from_bigint(&integer, bit_width, signed)),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let sim_interface = workspace
+            .sim_target(module, &overrides)
+            .map_err(SimError::InvalidTarget)?;
+        let ports = sim_interface
+            .interface
+            .ports
+            .iter()
+            .map(|port| {
+                if port.direction == lucid_analysis::Direction::InOut {
+                    return Err(SimError::InvalidTarget(vec![format!(
+                        "top-level inout port '{}' is not supported by Python tests",
+                        port.name
+                    )]));
+                }
+                let (layout, bits) = layout_for_width(&port.width, &sim_interface.structs)?;
+                let sv_name = self
+                    .module_port_names
+                    .get(module)
+                    .and_then(|names| names.get(&port.name))
+                    .cloned()
+                    .unwrap_or_else(|| port.name.clone());
+                Ok(PortShape {
+                    lucid_name: port.name.clone(),
+                    sv_name,
+                    direction: match port.direction {
+                        lucid_analysis::Direction::Input => "input",
+                        lucid_analysis::Direction::Output => "output",
+                        lucid_analysis::Direction::InOut => "inout",
+                    }
+                    .to_owned(),
+                    signed: port.signed,
+                    bits,
+                    layout,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let parameters = params
+            .iter()
+            .map(|(name, value)| {
+                let number = value
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| value.as_u64().map(i128::from))
+                    .expect("parameter integers were validated");
+                (name.clone(), integer_literal(number))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let id = build_id(
+            &self.sources_hash,
+            module,
+            &parameters,
+            simulator,
+            self.manifest.trace,
+        );
+        self.manifest.targets.push(SimTarget {
+            id,
+            module: module.to_owned(),
+            sv_module: sim_interface.sv_module,
+            simulator,
+            parameters,
+            ports,
+            tests,
+        });
+        Ok(self.manifest.targets.last().expect("target was pushed"))
+    }
+
+    pub fn manifest(&self) -> &SimManifest {
+        &self.manifest
+    }
+
+    pub fn into_manifest(self) -> SimManifest {
+        self.manifest
+    }
+
+    pub fn write(&self, path: impl AsRef<Path>) -> Result<(), SimError> {
+        let json = serde_json::to_vec_pretty(&self.manifest)?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+}
+
+fn layout_for_width(width: &Width, structs: &[StructType]) -> Result<(Layout, u32), SimError> {
+    match width {
+        Width::Bits(bits) if *bits > 0 => Ok((Layout::Bits, *bits)),
+        Width::Array(len, element) => {
+            let (elem, stride) = layout_for_width(element, structs)?;
+            let bits = len.checked_mul(stride).ok_or_else(|| {
+                SimError::InvalidManifest("port width overflows a 32-bit bit count".to_owned())
+            })?;
+            Ok((
+                Layout::Array {
+                    len: *len,
+                    stride,
+                    elem: Box::new(elem),
+                },
+                bits,
+            ))
+        }
+        Width::Struct(id) => {
+            let structure = structs
+                .iter()
+                .find(|structure| structure.id == *id)
+                .ok_or_else(|| {
+                    SimError::InvalidManifest(format!(
+                        "port references missing Lucid struct type {id}"
+                    ))
+                })?;
+            struct_layout(structure, structs)
+        }
+        Width::Bits(_) | Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => {
+            Err(SimError::InvalidManifest(format!(
+                "port width is not known after parameter evaluation: {width:?}"
+            )))
+        }
+    }
+}
+
+fn struct_layout(
+    structure: &StructType,
+    structs: &[StructType],
+) -> Result<(Layout, u32), SimError> {
+    let members = structure
+        .members
+        .iter()
+        .map(|member| {
+            let (layout, bits) = layout_for_width(&member.width, structs)?;
+            Ok((member.name.clone(), bits, member.signed, layout))
+        })
+        .collect::<Result<Vec<_>, SimError>>()?;
+    let total = members.iter().try_fold(0u32, |sum, (_, bits, _, _)| {
+        sum.checked_add(*bits)
+            .ok_or_else(|| SimError::InvalidManifest("struct width overflows u32".to_owned()))
+    })?;
+    let mut consumed = 0u32;
+    let mut layouts = Vec::with_capacity(members.len());
+    for (name, bits, signed, layout) in members {
+        let lsb = total - consumed - bits;
+        layouts.push((name, lsb, bits, signed, layout));
+        consumed += bits;
+    }
+    Ok((Layout::Struct { members: layouts }, total))
+}
+
+fn integer_literal(number: i128) -> String {
+    let width = if (number < 0 && number >= i32::MIN as i128)
+        || (number >= 0 && number <= u32::MAX as i128)
+    {
+        32
+    } else {
+        64
+    };
+    if number < 0 {
+        format!("-{width}'sd{}", number.unsigned_abs())
+    } else {
+        format!("{width}'d{number}")
+    }
+}
+
+fn hash_sources(sources: &[PathBuf]) -> Result<String, SimError> {
+    let mut hash = Sha256::new();
+    for source in sources {
+        let name = source.file_name().unwrap_or_default().to_string_lossy();
+        hash.update(name.as_bytes());
+        hash.update(fs::read(source)?);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn build_id(
+    sources_hash: &str,
+    module: &str,
+    parameters: &BTreeMap<String, String>,
+    simulator: Simulator,
+    trace: Trace,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(sources_hash.as_bytes());
+    hash.update(module.as_bytes());
+    hash.update(serde_json::to_vec(parameters).unwrap_or_default());
+    hash.update([simulator as u8, trace as u8]);
+    format!("{:x}", hash.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use lucid_analysis::value::{StructMember, StructType};
+
+    use super::{Layout, layout_for_width};
+    use lucid_analysis::value::Width;
+
+    #[test]
+    fn packed_array_and_struct_layouts_preserve_lucid_bit_order() {
+        let structure = StructType {
+            id: 7,
+            name: "packet".to_owned(),
+            members: vec![
+                StructMember {
+                    name: "header".to_owned(),
+                    width: Width::Bits(8),
+                    signed: false,
+                },
+                StructMember {
+                    name: "payload".to_owned(),
+                    width: Width::Array(2, Box::new(Width::Bits(4))),
+                    signed: true,
+                },
+            ],
+        };
+        let structs = [structure];
+
+        let (array, bits) =
+            layout_for_width(&Width::Array(3, Box::new(Width::Bits(8))), &structs).unwrap();
+        assert_eq!(bits, 24);
+        assert_eq!(
+            array,
+            Layout::Array {
+                len: 3,
+                stride: 8,
+                elem: Box::new(Layout::Bits),
+            }
+        );
+
+        let (structure, bits) = layout_for_width(&Width::Struct(7), &structs).unwrap();
+        assert_eq!(bits, 16);
+        assert_eq!(
+            structure,
+            Layout::Struct {
+                members: vec![
+                    ("header".to_owned(), 8, 8, false, Layout::Bits),
+                    (
+                        "payload".to_owned(),
+                        0,
+                        8,
+                        true,
+                        Layout::Array {
+                            len: 2,
+                            stride: 4,
+                            elem: Box::new(Layout::Bits),
+                        },
+                    ),
+                ],
+            }
+        );
+    }
+}

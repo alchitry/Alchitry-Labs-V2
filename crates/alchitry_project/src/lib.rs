@@ -34,6 +34,7 @@ pub enum Language {
     Lucid,
     SystemVerilog,
     SystemVerilogHeader,
+    Python,
     Acf,
     NativeConstraint(ConstraintFormat),
     Alp,
@@ -42,6 +43,7 @@ pub enum Language {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileRole {
     Source,
+    Test,
     Extern,
     Library,
     IpStub,
@@ -65,6 +67,13 @@ pub struct BuildInputs {
     pub source_files: Vec<WorkspaceFile>,
     pub constraint_files: Vec<WorkspaceFile>,
     pub ip_cores: Vec<IpCoreInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimInterface {
+    pub interface: ModuleInterface,
+    pub structs: Vec<StructType>,
+    pub sv_module: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +224,78 @@ impl Workspace {
         self.board
     }
 
+    pub fn primitive_models(&self, modules: &[String]) -> Vec<(String, String)> {
+        self.component_library
+            .primitive_models(self.board.map(Board::family), modules)
+    }
+
+    pub fn sv_module_names(&mut self, file: FileId) -> Vec<String> {
+        self.refresh_sv_analysis();
+        self.cached_sv_analysis
+            .modules
+            .iter()
+            .filter(|module| module.file == file)
+            .map(|module| module.name.clone())
+            .collect()
+    }
+
+    pub fn top_interface(&mut self) -> Option<TopInterface> {
+        self.refresh_sv_analysis();
+        self.effective_top()?;
+        top_interface(&self.db, self.project)
+    }
+
+    pub fn top_inout_ports(&mut self) -> Vec<String> {
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+        let Some(top) = self.effective_top() else {
+            return Vec::new();
+        };
+        let index = project_index(&self.db, self.project);
+        let Some((_, module)) = index.modules.iter().find(|(name, _)| name == top) else {
+            return Vec::new();
+        };
+        match module {
+            ModuleRef::Lucid(module_id) => {
+                let source = module_id.file(&self.db);
+                let parsed = lucid_syntax::parse(source.text(&self.db));
+                parsed
+                    .tree()
+                    .items()
+                    .into_iter()
+                    .find_map(|item| match item {
+                        lucid_syntax::ast::Item::Module(module)
+                            if module.name().is_some_and(|name| name.text() == top) =>
+                        {
+                            Some(module)
+                        }
+                        _ => None,
+                    })
+                    .and_then(|module| module.port_list())
+                    .map(|ports| {
+                        ports
+                            .ports()
+                            .filter_map(|port| {
+                                let name = port.name()?.text();
+                                let direction = port.direction()?.token()?;
+                                (direction.kind() == lucid_syntax::SyntaxKind::INOUT_KW)
+                                    .then_some(name)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            ModuleRef::External(external) => external
+                .interface(&self.db)
+                .ports
+                .iter()
+                .filter(|port| port.direction == Direction::InOut)
+                .map(|port| port.name.clone())
+                .collect(),
+        }
+    }
+
     pub fn project_info(&self) -> Option<&ProjectInfo> {
         self.project_info.as_ref()
     }
@@ -314,8 +395,84 @@ impl Workspace {
         lucid_sv::translate(&self.db, self.project)
     }
 
+    pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {
+        lucid_sv::translate_with(&self.db, self.project, options)
+    }
+
+    pub fn test_files(&self) -> Vec<WorkspaceFile> {
+        self.files
+            .values()
+            .filter(|file| file.role == FileRole::Test)
+            .cloned()
+            .collect()
+    }
+
+    pub fn instantiated_modules(&mut self) -> Vec<(String, FileId, TextRange)> {
+        self.refresh_sv_analysis();
+        let mut instances = Vec::new();
+        for file in self.files.values() {
+            if file.role == FileRole::Primitive {
+                continue;
+            }
+            match file.language {
+                Language::Lucid => {
+                    let parsed = lucid_syntax::parse(&file.text);
+                    for instance in parsed
+                        .syntax_node()
+                        .descendants()
+                        .filter_map(lucid_syntax::ast::ModuleInst::cast)
+                    {
+                        if let Some(name) = instance.module_name() {
+                            instances.push((name.text(), file.id, name.syntax().text_range()));
+                        }
+                    }
+                }
+                Language::SystemVerilog | Language::SystemVerilogHeader => {
+                    for occurrence in self
+                        .cached_sv_analysis
+                        .occurrences
+                        .iter()
+                        .filter(|occurrence| occurrence.file == file.id && !occurrence.decl)
+                    {
+                        if let sv_adapter::SvSymbolKey::Module(name) = &occurrence.key {
+                            instances.push((name.clone(), file.id, occurrence.range));
+                        }
+                    }
+                }
+                Language::Python
+                | Language::Acf
+                | Language::NativeConstraint(_)
+                | Language::Alp => {}
+            }
+        }
+        instances.sort_by(|left, right| {
+            (&left.0, left.1, left.2.start()).cmp(&(&right.0, right.1, right.2.start()))
+        });
+        instances.dedup();
+        instances
+    }
+
+    pub fn sim_target(
+        &mut self,
+        module: &str,
+        overrides: &[(String, Value)],
+    ) -> Result<SimInterface, Vec<String>> {
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+        let (interface, structs) =
+            lucid_analysis::target_interface(&self.db, self.project, module, overrides)?;
+        Ok(SimInterface {
+            sv_module: module.to_owned(),
+            interface,
+            structs,
+        })
+    }
+
     pub fn top_ports(&mut self) -> Option<TopPorts> {
         self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
         self.effective_top()?;
         let interface = top_interface(&self.db, self.project)?;
         Some(self.constraint_top_ports(&interface))
@@ -356,6 +513,10 @@ impl Workspace {
         }
         self.cached_symbols = None;
         self.constraint_cache = None;
+    }
+
+    pub fn top(&self) -> Option<&str> {
+        self.effective_top()
     }
 
     fn effective_top(&self) -> Option<&str> {
@@ -607,6 +768,9 @@ impl Workspace {
                 sv_adapter::format(&source.path, &source.text)
             }
             Language::Acf => Ok(acf_syntax::format::format(&source.text)),
+            Language::Python => {
+                Err("Python test files do not have a workspace formatter".to_owned())
+            }
             Language::NativeConstraint(format) => Err(format!(
                 "no formatter is available for {} constraints",
                 format.name()
@@ -692,6 +856,7 @@ impl Workspace {
         {
             match file.role {
                 FileRole::Source | FileRole::Library => files.push(file.source),
+                FileRole::Test => {}
                 FileRole::Extern | FileRole::IpStub | FileRole::Primitive => {
                     extern_files.push(file.source)
                 }
@@ -725,6 +890,7 @@ fn language_for_path(path: &Path) -> Result<Language, Error> {
         "pcf" => Ok(Language::NativeConstraint(ConstraintFormat::Pcf)),
         "sdc" => Ok(Language::NativeConstraint(ConstraintFormat::Sdc)),
         "alp" => Ok(Language::Alp),
+        "py" => Ok(Language::Python),
         _ => Err(Error::new(
             ErrorKind::InvalidInput,
             format!("unsupported source file extension: {}", path.display()),

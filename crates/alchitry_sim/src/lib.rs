@@ -1,0 +1,28 @@
+mod error;
+mod harness;
+mod interactive;
+mod manifest;
+mod py_driver;
+mod report;
+mod simulator;
+mod stage;
+mod sv_bench;
+
+pub use error::SimError;
+pub use harness::{BuiltHarness, build_harness, generate_harness_sv};
+pub use interactive::{
+    BitRef, BoardBinding, BoardSnapshot, InteractiveSim, IoBinding, IoSnapshot, PortDecl,
+    SimCommand,
+};
+pub use manifest::{
+    Layout, ManifestBuilder, PortShape, SimManifest, SimTarget, Simulator, TestRef, ToolchainPaths,
+    Trace,
+};
+pub use py_driver::{
+    PyDriverEvent, python_command, python_package_dir, run_python_tests,
+    run_python_tests_with_cancel,
+};
+pub use report::{RunSummary, TestReport, TestStatus};
+pub use simulator::{SimOptions, parse_simulator, require, resolve_simulator};
+pub use stage::{StagedDesign, stage};
+pub use sv_bench::{detect_sv_bench_top, run_sv_bench, run_sv_bench_with_cancel};

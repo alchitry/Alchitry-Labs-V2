@@ -13,9 +13,9 @@ module registers (
     input logic rst,
     input logic arst,
     input logic load,
-    input logic [7:0] data,
-    output logic [7:0] value,
-    output logic [1:0] state
+    input logic [(8)-1:0] data,
+    output logic [(8)-1:0] value,
+    output logic [(2)-1:0] state
 );
     logic [7:0] D_counter_d, D_counter_q = '0;
     T_pair D_saved_d, D_saved_q = '0;

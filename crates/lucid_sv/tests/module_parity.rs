@@ -434,9 +434,9 @@ fn library_bin_to_dec_parameters_and_multidimensional_ports_match_sv() {
             .find(|sv_port| sv_port.name == port.name)
             .unwrap_or_else(|| panic!("missing SV port {}", port.name));
         assert_eq!(
-            sv_type_width(&actual.ty),
-            port.width,
-            "bin_to_dec port {}",
+            sv_type_bit_count(&actual.ty),
+            lucid_type_bit_count(&port.width),
+            "bin_to_dec packed port width {}",
             port.name
         );
     }
@@ -470,7 +470,17 @@ fn reverse_expression_retains_width_and_parses_as_systemverilog() {
         .iter()
         .find(|file| file.name == "reverse_test.sv")
         .unwrap();
-    assert!(file.text.contains("{<<{data}}"), "{}", file.text);
+    assert!(
+        file.text.contains("result = _R_reverse_0(data)"),
+        "{}",
+        file.text
+    );
+    assert!(
+        file.text.contains("for (i = 0; i < (8); i = i + 1)"),
+        "{}",
+        file.text
+    );
+    assert!(!file.text.contains("{<<"), "{}", file.text);
     let analysis = analyze(
         &[SvSource {
             file: FileId(2),
@@ -524,10 +534,18 @@ fn assert_bits(expected: &ExprInfo, actual: &SvBits, description: &str) {
     );
 }
 
-fn sv_type_width(ty: &SvType) -> Width {
+fn sv_type_bit_count(ty: &SvType) -> Option<u32> {
     match ty {
-        SvType::Bits(width) => Width::Bits(*width),
-        SvType::Array(size, element) => Width::Array(*size, Box::new(sv_type_width(element))),
-        SvType::Unknown => Width::Unknown,
+        SvType::Bits(width) => Some(*width),
+        SvType::Array(size, element) => sv_type_bit_count(element)?.checked_mul(*size),
+        SvType::Unknown => None,
+    }
+}
+
+fn lucid_type_bit_count(width: &Width) -> Option<u32> {
+    match width {
+        Width::Bits(width) => Some(*width),
+        Width::Array(size, element) => lucid_type_bit_count(element)?.checked_mul(*size),
+        Width::Struct(_) | Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
     }
 }

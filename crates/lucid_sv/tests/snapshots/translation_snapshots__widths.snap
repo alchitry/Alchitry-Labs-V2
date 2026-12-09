@@ -13,7 +13,7 @@ module widths #(
     output logic [(((ENTRIES > 1'b1) ? $unsigned((($clog2(ENTRIES)) == 0 ? 1 : $clog2(($clog2(ENTRIES)) + 1))'($clog2(ENTRIES))) : 1'b1))-1:0] index,
     output logic [({1'b1, {SHIFT{1'b0}}})-1:0] mask,
     output logic [((BUS + SHIFT))-1:0] shifted,
-    output logic [15:0] scaled
+    output logic [(16)-1:0] scaled
 );
     localparam HALF = 16'b0000000000101000;
     always_comb begin

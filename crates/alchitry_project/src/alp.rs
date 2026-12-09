@@ -199,6 +199,16 @@ impl Workspace {
             }
         }
 
+        if let Some(test_files) = project.get("testFiles").and_then(Value::as_array) {
+            for (index, test_file) in test_files.iter().enumerate() {
+                if let Some(file) =
+                    self.load_reference(test_file, base, FileRole::Test, index, &text, alp_file)
+                {
+                    files.push(project_file_info(&file));
+                }
+            }
+        }
+
         if let Some(constraint_files) = project.get("constraintFiles").and_then(Value::as_array) {
             for (index, source) in constraint_files.iter().enumerate() {
                 if let Some(file) =
@@ -479,6 +489,7 @@ impl Workspace {
             Some("Component") => {
                 let role = match default_role {
                     FileRole::Extern | FileRole::IpStub | FileRole::Primitive => default_role,
+                    FileRole::Test => FileRole::Test,
                     FileRole::Source | FileRole::Library => FileRole::Library,
                 };
                 let Some(component) = self.component_library.find(&source_path) else {
@@ -519,12 +530,17 @@ impl Workspace {
                     ));
                     return None;
                 };
+                let extension = if default_role == FileRole::Test {
+                    "py"
+                } else {
+                    "luc"
+                };
                 let name = if source_path.is_empty() {
-                    format!("string_file_{index}.luc")
+                    format!("string_file_{index}.{extension}")
                 } else if Path::new(&source_path).extension().is_some() {
                     source_path.clone()
                 } else {
-                    format!("{source_path}.luc")
+                    format!("{source_path}.{extension}")
                 };
                 (
                     PathBuf::from(format!("alchitry-string:/{name}")),
