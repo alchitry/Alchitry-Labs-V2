@@ -16,11 +16,14 @@ use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::{
+    CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse,
     Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
     DocumentFormattingParams, DocumentHighlight, DocumentHighlightKind, FileChangeType,
-    GotoDefinitionResponse, InitializeParams, Location, OneOf, Position, PublishDiagnosticsParams,
-    Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextEdit, Uri,
+    GotoDefinitionResponse, Hover as LspHover, HoverContents, HoverProviderCapability,
+    InitializeParams, Location, MarkupContent, MarkupKind, OneOf, Position,
+    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams,
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextEdit, Uri,
 };
 use serde_json::{Value, json};
 use text_size::{TextRange, TextSize};
@@ -121,6 +124,11 @@ fn server_capabilities() -> ServerCapabilities {
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
         document_highlight_provider: Some(OneOf::Left(true)),
+        completion_provider: Some(CompletionOptions {
+            trigger_characters: Some(vec![".".to_owned(), ":".to_owned()]),
+            ..CompletionOptions::default()
+        }),
+        hover_provider: Some(HoverProviderCapability::Simple(true)),
         ..ServerCapabilities::default()
     }
 }
@@ -817,6 +825,73 @@ fn handle_request(
                 range_for(&definition_file.text, definition.range),
             )))
             .map_err(ServerError::internal)
+        }
+        "textDocument/completion" => {
+            let params: lsp_types::CompletionParams = decode_params(&request.params)?;
+            let position = params.text_document_position;
+            let (_, file_id) = state
+                .ensure_uri(&position.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let index = LineIndex::new(&file.text);
+            let Some(offset) = index.offset_utf16(
+                position.position.line as usize,
+                position.position.character as usize,
+            ) else {
+                return Ok(json!([]));
+            };
+            let items = state
+                .workspace
+                .completions(file_id, offset)
+                .into_iter()
+                .map(|completion| {
+                    let kind = match completion.detail.as_str() {
+                        "Keyword" => CompletionItemKind::KEYWORD,
+                        "Module" => CompletionItemKind::MODULE,
+                        "Port" | "Parameter" | "Local symbol" => CompletionItemKind::VARIABLE,
+                        _ => CompletionItemKind::TEXT,
+                    };
+                    CompletionItem {
+                        label: completion.label,
+                        kind: Some(kind),
+                        detail: Some(completion.detail),
+                        ..CompletionItem::default()
+                    }
+                })
+                .collect();
+            serde_json::to_value(CompletionResponse::Array(items)).map_err(ServerError::internal)
+        }
+        "textDocument/hover" => {
+            let params: lsp_types::TextDocumentPositionParams = decode_params(&request.params)?;
+            let (_, file_id) = state
+                .ensure_uri(&params.text_document.uri)
+                .map_err(ServerError::invalid_params)?;
+            let file = state
+                .workspace
+                .file(file_id)
+                .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+            let text = file.text.clone();
+            let index = LineIndex::new(&text);
+            let Some(offset) = index.offset_utf16(
+                params.position.line as usize,
+                params.position.character as usize,
+            ) else {
+                return Ok(Value::Null);
+            };
+            let result = state
+                .workspace
+                .hover(file_id, offset)
+                .map(|hover| LspHover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::PlainText,
+                        value: hover.text,
+                    }),
+                    range: Some(range_for(&text, hover.range)),
+                });
+            serde_json::to_value(result).map_err(ServerError::internal)
         }
         "textDocument/references" => {
             let params: ReferenceParams = decode_params(&request.params)?;

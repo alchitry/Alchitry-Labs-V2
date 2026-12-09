@@ -1,0 +1,696 @@
+use std::{ops::Range as ByteRange, path::Path, rc::Rc};
+
+use alchitry_diagnostics::{FileId, LineIndex};
+use alchitry_project::{WorkspaceCompletion, WorkspaceHover};
+use gpui_kit::{
+    HighlightStyle, Hsla, SharedString,
+    base::input::{
+        CompletionProvider, DefinitionProvider, EditorState, FoldRange, HoverProvider, InputEdit,
+        InputHighlighter, InputHighlighterFactory, Rope, ShowDocumentHandler,
+    },
+    rgb, *,
+};
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, Hover,
+    HoverContents, LocationLink, MarkupContent, MarkupKind, Position, Range, Uri,
+};
+use text_size::{TextRange, TextSize};
+use url::Url;
+
+use super::{EditorPanel, SharedWorkspace};
+
+#[derive(Clone)]
+pub(super) struct WorkspaceLanguageProvider {
+    shared: SharedWorkspace,
+    file: FileId,
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct AlchitryHighlighter {
+    language: SharedString,
+    source: String,
+    tokens: Vec<(ByteRange<usize>, &'static str)>,
+}
+
+pub(super) fn highlighter_factory() -> InputHighlighterFactory {
+    Rc::new(|language| {
+        matches!(
+            language,
+            "lucid" | "verilog" | "systemverilog" | "acf" | "python"
+        )
+        .then(|| {
+            Box::new(AlchitryHighlighter {
+                language: SharedString::from(language),
+                source: String::new(),
+                tokens: Vec::new(),
+            }) as Box<dyn InputHighlighter>
+        })
+    })
+}
+
+impl InputHighlighter for AlchitryHighlighter {
+    fn language(&self) -> SharedString {
+        self.language.clone()
+    }
+
+    fn update(
+        &mut self,
+        _: Option<InputEdit>,
+        text: &Rope,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<EditorState>,
+    ) {
+        self.source = text.to_string();
+        self.tokens = match self.language.as_ref() {
+            "lucid" => lucid_tokens(&self.source),
+            "acf" => acf_tokens(&self.source),
+            "verilog" | "systemverilog" => generic_tokens(&self.source, false),
+            "python" => generic_tokens(&self.source, true),
+            _ => Vec::new(),
+        };
+    }
+
+    fn styles(
+        &self,
+        range: &ByteRange<usize>,
+        _: &dyn gpui_kit::base::input::HighlightStyleResolver,
+    ) -> Vec<(ByteRange<usize>, HighlightStyle)> {
+        let start = range.start.min(self.source.len());
+        let end = range.end.min(self.source.len()).max(start);
+        let mut styles = Vec::new();
+        let mut cursor = start;
+        for (token, kind) in self
+            .tokens
+            .iter()
+            .filter(|(token, _)| token.end > start && token.start < end)
+        {
+            let token_start = token.start.max(start);
+            let token_end = token.end.min(end);
+            if cursor < token_start {
+                styles.push((cursor..token_start, HighlightStyle::default()));
+            }
+            if token_start < token_end {
+                styles.push((token_start..token_end, highlight_style(kind)));
+                cursor = token_end;
+            }
+        }
+        if cursor < end {
+            styles.push((cursor..end, HighlightStyle::default()));
+        }
+        if styles.is_empty() && start < end {
+            styles.push((start..end, HighlightStyle::default()));
+        }
+        styles
+    }
+
+    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
+fn highlight_style(kind: &str) -> HighlightStyle {
+    let color: Hsla = match kind {
+        "keyword" => rgb(0xc586c0).into(),
+        "string" => rgb(0xce9178).into(),
+        "number" => rgb(0xb5cea8).into(),
+        "comment" => rgb(0x6a9955).into(),
+        "type" => rgb(0x4ec9b0).into(),
+        "function" => rgb(0xdcdcaa).into(),
+        "constant" => rgb(0x4fc1ff).into(),
+        "operator" => rgb(0xd4d4d4).into(),
+        _ => return HighlightStyle::default(),
+    };
+    HighlightStyle {
+        color: Some(color),
+        ..HighlightStyle::default()
+    }
+}
+
+fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
+    use lucid_syntax::SyntaxKind as Kind;
+    let mut offset = 0;
+    lucid_syntax::lex(text)
+        .into_iter()
+        .filter_map(|token| {
+            let start = offset;
+            offset += u32::from(token.len) as usize;
+            let kind = match token.kind {
+                Kind::GLOBAL_KW
+                | Kind::MODULE_KW
+                | Kind::TESTBENCH_KW
+                | Kind::INPUT_KW
+                | Kind::OUTPUT_KW
+                | Kind::INOUT_KW
+                | Kind::SIGNED_KW
+                | Kind::SIG_KW
+                | Kind::DFF_KW
+                | Kind::CONST_KW
+                | Kind::ENUM_KW
+                | Kind::STRUCT_KW
+                | Kind::FUN_KW
+                | Kind::TEST_KW
+                | Kind::ALWAYS_KW
+                | Kind::IF_KW
+                | Kind::ELSE_KW
+                | Kind::CASE_KW
+                | Kind::DEFAULT_KW
+                | Kind::REPEAT_KW => Some("keyword"),
+                Kind::STRING => Some("string"),
+                Kind::HEX | Kind::BIN | Kind::DEC | Kind::REAL | Kind::INT => Some("number"),
+                Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
+                Kind::TYPE_ID => Some("type"),
+                Kind::FUNCTION_ID => Some("function"),
+                Kind::CONST_ID => Some("constant"),
+                Kind::DOT
+                | Kind::COMMA
+                | Kind::SEMICOLON
+                | Kind::COLON
+                | Kind::EQ
+                | Kind::TILDE
+                | Kind::BANG
+                | Kind::MINUS
+                | Kind::PLUS
+                | Kind::STAR
+                | Kind::SLASH
+                | Kind::SHR
+                | Kind::SHL
+                | Kind::SHR_ARITH
+                | Kind::SHL_ARITH
+                | Kind::AMP
+                | Kind::CARET
+                | Kind::PIPE
+                | Kind::AND_AND
+                | Kind::OR_OR
+                | Kind::EQ_EQ
+                | Kind::NOT_EQ
+                | Kind::GE
+                | Kind::LE
+                | Kind::QUESTION => Some("operator"),
+                _ => None,
+            }?;
+            (start < offset).then_some((start..offset, kind))
+        })
+        .collect()
+}
+
+fn acf_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
+    use acf_syntax::SyntaxKind as Kind;
+    let mut offset = 0;
+    acf_syntax::lex(text)
+        .into_iter()
+        .filter_map(|token| {
+            let start = offset;
+            offset += u32::from(token.len) as usize;
+            let kind = match token.kind {
+                Kind::PIN_KW => Some("keyword"),
+                Kind::NATIVE_BLOCK => Some("string"),
+                Kind::FREQ_UNIT | Kind::INT | Kind::REAL => Some("number"),
+                Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
+                Kind::BASIC_NAME => Some("type"),
+                Kind::DOT | Kind::COMMA | Kind::SEMICOLON => Some("operator"),
+                _ => None,
+            }?;
+            (start < offset).then_some((start..offset, kind))
+        })
+        .collect()
+}
+
+fn generic_tokens(text: &str, python: bool) -> Vec<(ByteRange<usize>, &'static str)> {
+    let mut tokens = Vec::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let character = rest.chars().next().expect("offset is a character boundary");
+        if character.is_whitespace() {
+            offset += character.len_utf8();
+            continue;
+        }
+        let start = offset;
+        let kind = if (python && character == '#') || (!python && rest.starts_with("//")) {
+            offset = rest
+                .find(['\n', '\r'])
+                .map_or(text.len(), |end| start + end);
+            "comment"
+        } else if !python && rest.starts_with("/*") {
+            offset = rest.find("*/").map_or(text.len(), |end| start + end + 2);
+            "comment"
+        } else if matches!(character, '\'' | '"') {
+            let quote = character;
+            offset += character.len_utf8();
+            let mut escaped = false;
+            while offset < text.len() {
+                let next = text[offset..]
+                    .chars()
+                    .next()
+                    .expect("offset is a character boundary");
+                offset += next.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if next == '\\' {
+                    escaped = true;
+                } else if next == quote {
+                    break;
+                }
+            }
+            "string"
+        } else if character.is_ascii_digit() {
+            offset += character.len_utf8();
+            while offset < text.len() {
+                let next = text[offset..]
+                    .chars()
+                    .next()
+                    .expect("offset is a character boundary");
+                if next.is_ascii_alphanumeric() || matches!(next, '_' | '.') {
+                    offset += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            "number"
+        } else if character.is_ascii_alphabetic() || character == '_' || character == '$' {
+            offset += character.len_utf8();
+            while offset < text.len() {
+                let next = text[offset..]
+                    .chars()
+                    .next()
+                    .expect("offset is a character boundary");
+                if next.is_ascii_alphanumeric() || next == '_' || (!python && next == '$') {
+                    offset += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &text[start..offset];
+            if (python && is_python_keyword(word)) || (!python && is_sv_keyword(word)) {
+                "keyword"
+            } else if !python && word.chars().next().is_some_and(char::is_uppercase) {
+                "type"
+            } else {
+                "function"
+            }
+        } else {
+            offset += character.len_utf8();
+            "operator"
+        };
+        if start < offset {
+            tokens.push((start..offset, kind));
+        }
+    }
+    tokens
+}
+
+fn is_python_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "False"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "None"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "True"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
+fn is_sv_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "always"
+            | "always_comb"
+            | "always_ff"
+            | "always_latch"
+            | "assign"
+            | "begin"
+            | "case"
+            | "casex"
+            | "casez"
+            | "default"
+            | "else"
+            | "end"
+            | "endcase"
+            | "endfunction"
+            | "endmodule"
+            | "endpackage"
+            | "function"
+            | "if"
+            | "inout"
+            | "input"
+            | "integer"
+            | "logic"
+            | "localparam"
+            | "module"
+            | "output"
+            | "package"
+            | "parameter"
+            | "reg"
+            | "signed"
+            | "struct"
+            | "typedef"
+            | "unsigned"
+            | "wire"
+    )
+}
+
+impl WorkspaceLanguageProvider {
+    pub(super) fn new(shared: SharedWorkspace, file: FileId) -> Self {
+        let generation = shared.generation.get();
+        Self {
+            shared,
+            file,
+            generation,
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.shared.generation.get() == self.generation
+    }
+}
+
+impl CompletionProvider for WorkspaceLanguageProvider {
+    fn completions(
+        &self,
+        _: &Rope,
+        offset: usize,
+        _: CompletionContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<CompletionResponse>> {
+        if !self.is_current() {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        }
+        let revision = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|document| document.revision)
+            .unwrap_or_default();
+        let receiver: async_channel::Receiver<Result<Vec<WorkspaceCompletion>, String>> = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .filter(|_| self.is_current())
+            .map(|session| {
+                session.analysis.completions(
+                    self.file,
+                    TextSize::from(offset.min(u32::MAX as usize) as u32),
+                    revision,
+                )
+            })
+            .unwrap_or_else(closed_receiver);
+        cx.background_executor().spawn(async move {
+            let completions = match receiver.recv().await {
+                Ok(Ok(completions)) => completions,
+                Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
+                Err(_) => return Ok(CompletionResponse::Array(Vec::new())),
+            };
+            let items = completions
+                .into_iter()
+                .map(|completion| CompletionItem {
+                    kind: Some(match completion.detail.as_str() {
+                        "Keyword" => CompletionItemKind::KEYWORD,
+                        "Module" => CompletionItemKind::MODULE,
+                        "Port" | "Parameter" | "Local symbol" => CompletionItemKind::VARIABLE,
+                        _ => CompletionItemKind::TEXT,
+                    }),
+                    label: completion.label,
+                    detail: Some(completion.detail),
+                    ..CompletionItem::default()
+                })
+                .collect();
+            Ok(CompletionResponse::Array(items))
+        })
+    }
+
+    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+        self.is_current() && (new_text.ends_with('.') || new_text.ends_with(':'))
+    }
+}
+
+impl HoverProvider for WorkspaceLanguageProvider {
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<Hover>>> {
+        if !self.is_current() {
+            return Task::ready(Ok(None));
+        }
+        let text = text.to_string();
+        let revision = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|document| document.revision)
+            .unwrap_or_default();
+        let receiver: async_channel::Receiver<Result<Option<WorkspaceHover>, String>> = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .filter(|_| self.is_current())
+            .map(|session| {
+                session.analysis.hover(
+                    self.file,
+                    TextSize::from(offset.min(u32::MAX as usize) as u32),
+                    revision,
+                )
+            })
+            .unwrap_or_else(closed_receiver);
+        cx.background_executor().spawn(async move {
+            let hover = match receiver.recv().await {
+                Ok(Ok(hover)) => hover,
+                Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
+                Err(_) => return Ok(None),
+            };
+            Ok(hover.map(|hover| {
+                let index = LineIndex::new(&text);
+                Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::PlainText,
+                        value: hover.text,
+                    }),
+                    range: Some(range_to_lsp(&index, hover.range)),
+                }
+            }))
+        })
+    }
+}
+
+impl DefinitionProvider for WorkspaceLanguageProvider {
+    fn definitions(
+        &self,
+        _: &Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<LocationLink>>> {
+        if !self.is_current() {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let revision = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|document| document.revision)
+            .unwrap_or_default();
+        let receiver: async_channel::Receiver<
+            Result<Option<super::analysis::DefinitionTarget>, String>,
+        > = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .filter(|_| self.is_current())
+            .map(|session| {
+                session.analysis.definition(
+                    self.file,
+                    TextSize::from(offset.min(u32::MAX as usize) as u32),
+                    revision,
+                )
+            })
+            .unwrap_or_else(closed_receiver);
+        cx.background_executor().spawn(async move {
+            let target = match receiver.recv().await {
+                Ok(Ok(target)) => target,
+                Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
+                Err(_) => return Ok(Vec::new()),
+            };
+            let Some(target) = target else {
+                return Ok(Vec::new());
+            };
+            let Some(uri) = uri_for_path(&target.path) else {
+                return Ok(Vec::new());
+            };
+            let range = range_to_lsp(&LineIndex::new(&target.text), target.range);
+            Ok(vec![LocationLink {
+                origin_selection_range: None,
+                target_uri: uri,
+                target_range: range,
+                target_selection_range: range,
+            }])
+        })
+    }
+}
+
+fn closed_receiver<T: Send + 'static>() -> async_channel::Receiver<Result<T, String>> {
+    let (sender, receiver) = async_channel::bounded(1);
+    drop(sender);
+    receiver
+}
+
+pub(super) fn show_document_handler(
+    shared: SharedWorkspace,
+    editor_panel: WeakEntity<EditorPanel>,
+) -> ShowDocumentHandler {
+    Rc::new(move |params, window, cx| {
+        let file = shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|document| uri_for_path(&document.path).as_ref() == Some(&params.uri))
+            .map(|document| document.id);
+        let Some(file) = file else {
+            return false;
+        };
+        let document = shared.documents.borrow().get(file).cloned();
+        let Some(document) = document else {
+            return false;
+        };
+        editor_panel
+            .update(cx, |panel, cx| {
+                *shared.active_file.borrow_mut() = Some(file);
+                panel.open_file(file, window, cx);
+                if let Some(selection) = params.selection.as_ref() {
+                    let index = LineIndex::new(&document.text);
+                    if let Some(offset) = index.offset_utf16(
+                        selection.start.line as usize,
+                        selection.start.character as usize,
+                    ) && let Some(editor) =
+                        panel.editors.get(&file).and_then(|editors| editors.first())
+                    {
+                        editor.update(cx, |state, cx| {
+                            let offset = usize::from(offset);
+                            state.set_selected_range(offset..offset, cx);
+                        });
+                    }
+                }
+            })
+            .is_ok()
+    })
+}
+
+fn uri_for_path(path: &Path) -> Option<Uri> {
+    let path_text = path.to_string_lossy();
+    if path_text.starts_with("alchitry-component:") || path_text.contains("://") {
+        return path_text.parse().ok();
+    }
+    Url::from_file_path(path).ok()?.as_str().parse().ok()
+}
+
+fn range_to_lsp(index: &LineIndex, range: TextRange) -> Range {
+    let (start_line, start_character) = index.line_col_utf16(range.start());
+    let (end_line, end_character) = index.line_col_utf16(range.end());
+    Range::new(
+        Position::new(start_line as u32, start_character as u32),
+        Position::new(end_line as u32, end_character as u32),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AlchitryHighlighter, acf_tokens, generic_tokens, lucid_tokens};
+    use gpui_kit::{
+        HighlightStyle,
+        base::input::{HighlightStyleResolver, InputHighlighter},
+    };
+
+    struct NoStyles;
+
+    impl HighlightStyleResolver for NoStyles {
+        fn style(&self, _: &str) -> Option<HighlightStyle> {
+            None
+        }
+    }
+
+    fn assert_ranges_cover_text(source: &str, tokens: Vec<(std::ops::Range<usize>, &'static str)>) {
+        let highlighter = AlchitryHighlighter {
+            language: "lucid".into(),
+            source: source.to_owned(),
+            tokens,
+        };
+        let styles = highlighter.styles(&(0..source.len()), &NoStyles);
+        assert_eq!(styles.first().map(|(range, _)| range.start), Some(0));
+        assert_eq!(
+            styles.last().map(|(range, _)| range.end),
+            Some(source.len())
+        );
+        assert!(
+            styles
+                .windows(2)
+                .all(|pair| pair[0].0.end == pair[1].0.start)
+        );
+    }
+
+    #[test]
+    fn lucid_and_acf_token_ranges_cover_unicode_text_without_byte_drift() {
+        let lucid = "module top () { // 😀\n    sig ready\n}\n";
+        let tokens = lucid_tokens(lucid);
+        assert_ranges_cover_text(lucid, tokens.clone());
+        let emoji = lucid.find("😀").unwrap();
+        assert!(
+            tokens.iter().any(|(range, kind)| *kind == "comment"
+                && range.start <= emoji
+                && emoji < range.end)
+        );
+
+        let acf = "// pin mapping 😀\npin A1 { LOC = \"P1\"; }\n";
+        assert_ranges_cover_text(acf, acf_tokens(acf));
+    }
+
+    #[test]
+    fn systemverilog_and_python_lexers_classify_language_tokens() {
+        let system_verilog = generic_tokens("module Top; logic ready; endmodule", false);
+        assert!(system_verilog.iter().any(|(_, kind)| *kind == "keyword"));
+        assert!(system_verilog.iter().any(|(_, kind)| *kind == "type"));
+        let python = generic_tokens("def test_value(): return 42 # test", true);
+        assert!(python.iter().any(|(_, kind)| *kind == "keyword"));
+        assert!(python.iter().any(|(_, kind)| *kind == "number"));
+        assert!(python.iter().any(|(_, kind)| *kind == "comment"));
+    }
+}

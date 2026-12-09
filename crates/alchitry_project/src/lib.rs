@@ -23,10 +23,12 @@ use sv_adapter::{SvAnalysis, SvDirection, SvModule, SvOptions, SvSource, SvType,
 use text_size::{TextRange, TextSize};
 
 mod alp;
+mod project_ops;
 mod symbols;
 mod xci;
 
 pub use alp::{IpCoreInfo, ProjectFileInfo, ProjectInfo};
+pub use project_ops::{NewFileKind, create_project_file, register_project_file, save_project_as};
 pub use symbols::{SymbolKey, SymbolOccurrence};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,18 @@ pub struct BuildInputs {
     pub source_files: Vec<WorkspaceFile>,
     pub constraint_files: Vec<WorkspaceFile>,
     pub ip_cores: Vec<IpCoreInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceCompletion {
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceHover {
+    pub range: TextRange,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -664,6 +678,142 @@ impl Workspace {
             .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))
     }
 
+    pub fn completions(&mut self, file: FileId, offset: TextSize) -> Vec<WorkspaceCompletion> {
+        let Some(source) = self.file(file).cloned() else {
+            return Vec::new();
+        };
+        let cursor = (u32::from(offset) as usize).min(source.text.len());
+        let Some(before_cursor) = source.text.get(..cursor) else {
+            return Vec::new();
+        };
+        let start = before_cursor
+            .char_indices()
+            .rev()
+            .take_while(|(_, character)| is_identifier_continue(*character))
+            .last()
+            .map(|(offset, _)| offset)
+            .unwrap_or(before_cursor.len());
+        let prefix = &before_cursor[start..];
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+
+        let keywords: &[&str] = match source.language {
+            Language::Lucid => &[
+                "always", "case", "default", "else", "enum", "for", "global", "if", "in", "module",
+                "repeat", "sig", "struct", "switch", "when",
+            ],
+            Language::SystemVerilog | Language::SystemVerilogHeader => &[
+                "always_comb",
+                "always_ff",
+                "always_latch",
+                "assign",
+                "begin",
+                "case",
+                "default",
+                "else",
+                "end",
+                "endcase",
+                "endmodule",
+                "function",
+                "if",
+                "input",
+                "integer",
+                "localparam",
+                "logic",
+                "module",
+                "output",
+                "parameter",
+                "reg",
+                "struct",
+                "typedef",
+                "wire",
+            ],
+            Language::Acf => &[],
+            Language::Python | Language::NativeConstraint(_) | Language::Alp => &[],
+        };
+        let mut candidates = HashMap::<String, String>::new();
+        for keyword in keywords
+            .iter()
+            .copied()
+            .filter(|keyword| keyword.starts_with(prefix))
+        {
+            candidates.insert(keyword.to_owned(), "Keyword".to_owned());
+        }
+        for occurrence in self.symbol_occurrences().into_iter().filter(|occurrence| {
+            occurrence.decl
+                && matches!(
+                    occurrence.language,
+                    Language::Lucid | Language::SystemVerilog | Language::SystemVerilogHeader
+                )
+        }) {
+            let Some(name) = symbol_key_name(&occurrence.key).or_else(|| {
+                self.file(occurrence.file).and_then(|file| {
+                    file.text
+                        .get(
+                            u32::from(occurrence.range.start()) as usize
+                                ..u32::from(occurrence.range.end()) as usize,
+                        )
+                        .map(str::to_owned)
+                })
+            }) else {
+                continue;
+            };
+            if name.starts_with(prefix) {
+                let detail = match &occurrence.key {
+                    SymbolKey::Module(_) => "Module",
+                    SymbolKey::Port(_, _) => "Port",
+                    SymbolKey::Param(_, _) => "Parameter",
+                    SymbolKey::Global(namespace, _) => namespace.as_str(),
+                    SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => "Local symbol",
+                };
+                candidates.entry(name).or_insert_with(|| detail.to_owned());
+            }
+        }
+        let mut completions = candidates
+            .into_iter()
+            .map(|(label, detail)| WorkspaceCompletion { label, detail })
+            .collect::<Vec<_>>();
+        completions.sort_by(|left, right| left.label.cmp(&right.label));
+        completions
+    }
+
+    pub fn hover(&mut self, file: FileId, offset: TextSize) -> Option<WorkspaceHover> {
+        let diagnostics = self.diagnostics();
+        if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| {
+            diagnostic.file == file
+                && (diagnostic.range.contains(offset)
+                    || (diagnostic.range.is_empty() && diagnostic.range.start() == offset))
+        }) {
+            return Some(WorkspaceHover {
+                range: diagnostic.range,
+                text: format!("{}: {}", diagnostic.severity.as_str(), diagnostic.message),
+            });
+        }
+        let occurrence = self.occurrence_at(file, offset)?;
+        let name = symbol_key_name(&occurrence.key).or_else(|| {
+            self.file(occurrence.file).and_then(|file| {
+                file.text
+                    .get(
+                        u32::from(occurrence.range.start()) as usize
+                            ..u32::from(occurrence.range.end()) as usize,
+                    )
+                    .map(str::to_owned)
+            })
+        })?;
+        let kind = match occurrence.key {
+            SymbolKey::Module(_) => "module",
+            SymbolKey::Port(_, _) => "port",
+            SymbolKey::Param(_, _) => "parameter",
+            SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => "local symbol",
+            SymbolKey::Global(_, _) => "global symbol",
+        };
+        Some(WorkspaceHover {
+            range: occurrence.range,
+            text: format!("{kind} {name}"),
+        })
+    }
+
     pub fn references(&mut self, file: FileId, offset: TextSize) -> Vec<SymbolOccurrence> {
         let occurrences = self.symbol_occurrences();
         let Some(target) = occurrences
@@ -1022,6 +1172,20 @@ fn is_known_lucid_module_diagnostic(diagnostic: &Diagnostic, names: &HashSet<Str
     };
     let name = name.split('`').next().unwrap_or_default();
     names.contains(name)
+}
+
+fn is_identifier_continue(character: char) -> bool {
+    character == '_' || character == '$' || character.is_alphanumeric()
+}
+
+fn symbol_key_name(key: &SymbolKey) -> Option<String> {
+    match key {
+        SymbolKey::Module(name)
+        | SymbolKey::Port(_, name)
+        | SymbolKey::Param(_, name)
+        | SymbolKey::Global(_, name) => Some(name.clone()),
+        SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => None,
+    }
 }
 
 #[cfg(test)]

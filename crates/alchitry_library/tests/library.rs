@@ -1,7 +1,29 @@
 use std::path::PathBuf;
 
-use alchitry_boards::FpgaFamily;
-use alchitry_library::{ComponentLibrary, ComponentOrigin};
+use alchitry_boards::{Board, FpgaFamily};
+use alchitry_library::{
+    ComponentLibrary, ComponentOrigin, create_project, list_templates, validate_project_name,
+};
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("alchitry-library-test-{}-{id}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn embedded_components_include_lucid_verilog_and_constraint_sources() {
@@ -121,4 +143,126 @@ fn primitive_models_are_compressed_embedded_and_dependency_closed() {
     assert_eq!(ice40.len(), 1);
     assert_eq!(ice40[0].0, "cells_sim.v");
     assert!(ice40[0].1.contains("module SB_IO"));
+}
+
+#[test]
+fn bundled_templates_report_metadata_and_materialize_compatible_projects() {
+    let templates = list_templates().unwrap();
+    assert!(!templates.is_empty());
+    assert!(
+        templates
+            .iter()
+            .all(|template| !template.compatible_boards.is_empty())
+    );
+    let template = templates
+        .iter()
+        .find(|template| template.id.contains("Base Project"))
+        .unwrap_or(&templates[0]);
+    let board = template.compatible_boards[0];
+    let temp = TestDirectory::new();
+    let destination = temp.0.join("Created Project");
+    let project_path =
+        create_project(&template.id, "Created Project", board, &destination).unwrap();
+
+    assert_eq!(project_path, destination.join("Created Project.alp"));
+    assert!(project_path.is_file());
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&project_path).unwrap()).unwrap();
+    let project = json.get("project").unwrap();
+    assert_eq!(project["projectName"], "Created Project");
+    assert_eq!(project["board"], board.name());
+    assert_eq!(json.get("template"), None);
+
+    let files = project["sourceFiles"].as_array().unwrap();
+    assert!(!files.is_empty());
+    assert!(files.iter().any(|reference| {
+        reference
+            .pointer("/file/type")
+            .and_then(serde_json::Value::as_str)
+            == Some("Component")
+    }));
+    let mut disk_paths = Vec::new();
+    collect_disk_paths(project, &mut disk_paths);
+    assert!(!disk_paths.is_empty());
+    for path in disk_paths {
+        assert!(!PathBuf::from(&path).is_absolute());
+        assert!(
+            destination.join(&path).is_file(),
+            "missing materialized asset {path}"
+        );
+    }
+    assert!(!destination.join("__pycache__").exists());
+}
+
+fn collect_disk_paths(value: &serde_json::Value, output: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if !object
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| kind != "DiskFile")
+                && let Some(path) = object.get("path").and_then(serde_json::Value::as_str)
+            {
+                output.push(path.to_owned());
+            }
+            for value in object.values() {
+                collect_disk_paths(value, output);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_disk_paths(value, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn template_creation_rejects_incompatible_boards_names_and_existing_destinations() {
+    let templates = list_templates().unwrap();
+    let template = templates
+        .iter()
+        .find(|template| !template.compatible_boards.contains(&Board::PtV2T100))
+        .unwrap();
+    let temp = TestDirectory::new();
+    let destination = temp.0.join("Existing Project");
+    assert!(validate_project_name("CON").is_err());
+    assert!(validate_project_name("trailing.").is_err());
+    assert!(create_project(&template.id, "Invalid/Name", Board::Au, &destination).is_err());
+    assert!(create_project(&template.id, "Wrong Board", Board::PtV2T100, &destination).is_err());
+    std::fs::create_dir(&destination).unwrap();
+    assert!(
+        create_project(
+            &template.id,
+            "Existing Project",
+            template.compatible_boards[0],
+            &destination,
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+}
+
+#[test]
+fn template_embedding_and_materialization_exclude_python_cache_files() {
+    let template = list_templates()
+        .unwrap()
+        .into_iter()
+        .find(|template| template.id.contains("Io V2 Demo"))
+        .unwrap();
+    let temp = TestDirectory::new();
+    let destination = temp.0.join("IO Demo");
+    create_project(
+        &template.id,
+        "IO Demo",
+        template.compatible_boards[0],
+        &destination,
+    )
+    .unwrap();
+
+    assert!(destination.join("tests/test_counter.py").is_file());
+    assert!(!destination.join("tests/__pycache__").exists());
+    let cache_file = destination.join("tests/__pycache__/test_counter.cpython-311.pyc");
+    assert!(!cache_file.exists());
 }

@@ -1,0 +1,192 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use alchitry_library::ComponentLibrary;
+use alchitry_project::{
+    FileRole, NewFileKind, Workspace, create_project_file, register_project_file, save_project_as,
+};
+use serde_json::{Value, json};
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "alchitry-project-ops-test-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture_project() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/clean/clean.alp")
+}
+
+fn copy_directory(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let output = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_directory(&path, &output);
+        } else {
+            fs::copy(path, output).unwrap();
+        }
+    }
+}
+
+fn project_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
+    let temp = TestDirectory::new();
+    let source = temp.0.join("source_project");
+    copy_directory(fixture_project().parent().unwrap(), &source);
+    let alp = source.join("clean.alp");
+
+    let lucid = create_project_file(
+        &alp,
+        "source/new_module.luc",
+        NewFileKind::Lucid,
+        "module new_module {}\n",
+    )
+    .unwrap();
+    let system_verilog = create_project_file(
+        &alp,
+        "source/new_module.sv",
+        NewFileKind::SystemVerilog,
+        "module new_module; endmodule\n",
+    )
+    .unwrap();
+    let constraint =
+        create_project_file(&alp, "constraints/new_pins.acf", NewFileKind::Acf, "\n").unwrap();
+    let testbench =
+        create_project_file(&alp, "tests/new_test.py", NewFileKind::PythonTest, "\n").unwrap();
+    assert!(
+        lucid.is_file() && system_verilog.is_file() && constraint.is_file() && testbench.is_file()
+    );
+
+    let json = project_json(&alp);
+    let project = &json["project"];
+    assert_eq!(project["sourceFiles"].as_array().unwrap().len(), 4);
+    assert_eq!(project["constraintFiles"].as_array().unwrap().len(), 2);
+    assert_eq!(project["testFiles"][0]["file"]["path"], "tests/new_test.py");
+
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(
+        alp.clone(),
+        fs::read_to_string(&alp).unwrap(),
+        &ComponentLibrary::default(),
+    );
+    assert!(
+        info.files
+            .iter()
+            .any(|file| file.path == testbench && file.role == FileRole::Test)
+    );
+    assert!(
+        info.files
+            .iter()
+            .any(|file| file.path == lucid && file.role == FileRole::Source)
+    );
+
+    let before = fs::read(&alp).unwrap();
+    assert!(create_project_file(&alp, "../escape.luc", NewFileKind::Lucid, "").is_err());
+    assert!(create_project_file(&alp, "source/wrong.sv", NewFileKind::Lucid, "").is_err());
+    assert!(create_project_file(&alp, "source/new_module.luc", NewFileKind::Lucid, "").is_err());
+    assert_eq!(fs::read(&alp).unwrap(), before);
+    assert!(!temp.0.join("escape.luc").exists());
+
+    fs::write(source.join("source/manual.v"), "module manual; endmodule\n").unwrap();
+    register_project_file(&alp, "source/manual.v", NewFileKind::SystemVerilog).unwrap();
+    assert!(register_project_file(&alp, "source/manual.v", NewFileKind::SystemVerilog).is_err());
+}
+
+#[test]
+fn save_as_copies_local_assets_rebases_external_paths_and_preserves_json_fields() {
+    let temp = TestDirectory::new();
+    let source = temp.0.join("Original");
+    copy_directory(fixture_project().parent().unwrap(), &source);
+    let source_alp = source.join("clean.alp");
+    let original_bytes = fs::read(&source_alp).unwrap();
+    let external = temp.0.join("shared/external.luc");
+    fs::create_dir_all(external.parent().unwrap()).unwrap();
+    fs::write(&external, "module shared {}\n").unwrap();
+
+    let mut json = project_json(&source_alp);
+    json["project"]["futureMetadata"] = json!({"preserve": [1, "two"]});
+    json["project"]["sourceFiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"file": {"type": "DiskFile", "path": "../shared/external.luc"}}));
+    fs::write(&source_alp, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    let modified_source_bytes = fs::read(&source_alp).unwrap();
+
+    let copies = temp.0.join("copies");
+    fs::create_dir(&copies).unwrap();
+    let destination = copies.join("Independent Copy");
+    let copied_alp = save_project_as(&source_alp, &destination).unwrap();
+    assert!(copied_alp.is_file());
+    assert!(destination.join("source/alchitry_top.luc").is_file());
+    assert!(destination.join("ip/clk_wiz_0.xci").is_file());
+    assert_eq!(fs::read(&source_alp).unwrap(), modified_source_bytes);
+    assert_ne!(original_bytes, fs::read(&source_alp).unwrap());
+
+    let copied = project_json(&copied_alp);
+    let project = &copied["project"];
+    assert_eq!(project["projectName"], "Independent Copy");
+    assert_eq!(project["futureMetadata"], json!({"preserve": [1, "two"]}));
+    assert_eq!(
+        project["sourceFiles"][0]["file"]["path"],
+        "source/alchitry_top.luc"
+    );
+    assert_eq!(project["sourceFiles"][1]["file"]["type"], "Component");
+    let external_path = project["sourceFiles"][2]["file"]["path"].as_str().unwrap();
+    assert_eq!(
+        destination.join(external_path).canonicalize().unwrap(),
+        external.canonicalize().unwrap()
+    );
+    let ip_source = project["ipCores"][0]["files"][0]["path"].as_str().unwrap();
+    assert_eq!(
+        destination.join(ip_source).canonicalize().unwrap(),
+        destination.join("ip/clk_wiz_0.xci").canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn save_as_rejects_collisions_self_copy_and_missing_disk_references_without_partial_output() {
+    let temp = TestDirectory::new();
+    let source = temp.0.join("Original");
+    copy_directory(fixture_project().parent().unwrap(), &source);
+    let source_alp = source.join("clean.alp");
+    let self_copy = source.join("Nested Copy");
+    assert!(save_project_as(&source_alp, &self_copy).is_err());
+    fs::create_dir(temp.0.join("Existing Copy")).unwrap();
+    assert!(save_project_as(&source_alp, temp.0.join("Existing Copy")).is_err());
+
+    let mut json = project_json(&source_alp);
+    json["project"]["sourceFiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"file": {"type": "DiskFile", "path": "missing/external.luc"}}));
+    fs::write(&source_alp, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    let destination = temp.0.join("Failed Copy");
+    assert!(save_project_as(&source_alp, &destination).is_err());
+    assert!(!destination.exists());
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
+}

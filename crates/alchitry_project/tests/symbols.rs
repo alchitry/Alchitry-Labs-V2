@@ -49,6 +49,55 @@ fn local_signal_supports_definition_references_and_rename() {
 }
 
 #[test]
+fn completion_and_hover_share_lucid_symbols_keywords_and_ranges() {
+    let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+    let mut workspace = Workspace::new();
+    let file = add_lucid(&mut workspace, "top.luc", text);
+
+    let symbol_completions = workspace.completions(file, at(text, "ready =") + TextSize::from(3));
+    assert!(
+        symbol_completions
+            .iter()
+            .any(|completion| completion.label == "ready" && completion.detail == "Local symbol")
+    );
+    let keyword_completions = workspace.completions(file, at(text, "always") + TextSize::from(3));
+    assert!(
+        keyword_completions
+            .iter()
+            .any(|completion| completion.label == "always" && completion.detail == "Keyword")
+    );
+
+    let hover = workspace
+        .hover(file, at(text, "ready =") + TextSize::from(1))
+        .expect("hover for local symbol");
+    assert_eq!(hover.text, "local symbol ready");
+    assert_eq!(hover.range.start(), at(text, "ready ="));
+}
+
+#[test]
+fn completion_in_systemverilog_offers_indexed_modules() {
+    let mut workspace = Workspace::new();
+    workspace
+        .upsert_file(
+            "counter.sv",
+            "module counter; endmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let top = "module top; counter instance(); endmodule\n";
+    let file = workspace
+        .upsert_file("top.sv", top, FileRole::Source)
+        .unwrap();
+
+    let completions = workspace.completions(file, at(top, "counter") + TextSize::from(3));
+    assert!(
+        completions
+            .iter()
+            .any(|completion| completion.label == "counter" && completion.detail == "Module")
+    );
+}
+
+#[test]
 fn lucid_port_rename_updates_header_connections_and_instance_member_references() {
     let child = "module child (input data) {}\n";
     let top = "module top () {\n    sig input_data\n    child u (.data(input_data))\n    sig result = u.data\n}\n";

@@ -195,6 +195,90 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
 }
 
 #[test]
+fn completion_and_hover_use_shared_workspace_results() {
+    let (client, server) = Connection::memory();
+    let server_thread = thread::spawn(move || alchitry_lsp::run(server));
+    let uri: Uri = "file:///tmp/alchitry-lsp-completion.luc".parse().unwrap();
+    let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+
+    send_request(
+        &client,
+        1,
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": "file:///tmp/alchitry-lsp-completion-root",
+            "workspaceFolders": [{
+                "uri": "file:///tmp/alchitry-lsp-completion-root",
+                "name": "test"
+            }],
+            "capabilities": {},
+            "initializationOptions": { "lint": false }
+        }),
+    );
+    let initialized = response(&client, 1);
+    assert!(initialized.error.is_none(), "{initialized:#?}");
+    let capabilities = initialized.result.unwrap()["capabilities"].clone();
+    assert!(capabilities["completionProvider"].is_object());
+    assert_eq!(capabilities["hoverProvider"], true);
+
+    send_notification(&client, "initialized", json!({}));
+    send_notification(
+        &client,
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "lucid",
+                "version": 1,
+                "text": text
+            }
+        }),
+    );
+    send_request(
+        &client,
+        2,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 2, "character": 7 }
+        }),
+    );
+    send_request(
+        &client,
+        3,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 2, "character": 13 }
+        }),
+    );
+
+    let completion = response(&client, 2);
+    assert!(completion.error.is_none(), "{completion:#?}");
+    assert!(
+        completion
+            .result
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "always")
+    );
+    let hover = response(&client, 3);
+    assert!(hover.error.is_none(), "{hover:#?}");
+    assert_eq!(
+        hover.result.unwrap()["contents"]["value"],
+        "local symbol ready"
+    );
+
+    send_request(&client, 4, "shutdown", Value::Null);
+    assert!(response(&client, 4).error.is_none());
+    send_notification(&client, "exit", Value::Null);
+    assert!(server_thread.join().unwrap().is_ok());
+}
+
+#[test]
 fn project_info_component_sources_and_acf_formatting_work_over_memory_connection() {
     let project_directory =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_project/test_data/projects/clean");

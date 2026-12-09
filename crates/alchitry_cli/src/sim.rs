@@ -16,8 +16,8 @@ use alchitry_diagnostics::Severity;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Language, Workspace};
 use alchitry_sim::{
-    RunSummary, SimOptions, TestReport, TestStatus, Trace, detect_sv_bench_top, parse_simulator,
-    run_python_tests_with_cancel, run_sv_bench_with_cancel, stage,
+    RunSummary, SimOptions, SimulationRequest, TestReport, TestStatus, Trace, detect_sv_bench_top,
+    parse_simulator, run_project_tests_with_cancel,
 };
 use alchitry_toolchain::Toolchain;
 
@@ -223,8 +223,6 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     }
 
     let out_dir = out_dir.unwrap_or_else(|| default_out_base.join("sim_out"));
-    let staged = stage(&mut workspace, out_dir.join("staged"))?;
-
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_flag = cancelled.clone();
     let _ = ctrlc::set_handler(move || {
@@ -232,7 +230,7 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     });
 
     let options = SimOptions {
-        out_dir,
+        out_dir: out_dir.clone(),
         simulator,
         default_simulator: alchitry_sim::Simulator::Icarus,
         trace,
@@ -240,30 +238,18 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         filter: filter.clone(),
     };
 
-    let mut reports = run_python_tests_with_cancel(
-        &staged,
-        &py_tests,
-        &toolchain,
-        &options,
-        &mut workspace,
-        &cancelled,
+    let summary = run_project_tests_with_cancel(
+        SimulationRequest {
+            workspace: &mut workspace,
+            output_directory: &out_dir,
+            python_tests: &py_tests,
+            system_verilog_benches: &sv_benches,
+            toolchain: &toolchain,
+            options: &options,
+            cancelled: &cancelled,
+        },
         &mut |_| {},
-    );
-
-    let lower_filter = filter.as_deref().map(str::to_ascii_lowercase);
-    for bench in &sv_benches {
-        if let Some(pattern) = &lower_filter {
-            let path_text = bench.to_string_lossy().to_ascii_lowercase();
-            if !path_text.contains(pattern) {
-                continue;
-            }
-        }
-        reports.push(run_sv_bench_with_cancel(
-            &staged, bench, &toolchain, &options, &cancelled,
-        ));
-    }
-
-    let summary = RunSummary::from_reports(reports);
+    )?;
     print_summary(&summary);
 
     if let Some(report_path) = report_path {

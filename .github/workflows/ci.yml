@@ -12,6 +12,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Install GPUI Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config gcc g++ clang libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan1 vulkan-validationlayers
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets
 
@@ -24,7 +28,7 @@ jobs:
             platform: linux-x64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          - os: macos-14
+          - os: macos-15
             platform: darwin-arm64
           - os: windows-latest
             platform: windows-x64
@@ -34,6 +38,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install GPUI Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config gcc g++ clang libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan1 vulkan-validationlayers
       - uses: actions/cache@v4
         with:
           path: target/toolchain/cache
@@ -53,6 +62,10 @@ jobs:
           "ALCHITRY_CXX=C:\msys64\ucrt64\bin\g++.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ALCHITRY_MAKE=C:\msys64\ucrt64\bin\mingw32-make.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: cargo xtask toolchain --profile sim,ice40
+      - name: Build GPUI IDE
+        run: cargo build -p alchitry_gui
+      - name: Test GPUI IDE project workflows
+        run: cargo test -p alchitry_gui
       - run: cargo test --workspace
       - name: Run Python unit tests
         if: matrix.platform != 'windows-x64'

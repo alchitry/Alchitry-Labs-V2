@@ -1,10 +1,10 @@
 use std::{
     fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
-use alchitry_boards::FpgaFamily;
+use alchitry_boards::{BOARDS, Board, FpgaFamily};
 use flate2::read::GzDecoder;
 use include_dir::{Dir, DirEntry, include_dir};
 use serde::Deserialize;
@@ -12,6 +12,7 @@ use serde::Deserialize;
 include!(concat!(env!("OUT_DIR"), "/primitive_models.rs"));
 
 static COMPONENTS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/library/components");
+static PROJECTS: Dir<'static> = include_dir!("$OUT_DIR/projects");
 const XILINX_STUBS: &str = include_str!("../library/primitives/xilinx_7series/stubs.v");
 const ICE40_STUBS: &str = include_str!("../library/primitives/ice40/stubs.v");
 const ICE40_MODELS: &str = include_str!("../library/primitives/ice40/cells_sim.v");
@@ -49,6 +50,64 @@ struct Metadata {
     description: Option<String>,
     #[serde(default, rename = "supportedBoards")]
     supported_boards: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Template {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub compatible_boards: Vec<Board>,
+    pub priority: i64,
+}
+
+#[derive(Debug)]
+pub enum TemplateError {
+    Io(io::Error),
+    InvalidTemplate { id: String, message: String },
+    UnknownTemplate(String),
+    IncompatibleBoard { template: String, board: Board },
+    InvalidName(String),
+    DestinationExists(PathBuf),
+}
+
+impl std::fmt::Display for TemplateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "{error}"),
+            Self::InvalidTemplate { id, message } => {
+                write!(formatter, "Template {id:?} is invalid: {message}")
+            }
+            Self::UnknownTemplate(id) => write!(formatter, "Unknown project template {id:?}."),
+            Self::IncompatibleBoard { template, board } => write!(
+                formatter,
+                "Template {template:?} is not compatible with {board}."
+            ),
+            Self::InvalidName(name) => write!(formatter, "Invalid project name {name:?}."),
+            Self::DestinationExists(path) => {
+                write!(
+                    formatter,
+                    "Project destination {} already exists.",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TemplateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for TemplateError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 
 impl Default for ComponentLibrary {
@@ -222,6 +281,319 @@ impl ComponentLibrary {
         result.sort_by(|left, right| left.0.cmp(&right.0));
         result
     }
+}
+
+pub fn list_templates() -> Result<Vec<Template>, TemplateError> {
+    let mut files = Vec::new();
+    collect_project_files(&PROJECTS, "", &mut files);
+    let mut templates = files
+        .into_iter()
+        .filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext == "alp"))
+        .map(|(id, bytes)| parse_template(&id, bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    templates.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(templates)
+}
+
+pub fn validate_project_name(name: &str) -> Result<(), TemplateError> {
+    let trimmed = name.trim();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if trimmed.is_empty()
+        || trimmed != name
+        || name == "."
+        || name == ".."
+        || name.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+                )
+        })
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || reserved.iter().any(|reserved| {
+            name.split('.')
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(reserved))
+        })
+    {
+        return Err(TemplateError::InvalidName(name.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn create_project(
+    template_id: &str,
+    name: &str,
+    board: Board,
+    destination: impl AsRef<Path>,
+) -> Result<PathBuf, TemplateError> {
+    validate_project_name(name)?;
+    let template = list_templates()?
+        .into_iter()
+        .find(|template| template.id == template_id)
+        .ok_or_else(|| TemplateError::UnknownTemplate(template_id.to_owned()))?;
+    if !template.compatible_boards.contains(&board) {
+        return Err(TemplateError::IncompatibleBoard {
+            template: template.name,
+            board,
+        });
+    }
+
+    let destination = destination.as_ref();
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Project parent directory {} does not exist.",
+                parent.display()
+            ),
+        )
+        .into());
+    }
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(TemplateError::DestinationExists(destination.to_owned()));
+    }
+
+    let stage = create_staging_directory(parent, name)?;
+    let result = materialize_template(&template, name, board, &stage);
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(error);
+    }
+    if fs::symlink_metadata(destination).is_ok() {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(TemplateError::DestinationExists(destination.to_owned()));
+    }
+    if let Err(error) = fs::rename(&stage, destination) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(error.into());
+    }
+    Ok(destination.join(format!("{name}.alp")))
+}
+
+fn parse_template(id: &str, bytes: &[u8]) -> Result<Template, TemplateError> {
+    let invalid = |message: String| TemplateError::InvalidTemplate {
+        id: id.to_owned(),
+        message,
+    };
+    let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
+    let json: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
+    let metadata = json
+        .get("template")
+        .ok_or_else(|| invalid("missing template metadata".to_owned()))?;
+    let name = metadata
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| invalid("missing template name".to_owned()))?
+        .to_owned();
+    let description = metadata
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let board_scopes = metadata
+        .get("boards")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| invalid("missing compatible boards".to_owned()))?;
+    let mut compatible_boards = Vec::new();
+    for scope in board_scopes {
+        let scope = scope
+            .as_str()
+            .ok_or_else(|| invalid("board compatibility entries must be strings".to_owned()))?;
+        let boards = template_boards(scope)
+            .ok_or_else(|| invalid(format!("unknown board compatibility value {scope:?}")))?;
+        for board in boards {
+            if !compatible_boards.contains(&board) {
+                compatible_boards.push(board);
+            }
+        }
+    }
+    if compatible_boards.is_empty() {
+        return Err(invalid("template has no compatible boards".to_owned()));
+    }
+    Ok(Template {
+        id: id.to_owned(),
+        name,
+        description,
+        compatible_boards,
+        priority: metadata
+            .get("priority")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default(),
+    })
+}
+
+fn template_boards(scope: &str) -> Option<Vec<Board>> {
+    let boards = match scope.to_ascii_lowercase().as_str() {
+        "all" => BOARDS.to_vec(),
+        "v1" => vec![Board::Au, Board::AuPlus, Board::Cu],
+        "v2" => vec![
+            Board::AuV2T35,
+            Board::AuV2T50,
+            Board::CuV2,
+            Board::PtV2T100,
+            Board::PtV2T200,
+        ],
+        "xilinx" => BOARDS
+            .into_iter()
+            .filter(|board| board.family() == FpgaFamily::Artix7)
+            .collect(),
+        "auv2" => vec![Board::AuV2T35, Board::AuV2T50],
+        "ptv2" => vec![Board::PtV2T100, Board::PtV2T200],
+        _ => vec![Board::from_name(scope)?],
+    };
+    Some(boards)
+}
+
+fn materialize_template(
+    template: &Template,
+    name: &str,
+    board: Board,
+    destination: &Path,
+) -> Result<(), TemplateError> {
+    let template_path = Path::new(&template.id);
+    let template_directory = template_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut files = Vec::new();
+    collect_project_files(&PROJECTS, "", &mut files);
+    for (path, bytes) in files {
+        let relative = Path::new(&path);
+        if relative == template_path || relative.extension().is_some_and(|ext| ext == "alp") {
+            continue;
+        }
+        let Some(relative) = relative.strip_prefix(template_directory).ok() else {
+            continue;
+        };
+        if is_generated_project_asset(relative) {
+            continue;
+        }
+        let output = destination.join(relative);
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(output, bytes)?;
+    }
+
+    let source = PROJECTS
+        .get_file(&template.id)
+        .ok_or_else(|| TemplateError::UnknownTemplate(template.id.clone()))?
+        .contents();
+    let mut root: serde_json::Value =
+        serde_json::from_slice(source).map_err(|error| TemplateError::InvalidTemplate {
+            id: template.id.clone(),
+            message: error.to_string(),
+        })?;
+    let root_object = root
+        .as_object_mut()
+        .ok_or_else(|| TemplateError::InvalidTemplate {
+            id: template.id.clone(),
+            message: "project root must be a JSON object".to_owned(),
+        })?;
+    root_object.remove("template");
+    let project = root_object
+        .get_mut("project")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| TemplateError::InvalidTemplate {
+            id: template.id.clone(),
+            message: "missing project object".to_owned(),
+        })?;
+    project.insert(
+        "projectName".to_owned(),
+        serde_json::Value::String(name.to_owned()),
+    );
+    project.insert(
+        "board".to_owned(),
+        serde_json::Value::String(board.name().to_owned()),
+    );
+    let path = destination.join(format!("{name}.alp"));
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&root).map_err(|error| TemplateError::InvalidTemplate {
+            id: template.id.clone(),
+            message: error.to_string(),
+        })?,
+    )?;
+    Ok(())
+}
+
+fn collect_project_files(
+    directory: &Dir<'static>,
+    prefix: &str,
+    output: &mut Vec<(String, &'static [u8])>,
+) {
+    for entry in directory.entries() {
+        match entry {
+            DirEntry::Dir(child) => {
+                let path = join_relative(
+                    prefix,
+                    child
+                        .path()
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .as_ref(),
+                );
+                collect_project_files(child, &path, output);
+            }
+            DirEntry::File(file) => {
+                let path = join_relative(
+                    prefix,
+                    file.path()
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .as_ref(),
+                );
+                if !is_generated_project_asset(Path::new(&path)) {
+                    output.push((path, file.contents()));
+                }
+            }
+        }
+    }
+}
+
+fn is_generated_project_asset(path: &Path) -> bool {
+    path.components().any(|component| {
+        let component = component.as_os_str().to_string_lossy();
+        matches!(
+            component.as_ref(),
+            ".git" | "target" | "build" | "out" | ".cache" | "__pycache__"
+        )
+    }) || path
+        .extension()
+        .is_some_and(|extension| matches!(extension.to_string_lossy().as_ref(), "pyc" | "pyo"))
+}
+
+fn create_staging_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..100 {
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = parent.join(format!(".{name}.stage-{}-{id}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "unable to reserve a project staging directory",
+    ))
 }
 
 fn decode_xilinx_model(module: &str) -> Option<String> {
