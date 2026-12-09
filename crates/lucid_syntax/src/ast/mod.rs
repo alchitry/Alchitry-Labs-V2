@@ -67,9 +67,6 @@ macro_rules! ast_enum {
     };
 }
 
-pub(crate) use ast_enum;
-pub(crate) use ast_node;
-
 pub mod nodes;
 pub mod ops;
 

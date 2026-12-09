@@ -295,8 +295,8 @@ impl<'tokens> Parser<'tokens> {
 
     fn nth_index(&self, n: usize) -> Option<usize> {
         let mut remaining = n;
-        for index in self.pos..self.tokens.len() {
-            if self.tokens[index].kind.is_trivia() {
+        for (index, token) in self.tokens.iter().enumerate().skip(self.pos) {
+            if token.kind.is_trivia() {
                 continue;
             }
             if remaining == 0 {

@@ -33,11 +33,7 @@ pub fn expr(parser: &mut Parser<'_>) -> CompletedMarker {
 
 fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
     let mut lhs = prefix(parser);
-    loop {
-        let Some(operator) = parser.nth_skip_nls(0) else {
-            break;
-        };
-
+    while let Some(operator) = parser.nth_skip_nls(0) {
         if operator == SyntaxKind::X_OPEN {
             if BP_DUP < min_bp {
                 break;

@@ -1,0 +1,157 @@
+use crate::jobs::{JobEvent, JobHandle};
+use gpui_kit::Context;
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+
+use super::shell::WorkspaceShell;
+
+impl WorkspaceShell {
+    pub(super) fn start_build(&mut self, cx: &mut Context<Self>) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
+            cx.notify();
+            return;
+        }
+        if !self.confirm_save_before_job(cx) {
+            return;
+        }
+        let Some(project) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            *self.shared.status.borrow_mut() = "Open a project before building.".to_owned();
+            cx.notify();
+            return;
+        };
+        self.launch_job(JobHandle::build(project), "Building project", cx);
+    }
+
+    pub(super) fn start_simulation(&mut self, cx: &mut Context<Self>) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
+            cx.notify();
+            return;
+        }
+        if !self.confirm_save_before_job(cx) {
+            return;
+        }
+        let Some(project) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            *self.shared.status.borrow_mut() = "Open a project before simulating.".to_owned();
+            cx.notify();
+            return;
+        };
+        self.launch_job(JobHandle::simulation(project), "Running simulations", cx);
+    }
+
+    fn confirm_save_before_job(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.shared.documents.borrow().has_unsaved_changes() {
+            return true;
+        }
+        let result = MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title("Unsaved changes")
+            .set_description("Save all open files before starting this job?")
+            .set_buttons(MessageButtons::YesNoCancel)
+            .show();
+        if result != MessageDialogResult::Yes {
+            return false;
+        }
+        self.save_all(cx);
+        !self.shared.documents.borrow().has_unsaved_changes()
+    }
+
+    fn launch_job(&mut self, job: JobHandle, title: &str, cx: &mut Context<Self>) {
+        *self.shared.job_output.borrow_mut() = Vec::new();
+        *self.shared.status.borrow_mut() = title.to_owned();
+        let id = job.control.id;
+        self.active_job = Some(job.control);
+        let events = job.events;
+        let shell = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            while let Ok(event) = events.recv().await {
+                let finished = matches!(
+                    event,
+                    JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
+                );
+                let _ = shell.update(cx, |shell, cx| shell.handle_job_event(id, event, cx));
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.notify_panels(cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.active_job {
+            job.cancel();
+            *self.shared.status.borrow_mut() = "Cancelling job…".to_owned();
+            self.notify_panels(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_job_event(&mut self, id: u64, event: JobEvent, cx: &mut Context<Self>) {
+        if !self.active_job.as_ref().is_some_and(|job| job.id == id) {
+            return;
+        }
+        match event {
+            JobEvent::Output(output) => self.append_job_output(&output),
+            JobEvent::TestReport(report) => {
+                self.append_job_output(&format!(
+                    "{} · {} · {:?}",
+                    report.file.display(),
+                    report.name,
+                    report.status
+                ));
+                if let Some(message) = report.message {
+                    self.append_job_output(&message);
+                }
+                if let Some(traceback) = report.traceback {
+                    self.append_job_output(&traceback);
+                }
+                self.append_job_output(&report.output);
+            }
+            JobEvent::Finished { message, success } => {
+                *self.shared.status.borrow_mut() = message.clone();
+                self.append_job_output(&message);
+                if !success {
+                    *self.shared.status.borrow_mut() =
+                        format!("Job finished with failures: {message}");
+                }
+                self.active_job = None;
+            }
+            JobEvent::Failed(error) => {
+                *self.shared.status.borrow_mut() = format!("Job failed: {error}");
+                self.append_job_output(&error);
+                self.active_job = None;
+            }
+            JobEvent::Cancelled => {
+                *self.shared.status.borrow_mut() = "Job cancelled.".to_owned();
+                self.append_job_output("Job cancelled.");
+                self.active_job = None;
+            }
+        }
+        self.notify_panels(cx);
+        cx.notify();
+    }
+
+    fn append_job_output(&mut self, output: &str) {
+        let mut lines = self.shared.job_output.borrow_mut();
+        lines.extend(output.lines().map(str::to_owned));
+        if lines.len() > 2_000 {
+            let excess = lines.len() - 2_000;
+            lines.drain(0..excess);
+        }
+    }
+}

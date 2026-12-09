@@ -1,14 +1,17 @@
+#[path = "theme.rs"]
+pub(super) mod theme;
+
 use std::{ops::Range as ByteRange, path::Path, rc::Rc};
 
 use alchitry_diagnostics::{FileId, LineIndex};
 use alchitry_project::{WorkspaceCompletion, WorkspaceHover};
 use gpui_kit::{
-    HighlightStyle, Hsla, SharedString,
+    HighlightStyle, SharedString,
     base::input::{
         CompletionProvider, DefinitionProvider, EditorState, FoldRange, HoverProvider, InputEdit,
         InputHighlighter, InputHighlighterFactory, Rope, ShowDocumentHandler,
     },
-    rgb, *,
+    *,
 };
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, Hover,
@@ -17,7 +20,7 @@ use lsp_types::{
 use text_size::{TextRange, TextSize};
 use url::Url;
 
-use super::{EditorPanel, SharedWorkspace};
+use super::workspace::{EditorPanel, SharedWorkspace};
 
 #[derive(Clone)]
 pub(super) struct WorkspaceLanguageProvider {
@@ -111,21 +114,7 @@ impl InputHighlighter for AlchitryHighlighter {
 }
 
 fn highlight_style(kind: &str) -> HighlightStyle {
-    let color: Hsla = match kind {
-        "keyword" => rgb(0xc586c0).into(),
-        "string" => rgb(0xce9178).into(),
-        "number" => rgb(0xb5cea8).into(),
-        "comment" => rgb(0x6a9955).into(),
-        "type" => rgb(0x4ec9b0).into(),
-        "function" => rgb(0xdcdcaa).into(),
-        "constant" => rgb(0x4fc1ff).into(),
-        "operator" => rgb(0xd4d4d4).into(),
-        _ => return HighlightStyle::default(),
-    };
-    HighlightStyle {
-        color: Some(color),
-        ..HighlightStyle::default()
-    }
+    theme::syntax_style(kind)
 }
 
 fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
@@ -137,35 +126,45 @@ fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
             let start = offset;
             offset += u32::from(token.len) as usize;
             let kind = match token.kind {
-                Kind::GLOBAL_KW
-                | Kind::MODULE_KW
-                | Kind::TESTBENCH_KW
-                | Kind::INPUT_KW
+                Kind::GLOBAL_KW | Kind::MODULE_KW | Kind::TESTBENCH_KW => Some("module"),
+                Kind::INPUT_KW
                 | Kind::OUTPUT_KW
                 | Kind::INOUT_KW
-                | Kind::SIGNED_KW
                 | Kind::SIG_KW
                 | Kind::DFF_KW
                 | Kind::CONST_KW
                 | Kind::ENUM_KW
-                | Kind::STRUCT_KW
-                | Kind::FUN_KW
+                | Kind::STRUCT_KW => Some("declaration"),
+                Kind::SIGNED_KW => Some("signed"),
+                Kind::FUN_KW
                 | Kind::TEST_KW
                 | Kind::ALWAYS_KW
                 | Kind::IF_KW
                 | Kind::ELSE_KW
                 | Kind::CASE_KW
-                | Kind::DEFAULT_KW
                 | Kind::REPEAT_KW => Some("keyword"),
+                Kind::DEFAULT_KW => Some("default_keyword"),
                 Kind::STRING => Some("string"),
-                Kind::HEX | Kind::BIN | Kind::DEC | Kind::REAL | Kind::INT => Some("number"),
+                Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
+                Kind::REAL => Some("real"),
                 Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
                 Kind::TYPE_ID => Some("type"),
                 Kind::FUNCTION_ID => Some("function"),
                 Kind::CONST_ID => Some("constant"),
+                Kind::SPACE_ID => Some("namespace"),
+                Kind::SEMICOLON => Some("punctuation"),
                 Kind::DOT
                 | Kind::COMMA
-                | Kind::SEMICOLON
+                | Kind::L_PAREN
+                | Kind::R_PAREN
+                | Kind::L_BRACKET
+                | Kind::R_BRACKET
+                | Kind::L_BRACE
+                | Kind::R_BRACE
+                | Kind::LT
+                | Kind::GT
+                | Kind::C_OPEN
+                | Kind::X_OPEN
                 | Kind::COLON
                 | Kind::EQ
                 | Kind::TILDE
@@ -204,9 +203,10 @@ fn acf_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
             let start = offset;
             offset += u32::from(token.len) as usize;
             let kind = match token.kind {
-                Kind::PIN_KW => Some("keyword"),
+                Kind::PIN_KW => Some("declaration"),
                 Kind::NATIVE_BLOCK => Some("string"),
-                Kind::FREQ_UNIT | Kind::INT | Kind::REAL => Some("number"),
+                Kind::FREQ_UNIT | Kind::INT => Some("number"),
+                Kind::REAL => Some("real"),
                 Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
                 Kind::BASIC_NAME => Some("type"),
                 Kind::DOT | Kind::COMMA | Kind::SEMICOLON => Some("operator"),
@@ -578,7 +578,11 @@ pub(super) fn show_document_handler(
     shared: SharedWorkspace,
     editor_panel: WeakEntity<EditorPanel>,
 ) -> ShowDocumentHandler {
+    let generation = shared.generation.get();
     Rc::new(move |params, window, cx| {
+        if shared.generation.get() != generation {
+            return false;
+        }
         let file = shared
             .documents
             .borrow()
@@ -588,15 +592,25 @@ pub(super) fn show_document_handler(
         let Some(file) = file else {
             return false;
         };
-        let document = shared.documents.borrow().get(file).cloned();
-        let Some(document) = document else {
+        if editor_panel.upgrade().is_none() {
             return false;
-        };
-        editor_panel
-            .update(cx, |panel, cx| {
+        }
+        let selection = params.selection;
+        let shared = shared.clone();
+        let editor_panel = editor_panel.clone();
+        // GPUI calls this handler while the originating editor is leased. The
+        // destination can be that same editor, so navigate after it is released.
+        window.defer(cx, move |window, cx| {
+            if shared.generation.get() != generation {
+                return;
+            }
+            let Some(document) = shared.documents.borrow().get(file).cloned() else {
+                return;
+            };
+            let _ = editor_panel.update(cx, |panel, cx| {
                 *shared.active_file.borrow_mut() = Some(file);
                 panel.open_file(file, window, cx);
-                if let Some(selection) = params.selection.as_ref() {
+                if let Some(selection) = selection.as_ref() {
                     let index = LineIndex::new(&document.text);
                     if let Some(offset) = index.offset_utf16(
                         selection.start.line as usize,
@@ -610,8 +624,9 @@ pub(super) fn show_document_handler(
                         });
                     }
                 }
-            })
-            .is_ok()
+            });
+        });
+        true
     })
 }
 
@@ -692,5 +707,26 @@ mod tests {
         assert!(python.iter().any(|(_, kind)| *kind == "keyword"));
         assert!(python.iter().any(|(_, kind)| *kind == "number"));
         assert!(python.iter().any(|(_, kind)| *kind == "comment"));
+    }
+
+    #[test]
+    fn lucid_uses_labs_declaration_and_value_categories() {
+        let text = "module top { input signed sig a; always { a = 1.5 + 2; } }";
+        let tokens = lucid_tokens(text);
+        let kind_for = |word: &str| {
+            let start = text.find(word).unwrap();
+            tokens
+                .iter()
+                .find(|(range, _)| range.start == start)
+                .unwrap()
+                .1
+        };
+        assert_eq!(kind_for("module"), "module");
+        assert_eq!(kind_for("input"), "declaration");
+        assert_eq!(kind_for("signed"), "signed");
+        assert_eq!(kind_for("always"), "keyword");
+        assert_eq!(kind_for("1.5"), "real");
+        assert_eq!(kind_for("2"), "number");
+        assert_eq!(kind_for(";"), "punctuation");
     }
 }

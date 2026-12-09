@@ -1,6 +1,6 @@
 use crate::{SyntaxKind, SyntaxNode, SyntaxToken};
 
-use super::{AstNode, ast_enum, ast_node, support};
+use super::{AstNode, support};
 
 ast_node!(SourceFile, SOURCE_FILE);
 ast_node!(Global, GLOBAL);

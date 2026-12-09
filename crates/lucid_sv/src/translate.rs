@@ -22,6 +22,13 @@ use crate::{
 
 const UNSUPPORTED: &str = "T0001";
 
+type GlobalTranslation = (
+    Option<SvFile>,
+    HashMap<String, String>,
+    HashMap<String, u32>,
+    Vec<Diagnostic>,
+);
+
 pub fn translate(db: &dyn Db, project: Project) -> Translation {
     translate_with(db, project, &TranslateOptions::default())
 }
@@ -315,12 +322,7 @@ fn translate_globals(
     globals: &[(String, GlobalId<'_>)],
     global_names: &HashSet<String>,
     simulation: bool,
-) -> (
-    Option<SvFile>,
-    HashMap<String, String>,
-    HashMap<String, u32>,
-    Vec<Diagnostic>,
-) {
+) -> GlobalTranslation {
     let mut entries: Vec<(String, SourceFile, ast::Global, GlobalId<'_>)> = Vec::new();
     let mut struct_types = HashMap::new();
     let mut enum_widths = HashMap::new();
