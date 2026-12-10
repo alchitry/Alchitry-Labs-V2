@@ -247,22 +247,8 @@ impl CheckContext<'_> {
         mut state: FlowState,
         initialized: &HashSet<String>,
     ) -> FlowState {
-        if let Some(selection) = signal.bit_selection() {
-            for index in selection.array_indices() {
-                if let Some(expression) = index.expr() {
-                    state = self.flow_read_expr(&expression, state, initialized);
-                }
-            }
-            for selector in selection.const_selectors() {
-                for expression in selector.exprs() {
-                    state = self.flow_read_expr(&expression, state, initialized);
-                }
-            }
-            for selector in selection.fixed_width_selectors() {
-                for expression in selector.exprs() {
-                    state = self.flow_read_expr(&expression, state, initialized);
-                }
-            }
+        for expression in crate::eval::select::signal_selection_exprs(signal) {
+            state = self.flow_read_expr(&expression, state, initialized);
         }
         state
     }
@@ -326,26 +312,8 @@ impl CheckContext<'_> {
             .unwrap_or_else(|| base_name.clone());
         let target_range = target.syntax().text_range();
         let target_value = self.evaluate(&ast::Expr::Signal(target.clone()));
-        for selection in target
-            .syntax()
-            .children()
-            .filter_map(ast::BitSelection::cast)
-        {
-            for index in selection.array_indices() {
-                if let Some(expression) = index.expr() {
-                    self.record_reads(&expression);
-                }
-            }
-            for selector in selection.const_selectors() {
-                for expression in selector.exprs() {
-                    self.record_reads(&expression);
-                }
-            }
-            for selector in selection.fixed_width_selectors() {
-                for expression in selector.exprs() {
-                    self.record_reads(&expression);
-                }
-            }
+        for expression in crate::eval::select::signal_selection_exprs(&target) {
+            self.record_reads(&expression);
         }
         if self.readonly.contains(&full_name)
             || self.readonly.contains(&write_name)

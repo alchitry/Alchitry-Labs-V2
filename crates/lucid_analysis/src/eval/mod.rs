@@ -1,5 +1,7 @@
+mod binary;
 mod expr;
 mod functions;
+pub(crate) mod select;
 mod selection;
 
 use std::collections::HashMap;

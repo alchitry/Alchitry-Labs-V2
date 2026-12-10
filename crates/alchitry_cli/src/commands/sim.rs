@@ -12,18 +12,36 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_diagnostics::Severity;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Language, Workspace};
 use alchitry_sim::{
-    RunSummary, SimOptions, SimulationRequest, TestReport, TestStatus, Trace, detect_sv_bench_top,
-    parse_simulator, run_project_tests_with_cancel,
+    RunSummary, SimOptions, SimulationRequest, Simulator, TestReport, TestStatus, Trace,
+    detect_sv_bench_top, parse_simulator, run_project_tests_with_cancel,
 };
 use alchitry_toolchain::Toolchain;
 
-use crate::{collect_source_files, find_project_file, has_extension, print_project_diagnostics};
+use super::{has_error_diagnostics, print_project_diagnostics};
+use crate::cli::{
+    apply_workspace_overrides, canonical_or_clone, collect_source_files, find_project_file,
+    has_extension, load_project_workspace, next_arg_path, next_arg_str, parse_board, parse_jobs,
+    sim_usage_error,
+};
 
-pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SimArgs {
+    pub(crate) positional: Vec<PathBuf>,
+    pub(crate) component_paths: Vec<PathBuf>,
+    pub(crate) top: Option<String>,
+    pub(crate) board: Option<Board>,
+    pub(crate) filter: Option<String>,
+    pub(crate) simulator: Option<Simulator>,
+    pub(crate) trace: Trace,
+    pub(crate) out_dir: Option<PathBuf>,
+    pub(crate) jobs: usize,
+    pub(crate) report_path: Option<PathBuf>,
+}
+
+pub(crate) fn parse_sim_args(args: &[OsString]) -> Result<SimArgs, Box<dyn Error>> {
     let mut positional = Vec::<PathBuf>::new();
     let mut component_paths = Vec::<PathBuf>::new();
     let mut top = None::<String>;
@@ -39,83 +57,30 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     while index < args.len() {
         let arg = args[index].as_os_str();
         if arg == "-k" || arg == "--filter" {
-            index += 1;
-            let value = args
-                .get(index)
-                .and_then(|value| value.to_str())
-                .ok_or_else(sim_usage_error)?;
-            filter = Some(value.to_owned());
+            filter = Some(next_arg_str(args, &mut index, sim_usage_error)?.to_owned());
         } else if arg == "--simulator" {
-            index += 1;
-            let value = args
-                .get(index)
-                .and_then(|value| value.to_str())
-                .ok_or_else(sim_usage_error)?;
+            let value = next_arg_str(args, &mut index, sim_usage_error)?;
             simulator = Some(
                 parse_simulator(value)
                     .map_err(|message| IoError::new(ErrorKind::InvalidInput, message))?,
             );
         } else if arg == "--trace" {
-            index += 1;
-            let value = args
-                .get(index)
-                .and_then(|value| value.to_str())
-                .ok_or_else(sim_usage_error)?;
-            trace = match value.to_ascii_lowercase().as_str() {
-                "fst" => Trace::Fst,
-                "vcd" => Trace::Vcd,
-                "none" => Trace::None,
-                other => {
-                    return Err(IoError::new(
-                        ErrorKind::InvalidInput,
-                        format!("unknown trace format '{other}'; expected fst, vcd, or none"),
-                    )
-                    .into());
-                }
-            };
+            let value = next_arg_str(args, &mut index, sim_usage_error)?;
+            trace = parse_trace(value)?;
         } else if arg == "--out" {
-            index += 1;
-            let value = args.get(index).ok_or_else(sim_usage_error)?;
-            out_dir = Some(PathBuf::from(value));
+            out_dir = Some(next_arg_path(args, &mut index, sim_usage_error)?);
         } else if arg == "--jobs" || arg == "-j" {
-            index += 1;
-            let value = args
-                .get(index)
-                .and_then(|value| value.to_str())
-                .ok_or_else(sim_usage_error)?;
-            jobs = value.parse::<usize>().map_err(|_| {
-                IoError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid --jobs value '{value}'"),
-                )
-            })?;
-            if jobs == 0 {
-                return Err(IoError::new(ErrorKind::InvalidInput, "--jobs must be >= 1").into());
-            }
+            let value = next_arg_str(args, &mut index, sim_usage_error)?;
+            jobs = parse_jobs(value, "--jobs must be >= 1")?;
         } else if arg == "--report" {
-            index += 1;
-            let value = args.get(index).ok_or_else(sim_usage_error)?;
-            report_path = Some(PathBuf::from(value));
+            report_path = Some(next_arg_path(args, &mut index, sim_usage_error)?);
         } else if arg == "--top" {
-            index += 1;
-            let value = args
-                .get(index)
-                .and_then(|value| value.to_str())
-                .ok_or_else(sim_usage_error)?;
-            top = Some(value.to_owned());
+            top = Some(next_arg_str(args, &mut index, sim_usage_error)?.to_owned());
         } else if arg == "--board" {
-            index += 1;
-            let value = args
-                .get(index)
-                .and_then(|value| value.to_str())
-                .ok_or_else(sim_usage_error)?;
-            board = Some(Board::from_name(value).ok_or_else(|| {
-                IoError::new(ErrorKind::InvalidInput, format!("unknown board '{value}'"))
-            })?);
+            let value = next_arg_str(args, &mut index, sim_usage_error)?;
+            board = Some(parse_board(value)?);
         } else if arg == "--components" {
-            index += 1;
-            let value = args.get(index).ok_or_else(sim_usage_error)?;
-            component_paths.push(PathBuf::from(value));
+            component_paths.push(next_arg_path(args, &mut index, sim_usage_error)?);
         } else if arg.to_string_lossy().starts_with('-') {
             return Err(sim_usage_error().into());
         } else {
@@ -128,6 +93,35 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         return Err(sim_usage_error().into());
     }
 
+    Ok(SimArgs {
+        positional,
+        component_paths,
+        top,
+        board,
+        filter,
+        simulator,
+        trace,
+        out_dir,
+        jobs,
+        report_path,
+    })
+}
+
+fn parse_trace(value: &str) -> Result<Trace, IoError> {
+    match value.to_ascii_lowercase().as_str() {
+        "fst" => Ok(Trace::Fst),
+        "vcd" => Ok(Trace::Vcd),
+        "none" => Ok(Trace::None),
+        other => Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!("unknown trace format '{other}'; expected fst, vcd, or none"),
+        )),
+    }
+}
+
+pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+    let parsed = parse_sim_args(args)?;
+
     let toolchain = match Toolchain::locate() {
         Ok(toolchain) => toolchain,
         Err(missing) => {
@@ -139,11 +133,12 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let mut project_inputs = Vec::<PathBuf>::new();
     let mut explicit_py_tests = Vec::<PathBuf>::new();
     let mut explicit_sv_benches = Vec::<PathBuf>::new();
-    let has_alp_arg = positional
+    let has_alp_arg = parsed
+        .positional
         .iter()
         .any(|path| path.is_file() && has_extension(path, "alp"));
 
-    for path in &positional {
+    for path in &parsed.positional {
         if path.is_file() && has_extension(path, "py") {
             explicit_py_tests.push(canonical_or_clone(path));
         } else if has_alp_arg
@@ -157,11 +152,10 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     }
 
     let mut workspace = Workspace::new();
-    let library = ComponentLibrary::new(component_paths);
+    let library = ComponentLibrary::new(parsed.component_paths);
 
     let default_out_base = if let Some(project_file) = find_project_file(&project_inputs)? {
-        let text = fs::read_to_string(&project_file)?;
-        workspace.load_project(&project_file, text, &library);
+        load_project_workspace(&mut workspace, &project_file, &library)?;
         project_file
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -185,18 +179,10 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         PathBuf::from(".")
     };
 
-    if let Some(board) = board {
-        workspace.set_board(Some(board));
-    }
-    if let Some(top) = top {
-        workspace.set_top(Some(top));
-    }
+    apply_workspace_overrides(&mut workspace, parsed.board, parsed.top);
 
     let diagnostics = workspace.diagnostics();
-    let has_errors = diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.severity == Severity::Error);
-    if has_errors {
+    if has_error_diagnostics(&diagnostics) {
         print_project_diagnostics(&workspace, &diagnostics);
         return Ok(1);
     }
@@ -222,7 +208,9 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         return Ok(1);
     }
 
-    let out_dir = out_dir.unwrap_or_else(|| default_out_base.join("sim_out"));
+    let out_dir = parsed
+        .out_dir
+        .unwrap_or_else(|| default_out_base.join("sim_out"));
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_flag = cancelled.clone();
     let _ = ctrlc::set_handler(move || {
@@ -231,11 +219,11 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
 
     let options = SimOptions {
         out_dir: out_dir.clone(),
-        simulator,
-        default_simulator: alchitry_sim::Simulator::Icarus,
-        trace,
-        jobs,
-        filter: filter.clone(),
+        simulator: parsed.simulator,
+        default_simulator: Simulator::Icarus,
+        trace: parsed.trace,
+        jobs: parsed.jobs,
+        filter: parsed.filter,
     };
 
     let summary = run_project_tests_with_cancel(
@@ -252,7 +240,7 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     )?;
     print_summary(&summary);
 
-    if let Some(report_path) = report_path {
+    if let Some(report_path) = parsed.report_path {
         if let Some(parent) = report_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -316,15 +304,4 @@ fn print_summary(summary: &RunSummary) {
         "\n{} passed, {} failed, {} errored, {} skipped",
         summary.passed, summary.failed, summary.errored, summary.skipped
     );
-}
-
-fn canonical_or_clone(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn sim_usage_error() -> IoError {
-    IoError::new(
-        ErrorKind::InvalidInput,
-        "usage: alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>]",
-    )
 }

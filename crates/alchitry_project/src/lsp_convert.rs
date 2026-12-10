@@ -1,0 +1,321 @@
+use alchitry_diagnostics::{Diagnostic, Origin, Severity};
+use text_size::{TextRange, TextSize};
+
+pub use alchitry_diagnostics::LineIndex;
+
+use crate::{CompletionKind, Language, WorkspaceCompletion, WorkspaceHover};
+
+pub fn to_lsp_position(index: &LineIndex, offset: TextSize) -> lsp_types::Position {
+    let (line, character) = index.line_col_utf16(offset);
+    lsp_types::Position::new(line as u32, character as u32)
+}
+
+pub fn from_lsp_position(index: &LineIndex, position: lsp_types::Position) -> Option<TextSize> {
+    index.offset_utf16(position.line as usize, position.character as usize)
+}
+
+pub fn to_lsp_range(index: &LineIndex, range: TextRange) -> lsp_types::Range {
+    lsp_types::Range::new(
+        to_lsp_position(index, range.start()),
+        to_lsp_position(index, range.end()),
+    )
+}
+
+pub fn from_lsp_range(index: &LineIndex, range: lsp_types::Range) -> Option<TextRange> {
+    let start = from_lsp_position(index, range.start)?;
+    let end = from_lsp_position(index, range.end)?;
+    (start <= end).then(|| TextRange::new(start, end))
+}
+
+pub fn to_lsp_completion_kind(kind: CompletionKind) -> lsp_types::CompletionItemKind {
+    match kind {
+        CompletionKind::Module | CompletionKind::Global => lsp_types::CompletionItemKind::MODULE,
+        CompletionKind::Param => lsp_types::CompletionItemKind::TYPE_PARAMETER,
+        CompletionKind::Port => lsp_types::CompletionItemKind::PROPERTY,
+        CompletionKind::Signal | CompletionKind::Dff => lsp_types::CompletionItemKind::VARIABLE,
+        CompletionKind::Fsm | CompletionKind::Enum => lsp_types::CompletionItemKind::ENUM,
+        CompletionKind::FsmState | CompletionKind::EnumMember => {
+            lsp_types::CompletionItemKind::ENUM_MEMBER
+        }
+        CompletionKind::Constant => lsp_types::CompletionItemKind::CONSTANT,
+        CompletionKind::Struct => lsp_types::CompletionItemKind::STRUCT,
+        CompletionKind::StructMember => lsp_types::CompletionItemKind::FIELD,
+        CompletionKind::Keyword => lsp_types::CompletionItemKind::KEYWORD,
+    }
+}
+
+pub fn to_lsp_completion(item: &WorkspaceCompletion) -> lsp_types::CompletionItem {
+    lsp_types::CompletionItem {
+        label: item.label.clone(),
+        kind: Some(to_lsp_completion_kind(item.kind)),
+        detail: item.detail.clone(),
+        insert_text: item.insert_text.clone(),
+        ..lsp_types::CompletionItem::default()
+    }
+}
+
+pub fn to_lsp_hover(index: &LineIndex, hover: &WorkspaceHover) -> lsp_types::Hover {
+    let contents = if let Some(declaration) = &hover.declaration {
+        let fence = match declaration.language {
+            Language::Lucid => "lucid",
+            Language::SystemVerilog | Language::SystemVerilogHeader => "systemverilog",
+            Language::Acf => "acf",
+            Language::Python => "python",
+            Language::NativeConstraint(_) | Language::Alp => "text",
+        };
+        lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+            kind: lsp_types::MarkupKind::Markdown,
+            value: format!("```{fence}\n{}\n```", declaration.line),
+        })
+    } else {
+        lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+            kind: lsp_types::MarkupKind::PlainText,
+            value: hover.text.clone(),
+        })
+    };
+    lsp_types::Hover {
+        contents,
+        range: Some(to_lsp_range(index, hover.range)),
+    }
+}
+
+pub fn to_lsp_diagnostic(index: &LineIndex, diagnostic: &Diagnostic) -> lsp_types::Diagnostic {
+    to_lsp_diagnostic_with_related(index, diagnostic, Vec::new())
+}
+
+pub fn to_lsp_diagnostic_with_related(
+    index: &LineIndex,
+    diagnostic: &Diagnostic,
+    related_information: Vec<lsp_types::DiagnosticRelatedInformation>,
+) -> lsp_types::Diagnostic {
+    let mut message = diagnostic.message.clone();
+    if !diagnostic.notes.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(&diagnostic.notes.join("\n"));
+    }
+    lsp_types::Diagnostic {
+        range: to_lsp_range(index, diagnostic.range),
+        severity: Some(match diagnostic.severity {
+            Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+            Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
+            Severity::Info => lsp_types::DiagnosticSeverity::INFORMATION,
+        }),
+        code: Some(lsp_types::NumberOrString::String(
+            diagnostic.code.to_owned(),
+        )),
+        code_description: None,
+        source: Some(match diagnostic.origin {
+            Origin::LucidSyntax => "Lucid syntax".to_owned(),
+            Origin::LucidSemantic => "Lucid semantic".to_owned(),
+            Origin::SystemVerilog => "SystemVerilog".to_owned(),
+            Origin::Constraint => "Constraint".to_owned(),
+            Origin::Project => "Alchitry Project".to_owned(),
+            Origin::Translator => "Lucid translator".to_owned(),
+        }),
+        message,
+        related_information: (!related_information.is_empty()).then_some(related_information),
+        tags: None,
+        data: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alchitry_diagnostics::{Diagnostic, FileId, Origin, Severity};
+    use text_size::{TextRange, TextSize};
+
+    use crate::{CompletionKind, HoverDeclaration, Language, WorkspaceCompletion, WorkspaceHover};
+
+    use super::{
+        LineIndex, from_lsp_position, from_lsp_range, to_lsp_completion, to_lsp_completion_kind,
+        to_lsp_diagnostic, to_lsp_diagnostic_with_related, to_lsp_hover, to_lsp_position,
+        to_lsp_range,
+    };
+
+    #[test]
+    fn converts_ascii_and_utf16_surrogate_pair_positions() {
+        let text = "abc\na😀é\nend";
+        let index = LineIndex::new(text);
+
+        assert_eq!(
+            to_lsp_position(&index, TextSize::from(2)),
+            lsp_types::Position::new(0, 2)
+        );
+        assert_eq!(
+            from_lsp_position(&index, lsp_types::Position::new(0, 2)),
+            Some(TextSize::from(2))
+        );
+
+        let after_emoji = TextSize::from("abc\na😀".len() as u32);
+        assert_eq!(
+            to_lsp_position(&index, after_emoji),
+            lsp_types::Position::new(1, 3)
+        );
+        assert_eq!(
+            from_lsp_position(&index, lsp_types::Position::new(1, 3)),
+            Some(after_emoji)
+        );
+        // Middle of surrogate pair clamps back to the start of the emoji.
+        assert_eq!(
+            from_lsp_position(&index, lsp_types::Position::new(1, 2)),
+            Some(TextSize::from("abc\na".len() as u32))
+        );
+    }
+
+    #[test]
+    fn round_trips_crlf_ranges() {
+        let text = "first line\r\na😀é\r\nlast";
+        let index = LineIndex::new(text);
+        let start = TextSize::from(text.find("😀").unwrap() as u32);
+        let end = TextSize::from((text.find("é").unwrap() + "é".len()) as u32);
+        let range = TextRange::new(start, end);
+
+        let lsp_range = to_lsp_range(&index, range);
+        assert_eq!(
+            lsp_range,
+            lsp_types::Range::new(
+                lsp_types::Position::new(1, 1),
+                lsp_types::Position::new(1, 4),
+            )
+        );
+        assert_eq!(from_lsp_range(&index, lsp_range), Some(range));
+    }
+
+    #[test]
+    fn maps_completion_kinds_and_items() {
+        let cases = [
+            (
+                CompletionKind::Module,
+                lsp_types::CompletionItemKind::MODULE,
+            ),
+            (
+                CompletionKind::Global,
+                lsp_types::CompletionItemKind::MODULE,
+            ),
+            (
+                CompletionKind::Param,
+                lsp_types::CompletionItemKind::TYPE_PARAMETER,
+            ),
+            (
+                CompletionKind::Port,
+                lsp_types::CompletionItemKind::PROPERTY,
+            ),
+            (
+                CompletionKind::Signal,
+                lsp_types::CompletionItemKind::VARIABLE,
+            ),
+            (CompletionKind::Dff, lsp_types::CompletionItemKind::VARIABLE),
+            (CompletionKind::Fsm, lsp_types::CompletionItemKind::ENUM),
+            (
+                CompletionKind::FsmState,
+                lsp_types::CompletionItemKind::ENUM_MEMBER,
+            ),
+            (
+                CompletionKind::Constant,
+                lsp_types::CompletionItemKind::CONSTANT,
+            ),
+            (
+                CompletionKind::Struct,
+                lsp_types::CompletionItemKind::STRUCT,
+            ),
+            (
+                CompletionKind::StructMember,
+                lsp_types::CompletionItemKind::FIELD,
+            ),
+            (CompletionKind::Enum, lsp_types::CompletionItemKind::ENUM),
+            (
+                CompletionKind::EnumMember,
+                lsp_types::CompletionItemKind::ENUM_MEMBER,
+            ),
+            (
+                CompletionKind::Keyword,
+                lsp_types::CompletionItemKind::KEYWORD,
+            ),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(to_lsp_completion_kind(kind), expected);
+        }
+
+        let item = WorkspaceCompletion {
+            label: "ready".to_owned(),
+            kind: CompletionKind::Signal,
+            detail: Some("Local symbol".to_owned()),
+            insert_text: None,
+        };
+        let converted = to_lsp_completion(&item);
+        assert_eq!(converted.label, "ready");
+        assert_eq!(
+            converted.kind,
+            Some(lsp_types::CompletionItemKind::VARIABLE)
+        );
+        assert_eq!(converted.detail.as_deref(), Some("Local symbol"));
+        assert_eq!(converted.insert_text, None);
+    }
+
+    #[test]
+    fn converts_diagnostics_and_hovers() {
+        let text = "module top () {\r\n    sig count\r\n}\r\n";
+        let index = LineIndex::new(text);
+        let start = TextSize::from(text.find("count").unwrap() as u32);
+        let range = TextRange::new(start, start + TextSize::from("count".len() as u32));
+
+        let diagnostic = Diagnostic {
+            severity: Severity::Warning,
+            code: "L0001",
+            message: "unused signal".to_owned(),
+            file: FileId(0),
+            range,
+            labels: Vec::new(),
+            notes: vec!["consider removing".to_owned()],
+            origin: Origin::LucidSemantic,
+        };
+
+        let lsp_diag = to_lsp_diagnostic(&index, &diagnostic);
+        assert_eq!(
+            lsp_diag.range,
+            lsp_types::Range::new(
+                lsp_types::Position::new(1, 8),
+                lsp_types::Position::new(1, 13),
+            )
+        );
+        assert_eq!(
+            lsp_diag.severity,
+            Some(lsp_types::DiagnosticSeverity::WARNING)
+        );
+        assert_eq!(
+            lsp_diag.code,
+            Some(lsp_types::NumberOrString::String("L0001".to_owned()))
+        );
+        assert_eq!(lsp_diag.source.as_deref(), Some("Lucid semantic"));
+        assert_eq!(lsp_diag.message, "unused signal\n\nconsider removing");
+        assert!(lsp_diag.related_information.is_none());
+
+        let related = vec![lsp_types::DiagnosticRelatedInformation {
+            location: lsp_types::Location::new(
+                "file:///tmp/top.luc".parse().unwrap(),
+                lsp_diag.range,
+            ),
+            message: "declared here".to_owned(),
+        }];
+        let with_related = to_lsp_diagnostic_with_related(&index, &diagnostic, related.clone());
+        assert_eq!(with_related.related_information, Some(related));
+
+        let hover = WorkspaceHover {
+            range,
+            text: "local symbol count".to_owned(),
+            declaration: Some(HoverDeclaration {
+                line: "sig count".to_owned(),
+                language: Language::Lucid,
+            }),
+        };
+        let lsp_hover = to_lsp_hover(&index, &hover);
+        assert_eq!(lsp_hover.range, Some(lsp_diag.range));
+        assert_eq!(
+            lsp_hover.contents,
+            lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value: "```lucid\nsig count\n```".to_owned(),
+            })
+        );
+    }
+}

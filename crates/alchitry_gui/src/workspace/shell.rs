@@ -12,49 +12,24 @@ use alchitry_diagnostics::FileId;
 use alchitry_library::{Template, list_templates};
 use alchitry_project::NewFileKind;
 use gpui_kit::{
-    base::{Placement, StyledExt},
+    base::Placement,
     component::{
-        ActiveTheme, Icon, IconName, Sizable, TitleBar,
-        button::{Button, ButtonVariants},
+        ActiveTheme, TitleBar,
         dock::{
             DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
             PanelId, PanelStyle, panel_handle,
         },
-        input::{Input, InputState},
-        menu::DropdownMenu,
+        input::InputState,
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     },
     *,
 };
-use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use super::{
     AlchitryDockRenderer, DocumentChanged, EditorTabPanel, EmptyEditorPanel, OutputPanel,
     ProjectPanel, ProjectSummaryPanel, SharedWorkspace, SplitOrientation,
+    actions::{register_keybindings, register_menus},
 };
-
-const WORKSPACE_CONTEXT: &str = "AlchitryWorkspace";
-
-actions!(
-    alchitry_gui,
-    [
-        OpenProject,
-        NewProject,
-        SaveFiles,
-        SaveProjectCopy,
-        NewLucidFile,
-        NewSystemVerilogFile,
-        NewAcfFile,
-        NewPythonTestbench,
-        BuildProject,
-        RunSimulation,
-        CancelJob,
-        OpenSettings,
-        FormatDocument,
-        DarkTheme,
-        LightTheme
-    ]
-);
 
 pub(crate) struct EditorTabEntry {
     pub(crate) panel: Entity<EditorTabPanel>,
@@ -492,7 +467,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    fn split_editor(
+    pub(super) fn split_editor(
         &mut self,
         orientation: SplitOrientation,
         window: &mut Window,
@@ -560,7 +535,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    fn close_editor_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_editor_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_closed_editor_panels(cx);
         let active_file = *self.shared.active_file.borrow();
         if let Some(active) = active_file {
@@ -637,71 +612,7 @@ impl WorkspaceShell {
         }
     }
 
-    pub(super) fn with_unsaved_confirmation(
-        &mut self,
-        operation: String,
-        allow_discard: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        continuation: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        if !self.shared.documents.borrow().has_unsaved_changes() {
-            continuation(self, window, cx);
-            return;
-        }
-        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
-            return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let result = AsyncMessageDialog::new()
-                .set_level(MessageLevel::Warning)
-                .set_title("Unsaved changes")
-                .set_description(format!("Save your changes before you {operation}?"))
-                .set_buttons(MessageButtons::YesNoCancel)
-                .show()
-                .await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                if !shell.dialog_is_current(dialog_id, project_revision) {
-                    return;
-                }
-                shell.finish_dialog(dialog_id);
-                let proceed = match result {
-                    MessageDialogResult::Yes => {
-                        shell.save_all(cx);
-                        !shell.shared.documents.borrow().has_unsaved_changes()
-                    }
-                    MessageDialogResult::No => allow_discard,
-                    _ => false,
-                };
-                if proceed {
-                    continuation(shell, window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn begin_dialog(&mut self) -> Option<(u64, u64)> {
-        if self.pending_dialog.is_some() {
-            return None;
-        }
-        self.next_dialog_id = self.next_dialog_id.wrapping_add(1);
-        let id = self.next_dialog_id;
-        self.pending_dialog = Some(id);
-        Some((id, self.project_revision))
-    }
-
-    pub(super) fn dialog_is_current(&self, id: u64, project_revision: u64) -> bool {
-        self.pending_dialog == Some(id) && self.project_revision == project_revision
-    }
-
-    pub(super) fn finish_dialog(&mut self, id: u64) {
-        if self.pending_dialog == Some(id) {
-            self.pending_dialog = None;
-        }
-    }
-
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.pending_dialog = None;
         if !self.shared.documents.borrow().has_unsaved_changes() {
             return true;
@@ -824,613 +735,67 @@ impl WorkspaceShell {
         };
         panel.update(cx, |panel, cx| panel.format_document(window, cx));
     }
-
-    fn render_rename_file_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current_name = self
-            .rename_target_file
-            .and_then(|file| {
-                self.shared.documents.borrow().get(file).and_then(|doc| {
-                    doc.path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_owned)
-                })
-            })
-            .unwrap_or_default();
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_8()
-            .max_w(px(560.))
-            .child(div().text_xl().font_semibold().child("Rename project file"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("Current file: {current_name}")),
-            )
-            .child(Input::new(&self.rename_input));
-        if let Some(error) = &self.rename_error {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
-        }
-        form.child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    Button::new("submit-rename-file")
-                        .primary()
-                        .label("Rename")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.submit_rename_file(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("cancel-rename-file")
-                        .outline()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_rename_file(cx))),
-                ),
-        )
-    }
-
-    fn render_new_file_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(kind) = self.new_file_kind else {
-            return div();
-        };
-        let (title, extension) = match kind {
-            NewFileKind::Lucid => ("New Lucid source", ".luc"),
-            NewFileKind::SystemVerilog => ("New SystemVerilog source", ".sv"),
-            NewFileKind::Acf => ("New constraint file", ".acf"),
-            NewFileKind::PythonTest => ("New Python testbench", ".py"),
-        };
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_8()
-            .max_w(px(560.))
-            .child(div().text_xl().font_semibold().child(title))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "The file will be created in its project folder with {extension}."
-                    )),
-            )
-            .child(Input::new(&self.new_file_name_input));
-        if let Some(error) = &self.new_file_error {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
-        }
-        form.child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    Button::new("create-project-file")
-                        .primary()
-                        .label("Create")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.submit_new_file(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("cancel-create-file")
-                        .outline()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_new_file(cx))),
-                ),
-        )
-    }
-
-    fn render_create_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let template = self.templates.get(self.selected_template);
-        let template_name = template
-            .map(|template| template.name.clone())
-            .unwrap_or_default();
-        let template_description = template
-            .map(|template| template.description.clone())
-            .unwrap_or_default();
-        let board = template
-            .and_then(|template| template.compatible_boards.get(self.selected_board))
-            .map(|board| board.name().to_owned())
-            .unwrap_or_else(|| "No compatible boards".to_owned());
-        let destination = self
-            .destination_parent
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "Choose a destination folder".to_owned());
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_8()
-            .max_w(px(720.))
-            .child(div().text_xl().font_semibold().child("Create a project"))
-            .child(div().text_sm().child("Template"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("previous-template")
-                            .outline()
-                            .label("‹")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_template(-1, window, cx)
-                            })),
-                    )
-                    .child(div().flex_1().child(template_name))
-                    .child(Button::new("next-template").outline().label("›").on_click(
-                        cx.listener(|this, _, window, cx| this.select_template(1, window, cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(template_description),
-            )
-            .child(div().text_sm().child("Project name"))
-            .child(Input::new(&self.name_input))
-            .child(div().text_sm().child("Compatible board"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("previous-board")
-                            .outline()
-                            .label("‹")
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_board(-1, cx))),
-                    )
-                    .child(div().flex_1().child(board))
-                    .child(
-                        Button::new("next-board")
-                            .outline()
-                            .label("›")
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_board(1, cx))),
-                    ),
-            )
-            .child(div().text_sm().child("Destination"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("choose-destination")
-                            .outline()
-                            .label("Choose folder…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_destination(window, cx)
-                            })),
-                    )
-                    .child(div().flex_1().text_sm().child(destination)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("create-project")
-                            .primary()
-                            .label("Create")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_selected_project(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("cancel-create")
-                            .outline()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_create_project = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
 }
 
 impl Render for WorkspaceShell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .key_context(WORKSPACE_CONTEXT)
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .on_action(cx.listener(Self::on_open_project))
-            .on_action(cx.listener(Self::on_new_project))
-            .on_action(cx.listener(Self::on_save_files))
-            .on_action(cx.listener(Self::on_save_project_copy))
-            .on_action(cx.listener(Self::on_new_lucid_file))
-            .on_action(cx.listener(Self::on_new_system_verilog_file))
-            .on_action(cx.listener(Self::on_new_acf_file))
-            .on_action(cx.listener(Self::on_new_python_testbench))
-            .on_action(cx.listener(Self::on_build_project))
-            .on_action(cx.listener(Self::on_run_simulation))
-            .on_action(cx.listener(Self::on_cancel_job))
-            .on_action(cx.listener(Self::on_open_settings))
-            .on_action(cx.listener(Self::on_format_document))
-            .on_action(cx.listener(|_, _: &DarkTheme, _, cx| {
-                language::theme::LabsTheme::dark().apply(cx);
-                cx.refresh_windows();
-            }))
-            .on_action(cx.listener(|_, _: &LightTheme, _, cx| {
-                language::theme::LabsTheme::light().apply(cx);
-                cx.refresh_windows();
-            }))
-            .child(
-                TitleBar::new()
-                    .on_close_window(cx.listener(|this, _, window, cx| {
-                        if this.request_close(window, cx) {
-                            window.remove_window();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .flex_1()
-                            .child(
-                                Button::new("application-menu")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::default().path("alchitry/icons/menu.svg"))
-                                    .dropdown_menu(|menu, _, _| {
-                                        menu.menu("New Project", Box::new(NewProject))
-                                            .menu("Open Project", Box::new(OpenProject))
-                                            .menu("Save Files", Box::new(SaveFiles))
-                                            .menu("Save Project As", Box::new(SaveProjectCopy))
-                                            .separator()
-                                            .menu("New Lucid File", Box::new(NewLucidFile))
-                                            .menu(
-                                                "New SystemVerilog File",
-                                                Box::new(NewSystemVerilogFile),
-                                            )
-                                            .menu("New ACF File", Box::new(NewAcfFile))
-                                            .menu(
-                                                "New Python Testbench",
-                                                Box::new(NewPythonTestbench),
-                                            )
-                                            .separator()
-                                            .menu("Format Document", Box::new(FormatDocument))
-                                            .separator()
-                                            .menu("Settings…", Box::new(OpenSettings))
-                                            .menu("Dark Theme", Box::new(DarkTheme))
-                                            .menu("Light Theme", Box::new(LightTheme))
-                                    }),
-                            )
-                            .child(svg().path("alchitry/icons/alchitry_icon.svg").size(px(20.)))
-                            .child(div().text_sm().font_semibold().child("Alchitry Labs"))
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("save-files")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::default().path("alchitry/icons/save.svg"))
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_all(cx))),
-                            )
-                            .child(
-                                Button::new("build-project")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::default().path("alchitry/icons/build.svg"))
-                                    .label("Build")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_build(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("run-simulation")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::default().path("alchitry/icons/simulate.svg"))
-                                    .label("Run")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_simulation(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("cancel-job")
-                                    .ghost()
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
-                            )
-                            .child(
-                                Button::new("split-horizontal")
-                                    .ghost()
-                                    .small()
-                                    .label("Split ↔")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.split_editor(SplitOrientation::Horizontal, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("split-vertical")
-                                    .ghost()
-                                    .small()
-                                    .label("Split ↕")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.split_editor(SplitOrientation::Vertical, window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("close-split")
-                                    .ghost()
-                                    .small()
-                                    .label("× Split")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_editor_split(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("open-project")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::default().path("alchitry/icons/open.svg"))
-                                    .label("Open")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_project(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("new-project")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::default().path("alchitry/icons/add.svg"))
-                                    .label("New")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.begin_create_project(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("open-settings")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(IconName::Settings))
-                                    .label("Settings")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings(window, cx)
-                                    })),
+        let body = self.render_active_dialog(cx).unwrap_or_else(|| {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    v_resizable("workspace-vertical")
+                        .with_state(&self.vertical_resizable)
+                        .child(
+                            resizable_panel().child(
+                                h_resizable("workspace-horizontal")
+                                    .with_state(&self.horizontal_resizable)
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(260.))
+                                            .fixed()
+                                            .child(self.project_panel.clone()),
+                                    )
+                                    .child(resizable_panel().child(self.dock_area.clone())),
                             ),
-                    ),
-            )
-            .child(if self.rename_target_file.is_some() {
-                div()
-                    .id("workspace-form-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(self.render_rename_file_form(cx))
-                    .into_any_element()
-            } else if self.new_file_kind.is_some() {
-                div()
-                    .id("workspace-form-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(self.render_new_file_form(cx))
-                    .into_any_element()
-            } else if self.show_create_project {
-                div()
-                    .id("workspace-form-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(self.render_create_form(cx))
-                    .into_any_element()
-            } else if self.show_settings {
-                div()
-                    .id("workspace-form-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(self.render_settings_form(cx))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(
-                        v_resizable("workspace-vertical")
-                            .with_state(&self.vertical_resizable)
-                            .child(
-                                resizable_panel().child(
-                                    h_resizable("workspace-horizontal")
-                                        .with_state(&self.horizontal_resizable)
-                                        .child(
-                                            resizable_panel()
-                                                .size(px(260.))
-                                                .fixed()
-                                                .child(self.project_panel.clone()),
-                                        )
-                                        .child(resizable_panel().child(self.dock_area.clone())),
-                                ),
-                            )
-                            .child(
-                                resizable_panel()
-                                    .size(px(220.))
-                                    .fixed()
-                                    .child(self.output_dock_area.clone()),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .id("workspace-status-bar")
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .h(px(26.))
-                    .px_3()
-                    .bg(cx.theme().status_bar)
-                    .text_xs()
-                    .test_support()
-                    .child(self.shared.status.borrow().clone()),
-            )
-    }
-}
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(220.))
+                                .fixed()
+                                .child(self.output_dock_area.clone()),
+                        ),
+                )
+                .into_any_element()
+        });
 
-impl WorkspaceShell {
-    fn on_open_project(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_project(window, cx);
+        self.bind_actions(
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground),
+            cx,
+        )
+        .child(self.render_titlebar(cx))
+        .child(body)
+        .child(
+            div()
+                .id("workspace-status-bar")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .h(px(26.))
+                .px_3()
+                .bg(cx.theme().status_bar)
+                .text_xs()
+                .test_support()
+                .child(self.shared.status.borrow().clone()),
+        )
     }
-
-    fn on_new_project(&mut self, _: &NewProject, window: &mut Window, cx: &mut Context<Self>) {
-        self.begin_create_project(window, cx);
-    }
-
-    fn on_save_files(&mut self, _: &SaveFiles, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_all(cx);
-    }
-
-    fn on_save_project_copy(
-        &mut self,
-        _: &SaveProjectCopy,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.save_project_copy(window, cx);
-    }
-
-    fn on_new_lucid_file(&mut self, _: &NewLucidFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_new_file(NewFileKind::Lucid, window, cx);
-    }
-
-    fn on_new_system_verilog_file(
-        &mut self,
-        _: &NewSystemVerilogFile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.create_new_file(NewFileKind::SystemVerilog, window, cx);
-    }
-
-    fn on_new_acf_file(&mut self, _: &NewAcfFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_new_file(NewFileKind::Acf, window, cx);
-    }
-
-    fn on_new_python_testbench(
-        &mut self,
-        _: &NewPythonTestbench,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.create_new_file(NewFileKind::PythonTest, window, cx);
-    }
-
-    fn on_build_project(&mut self, _: &BuildProject, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_build(window, cx);
-    }
-
-    fn on_run_simulation(
-        &mut self,
-        _: &RunSimulation,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_simulation(window, cx);
-    }
-
-    fn on_cancel_job(&mut self, _: &CancelJob, _: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_job(cx);
-    }
-
-    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(window, cx);
-    }
-
-    fn on_format_document(
-        &mut self,
-        _: &FormatDocument,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.format_active_editor(window, cx);
-    }
-}
-
-pub(crate) fn register_keybindings(cx: &mut App) {
-    let open_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-o", OpenProject, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-o", OpenProject, Some(WORKSPACE_CONTEXT))
-    };
-    let new_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
-    };
-    let save_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-s", SaveFiles, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-s", SaveFiles, Some(WORKSPACE_CONTEXT))
-    };
-    let save_copy_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
-    };
-    let settings_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-,", OpenSettings, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-,", OpenSettings, Some(WORKSPACE_CONTEXT))
-    };
-    let mut bindings = vec![
-        open_shortcut,
-        new_shortcut,
-        save_shortcut,
-        save_copy_shortcut,
-        settings_shortcut,
-    ];
-    if cx.platform_info().is_mac() {
-        bindings.push(KeyBinding::new(
-            "cmd-shift-f",
-            FormatDocument,
-            Some(WORKSPACE_CONTEXT),
-        ));
-        bindings.push(KeyBinding::new(
-            "cmd-shift-f",
-            FormatDocument,
-            Some("Input"),
-        ));
-    } else {
-        bindings.push(KeyBinding::new(
-            "ctrl-shift-f",
-            FormatDocument,
-            Some(WORKSPACE_CONTEXT),
-        ));
-    }
-    cx.bind_keys(bindings);
 }
 
 pub(crate) fn run() {
@@ -1440,21 +805,7 @@ pub(crate) fn run() {
             gpui_kit::init(cx);
             language::theme::LabsTheme::dark().apply(cx);
             register_keybindings(cx);
-            cx.set_menus(vec![Menu::new("File").items([
-                MenuItem::action("Open Project…", OpenProject),
-                MenuItem::action("New Project…", NewProject),
-                MenuItem::action("Save", SaveFiles),
-                MenuItem::action("Save Project Copy…", SaveProjectCopy),
-                MenuItem::action("New Lucid File…", NewLucidFile),
-                MenuItem::action("New SystemVerilog File…", NewSystemVerilogFile),
-                MenuItem::action("New ACF Constraint…", NewAcfFile),
-                MenuItem::action("New Python Testbench…", NewPythonTestbench),
-                MenuItem::action("Format Document", FormatDocument),
-                MenuItem::action("Build Project", BuildProject),
-                MenuItem::action("Run Simulation", RunSimulation),
-                MenuItem::action("Cancel Job", CancelJob),
-                MenuItem::action("Settings…", OpenSettings),
-            ])]);
+            register_menus(cx);
             open_window(TitleBar::window_options(), cx, |window, cx| {
                 let shell = cx.new(|cx| WorkspaceShell::new(window, cx));
                 let weak_shell = shell.downgrade();

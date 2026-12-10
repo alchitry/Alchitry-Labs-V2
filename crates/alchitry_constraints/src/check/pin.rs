@@ -1,0 +1,413 @@
+use acf_syntax::{
+    ast::{AstNode, Pin, PortName},
+    parse,
+};
+use alchitry_boards::{Board, BoardSide, ConverterVersion, Pin as BoardPin, PinConverter};
+use alchitry_diagnostics::{FileId, Severity};
+use text_size::TextRange;
+
+use super::{
+    CONVERTER, Checker, DUPLICATE_PIN, DUPLICATE_PORT, NATIVE_SUBSTITUTION, PORT_SELECTION,
+    UNKNOWN_PIN, UNKNOWN_PORT, attrs::RawAttribute,
+};
+use crate::model::{ConstraintFile, PinConstraint, PortPath, PortType, Selector};
+
+impl Checker<'_> {
+    pub(super) fn check_pin(
+        &mut self,
+        file: &ConstraintFile,
+        pin: &Pin,
+        inherited: &[RawAttribute],
+    ) {
+        if pin
+            .syntax()
+            .descendants()
+            .any(|node| node.kind() == acf_syntax::SyntaxKind::ERROR)
+        {
+            return;
+        }
+        let Some(port_node) = pin.port() else {
+            return;
+        };
+        let Some(port) = port_path(&port_node) else {
+            return;
+        };
+        let range = pin.syntax().text_range();
+        let local_attributes = pin.attributes().collect::<Vec<_>>();
+        let diagnostic_count = self.diagnostics.len();
+        let mut effective = inherited.to_vec();
+        effective.extend(self.parse_attributes(&local_attributes, file, inherited));
+        if self.diagnostics[diagnostic_count..]
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+        {
+            return;
+        }
+
+        let mut resolved_port = None;
+        let mut port_direction = None;
+        if let Some(top) = self.top {
+            let Some(top_port) = top.get(&port.name) else {
+                self.emit(
+                    Severity::Warning,
+                    UNKNOWN_PORT,
+                    format!(
+                        "Unknown port name \"{}\". This constraint will be ignored.",
+                        port.name
+                    ),
+                    file.file,
+                    port_node.syntax().text_range(),
+                );
+                return;
+            };
+            let selected = match select_port(&top_port.width, &port.selectors, &port.name) {
+                Ok(selected) => selected,
+                Err(message) => {
+                    self.emit(
+                        Severity::Error,
+                        PORT_SELECTION,
+                        message,
+                        file.file,
+                        port_node.syntax().text_range(),
+                    );
+                    return;
+                }
+            };
+            if selected.0.is_some_and(|width| width != 1) {
+                self.emit(
+                    Severity::Error,
+                    PORT_SELECTION,
+                    format!("The signal \"{port}\" is wider than a single bit!"),
+                    file.file,
+                    port_node.syntax().text_range(),
+                );
+                return;
+            }
+            resolved_port = selected.0.map(|_| selected.1);
+            port_direction = Some(top_port.direction);
+        }
+
+        let pin_name = match pin.pin() {
+            Some(pin_name) => pin_name,
+            None => return,
+        };
+        let converter = self
+            .board
+            .and_then(|board| current_converter(board, &effective));
+        let resolved_pin = if let Some(board) = self.board {
+            let Some(converter) = converter else {
+                let version = effective
+                    .iter()
+                    .find(|attribute| attribute.name == "PINOUT")
+                    .map(|attribute| attribute.value.as_str())
+                    .unwrap_or_else(|| board.converters()[0].version.as_str());
+                let side = effective
+                    .iter()
+                    .find(|attribute| attribute.name == "SIDE")
+                    .map(|attribute| attribute.value.as_str())
+                    .unwrap_or("Top");
+                self.emit(
+                    Severity::Error,
+                    CONVERTER,
+                    format!("Failed to find a compatible pin converter for pinout {version} on side {side} of the board {}.", board.name()),
+                    file.file,
+                    pin.syntax().text_range(),
+                );
+                return;
+            };
+            let Some(resolved) = converter.pin(&pin_name) else {
+                self.emit(
+                    Severity::Error,
+                    UNKNOWN_PIN,
+                    format!(
+                        "Pin \"{pin_name}\" does not exist in pinout {} on side {:?} of the {}.",
+                        converter.version.as_str(),
+                        converter.side,
+                        board.name()
+                    ),
+                    file.file,
+                    pin.syntax().text_range(),
+                );
+                return;
+            };
+            Some((converter, *resolved))
+        } else {
+            None
+        };
+
+        let Some(attributes) = self.validate_pin_attributes(
+            file.file,
+            range,
+            &port,
+            port_direction,
+            resolved_pin,
+            &effective,
+        ) else {
+            return;
+        };
+
+        let physical_pin = resolved_pin
+            .map(|(_, resolved)| resolved.fpga_pin.to_owned())
+            .unwrap_or(pin_name.clone());
+        if self
+            .set
+            .pins
+            .iter()
+            .any(|existing| existing.fpga_pin.as_deref().unwrap_or(&existing.pin) == physical_pin)
+        {
+            self.emit(
+                Severity::Error,
+                DUPLICATE_PIN,
+                format!("The pin \"{pin_name}\" has already been connected!"),
+                file.file,
+                pin.syntax().text_range(),
+            );
+            return;
+        }
+        if self.set.pins.iter().any(|existing| existing.port == port) {
+            self.emit(
+                Severity::Error,
+                DUPLICATE_PORT,
+                format!("The port \"{port}\" has already been connected!"),
+                file.file,
+                port_node.syntax().text_range(),
+            );
+            return;
+        }
+
+        self.set.pins.push(PinConstraint {
+            port,
+            resolved_port,
+            pin: pin_name,
+            fpga_pin: resolved_pin.map(|(_, pin)| pin.fpga_pin.to_owned()),
+            bank: resolved_pin.map(|(_, pin)| pin.bank),
+            attributes,
+            file: file.file,
+            range,
+        });
+    }
+
+    pub(super) fn resolve_native_pin(
+        &mut self,
+        name: &str,
+        file: FileId,
+        range: TextRange,
+        attributes: &[RawAttribute],
+    ) -> Option<String> {
+        let Some(board) = self.board else {
+            self.emit(
+                Severity::Error,
+                NATIVE_SUBSTITUTION,
+                "Failed to resolve a pin converter!",
+                file,
+                range,
+            );
+            return None;
+        };
+        let Some(converter) = current_converter(board, attributes) else {
+            self.emit(
+                Severity::Error,
+                NATIVE_SUBSTITUTION,
+                "Failed to resolve a pin converter!",
+                file,
+                range,
+            );
+            return None;
+        };
+        match converter.pin(name) {
+            Some(pin) => Some(pin.fpga_pin.to_owned()),
+            None => {
+                self.emit(
+                    Severity::Error,
+                    NATIVE_SUBSTITUTION,
+                    format!("ACF pin \"{name}\" not found!"),
+                    file,
+                    range,
+                );
+                None
+            }
+        }
+    }
+
+    pub(super) fn resolve_native_port(
+        &mut self,
+        text: &str,
+        file: FileId,
+        range: TextRange,
+    ) -> Option<String> {
+        let Some(top) = self.top else {
+            self.emit(
+                Severity::Error,
+                NATIVE_SUBSTITUTION,
+                format!("Unknown port name \"{text}\"."),
+                file,
+                range,
+            );
+            return None;
+        };
+        let synthetic = format!("pin {text} __ACF_NATIVE_PIN__\n");
+        let parsed = parse(&synthetic);
+        let Some(port) = parsed.tree().pins().next().and_then(|pin| pin.port()) else {
+            self.emit(
+                Severity::Error,
+                NATIVE_SUBSTITUTION,
+                format!("Unknown port name \"{text}\"."),
+                file,
+                range,
+            );
+            return None;
+        };
+        let path = port_path(&port)?;
+        let Some(top_port) = top.get(&path.name) else {
+            self.emit(
+                Severity::Error,
+                NATIVE_SUBSTITUTION,
+                format!("Unknown port name \"{}\".", path.name),
+                file,
+                range,
+            );
+            return None;
+        };
+        match select_port(&top_port.width, &path.selectors, &path.name) {
+            Ok((Some(1), resolved)) => Some(resolved),
+            Ok((None, _)) => Some(path.to_string()),
+            Ok(_) => {
+                self.emit(
+                    Severity::Error,
+                    NATIVE_SUBSTITUTION,
+                    format!("The signal \"{text}\" is wider than a single bit!"),
+                    file,
+                    range,
+                );
+                None
+            }
+            Err(message) => {
+                self.emit(Severity::Error, NATIVE_SUBSTITUTION, message, file, range);
+                None
+            }
+        }
+    }
+}
+
+pub(super) fn current_converter<'a>(
+    board: Board,
+    attributes: impl IntoIterator<Item = &'a RawAttribute>,
+) -> Option<&'static PinConverter> {
+    let attributes = attributes.into_iter().collect::<Vec<_>>();
+    let version = attributes
+        .iter()
+        .find(|attribute| attribute.name == "PINOUT")
+        .and_then(|attribute| parse_version(&attribute.value))
+        .unwrap_or(board.converters().first()?.version);
+    let side = attributes
+        .iter()
+        .find(|attribute| attribute.name == "SIDE")
+        .and_then(|attribute| match attribute.value.as_str() {
+            "TOP" => Some(BoardSide::Top),
+            "BOTTOM" => Some(BoardSide::Bottom),
+            _ => None,
+        })
+        .unwrap_or(BoardSide::Top);
+    board
+        .converters()
+        .iter()
+        .copied()
+        .find(|converter| converter.version == version && converter.side == side)
+}
+
+fn parse_version(value: &str) -> Option<ConverterVersion> {
+    match value {
+        "V1" => Some(ConverterVersion::V1),
+        "V2" => Some(ConverterVersion::V2),
+        "PT_ALPHA" => Some(ConverterVersion::PtAlpha),
+        _ => None,
+    }
+}
+
+fn port_path(port: &PortName) -> Option<PortPath> {
+    let segments = port.segments();
+    let first = segments.first()?;
+    let mut selectors = first
+        .indices
+        .iter()
+        .copied()
+        .map(Selector::Index)
+        .collect::<Vec<_>>();
+    for segment in segments.iter().skip(1) {
+        selectors.push(Selector::Member(segment.name.clone()));
+        selectors.extend(segment.indices.iter().copied().map(Selector::Index));
+    }
+    Some(PortPath {
+        name: first.name.clone(),
+        selectors,
+    })
+}
+
+fn select_port(
+    ty: &PortType,
+    selectors: &[Selector],
+    base: &str,
+) -> Result<(Option<u64>, String), String> {
+    let (width, path) = select_type(ty, selectors, base)?;
+    if ty.bit_count() == Some(1) && width == Some(1) {
+        Ok((width, base.to_owned()))
+    } else {
+        Ok((width, path))
+    }
+}
+
+fn select_type(
+    ty: &PortType,
+    selectors: &[Selector],
+    path: &str,
+) -> Result<(Option<u64>, String), String> {
+    let Some((selector, rest)) = selectors.split_first() else {
+        return Ok((ty.bit_count(), path.to_owned()));
+    };
+    match (ty, selector) {
+        (PortType::Bits(width), Selector::Index(index)) => {
+            if *index >= *width {
+                return Err(format!(
+                    "Index {index} is out of bounds for port {path} (width {width})."
+                ));
+            }
+            if !rest.is_empty() {
+                return Err(format!("Port {path} is not an array or struct."));
+            }
+            let selected = if *width == 1 {
+                path.to_owned()
+            } else {
+                format!("{path}[{index}]")
+            };
+            Ok((Some(1), selected))
+        }
+        (PortType::Array(size, element), Selector::Index(index)) => {
+            if index >= size {
+                return Err(format!(
+                    "Index {index} is out of bounds for port {path} (size {size})."
+                ));
+            }
+            select_type(element, rest, &format!("{path}[{index}]"))
+        }
+        (PortType::Struct(members), Selector::Member(member)) => {
+            let Some((_, member_type)) = members.iter().find(|(name, _)| name == member) else {
+                return Err(format!(
+                    "Unknown struct member \"{member}\" in port {path}."
+                ));
+            };
+            select_type(member_type, rest, &format!("{path}.{member}"))
+        }
+        (PortType::Unknown, _) => Ok((None, path.to_owned())),
+        (PortType::Bits(_), Selector::Member(member)) => Err(format!(
+            "Port {path} is not a struct; it has no member \"{member}\"."
+        )),
+        (PortType::Array(_, _), Selector::Member(member)) => Err(format!(
+            "Port {path} is not a struct; it has no member \"{member}\"."
+        )),
+        (PortType::Struct(_), Selector::Index(index)) => Err(format!(
+            "Port {path} is not an array; it cannot be indexed by {index}."
+        )),
+    }
+}
+
+pub(super) type ResolvedPin = (&'static PinConverter, BoardPin);

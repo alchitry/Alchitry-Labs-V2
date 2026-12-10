@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use super::{
     SharedWorkspace, SmoothScrollArea, SmoothScrollState, WorkspaceShell,
-    shell::{NewAcfFile, NewLucidFile, NewPythonTestbench, NewSystemVerilogFile},
+    actions::{NewAcfFile, NewLucidFile, NewPythonTestbench, NewSystemVerilogFile},
 };
 
 actions!(

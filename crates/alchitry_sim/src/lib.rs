@@ -5,6 +5,7 @@ mod manifest;
 mod py_driver;
 mod report;
 mod run;
+mod sim_runner;
 mod simulator;
 mod stage;
 mod sv_bench;

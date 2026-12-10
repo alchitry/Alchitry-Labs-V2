@@ -11,6 +11,7 @@ mod index;
 mod names;
 mod scope;
 mod signature;
+mod symbols;
 mod syntax;
 mod target;
 pub mod value;
@@ -33,6 +34,7 @@ pub use signature::{
     ModuleSignature, ParamSignature, PortSignature, WidthExpr, default_env, module_interface,
     module_signature,
 };
+pub use symbols::{LucidSymbolKey, LucidSymbolOccurrence, project_lucid_symbols};
 pub use syntax::parse_file;
 pub use target::target_interface;
 pub use top_interface::{TopInterface, top_interface};

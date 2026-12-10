@@ -1,0 +1,570 @@
+use std::collections::{BTreeMap, HashMap};
+
+use lucid_analysis::{ModuleRef, ModuleTypes, module_types, value::Width};
+use lucid_syntax::ast;
+
+use crate::names::{
+    instance_parameter_name, instance_port_name, module_name, parameter_name, signal_name,
+};
+
+use super::{
+    Translator, comma_suffix,
+    expr::{SignalMode, value_literal},
+    find_ast_module,
+    module::ModuleSections,
+    packed_dimension, push_localparam, spaced,
+    types::{product_expression, replace_words, width_dimensions},
+};
+
+#[derive(Clone)]
+pub(super) struct Connection {
+    /// `None` is the `.name` shorthand that connects the same-named parent signal.
+    pub(super) expr: Option<ast::Expr>,
+    /// Declared in the instance's own connection list rather than an enclosing block.
+    pub(super) local: bool,
+}
+
+pub(super) type Connections = BTreeMap<String, Connection>;
+
+struct ChildPort {
+    name: String,
+    direction: lucid_analysis::Direction,
+    base: String,
+    dims: Vec<String>,
+    flat_width: Option<String>,
+}
+
+enum ChildModule<'a> {
+    Lucid(ast::Module, &'a ModuleTypes),
+    External(lucid_analysis::ModuleInterface),
+}
+
+impl<'ctx, 'a> Translator<'ctx, 'a> {
+    fn child_module(&self, name: &str) -> Option<ChildModule<'a>> {
+        let (_, module_ref) = self.ctx.modules.iter().find(|(module, _)| module == name)?;
+        match *module_ref {
+            ModuleRef::Lucid(module) => {
+                let ast_module = find_ast_module(self.ctx.db, module.file(self.ctx.db), name)?;
+                let types = module_types(self.ctx.db, self.ctx.project, module);
+                Some(ChildModule::Lucid(ast_module, types))
+            }
+            ModuleRef::External(module) => {
+                Some(ChildModule::External(module.interface(self.ctx.db).clone()))
+            }
+        }
+    }
+
+    pub(super) fn instance(
+        &mut self,
+        sections: &mut ModuleSections,
+        instance: &ast::ModuleInst,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
+    ) {
+        let module = instance
+            .module_name()
+            .map(|name| name.text())
+            .unwrap_or_default();
+        let instance_name = instance.name().map(|name| name.text()).unwrap_or_default();
+        let Some(child) = self.child_module(&module) else {
+            self.unsupported(
+                instance.syntax().text_range(),
+                "Instances of unknown modules cannot be translated",
+            );
+            return;
+        };
+        let (params, ports) = self.collect_connections(
+            instance
+                .inst_cons()
+                .map(|connections| connections.connections().collect())
+                .unwrap_or_default(),
+            inherited_params,
+            inherited_ports,
+        );
+        let sizes = instance
+            .array_sizes()
+            .filter_map(|size| size.expr())
+            .collect::<Vec<_>>();
+        let counts = sizes
+            .iter()
+            .map(|size| self.dimension_value(size))
+            .collect::<Vec<_>>();
+        let array_dims = counts
+            .iter()
+            .map(|count| packed_dimension(count))
+            .collect::<Vec<_>>();
+        let index_names = (0..counts.len())
+            .map(|index| format!("idx_{index}_{instance_name}"))
+            .collect::<Vec<_>>();
+        let index_suffix = index_names
+            .iter()
+            .map(|index| format!("[{index}]"))
+            .collect::<String>();
+        let arrayed = !counts.is_empty();
+
+        // Parameter values are evaluated in the parent, as Labs does with `_MP_` localparams.
+        let mut rename = HashMap::new();
+        let mut overrides = Vec::new();
+        let child_params: Vec<(String, String, Option<String>)> = match &child {
+            ChildModule::Lucid(child_module, _) => child_module
+                .param_list()
+                .map(|list| {
+                    list.params()
+                        .filter_map(|param| {
+                            let name = param.name()?.text();
+                            Some((name.clone(), parameter_name(&name), None))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ChildModule::External(interface) => interface
+                .params
+                .iter()
+                .map(|param| {
+                    (
+                        param.name.clone(),
+                        param.name.clone(),
+                        param.default.as_ref().and_then(value_literal),
+                    )
+                })
+                .collect(),
+        };
+        for (name, sv_name, external_default) in child_params {
+            let local_name = instance_parameter_name(&instance_name, &name);
+            let connection = params.get(&name);
+            let value = if let Some(connection) = connection {
+                self.connection_value(connection, &name, true, SignalMode::Read)
+            } else if let ChildModule::Lucid(child_module, child_types) = &child {
+                let default = child_module
+                    .param_list()
+                    .and_then(|list| {
+                        list.params()
+                            .find(|param| param.name().is_some_and(|param| param.text() == name))
+                    })
+                    .and_then(|param| param.default())
+                    .and_then(|default| default.expr());
+                match default {
+                    Some(default) => {
+                        let mut child_translator =
+                            self.derived(child_types, &module, rename.clone());
+                        child_translator.expression(&default)
+                    }
+                    None => "0".to_owned(),
+                }
+            } else {
+                external_default.unwrap_or_else(|| "0".to_owned())
+            };
+            let ty = connection
+                .and_then(|connection| connection.expr.as_ref())
+                .and_then(|expression| self.expression_info(expression))
+                .map(|info| info.info.width())
+                .and_then(|width| self.localparam_type(&width))
+                .unwrap_or_default();
+            push_localparam(
+                &mut sections.instance_declarations,
+                &ty,
+                &local_name,
+                &value,
+            );
+            rename.insert(name.clone(), local_name.clone());
+            let per_instance = arrayed && connection.is_some_and(|connection| connection.local);
+            if connection.is_some() || matches!(child, ChildModule::Lucid(..)) {
+                overrides.push((
+                    sv_name,
+                    if per_instance {
+                        format!("{local_name}{index_suffix}")
+                    } else {
+                        local_name
+                    },
+                ));
+            }
+        }
+
+        let child_ports = self.child_ports(&child, &module, &instance_name, &rename, &counts);
+        let mut port_connections = Vec::new();
+        for port in &child_ports {
+            let net = instance_port_name(&instance_name, &port.name);
+            let full_dims = if port.flat_width.is_some() {
+                port.dims.iter().cloned().collect::<String>()
+            } else {
+                array_dims
+                    .iter()
+                    .chain(port.dims.iter())
+                    .cloned()
+                    .collect::<String>()
+            };
+            let net_declaration = format!("    {}{} {net};\n", port.base, spaced(&full_dims));
+            let value = match ports.get(&port.name) {
+                None => {
+                    sections.instance_declarations.push_str(&net_declaration);
+                    child_net_slice(&net, port, &index_names, &counts, &index_suffix)
+                }
+                Some(connection) if arrayed && connection.local => match port.direction {
+                    lucid_analysis::Direction::InOut => format!(
+                        "{}{index_suffix}",
+                        self.connection_value(connection, &port.name, false, SignalMode::Raw)
+                    ),
+                    lucid_analysis::Direction::Input => {
+                        sections.instance_declarations.push_str(&net_declaration);
+                        let value =
+                            self.connection_value(connection, &port.name, false, SignalMode::Read);
+                        let value_width = connection
+                            .expr
+                            .as_ref()
+                            .and_then(|expression| self.expression_info(expression))
+                            .and_then(|info| info.info.value.width().bit_count());
+                        let child_width = port
+                            .flat_width
+                            .as_deref()
+                            .and_then(|width| width.trim().parse::<u64>().ok());
+                        let copies = counts
+                            .iter()
+                            .map(|count| count.trim().parse::<u64>().ok())
+                            .collect::<Option<Vec<_>>>()
+                            .map(|counts| counts.into_iter().product::<u64>());
+                        let total_width = child_width
+                            .zip(copies)
+                            .and_then(|(width, count)| width.checked_mul(count));
+                        let value = if value_width == child_width
+                            && total_width != value_width
+                            && copies.is_some_and(|copies| copies > 1)
+                        {
+                            format!("{{{}{{{value}}}}}", product_expression(&counts))
+                        } else {
+                            value
+                        };
+                        sections
+                            .assigns
+                            .push_str(&format!("    assign {net} = {value};\n"));
+                        child_net_slice(&net, port, &index_names, &counts, &index_suffix)
+                    }
+                    lucid_analysis::Direction::Output => {
+                        sections.instance_declarations.push_str(&net_declaration);
+                        let target =
+                            self.connection_value(connection, &port.name, false, SignalMode::Write);
+                        sections
+                            .assigns
+                            .push_str(&format!("    assign {target} = {net};\n"));
+                        child_net_slice(&net, port, &index_names, &counts, &index_suffix)
+                    }
+                },
+                Some(connection) => {
+                    let mode = match port.direction {
+                        lucid_analysis::Direction::Input => SignalMode::Read,
+                        lucid_analysis::Direction::Output => SignalMode::Write,
+                        lucid_analysis::Direction::InOut => SignalMode::Raw,
+                    };
+                    let value = self.connection_value(connection, &port.name, false, mode);
+                    if port.direction == lucid_analysis::Direction::InOut {
+                        self.state.bound_inouts.insert(value.clone());
+                    }
+                    value
+                }
+            };
+            let port_name = match &child {
+                ChildModule::Lucid(..) => signal_name(std::slice::from_ref(&port.name)),
+                ChildModule::External(_) => port.name.clone(),
+            };
+            port_connections.push((port_name, value));
+        }
+
+        let indent = "    ".repeat(counts.len() + if arrayed { 2 } else { 1 });
+        let mut text = String::new();
+        let sv_module = match &child {
+            ChildModule::Lucid(..) => self
+                .ctx
+                .module_names
+                .get(&module)
+                .cloned()
+                .unwrap_or_else(|| module_name(&module)),
+            ChildModule::External(_) => module.clone(),
+        };
+        text.push_str(&format!("{indent}{sv_module}"));
+        if !overrides.is_empty() {
+            text.push_str(" #(\n");
+            push_named_connections(&mut text, &indent, &overrides);
+            text.push_str(&format!("{indent})"));
+        }
+        text.push_str(&format!(
+            " {} (\n",
+            signal_name(std::slice::from_ref(&instance_name))
+        ));
+        push_named_connections(&mut text, &indent, &port_connections);
+        text.push_str(&format!("{indent});\n"));
+
+        if arrayed {
+            sections.instances.push_str(&format!(
+                "    genvar {};\n    generate\n",
+                index_names.join(", ")
+            ));
+            for (depth, (index, count)) in index_names.iter().zip(&counts).enumerate() {
+                let padding = "    ".repeat(depth + 2);
+                sections.instances.push_str(&format!(
+                    "{padding}for ({index} = 0; {index} < {count}; {index} = {index} + 1) begin: forLoop_{index}\n"
+                ));
+            }
+            sections.instances.push_str(&text);
+            for depth in (0..counts.len()).rev() {
+                sections
+                    .instances
+                    .push_str(&format!("{}end\n", "    ".repeat(depth + 2)));
+            }
+            sections.instances.push_str("    endgenerate\n");
+        } else {
+            sections.instances.push_str(&text);
+        }
+    }
+
+    fn child_ports(
+        &mut self,
+        child: &ChildModule<'a>,
+        module: &str,
+        instance_name: &str,
+        rename: &HashMap<String, String>,
+        instance_dimensions: &[String],
+    ) -> Vec<ChildPort> {
+        match child {
+            ChildModule::Lucid(child_module, child_types) => {
+                let mut child_translator = self.derived(child_types, module, rename.clone());
+                child_module
+                    .port_list()
+                    .map(|ports| ports.ports().collect::<Vec<_>>())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|port| {
+                        let name = port.name()?.text();
+                        let width = port.width();
+                        let direction = match port
+                            .direction()
+                            .and_then(|direction| direction.token())
+                            .map(|token| token.text().to_owned())
+                            .as_deref()
+                        {
+                            Some("input") => lucid_analysis::Direction::Input,
+                            Some("output") => lucid_analysis::Direction::Output,
+                            _ => lucid_analysis::Direction::InOut,
+                        };
+                        let instance_port = format!("{instance_name}.{name}");
+                        let shape = child_translator.struct_array_info_for_ast(
+                            &name,
+                            width.clone(),
+                            !instance_dimensions.is_empty(),
+                        );
+                        let flat_width = if let Some((type_width, width, dimensions)) = shape {
+                            let mut all_dimensions = instance_dimensions.to_vec();
+                            all_dimensions.extend(dimensions.iter().cloned());
+                            let mut parent_width = type_width.clone();
+                            for dimension in instance_dimensions.iter().rev() {
+                                parent_width = match dimension.parse::<u32>() {
+                                    Ok(size) => Width::Array(size, Box::new(parent_width)),
+                                    Err(_) => Width::UnknownArray(Box::new(parent_width)),
+                                };
+                            }
+                            self.state
+                                .signal_widths
+                                .insert(instance_port.clone(), parent_width);
+                            self.state
+                                .symbolic_dimensions
+                                .insert(instance_port.clone(), all_dimensions);
+                            let mut total_dimensions = instance_dimensions.to_vec();
+                            total_dimensions.push(width.clone());
+                            let total_width = product_expression(&total_dimensions);
+                            self.state
+                                .struct_array_widths
+                                .insert(instance_port.clone(), total_width.clone());
+                            self.state.flattened_signals.insert(instance_port.clone());
+                            Some((width, total_width))
+                        } else {
+                            None
+                        };
+                        let (mut base, mut dims) =
+                            child_translator.declaration_parts(width, port.is_signed());
+                        let flat_width = flat_width.map(|(width, total_width)| {
+                            base = "logic".to_owned();
+                            dims = vec![packed_dimension(&total_width)];
+                            width
+                        });
+                        if flat_width.is_none()
+                            && let Some(struct_type) = self
+                                .state
+                                .instance_types
+                                .get(&format!("{instance_name}.{name}"))
+                        {
+                            base = struct_type.clone();
+                        }
+                        Some(ChildPort {
+                            name,
+                            direction,
+                            base,
+                            dims,
+                            flat_width,
+                        })
+                    })
+                    .collect()
+            }
+            ChildModule::External(interface) => interface
+                .ports
+                .iter()
+                .map(|port| {
+                    let dims = match &port.sv_dims {
+                        Some(dims) => dims
+                            .iter()
+                            .map(|dimension| packed_dimension(&replace_words(dimension, rename)))
+                            .collect(),
+                        None => width_dimensions(&port.width).unwrap_or_default(),
+                    };
+                    ChildPort {
+                        name: port.name.clone(),
+                        direction: port.direction,
+                        base: format!("logic{}", if port.signed { " signed" } else { "" }),
+                        dims,
+                        flat_width: None,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn assign_block(
+        &mut self,
+        sections: &mut ModuleSections,
+        block: &ast::AssignBlock,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
+    ) {
+        let (params, ports) = self.collect_connections(
+            block
+                .con_list()
+                .map(|connections| connections.connections().collect())
+                .unwrap_or_default(),
+            inherited_params,
+            inherited_ports,
+        );
+        // Connection-block values are broadcast to every instance of an array.
+        let params = params
+            .into_iter()
+            .map(|(name, connection)| {
+                (
+                    name,
+                    Connection {
+                        local: false,
+                        ..connection
+                    },
+                )
+            })
+            .collect::<Connections>();
+        let ports = ports
+            .into_iter()
+            .map(|(name, connection)| {
+                (
+                    name,
+                    Connection {
+                        local: false,
+                        ..connection
+                    },
+                )
+            })
+            .collect::<Connections>();
+        for child in block.syntax().children() {
+            if let Some(instance) = ast::ModuleInst::cast(child.clone()) {
+                self.instance(sections, &instance, &params, &ports);
+            } else if let Some(dff) = ast::DffDec::cast(child.clone()) {
+                self.dff(sections, &dff, &params, &ports);
+            } else if let Some(nested) = ast::AssignBlock::cast(child) {
+                self.assign_block(sections, &nested, &params, &ports);
+            }
+        }
+    }
+
+    pub(super) fn collect_connections(
+        &mut self,
+        connections: Vec<ast::Connection>,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
+    ) -> (Connections, Connections) {
+        let mut params = inherited_params.clone();
+        let mut ports = inherited_ports.clone();
+        for connection in connections {
+            match connection {
+                ast::Connection::Sig(connection) => {
+                    let Some(name) = connection.name().map(|name| name.text()) else {
+                        continue;
+                    };
+                    ports.insert(
+                        name,
+                        Connection {
+                            expr: connection.value(),
+                            local: true,
+                        },
+                    );
+                }
+                ast::Connection::Param(connection) => {
+                    let Some(name) = connection.name().map(|name| name.text()) else {
+                        continue;
+                    };
+                    params.insert(
+                        name,
+                        Connection {
+                            expr: connection.value(),
+                            local: true,
+                        },
+                    );
+                }
+            }
+        }
+        (params, ports)
+    }
+
+    pub(super) fn connection_value(
+        &mut self,
+        connection: &Connection,
+        name: &str,
+        parameter: bool,
+        mode: SignalMode,
+    ) -> String {
+        match &connection.expr {
+            Some(ast::Expr::Signal(signal)) if mode != SignalMode::Read => {
+                self.signal_with(signal, mode)
+            }
+            Some(expression) => self.expression(expression),
+            None if parameter => self.param_sv(name),
+            None => self.named_signal(&[name.to_owned()], mode),
+        }
+    }
+}
+
+fn push_named_connections(text: &mut String, indent: &str, connections: &[(String, String)]) {
+    for (index, (name, value)) in connections.iter().enumerate() {
+        text.push_str(&format!(
+            "{indent}    .{name}({value}){}\n",
+            comma_suffix(index, connections.len())
+        ));
+    }
+}
+
+fn child_net_slice(
+    net: &str,
+    port: &ChildPort,
+    index_names: &[String],
+    counts: &[String],
+    index_suffix: &str,
+) -> String {
+    let Some(width) = &port.flat_width else {
+        return format!("{net}{index_suffix}");
+    };
+    if counts.is_empty() {
+        return net.to_owned();
+    }
+    let mut terms = Vec::new();
+    for (index, variable) in index_names.iter().enumerate() {
+        let mut stride = counts[index + 1..].to_vec();
+        stride.push(width.clone());
+        terms.push(format!("({variable}) * ({})", product_expression(&stride)));
+    }
+    let offset = terms.join(" + ");
+    if width == "1" {
+        format!("{net}[{offset}]")
+    } else {
+        format!("{net}[{offset} +: ({width})]")
+    }
+}

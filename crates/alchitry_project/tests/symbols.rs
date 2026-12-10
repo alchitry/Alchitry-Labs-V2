@@ -1,5 +1,5 @@
 use alchitry_diagnostics::FileId;
-use alchitry_project::{FileRole, Language, SymbolKey, Workspace};
+use alchitry_project::{CompletionKind, FileRole, Language, SymbolKey, Workspace};
 use text_size::{TextRange, TextSize};
 
 fn add_lucid(workspace: &mut Workspace, path: &str, text: &str) -> FileId {
@@ -55,17 +55,19 @@ fn completion_and_hover_share_lucid_symbols_keywords_and_ranges() {
     let file = add_lucid(&mut workspace, "top.luc", text);
 
     let symbol_completions = workspace.completions(file, at(text, "ready =") + TextSize::from(3));
-    assert!(
-        symbol_completions
-            .iter()
-            .any(|completion| completion.label == "ready" && completion.detail == "Local symbol")
-    );
+    assert!(symbol_completions.iter().any(|completion| {
+        completion.label == "ready"
+            && completion.kind == CompletionKind::Signal
+            && completion.detail.as_deref() == Some("Local symbol")
+            && completion.insert_text.is_none()
+    }));
     let keyword_completions = workspace.completions(file, at(text, "always") + TextSize::from(3));
-    assert!(
-        keyword_completions
-            .iter()
-            .any(|completion| completion.label == "always" && completion.detail == "Keyword")
-    );
+    assert!(keyword_completions.iter().any(|completion| {
+        completion.label == "always"
+            && completion.kind == CompletionKind::Keyword
+            && completion.detail.as_deref() == Some("Keyword")
+            && completion.insert_text.is_none()
+    }));
 
     let hover = workspace
         .hover(file, at(text, "ready =") + TextSize::from(1))
@@ -145,11 +147,12 @@ fn completion_in_systemverilog_offers_indexed_modules() {
         .unwrap();
 
     let completions = workspace.completions(file, at(top, "counter") + TextSize::from(3));
-    assert!(
-        completions
-            .iter()
-            .any(|completion| completion.label == "counter" && completion.detail == "Module")
-    );
+    assert!(completions.iter().any(|completion| {
+        completion.label == "counter"
+            && completion.kind == CompletionKind::Module
+            && completion.detail.as_deref() == Some("Module")
+            && completion.insert_text.is_none()
+    }));
 }
 
 #[test]

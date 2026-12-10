@@ -1,0 +1,578 @@
+use std::collections::{HashMap, HashSet};
+
+use lucid_analysis::{Db, ModuleRef, ModuleTypes, value::Width};
+use lucid_syntax::ast;
+use num_traits::ToPrimitive;
+
+use crate::{
+    SignalName,
+    names::{dff_name, instance_port_name, signal_name},
+};
+
+use super::{
+    Translator, comma_suffix, enum_bit_width, enum_member_name, expr::SignalMode, find_ast_module,
+    instances::Connections, push_localparam, resolve_struct_sv_type, strip_dff_suffix,
+};
+
+pub(crate) struct SequentialDff {
+    pub(super) clock: String,
+    pub(super) reset: Option<String>,
+    pub(super) async_reset: bool,
+    pub(super) q: String,
+    pub(super) d: String,
+    pub(super) init: String,
+}
+
+/// Text sections of a module that must appear in declaration-before-use order.
+#[derive(Default)]
+pub(super) struct ModuleSections {
+    pub(super) declarations: String,
+    pub(super) instance_declarations: String,
+    pub(super) instances: String,
+    pub(super) assigns: String,
+    pub(super) always: String,
+}
+
+pub(super) fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
+    use lucid_analysis::SignalKind;
+    let mut result = types
+        .declarations
+        .iter()
+        .map(|declaration| SignalName {
+            lucid_name: declaration.name.clone(),
+            sv_name: match (declaration.kind, declaration.name.split_once('.')) {
+                (SignalKind::DffD | SignalKind::DffQ, Some((dff, field))) => dff_name(dff, field),
+                (
+                    SignalKind::InstanceInput
+                    | SignalKind::InstanceOutput
+                    | SignalKind::InstanceInOut,
+                    Some((instance, port)),
+                ) => instance_port_name(instance, port),
+                _ => signal_name(
+                    &declaration
+                        .name
+                        .split('.')
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                ),
+            },
+            kind: format!("{:?}", declaration.kind),
+            start: declaration.start,
+            end: declaration.end,
+        })
+        .collect::<Vec<_>>();
+    result.sort_by_key(|signal| (signal.start, signal.end, signal.lucid_name.clone()));
+    result.dedup_by(|left, right| left.start == right.start && left.end == right.end);
+    result
+}
+
+pub(super) fn instance_port_types<'db>(
+    db: &'db dyn Db,
+    module: &ast::Module,
+    modules: &[(String, ModuleRef<'db>)],
+    struct_types: &HashMap<String, String>,
+    global_names: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut result = HashMap::new();
+    for instance in module
+        .syntax()
+        .descendants()
+        .filter_map(ast::ModuleInst::cast)
+    {
+        let Some(module_name) = instance.module_name().map(|name| name.text()) else {
+            continue;
+        };
+        let Some(instance_name) = instance.name().map(|name| name.text()) else {
+            continue;
+        };
+        let Some(ModuleRef::Lucid(child)) = modules
+            .iter()
+            .find(|(name, _)| name == &module_name)
+            .map(|(_, module)| module)
+        else {
+            continue;
+        };
+        let Some(child_module) = find_ast_module(db, child.file(db), &module_name) else {
+            continue;
+        };
+        let Some(ports) = child_module.port_list() else {
+            continue;
+        };
+        for port in ports.ports() {
+            let Some(name) = port.name().map(|name| name.text()) else {
+                continue;
+            };
+            let Some(struct_type) = port.width().and_then(|width| width.struct_type()) else {
+                continue;
+            };
+            let Some(sv_type) = resolve_struct_sv_type(&struct_type, global_names, struct_types)
+            else {
+                continue;
+            };
+            result.insert(format!("{instance_name}.{name}"), sv_type);
+        }
+    }
+    result
+}
+
+impl<'ctx, 'a> Translator<'ctx, 'a> {
+    pub(super) fn module(&mut self, module: &ast::Module) -> String {
+        let body = module.body();
+        self.state.signal_widths = self
+            .state
+            .types
+            .declarations
+            .iter()
+            .map(|declaration| (declaration.name.clone(), declaration.width.clone()))
+            .collect();
+        if let Some(body) = &body {
+            for node in body.syntax().descendants() {
+                if let Some(dff) = ast::DffDec::cast(node.clone())
+                    && let Some(name) = dff.name()
+                {
+                    self.state.dffs.insert(name.text());
+                } else if let Some(instance) = ast::ModuleInst::cast(node.clone())
+                    && let Some(name) = instance.name()
+                {
+                    self.state.instances.insert(name.text());
+                } else if let Some(enum_dec) = ast::EnumDec::cast(node)
+                    && let Some(name) = enum_dec.name()
+                {
+                    self.state.local_enums.insert(name.text());
+                }
+            }
+        }
+        self.collect_symbolic_dimensions(module);
+        self.collect_struct_widths(module);
+        self.state.struct_array_widths = self
+            .state
+            .signal_widths
+            .iter()
+            .filter_map(|(name, width)| {
+                self.struct_array_size(name, width)
+                    .map(|size| (name.clone(), size))
+            })
+            .collect();
+        self.state.flattened_signals = self
+            .state
+            .struct_array_widths
+            .keys()
+            .filter(|name| {
+                name.split('.')
+                    .next()
+                    .is_none_or(|root| !self.state.instances.contains(root))
+            })
+            .flat_map(|name| {
+                let mut names = vec![name.clone()];
+                let root = strip_dff_suffix(name);
+                if root != name {
+                    names.push(root.to_owned());
+                }
+                names
+            })
+            .collect();
+        let mut output = String::new();
+        if let Some(body) = &body {
+            for structure in body.stats().filter_map(|stat| match stat {
+                ast::Stat::Struct(structure) => Some(structure),
+                _ => None,
+            }) {
+                self.struct_declaration(&mut output, &structure);
+            }
+        }
+        output.push_str(&format!("module {}", self.state.sv_module));
+        // Importing in the header makes global types and constants visible to ports and params.
+        if !self.ctx.global_names.is_empty() {
+            output.push_str(" import lucid_globals::*;");
+        }
+        let params = module
+            .param_list()
+            .map(|parameters| parameters.params().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if !params.is_empty() {
+            output.push_str(" #(\n");
+            for (index, parameter) in params.iter().enumerate() {
+                let name = parameter
+                    .name()
+                    .map(|name| self.param_sv(&name.text()))
+                    .unwrap_or_else(|| "L_missing".to_owned());
+                let default = parameter
+                    .default()
+                    .and_then(|default| default.expr())
+                    .map(|expression| self.expression(&expression))
+                    .unwrap_or_else(|| "0".to_owned());
+                output.push_str(&format!(
+                    "    parameter {name} = {default}{}\n",
+                    comma_suffix(index, params.len())
+                ));
+            }
+            output.push(')');
+        }
+        output.push_str(" (\n");
+        let ports = module
+            .port_list()
+            .map(|ports| ports.ports().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for (index, port) in ports.iter().enumerate() {
+            let name = port.name().map(|name| name.text()).unwrap_or_default();
+            let direction = port
+                .direction()
+                .and_then(|direction| direction.token())
+                .map(|token| token.text().to_owned())
+                .unwrap_or_else(|| "inout".to_owned());
+            let ty = self.declaration_type_named(&name, port.width(), port.is_signed());
+            let ty = if direction == "inout" {
+                ty.replacen("logic", "wire", 1)
+            } else {
+                ty
+            };
+            output.push_str(&format!(
+                "    {direction} {ty} {}{}\n",
+                signal_name(&[name]),
+                comma_suffix(index, ports.len())
+            ));
+        }
+        output.push_str(");\n");
+
+        let mut sections = ModuleSections::default();
+        if let Some(body) = &body {
+            for stat in body.stats() {
+                self.declaration_or_behavior(&mut sections, stat);
+            }
+        }
+
+        for port in &ports {
+            let Some(name) = port.name().map(|name| name.text()) else {
+                continue;
+            };
+            if !port
+                .direction()
+                .and_then(|direction| direction.token())
+                .is_some_and(|token| token.text() == "inout")
+                || self.state.bound_inouts.contains(&name)
+            {
+                continue;
+            }
+            let ty = self.declaration_type_named(&name, port.width(), port.is_signed());
+            let sv_name = signal_name(std::slice::from_ref(&name));
+            output.push_str(&format!(
+                "    {ty} IO_{name};\n    assign {sv_name} = IO_{name};\n"
+            ));
+        }
+        output.push_str(&sections.declarations);
+        output.push_str(&sections.instance_declarations);
+        output.push_str(&sections.instances);
+        output.push_str(&sections.assigns);
+        output.push_str(&sections.always);
+        self.sequential_blocks(&mut output);
+        self.reverse_functions(&mut output);
+        output.push_str("endmodule\n");
+        output
+    }
+
+    fn collect_symbolic_dimensions(&mut self, module: &ast::Module) {
+        let mut declarations = Vec::new();
+        if let Some(ports) = module.port_list() {
+            declarations.extend(
+                ports
+                    .ports()
+                    .filter_map(|port| Some((port.name()?.text(), port.width()))),
+            );
+        }
+        if let Some(body) = module.body() {
+            for node in body.syntax().descendants() {
+                if let Some(signal) = ast::SigDec::cast(node.clone()) {
+                    if let Some(name) = signal.name()
+                        && let Some(width) = signal.width()
+                    {
+                        declarations.push((name.text(), Some(width)));
+                    }
+                } else if let Some(dff) = ast::DffDec::cast(node)
+                    && let Some(name) = dff.name()
+                {
+                    declarations.push((name.text(), dff.width()));
+                }
+            }
+        }
+        for (name, width) in declarations {
+            let sizes = width
+                .map(|width| width.array_sizes().collect::<Vec<_>>())
+                .unwrap_or_default();
+            let dimensions = sizes
+                .into_iter()
+                .filter_map(|dimension| dimension.expr())
+                .map(|expression| self.dimension_value(&expression))
+                .collect::<Vec<_>>();
+            if !dimensions.is_empty() {
+                self.state
+                    .symbolic_dimensions
+                    .entry(name)
+                    .or_insert(dimensions);
+            }
+        }
+    }
+
+    fn collect_struct_widths(&mut self, module: &ast::Module) {
+        let mut declarations = Vec::new();
+        if let Some(ports) = module.port_list() {
+            declarations.extend(
+                ports
+                    .ports()
+                    .filter_map(|port| Some((port.name()?.text(), port.width()?, false))),
+            );
+        }
+        if let Some(body) = module.body() {
+            for node in body.syntax().descendants() {
+                if let Some(signal) = ast::SigDec::cast(node.clone()) {
+                    if let Some(name) = signal.name()
+                        && let Some(width) = signal.width()
+                    {
+                        declarations.push((name.text(), width, false));
+                    }
+                } else if let Some(dff) = ast::DffDec::cast(node)
+                    && let Some(name) = dff.name()
+                    && let Some(width) = dff.width()
+                {
+                    declarations.push((name.text(), width, true));
+                }
+            }
+        }
+        for (name, width, dff) in declarations {
+            let Some(struct_type) = width.struct_type() else {
+                continue;
+            };
+            let names = struct_type
+                .names()
+                .map(|name| name.text())
+                .collect::<Vec<_>>();
+            let Some(short_name) = names.last() else {
+                continue;
+            };
+            let qualified_name = names.join(".");
+            let Some(structure) = self.ctx.struct_layouts.values().find(|structure| {
+                structure.name == qualified_name || structure.name == *short_name
+            }) else {
+                continue;
+            };
+            let dimensions = width
+                .array_sizes()
+                .filter_map(|dimension| dimension.expr())
+                .collect::<Vec<_>>();
+            let mut shape = Width::Struct(structure.id);
+            for dimension in dimensions.into_iter().rev() {
+                let size = self
+                    .expression_info(&dimension)
+                    .and_then(|info| info.info.value.integer())
+                    .and_then(|value| value.to_u32());
+                shape = match size {
+                    Some(size) => Width::Array(size, Box::new(shape)),
+                    None => Width::UnknownArray(Box::new(shape)),
+                };
+            }
+            self.state.signal_widths.insert(name.clone(), shape.clone());
+            if dff {
+                self.state
+                    .signal_widths
+                    .insert(format!("{name}.d"), shape.clone());
+                self.state.signal_widths.insert(format!("{name}.q"), shape);
+            }
+        }
+    }
+
+    fn reverse_functions(&self, output: &mut String) {
+        for ((count, element_width), name) in &self.state.reverse_functions {
+            let width = format!("({count}) * ({element_width})");
+            output.push_str(&format!(
+                "    function automatic logic [({width})-1:0] {name}(input logic [({width})-1:0] value);\n"
+            ));
+            output.push_str("        integer i;\n        begin\n");
+            output.push_str(&format!(
+                "            for (i = 0; i < ({count}); i = i + 1)\n                {name}[i * ({element_width}) +: ({element_width})] = value[((({count}) - 1 - i) * ({element_width})) +: ({element_width})];\n"
+            ));
+            output.push_str("        end\n    endfunction\n");
+        }
+    }
+
+    fn declaration_or_behavior(&mut self, sections: &mut ModuleSections, stat: ast::Stat) {
+        match stat {
+            ast::Stat::Sig(signal) => {
+                let name = signal.name().map(|name| name.text()).unwrap_or_default();
+                let ty = self.declaration_type_named(&name, signal.width(), signal.is_signed());
+                let sv_name = signal_name(&[name]);
+                sections
+                    .declarations
+                    .push_str(&format!("    {ty} {sv_name};\n"));
+                if let Some(initializer) = signal.init() {
+                    let value = self.expression(&initializer);
+                    sections
+                        .assigns
+                        .push_str(&format!("    assign {sv_name} = {value};\n"));
+                }
+            }
+            ast::Stat::Const(constant) => {
+                let name = constant.name().map(|name| name.text()).unwrap_or_default();
+                let value = constant
+                    .value()
+                    .map(|value| self.expression(&value))
+                    .unwrap_or_else(|| "'x".to_owned());
+                let ty = constant
+                    .value()
+                    .and_then(|value| self.expression_info(&value))
+                    .map(|info| info.info.width())
+                    .and_then(|width| self.localparam_type(&width))
+                    .unwrap_or_default();
+                push_localparam(
+                    &mut sections.declarations,
+                    &ty,
+                    &signal_name(&[name]),
+                    &value,
+                );
+            }
+            ast::Stat::Enum(enum_dec) => {
+                let name = enum_dec.name().map(|name| name.text()).unwrap_or_default();
+                let width = enum_bit_width(enum_dec.variants().count());
+                for (index, variant) in enum_dec.variants().enumerate() {
+                    sections.declarations.push_str(&format!(
+                        "    localparam logic [{}:0] {} = {width}'d{index};\n",
+                        width - 1,
+                        enum_member_name(&name, &variant.text())
+                    ));
+                }
+            }
+            ast::Stat::Dff(dff) => {
+                self.dff(sections, &dff, &Connections::new(), &Connections::new());
+            }
+            ast::Stat::Always(always) => self.always_block(sections, &always),
+            ast::Stat::ModuleInst(instance) => {
+                self.instance(
+                    sections,
+                    &instance,
+                    &Connections::new(),
+                    &Connections::new(),
+                );
+            }
+            ast::Stat::AssignBlock(block) => {
+                self.assign_block(sections, &block, &Connections::new(), &Connections::new())
+            }
+            ast::Stat::Struct(_) => {}
+        }
+    }
+
+    fn struct_declaration(&mut self, output: &mut String, structure: &ast::StructDec) {
+        let name = structure.name().map(|name| name.text()).unwrap_or_default();
+        let sv_name = self
+            .state
+            .struct_types
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| format!("T_{name}"));
+        self.struct_declaration_as(output, structure, &sv_name);
+    }
+
+    pub(super) fn struct_declaration_as(
+        &mut self,
+        output: &mut String,
+        structure: &ast::StructDec,
+        sv_name: &str,
+    ) {
+        output.push_str("typedef struct packed {\n");
+        for member in structure.members() {
+            let member_name = member.name().map(|name| name.text()).unwrap_or_default();
+            let ty = self.declaration_type(member.width(), member.is_signed());
+            output.push_str(&format!("    {ty} {member_name};\n"));
+        }
+        output.push_str(&format!("}} {sv_name};\n\n"));
+    }
+
+    pub(super) fn dff(
+        &mut self,
+        sections: &mut ModuleSections,
+        dff: &ast::DffDec,
+        inherited_params: &Connections,
+        inherited_ports: &Connections,
+    ) {
+        let name = dff.name().map(|name| name.text()).unwrap_or_default();
+        let ty = self.declaration_type_named(&name, dff.width(), dff.is_signed());
+        let q = dff_name(&name, "q");
+        let d = dff_name(&name, "d");
+        let (params, ports) = self.collect_connections(
+            dff.inst_cons()
+                .map(|connections| connections.connections().collect())
+                .unwrap_or_default(),
+            inherited_params,
+            inherited_ports,
+        );
+        let init = params
+            .get("INIT")
+            .map(|connection| self.connection_value(connection, "INIT", true, SignalMode::Read))
+            .unwrap_or_else(|| "'0".to_owned());
+        sections
+            .declarations
+            .push_str(&format!("    {ty} {d}, {q} = {init};\n"));
+        let Some(clock) = ports
+            .get("clk")
+            .map(|connection| self.connection_value(connection, "clk", false, SignalMode::Read))
+        else {
+            self.unsupported(
+                dff.syntax().text_range(),
+                "A dff without a clock cannot be translated",
+            );
+            return;
+        };
+        let async_reset = ports
+            .get("arst")
+            .map(|connection| self.connection_value(connection, "arst", false, SignalMode::Read));
+        let reset = async_reset.clone().or_else(|| {
+            ports
+                .get("rst")
+                .map(|connection| self.connection_value(connection, "rst", false, SignalMode::Read))
+        });
+        self.state.sequential.push(SequentialDff {
+            clock,
+            reset,
+            async_reset: async_reset.is_some(),
+            q,
+            d,
+            init,
+        });
+    }
+
+    fn sequential_blocks(&self, output: &mut String) {
+        let mut groups: Vec<(&str, Option<&str>, bool, Vec<&SequentialDff>)> = Vec::new();
+        for dff in &self.state.sequential {
+            if let Some(group) = groups.iter_mut().find(|group| {
+                group.0 == dff.clock
+                    && group.1 == dff.reset.as_deref()
+                    && group.2 == dff.async_reset
+            }) {
+                group.3.push(dff);
+            } else {
+                groups.push((&dff.clock, dff.reset.as_deref(), dff.async_reset, vec![dff]));
+            }
+        }
+        for (clock, reset, async_reset, dffs) in groups {
+            match (reset, async_reset) {
+                (Some(reset), true) => output.push_str(&format!(
+                    "    always_ff @(posedge {clock} or posedge {reset}) begin\n"
+                )),
+                _ => output.push_str(&format!("    always_ff @(posedge {clock}) begin\n")),
+            }
+            if let Some(reset) = reset {
+                output.push_str(&format!("        if ({reset}) begin\n"));
+                for dff in &dffs {
+                    output.push_str(&format!("            {} <= {};\n", dff.q, dff.init));
+                }
+                output.push_str("        end else begin\n");
+                for dff in &dffs {
+                    output.push_str(&format!("            {} <= {};\n", dff.q, dff.d));
+                }
+                output.push_str("        end\n");
+            } else {
+                for dff in &dffs {
+                    output.push_str(&format!("        {} <= {};\n", dff.q, dff.d));
+                }
+            }
+            output.push_str("    end\n");
+        }
+    }
+}

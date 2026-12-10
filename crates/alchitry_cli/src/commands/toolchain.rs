@@ -11,12 +11,23 @@ use alchitry_toolchain::{
 };
 use serde::Serialize;
 
-const USAGE: &str = "usage: alchitry toolchain status [--json]\n       alchitry toolchain install [--release <date>|latest] [--profile sim,ice40] [--force]\n       alchitry toolchain update [--check]\n       alchitry toolchain use <id>\n       alchitry toolchain remove <id>";
+use crate::cli::{next_arg_value, toolchain_usage_error};
 
-pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InstallArgs {
+    pub(crate) release: Option<String>,
+    pub(crate) profiles: Vec<Profile>,
+    pub(crate) force: bool,
+}
+
+pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let args: Vec<String> = args
         .iter()
-        .map(|arg| arg.to_str().map(str::to_owned).ok_or_else(usage))
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(toolchain_usage_error)
+        })
         .collect::<Result<_, _>>()?;
     match args.first().map(String::as_str) {
         Some("status") => status(&args[1..]),
@@ -24,12 +35,50 @@ pub fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         Some("update") => update(&args[1..]),
         Some("use") => use_install(&args[1..]),
         Some("remove") => remove(&args[1..]),
-        _ => Err(usage().into()),
+        _ => Err(toolchain_usage_error().into()),
     }
 }
 
-fn usage() -> IoError {
-    IoError::new(ErrorKind::InvalidInput, USAGE)
+pub(crate) fn parse_status_flag(args: &[String]) -> Result<bool, Box<dyn Error>> {
+    match args {
+        [] => Ok(false),
+        [flag] if flag == "--json" => Ok(true),
+        _ => Err(toolchain_usage_error().into()),
+    }
+}
+
+pub(crate) fn parse_update_flag(args: &[String]) -> Result<bool, Box<dyn Error>> {
+    match args {
+        [] => Ok(false),
+        [flag] if flag == "--check" => Ok(true),
+        _ => Err(toolchain_usage_error().into()),
+    }
+}
+
+pub(crate) fn parse_install_args(args: &[String]) -> Result<InstallArgs, Box<dyn Error>> {
+    let mut release = None;
+    let mut profiles = vec![Profile::Sim, Profile::Ice40];
+    let mut force = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--release" => {
+                release = Some(next_arg_value(args, &mut index, toolchain_usage_error)?.clone());
+            }
+            "--profile" => {
+                profiles =
+                    parse_profiles(next_arg_value(args, &mut index, toolchain_usage_error)?)?;
+            }
+            "--force" => force = true,
+            _ => return Err(toolchain_usage_error().into()),
+        }
+        index += 1;
+    }
+    Ok(InstallArgs {
+        release,
+        profiles,
+        force,
+    })
 }
 
 #[derive(Serialize)]
@@ -64,11 +113,7 @@ struct CompilerSummary {
 }
 
 fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
-    let json = match args {
-        [] => false,
-        [flag] if flag == "--json" => true,
-        _ => return Err(usage().into()),
-    };
+    let json = parse_status_flag(args)?;
     let platform = Platform::host()?;
     let located = Toolchain::locate();
     let active_root = located
@@ -191,27 +236,9 @@ fn stores() -> Vec<Store> {
 }
 
 fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
-    let mut release = None;
-    let mut profiles = vec![Profile::Sim, Profile::Ice40];
-    let mut force = false;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--release" => {
-                index += 1;
-                release = Some(args.get(index).ok_or_else(usage)?.clone());
-            }
-            "--profile" => {
-                index += 1;
-                profiles = parse_profiles(args.get(index).ok_or_else(usage)?)?;
-            }
-            "--force" => force = true,
-            _ => return Err(usage().into()),
-        }
-        index += 1;
-    }
-    let release = resolve_release(release.as_deref())?;
-    let installed = install_release(&release, &profiles, force)?;
+    let parsed = parse_install_args(args)?;
+    let release = resolve_release(parsed.release.as_deref())?;
+    let installed = install_release(&release, &parsed.profiles, parsed.force)?;
     println!(
         "Installed and activated {} ({})",
         installed.id, installed.release.date
@@ -280,11 +307,7 @@ fn install_release(
 }
 
 fn update(args: &[String]) -> Result<i32, Box<dyn Error>> {
-    let check_only = match args {
-        [] => false,
-        [flag] if flag == "--check" => true,
-        _ => return Err(usage().into()),
-    };
+    let check_only = parse_update_flag(args)?;
     let store = Store::user();
     let mut candidate = check_updates(&Pinned, &store)?;
     match check_updates(&OssCadLatest::default(), &store) {
@@ -331,7 +354,7 @@ fn update(args: &[String]) -> Result<i32, Box<dyn Error>> {
 
 fn use_install(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let [id] = args else {
-        return Err(usage().into());
+        return Err(toolchain_usage_error().into());
     };
     let user = Store::user();
     if user.list().iter().any(|install| &install.id == id) {
@@ -356,7 +379,7 @@ fn use_install(args: &[String]) -> Result<i32, Box<dyn Error>> {
 
 fn remove(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let [id] = args else {
-        return Err(usage().into());
+        return Err(toolchain_usage_error().into());
     };
     let user = Store::user();
     if !user.list().iter().any(|install| &install.id == id)

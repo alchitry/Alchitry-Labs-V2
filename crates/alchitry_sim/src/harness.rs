@@ -2,45 +2,22 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::PathBuf,
+    process::{Child, Stdio},
     sync::atomic::AtomicBool,
 };
 
-use alchitry_build::process::run_split;
+use alchitry_build::BuildError;
 use alchitry_constraints::PortDirection;
-use alchitry_toolchain::{Tool, Toolchain};
+use alchitry_toolchain::Toolchain;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    SimError, Simulator, StagedDesign,
+    SimError, Simulator, StagedDesign, Trace,
     interactive::{BitRef, BoardBinding},
+    sim_runner::{SimBackend, SimCompileConfig, SimCompileError, compile_sim, sim_run_command},
     simulator::require,
 };
-
-const VERILATOR_WARN_FLAGS: &[&str] = &[
-    "-Wno-TIMESCALEMOD",
-    "-Wno-WIDTH",
-    "-Wno-WIDTHEXPAND",
-    "-Wno-WIDTHTRUNC",
-    "-Wno-UNOPTFLAT",
-    "-Wno-INITIALDLY",
-    "-Wno-BLKANDNBLK",
-    "-Wno-CASEINCOMPLETE",
-    "-Wno-LATCH",
-    "-Wno-PINMISSING",
-    "-Wno-MULTIDRIVEN",
-    "-Wno-COMBDLY",
-    "-Wno-UNUSEDSIGNAL",
-    "-Wno-UNUSEDPARAM",
-    "-Wno-PINCONNECTEMPTY",
-    "-Wno-SYNCASYNCNET",
-    "-Wno-DECLFILENAME",
-    "-Wno-GENUNNAMED",
-    "-Wno-IMPLICIT",
-    "-Wno-ASSIGNDLY",
-    "-Wno-STMTDLY",
-];
 
 #[derive(Clone, Debug)]
 pub struct BuiltHarness {
@@ -52,20 +29,7 @@ pub struct BuiltHarness {
 
 impl BuiltHarness {
     pub fn spawn(&self, toolchain: &Toolchain) -> Result<Child, SimError> {
-        let mut command = match self.simulator {
-            Simulator::Icarus => {
-                let mut cmd = toolchain.command(Tool::Vvp);
-                cmd.arg("-n").arg(&self.artifact);
-                cmd
-            }
-            Simulator::Verilator => {
-                let mut cmd = Command::new(&self.artifact);
-                for (key, value) in toolchain.env() {
-                    cmd.env(key, value);
-                }
-                cmd
-            }
-        };
+        let mut command = sim_run_command(self.simulator, &self.artifact, toolchain, false);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -357,109 +321,68 @@ pub fn build_harness(
     let harness_path = cache_dir.join("alchitry_interactive_tb.sv");
     fs::write(&harness_path, &harness_sv)?;
 
+    let mut sources = staged.sources.clone();
+    sources.push(harness_path);
+
+    let backend = match simulator {
+        Simulator::Icarus => SimBackend::Icarus {
+            extra_toplevels: staged.extra_toplevels.clone(),
+            vvp_output: artifact,
+            vvp_fst: false,
+            filter_harmless: false,
+        },
+        Simulator::Verilator => SimBackend::Verilator {
+            build_dir: cache_dir,
+            trace: Trace::None,
+            jobs: 2,
+            assert: false,
+            optimize: true,
+        },
+    };
+    let config = SimCompileConfig {
+        toolchain,
+        top_module: "alchitry_interactive_tb",
+        sources: &sources,
+        backend,
+    };
     let cancelled = AtomicBool::new(false);
-    let mut output_lines = Vec::new();
-    match simulator {
-        Simulator::Icarus => {
-            let mut cmd = toolchain.command(Tool::Iverilog);
-            cmd.args(["-g2012", "-s", "alchitry_interactive_tb"]);
-            for extra in &staged.extra_toplevels {
-                cmd.args(["-s", extra]);
-            }
-            cmd.arg("-o").arg(&artifact);
-            for source in &staged.sources {
-                cmd.arg(posix_path(source));
-            }
-            cmd.arg(posix_path(&harness_path));
-
-            let status = run_split(&mut cmd, &cancelled, &mut |_, line| {
-                output_lines.push(line.to_owned());
-            })
-            .map_err(|error| {
-                SimError::Build(format!("failed to compile Icarus harness: {error}"))
-            })?;
-            if !status.success() {
-                return Err(SimError::Build(format!(
-                    "Icarus interactive harness build failed ({status}):\n{}",
-                    output_lines.join("\n")
-                )));
-            }
-        }
-        Simulator::Verilator => {
-            let mut sources = staged.sources.clone();
-            sources.push(harness_path);
-            let final_sources = if sources
-                .iter()
-                .any(|path| path.to_string_lossy().contains(' '))
-            {
-                let src_dir = cache_dir.join("_src");
-                fs::create_dir_all(&src_dir)?;
-                let mut copied = Vec::with_capacity(sources.len());
-                for (index, src) in sources.iter().enumerate() {
-                    let name = src
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("source.sv");
-                    let clean: String = name
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let dst = src_dir.join(format!("{index:03}_{clean}"));
-                    fs::copy(src, &dst)?;
-                    copied.push(dst);
-                }
-                copied
-            } else {
-                sources
-            };
-
-            let mut cmd = toolchain.command(Tool::Verilator);
-            cmd.args([
-                "--binary",
-                "--timing",
-                "-O2",
-                "--timescale",
-                "1ns/1ps",
-                "-j",
-                "2",
-                "--top-module",
-                "alchitry_interactive_tb",
-                "--Mdir",
-            ])
-            .arg(posix_path(&cache_dir))
-            .args(VERILATOR_WARN_FLAGS);
-            for source in &final_sources {
-                cmd.arg(posix_path(source));
-            }
-
-            let status = run_split(&mut cmd, &cancelled, &mut |_, line| {
-                output_lines.push(line.to_owned());
-            })
-            .map_err(|error| {
-                SimError::Build(format!("failed to compile Verilator harness: {error}"))
-            })?;
-            if !status.success() {
-                return Err(SimError::Build(format!(
-                    "Verilator interactive harness build failed ({status}):\n{}",
-                    output_lines.join("\n")
-                )));
-            }
-        }
-    }
+    let compiled = compile_sim(&config, &cancelled)
+        .map_err(|error| compile_error_to_sim_error(simulator, error))?;
 
     fs::write(&stamp, &hash)?;
     Ok(BuiltHarness {
         simulator,
-        artifact,
+        artifact: compiled.artifact,
         input_ports,
         has_io: binding.io.is_some(),
     })
+}
+
+fn compile_error_to_sim_error(simulator: Simulator, error: SimCompileError) -> SimError {
+    let label = match simulator {
+        Simulator::Icarus => "Icarus",
+        Simulator::Verilator => "Verilator",
+    };
+    match error {
+        SimCompileError::StageCreateDir { error } | SimCompileError::StageCopy { error, .. } => {
+            SimError::Io(error)
+        }
+        SimCompileError::Cancelled { .. } => SimError::Build(format!(
+            "failed to compile {label} harness: {}",
+            BuildError::Cancelled
+        )),
+        SimCompileError::ToolExec { error, .. } => {
+            SimError::Build(format!("failed to compile {label} harness: {error}"))
+        }
+        SimCompileError::NonZeroExit {
+            status,
+            output_lines,
+            ..
+        } => SimError::Build(format!(
+            "{label} interactive harness build failed ({status}):\n{}",
+            output_lines.join("\n")
+        )),
+    }
 }
 
 fn harness_hash(sources: &[PathBuf], harness_sv: &str, simulator: Simulator) -> String {
@@ -472,8 +395,4 @@ fn harness_hash(sources: &[PathBuf], harness_sv: &str, simulator: Simulator) -> 
     hash.update(harness_sv.as_bytes());
     hash.update([simulator as u8]);
     format!("{:x}", hash.finalize())
-}
-
-fn posix_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }

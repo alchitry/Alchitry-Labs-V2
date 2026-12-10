@@ -6,6 +6,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_diagnostics::{Diagnostic, FileId, Label, Origin, Severity};
 use alchitry_library::ComponentLibrary;
+use lucid_analysis::parse_file;
 use lucid_syntax::ast;
 use salsa::Setter as _;
 use serde_json::Value;
@@ -608,13 +609,15 @@ impl Workspace {
     fn first_module_in_file(&self, file: FileId) -> Option<String> {
         let source = self.file(file)?;
         match source.language {
-            Language::Lucid => lucid_syntax::parse(&source.text)
-                .tree()
-                .items()
-                .find_map(|item| match item {
-                    ast::Item::Module(module) => module.name().map(|name| name.text()),
-                    _ => None,
-                }),
+            Language::Lucid => {
+                parse_file(&self.db, source.source)
+                    .tree()
+                    .items()
+                    .find_map(|item| match item {
+                        ast::Item::Module(module) => module.name().map(|name| name.text()),
+                        _ => None,
+                    })
+            }
             Language::SystemVerilog | Language::SystemVerilogHeader => self
                 .cached_sv_analysis
                 .modules
@@ -630,7 +633,7 @@ impl Workspace {
         self.files.values().find_map(|file| {
             let candidate = match file.language {
                 Language::Lucid => {
-                    lucid_syntax::parse(&file.text)
+                    parse_file(&self.db, file.source)
                         .tree()
                         .items()
                         .find_map(|item| match item {

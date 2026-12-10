@@ -16,7 +16,7 @@ alchitry_boards = { path = "../alchitry_boards" }
 alchitry_build = { path = "../alchitry_build" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_library = { path = "../alchitry_library" }
-alchitry_project = { path = "../alchitry_project" }
+alchitry_project = { path = "../alchitry_project", features = ["lsp"] }
 alchitry_sim = { path = "../alchitry_sim" }
 alchitry_toolchain = { path = "../alchitry_toolchain" }
 dirs.workspace = true

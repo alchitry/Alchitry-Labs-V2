@@ -3,8 +3,11 @@ pub(super) mod theme;
 
 use std::{ops::Range as ByteRange, path::Path, rc::Rc};
 
-use alchitry_diagnostics::{FileId, LineIndex};
-use alchitry_project::{WorkspaceCompletion, WorkspaceHover};
+use alchitry_diagnostics::FileId;
+use alchitry_project::{
+    WorkspaceCompletion, WorkspaceHover,
+    lsp_convert::{LineIndex, to_lsp_completion, to_lsp_hover, to_lsp_range},
+};
 use gpui_kit::{
     HighlightStyle, SharedString,
     base::input::{
@@ -13,11 +16,8 @@ use gpui_kit::{
     },
     *,
 };
-use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, Hover,
-    HoverContents, LocationLink, MarkupContent, MarkupKind, Position, Range, Uri,
-};
-use text_size::{TextRange, TextSize};
+use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, Uri};
+use text_size::TextSize;
 use url::Url;
 
 use super::workspace::{SharedWorkspace, WorkspaceShell};
@@ -482,20 +482,7 @@ impl CompletionProvider for WorkspaceLanguageProvider {
                 Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
                 Err(_) => return Ok(CompletionResponse::Array(Vec::new())),
             };
-            let items = completions
-                .into_iter()
-                .map(|completion| CompletionItem {
-                    kind: Some(match completion.detail.as_str() {
-                        "Keyword" => CompletionItemKind::KEYWORD,
-                        "Module" => CompletionItemKind::MODULE,
-                        "Port" | "Parameter" | "Local symbol" => CompletionItemKind::VARIABLE,
-                        _ => CompletionItemKind::TEXT,
-                    }),
-                    label: completion.label,
-                    detail: Some(completion.detail),
-                    ..CompletionItem::default()
-                })
-                .collect();
+            let items = completions.iter().map(to_lsp_completion).collect();
             Ok(CompletionResponse::Array(items))
         })
     }
@@ -549,33 +536,8 @@ impl HoverProvider for WorkspaceLanguageProvider {
     }
 }
 
-pub(super) fn format_hover(text: &str, hover: alchitry_project::WorkspaceHover) -> Hover {
-    let index = LineIndex::new(text);
-    let contents = if let Some(declaration) = hover.declaration {
-        let fence = match declaration.language {
-            alchitry_project::Language::Lucid => "lucid",
-            alchitry_project::Language::SystemVerilog
-            | alchitry_project::Language::SystemVerilogHeader => "systemverilog",
-            alchitry_project::Language::Acf => "acf",
-            alchitry_project::Language::Python => "python",
-            alchitry_project::Language::NativeConstraint(_) | alchitry_project::Language::Alp => {
-                "text"
-            }
-        };
-        HoverContents::Markup(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: format!("```{fence}\n{}\n```", declaration.line),
-        })
-    } else {
-        HoverContents::Markup(MarkupContent {
-            kind: MarkupKind::PlainText,
-            value: hover.text,
-        })
-    };
-    Hover {
-        contents,
-        range: Some(range_to_lsp(&index, hover.range)),
-    }
+pub(super) fn format_hover(text: &str, hover: WorkspaceHover) -> Hover {
+    to_lsp_hover(&LineIndex::new(text), &hover)
 }
 
 impl DefinitionProvider for WorkspaceLanguageProvider {
@@ -627,9 +589,9 @@ impl DefinitionProvider for WorkspaceLanguageProvider {
             };
             let origin_selection_range = target.origin_range.map(|origin| {
                 let origin_index = LineIndex::new(&source_text);
-                range_to_lsp(&origin_index, origin)
+                to_lsp_range(&origin_index, origin)
             });
-            let range = range_to_lsp(&LineIndex::new(&target.text), target.range);
+            let range = to_lsp_range(&LineIndex::new(&target.text), target.range);
             Ok(vec![LocationLink {
                 origin_selection_range,
                 target_uri: uri,
@@ -708,15 +670,6 @@ fn uri_for_path(path: &Path) -> Option<Uri> {
         return path_text.parse().ok();
     }
     Url::from_file_path(path).ok()?.as_str().parse().ok()
-}
-
-fn range_to_lsp(index: &LineIndex, range: TextRange) -> Range {
-    let (start_line, start_character) = index.line_col_utf16(range.start());
-    let (end_line, end_character) = index.line_col_utf16(range.end());
-    Range::new(
-        Position::new(start_line as u32, start_character as u32),
-        Position::new(end_line as u32, end_character as u32),
-    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
