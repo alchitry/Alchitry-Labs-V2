@@ -269,7 +269,7 @@ fn completion_and_hover_use_shared_workspace_results() {
     assert!(hover.error.is_none(), "{hover:#?}");
     assert_eq!(
         hover.result.unwrap()["contents"]["value"],
-        "local symbol ready"
+        "```lucid\nsig ready\n```"
     );
 
     send_request(&client, 4, "shutdown", Value::Null);

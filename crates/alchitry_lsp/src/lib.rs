@@ -881,16 +881,32 @@ fn handle_request(
             ) else {
                 return Ok(Value::Null);
             };
-            let result = state
-                .workspace
-                .hover(file_id, offset)
-                .map(|hover| LspHover {
-                    contents: HoverContents::Markup(MarkupContent {
+            let result = state.workspace.hover(file_id, offset).map(|hover| {
+                let contents = if let Some(declaration) = hover.declaration {
+                    let fence = match declaration.language {
+                        alchitry_project::Language::Lucid => "lucid",
+                        alchitry_project::Language::SystemVerilog
+                        | alchitry_project::Language::SystemVerilogHeader => "systemverilog",
+                        alchitry_project::Language::Acf => "acf",
+                        alchitry_project::Language::Python => "python",
+                        alchitry_project::Language::NativeConstraint(_)
+                        | alchitry_project::Language::Alp => "text",
+                    };
+                    HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: format!("```{fence}\n{}\n```", declaration.line),
+                    })
+                } else {
+                    HoverContents::Markup(MarkupContent {
                         kind: MarkupKind::PlainText,
                         value: hover.text,
-                    }),
+                    })
+                };
+                LspHover {
+                    contents,
                     range: Some(range_for(&text, hover.range)),
-                });
+                }
+            });
             serde_json::to_value(result).map_err(ServerError::internal)
         }
         "textDocument/references" => {

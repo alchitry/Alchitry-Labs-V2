@@ -96,6 +96,123 @@ pub fn create_project_file(
     Ok(target)
 }
 
+pub fn rename_project_file(
+    project_path: impl AsRef<Path>,
+    target_path: impl AsRef<Path>,
+    new_name: &str,
+) -> io::Result<PathBuf> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = project_path
+        .parent()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Project file has no parent directory.",
+            )
+        })?
+        .canonicalize()?;
+    let target_path = target_path.as_ref();
+    let old_relative = project_relative_existing_path(&project_root, target_path)?;
+    ensure_no_symlink_parents(&project_root, &old_relative)?;
+    let old_target = project_root.join(&old_relative);
+    let old_meta = fs::symlink_metadata(&old_target)?;
+    if !old_meta.is_file() || old_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Project file {} is not a regular file.",
+                old_target.display()
+            ),
+        ));
+    }
+
+    let normalized_new_name = validate_rename_file_name(new_name, &old_relative)?;
+    let new_relative = match old_relative.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&normalized_new_name),
+        _ => PathBuf::from(&normalized_new_name),
+    };
+    if paths_equal(
+        &normalized_path(&old_relative),
+        &normalized_path(&new_relative),
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "New file name is the same as the current file name.",
+        ));
+    }
+    ensure_no_symlink_parents(&project_root, &new_relative)?;
+    let new_target = project_root.join(&new_relative);
+    if path_exists(&new_target)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Project file {} already exists.", new_target.display()),
+        ));
+    }
+
+    let mut json = read_project_json(&project_path)?;
+    let project = project_data_mut(&mut json)?;
+    ensure_no_registered_collision(project, &new_relative)?;
+    if !replace_registered_disk_path(project, &project_root, &old_target, &new_relative)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Project file {} is not registered in this project.",
+                old_target.display()
+            ),
+        ));
+    }
+
+    fs::rename(&old_target, &new_target)?;
+    if let Err(error) = write_project_json(&project_path, &json) {
+        let _ = fs::rename(&new_target, &old_target);
+        return Err(error);
+    }
+    Ok(new_target)
+}
+
+pub fn delete_project_file(
+    project_path: impl AsRef<Path>,
+    target_path: impl AsRef<Path>,
+) -> io::Result<()> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = project_path
+        .parent()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Project file has no parent directory.",
+            )
+        })?
+        .canonicalize()?;
+    let target_path = target_path.as_ref();
+
+    let mut json = read_project_json(&project_path)?;
+    let project = project_data_mut(&mut json)?;
+    let removed_disk_path = remove_registered_reference(project, &project_root, target_path)?;
+    let Some(removed_disk_path) = removed_disk_path else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Project file {} is not registered in this project.",
+                target_path.display()
+            ),
+        ));
+    };
+
+    write_project_json(&project_path, &json)?;
+    if let Some(disk_path) = removed_disk_path
+        && path_starts_with(&disk_path, &project_root)
+        && let Ok(relative) = disk_path.strip_prefix(&project_root)
+        && ensure_no_symlink_parents(&project_root, relative).is_ok()
+        && let Ok(metadata) = fs::symlink_metadata(&disk_path)
+        && metadata.is_file()
+        && !metadata.file_type().is_symlink()
+    {
+        fs::remove_file(&disk_path)?;
+    }
+    Ok(())
+}
+
 pub fn register_project_file(
     project_path: impl AsRef<Path>,
     relative_path: impl AsRef<Path>,
@@ -750,4 +867,257 @@ fn path_starts_with(path: &Path, base: &Path) -> bool {
                     path == base
                 }
             })
+}
+
+fn project_relative_existing_path(project_root: &Path, target: &Path) -> io::Result<PathBuf> {
+    let resolved = if target.is_absolute() {
+        target.to_owned()
+    } else {
+        project_root.join(target)
+    };
+    let canonical = resolved.canonicalize()?;
+    let relative = canonical.strip_prefix(project_root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Project file {} is outside the project directory.",
+                target.display()
+            ),
+        )
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid project file path.",
+        ));
+    }
+    Ok(relative.to_owned())
+}
+
+fn validate_rename_file_name(new_name: &str, old_relative: &Path) -> io::Result<String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter a file name.",
+        ));
+    }
+    if trimmed.contains(['/', '\\']) || trimmed.contains([':', '<', '>', '"', '|', '?', '*']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter a file name without path separators or reserved characters.",
+        ));
+    }
+    if trimmed.ends_with(['.', ' ']) || trimmed.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "File names cannot end with a dot or space.",
+        ));
+    }
+    let old_ext = old_relative
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let (stem, extension) = match trimmed.rsplit_once('.') {
+        Some((stem, supplied)) if !supplied.is_empty() => {
+            let compatible = supplied.eq_ignore_ascii_case(old_ext)
+                || (matches!(old_ext.to_ascii_lowercase().as_str(), "sv" | "v")
+                    && matches!(supplied.to_ascii_lowercase().as_str(), "sv" | "v"));
+            if !compatible {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("This file requires the .{old_ext} extension."),
+                ));
+            }
+            (stem, supplied)
+        }
+        _ => (trimmed, old_ext),
+    };
+    if stem.is_empty()
+        || !stem
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        || stem
+            .chars()
+            .next()
+            .is_some_and(|character| !character.is_ascii_alphabetic() && character != '_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Use a name starting with a letter or underscore, followed by letters, digits, or underscores.",
+        ));
+    }
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "This name is reserved by Windows.",
+        ));
+    }
+    Ok(if extension.is_empty() {
+        stem.to_owned()
+    } else {
+        format!("{stem}.{extension}")
+    })
+}
+
+fn replace_registered_disk_path(
+    project: &mut Map<String, Value>,
+    project_root: &Path,
+    old_target: &Path,
+    new_relative: &Path,
+) -> io::Result<bool> {
+    let old_canonical = old_target.canonicalize()?;
+    let new_value = new_relative.to_string_lossy().replace('\\', "/");
+    for key in ["sourceFiles", "constraintFiles", "testFiles"] {
+        let Some(files) = project.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for reference in files {
+            let Some(registered) = disk_reference_path(reference) else {
+                continue;
+            };
+            let candidate = resolve_disk_candidate(project_root, registered);
+            let matches = candidate
+                .canonicalize()
+                .is_ok_and(|canonical| canonical == old_canonical)
+                || paths_equal(
+                    &normalized_path(&candidate),
+                    &normalized_path(&old_canonical),
+                );
+            if matches {
+                set_disk_reference_path(reference, new_value);
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn remove_registered_reference(
+    project: &mut Map<String, Value>,
+    project_root: &Path,
+    target: &Path,
+) -> io::Result<Option<Option<PathBuf>>> {
+    let target_string = target.to_string_lossy();
+    let target_canonical = target.canonicalize().ok();
+    for key in ["sourceFiles", "constraintFiles", "testFiles"] {
+        let Some(files) = project.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut removed_index = None;
+        let mut disk_path_to_delete = None;
+        for (index, reference) in files.iter().enumerate() {
+            if let Some(registered) = disk_reference_path(reference) {
+                let candidate = resolve_disk_candidate(project_root, registered);
+                let matches = target_canonical.as_ref().is_some_and(|canonical| {
+                    candidate
+                        .canonicalize()
+                        .is_ok_and(|resolved| resolved == *canonical)
+                }) || paths_equal(
+                    &normalized_path(&candidate),
+                    &normalized_path(&if target.is_absolute() {
+                        target.to_owned()
+                    } else {
+                        project_root.join(target)
+                    }),
+                );
+                if matches {
+                    removed_index = Some(index);
+                    disk_path_to_delete = Some(candidate.canonicalize().unwrap_or(candidate));
+                    break;
+                }
+            } else if let Some((kind, virtual_path)) = virtual_reference_path(reference) {
+                let matches = match kind {
+                    "Component" => {
+                        target_string
+                            .strip_prefix("alchitry-component:/")
+                            .is_some_and(|rest| rest == virtual_path)
+                            || target_string == virtual_path
+                    }
+                    "StringFile" => {
+                        target_string
+                            .strip_prefix("alchitry-string:/")
+                            .is_some_and(|rest| {
+                                rest == virtual_path
+                                    || Path::new(rest)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .is_some_and(|stem| stem == virtual_path)
+                            })
+                            || target_string == virtual_path
+                    }
+                    _ => false,
+                };
+                if matches {
+                    removed_index = Some(index);
+                    disk_path_to_delete = None;
+                    break;
+                }
+            }
+        }
+        if let Some(index) = removed_index {
+            files.remove(index);
+            return Ok(Some(disk_path_to_delete));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_disk_candidate(project_root: &Path, registered: &str) -> PathBuf {
+    let path = PathBuf::from(registered);
+    if path.is_absolute() {
+        path
+    } else {
+        project_root.join(path)
+    }
+}
+
+fn set_disk_reference_path(reference: &mut Value, new_value: String) {
+    let file = if reference.get("file").is_some() {
+        reference
+            .get_mut("file")
+            .expect("file field exists after checking it")
+    } else {
+        reference
+    };
+    if file.is_string() {
+        *file = Value::String(new_value);
+    } else if let Some(object) = file.as_object_mut() {
+        object.insert("path".to_owned(), Value::String(new_value));
+    }
+}
+
+fn virtual_reference_path(reference: &Value) -> Option<(&str, &str)> {
+    let file = reference.get("file").unwrap_or(reference);
+    let object = file.as_object()?;
+    let kind = object.get("type")?.as_str()?;
+    if kind == "DiskFile" {
+        return None;
+    }
+    let path = object.get("path")?.as_str()?;
+    Some((kind, path))
 }

@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::project::{DocumentOverlay, ProjectSession};
-use alchitry_project::{NewFileKind, create_project_file, save_project_as};
-use gpui_kit::{Context, Window};
-use rfd::AsyncFileDialog;
+use alchitry_diagnostics::FileId;
+use alchitry_project::{
+    NewFileKind, create_project_file, delete_project_file, rename_project_file, save_project_as,
+};
+use gpui_kit::{Context, Focusable as _, Window};
+use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use super::shell::WorkspaceShell;
 
@@ -38,7 +41,12 @@ impl WorkspaceShell {
         .detach();
     }
 
-    fn open_project_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_project_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match ProjectSession::open(&path) {
             Ok(session) => {
                 let name = session.info.name.clone();
@@ -51,6 +59,15 @@ impl WorkspaceShell {
                 self.notify_panels(cx);
             }
             Err(error) => {
+                if self
+                    .settings_store
+                    .settings()
+                    .last_project
+                    .as_ref()
+                    .is_some_and(|saved| saved == &path)
+                {
+                    self.settings_store.set_last_project(None);
+                }
                 *self.shared.status.borrow_mut() = format!("Could not open project: {error}");
                 self.notify_panels(cx);
             }
@@ -335,13 +352,201 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    pub(crate) fn start_rename_file(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.shared.documents.borrow().get(file).cloned() else {
+            return;
+        };
+        if doc.read_only {
+            *self.shared.status.borrow_mut() =
+                "Read-only component files cannot be renamed.".to_owned();
+            cx.notify();
+            return;
+        }
+        let current_name = doc
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        self.show_settings = false;
+        self.show_create_project = false;
+        self.new_file_kind = None;
+        self.rename_target_file = Some(file);
+        self.rename_error = None;
+        self.rename_input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
+        });
+        self.rename_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_rename_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.rename_target_file else {
+            return;
+        };
+        let new_name = self.rename_input.read(cx).value().to_string();
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            self.rename_target_file = None;
+            cx.notify();
+            return;
+        };
+        let Some(old_path) = self
+            .shared
+            .documents
+            .borrow()
+            .get(file)
+            .map(|doc| doc.path.clone())
+        else {
+            self.rename_target_file = None;
+            cx.notify();
+            return;
+        };
+        match rename_project_file(&project_path, &old_path, &new_name) {
+            Ok(new_path) => {
+                *self.shared.status.borrow_mut() = format!("Renamed to {}", new_path.display());
+                self.rename_target_file = None;
+                self.rename_error = None;
+                self.refresh_project_with_changes(
+                    window,
+                    cx,
+                    Some(new_path.clone()),
+                    Some((old_path, new_path)),
+                    None,
+                );
+            }
+            Err(error) => {
+                self.rename_error = Some(format!("Could not rename file: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename_file(&mut self, cx: &mut Context<Self>) {
+        self.rename_target_file = None;
+        self.rename_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn request_delete_file(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.shared.documents.borrow().get(file).cloned() else {
+            return;
+        };
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return;
+        };
+        let file_name = doc
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| doc.path.display().to_string());
+        let project_root = project_path.parent();
+        let deletes_from_disk =
+            !doc.read_only && project_root.is_some_and(|root| doc.path.starts_with(root));
+        let prompt = if deletes_from_disk {
+            format!("Delete `{file_name}` from the project and disk?")
+        } else {
+            format!("Remove `{file_name}` from the project?")
+        };
+        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
+            return;
+        };
+        let target_path = doc.path;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = AsyncMessageDialog::new()
+                .set_level(MessageLevel::Warning)
+                .set_title("Delete project file")
+                .set_description(prompt)
+                .set_buttons(MessageButtons::YesNo)
+                .show()
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.dialog_is_current(dialog_id, project_revision) {
+                    return;
+                }
+                shell.finish_dialog(dialog_id);
+                if result != MessageDialogResult::Yes {
+                    return;
+                }
+                shell.delete_project_file_path(project_path, target_path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_project_file_path(
+        &mut self,
+        project_path: PathBuf,
+        target_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match delete_project_file(&project_path, &target_path) {
+            Ok(()) => {
+                *self.shared.status.borrow_mut() = format!("Removed {}", target_path.display());
+                self.refresh_project_with_changes(window, cx, None, None, Some(target_path));
+            }
+            Err(error) => {
+                *self.shared.status.borrow_mut() = format!("Could not remove file: {error}");
+            }
+        }
+        cx.notify();
+    }
+
     fn refresh_project_preserving_overlays(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         newly_created: Option<PathBuf>,
     ) {
+        self.refresh_project_with_changes(window, cx, newly_created, None, None);
+    }
+
+    fn refresh_project_with_changes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        focus_path: Option<PathBuf>,
+        renamed: Option<(PathBuf, PathBuf)>,
+        removed: Option<PathBuf>,
+    ) {
         self.prune_closed_editor_panels(cx);
+        let remap_path = |path: PathBuf| -> Option<PathBuf> {
+            if removed
+                .as_ref()
+                .is_some_and(|removed_path| *removed_path == path)
+            {
+                return None;
+            }
+            if let Some((old_path, new_path)) = &renamed
+                && *old_path == path
+            {
+                return Some(new_path.clone());
+            }
+            Some(path)
+        };
         let (project_path, overlays, open_paths, active_path) = {
             let session = self.shared.session.borrow();
             let Some(session) = session.as_ref() else {
@@ -353,10 +558,13 @@ impl WorkspaceShell {
                 .borrow()
                 .iter()
                 .filter(|document| document.dirty)
-                .map(|document| DocumentOverlay {
-                    path: document.path.clone(),
-                    text: document.text.clone(),
-                    role: document.role,
+                .filter_map(|document| {
+                    let path = remap_path(document.path.clone())?;
+                    Some(DocumentOverlay {
+                        path,
+                        text: document.text.clone(),
+                        role: document.role,
+                    })
                 })
                 .collect::<Vec<_>>();
             let documents = self.shared.documents.borrow();
@@ -364,18 +572,20 @@ impl WorkspaceShell {
             for entry in &self.editor_panels {
                 let file_id = entry.panel.read(cx).file;
                 if let Some(document) = documents.get(file_id)
-                    && !open_paths.contains(&document.path)
+                    && let Some(mapped) = remap_path(document.path.clone())
+                    && !open_paths.contains(&mapped)
                 {
-                    open_paths.push(document.path.clone());
+                    open_paths.push(mapped);
                 }
             }
-            let active_path = newly_created.clone().or_else(|| {
-                self.shared
-                    .active_file
-                    .borrow()
-                    .and_then(|id| documents.get(id).map(|document| document.path.clone()))
+            let active_path = focus_path.clone().or_else(|| {
+                self.shared.active_file.borrow().and_then(|id| {
+                    documents
+                        .get(id)
+                        .and_then(|document| remap_path(document.path.clone()))
+                })
             });
-            if let Some(path) = newly_created.as_ref()
+            if let Some(path) = focus_path.as_ref()
                 && !open_paths.contains(path)
             {
                 open_paths.push(path.clone());

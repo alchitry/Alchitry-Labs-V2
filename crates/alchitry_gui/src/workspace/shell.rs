@@ -50,6 +50,7 @@ actions!(
         RunSimulation,
         CancelJob,
         OpenSettings,
+        FormatDocument,
         DarkTheme,
         LightTheme
     ]
@@ -82,6 +83,9 @@ pub(crate) struct WorkspaceShell {
     pub(crate) show_create_project: bool,
     pub(crate) new_file_kind: Option<NewFileKind>,
     pub(crate) new_file_error: Option<String>,
+    pub(crate) rename_target_file: Option<FileId>,
+    pub(crate) rename_input: Entity<InputState>,
+    pub(crate) rename_error: Option<String>,
     pub(crate) show_settings: bool,
     pub(crate) settings_error: Option<String>,
     pub(crate) settings_store: SettingsStore,
@@ -108,6 +112,7 @@ impl WorkspaceShell {
             documents: Rc::new(RefCell::new(DocumentStore::default())),
             active_file: Rc::new(RefCell::new(None)),
             generation: Rc::new(Cell::new(0)),
+            diagnostics: Rc::new(RefCell::new(Vec::new())),
             status: Rc::new(RefCell::new("Ready".to_owned())),
             job_output: Rc::new(RefCell::new(Vec::new())),
         };
@@ -158,7 +163,8 @@ impl WorkspaceShell {
                 }
             });
 
-        Self {
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut shell = Self {
             dock_area,
             _dock_skin: dock_skin,
             output_dock_area,
@@ -180,6 +186,9 @@ impl WorkspaceShell {
             show_create_project: false,
             new_file_kind: None,
             new_file_error: None,
+            rename_target_file: None,
+            rename_input: cx.new(|cx| InputState::new(window, cx).placeholder("New file name")),
+            rename_error: None,
             show_settings: false,
             settings_error: None,
             settings_store: {
@@ -211,7 +220,12 @@ impl WorkspaceShell {
             pending_dialog: None,
             next_dialog_id: 0,
             project_revision: 0,
+        };
+        #[cfg(not(test))]
+        if let Some(last_project) = shell.settings_store.settings().last_project.clone() {
+            shell.open_project_path(last_project, window, cx);
         }
+        shell
     }
 
     pub(super) fn notify_panels(&self, cx: &mut Context<Self>) {
@@ -721,6 +735,7 @@ impl WorkspaceShell {
         self.project_revision = self.project_revision.wrapping_add(1);
         self.pending_dialog = None;
         let documents = std::mem::take(&mut session.documents);
+        let initial_diagnostics = session.analysis.diagnostics();
         let active_file = if open_initial_file {
             session.info.files.first().map(|file| file.id)
         } else {
@@ -736,10 +751,13 @@ impl WorkspaceShell {
         drop(session.analysis.take_events());
         *self.shared.documents.borrow_mut() = documents;
         *self.shared.active_file.borrow_mut() = active_file;
+        *self.shared.diagnostics.borrow_mut() = initial_diagnostics;
         self.shared.generation.set(generation);
+        let project_path = session.info.path.clone();
         *self.shared.session.borrow_mut() = Some(session);
         self.reset_editor_tabs(window, cx);
         if open_initial_file {
+            self.settings_store.set_last_project(Some(project_path));
             self.project_panel
                 .update(cx, |panel, _| panel.reset_scroll());
         }
@@ -782,6 +800,13 @@ impl WorkspaceShell {
         if !accepted {
             return;
         }
+        *self.shared.diagnostics.borrow_mut() = event.diagnostics.clone();
+        self.prune_closed_editor_panels(cx);
+        for entry in &self.editor_panels {
+            entry.panel.update(cx, |panel, cx| {
+                panel.apply_diagnostics(&event.diagnostics, cx);
+            });
+        }
         *self.shared.status.borrow_mut() = if let Some(error) = event.error {
             format!("Analysis failed: {error}")
         } else {
@@ -789,6 +814,70 @@ impl WorkspaceShell {
         };
         self.notify_panels(cx);
         cx.notify();
+    }
+
+    pub(crate) fn format_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.active_editor_panel(window, cx) else {
+            *self.shared.status.borrow_mut() = "Open a file before formatting.".to_owned();
+            cx.notify();
+            return;
+        };
+        panel.update(cx, |panel, cx| panel.format_document(window, cx));
+    }
+
+    fn render_rename_file_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_name = self
+            .rename_target_file
+            .and_then(|file| {
+                self.shared.documents.borrow().get(file).and_then(|doc| {
+                    doc.path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+            })
+            .unwrap_or_default();
+        let mut form = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_8()
+            .max_w(px(560.))
+            .child(div().text_xl().font_semibold().child("Rename project file"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("Current file: {current_name}")),
+            )
+            .child(Input::new(&self.rename_input));
+        if let Some(error) = &self.rename_error {
+            form = form.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        form.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("submit-rename-file")
+                        .primary()
+                        .label("Rename")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.submit_rename_file(window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("cancel-rename-file")
+                        .outline()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_rename_file(cx))),
+                ),
+        )
     }
 
     fn render_new_file_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -980,6 +1069,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_run_simulation))
             .on_action(cx.listener(Self::on_cancel_job))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(|_, _: &DarkTheme, _, cx| {
                 language::theme::LabsTheme::dark().apply(cx);
                 cx.refresh_windows();
@@ -1022,6 +1112,8 @@ impl Render for WorkspaceShell {
                                                 "New Python Testbench",
                                                 Box::new(NewPythonTestbench),
                                             )
+                                            .separator()
+                                            .menu("Format Document", Box::new(FormatDocument))
                                             .separator()
                                             .menu("Settings…", Box::new(OpenSettings))
                                             .menu("Dark Theme", Box::new(DarkTheme))
@@ -1125,7 +1217,16 @@ impl Render for WorkspaceShell {
                             ),
                     ),
             )
-            .child(if self.new_file_kind.is_some() {
+            .child(if self.rename_target_file.is_some() {
+                div()
+                    .id("workspace-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(self.render_rename_file_form(cx))
+                    .into_any_element()
+            } else if self.new_file_kind.is_some() {
                 div()
                     .id("workspace-form-scroll")
                     .flex_1()
@@ -1267,6 +1368,69 @@ impl WorkspaceShell {
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
     }
+
+    fn on_format_document(
+        &mut self,
+        _: &FormatDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.format_active_editor(window, cx);
+    }
+}
+
+pub(crate) fn register_keybindings(cx: &mut App) {
+    let open_shortcut = if cx.platform_info().is_mac() {
+        KeyBinding::new("cmd-o", OpenProject, Some(WORKSPACE_CONTEXT))
+    } else {
+        KeyBinding::new("ctrl-o", OpenProject, Some(WORKSPACE_CONTEXT))
+    };
+    let new_shortcut = if cx.platform_info().is_mac() {
+        KeyBinding::new("cmd-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
+    } else {
+        KeyBinding::new("ctrl-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
+    };
+    let save_shortcut = if cx.platform_info().is_mac() {
+        KeyBinding::new("cmd-s", SaveFiles, Some(WORKSPACE_CONTEXT))
+    } else {
+        KeyBinding::new("ctrl-s", SaveFiles, Some(WORKSPACE_CONTEXT))
+    };
+    let save_copy_shortcut = if cx.platform_info().is_mac() {
+        KeyBinding::new("cmd-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
+    } else {
+        KeyBinding::new("ctrl-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
+    };
+    let settings_shortcut = if cx.platform_info().is_mac() {
+        KeyBinding::new("cmd-,", OpenSettings, Some(WORKSPACE_CONTEXT))
+    } else {
+        KeyBinding::new("ctrl-,", OpenSettings, Some(WORKSPACE_CONTEXT))
+    };
+    let mut bindings = vec![
+        open_shortcut,
+        new_shortcut,
+        save_shortcut,
+        save_copy_shortcut,
+        settings_shortcut,
+    ];
+    if cx.platform_info().is_mac() {
+        bindings.push(KeyBinding::new(
+            "cmd-shift-f",
+            FormatDocument,
+            Some(WORKSPACE_CONTEXT),
+        ));
+        bindings.push(KeyBinding::new(
+            "cmd-shift-f",
+            FormatDocument,
+            Some("Input"),
+        ));
+    } else {
+        bindings.push(KeyBinding::new(
+            "ctrl-shift-f",
+            FormatDocument,
+            Some(WORKSPACE_CONTEXT),
+        ));
+    }
+    cx.bind_keys(bindings);
 }
 
 pub(crate) fn run() {
@@ -1275,38 +1439,7 @@ pub(crate) fn run() {
         .run(|cx| {
             gpui_kit::init(cx);
             language::theme::LabsTheme::dark().apply(cx);
-            let open_shortcut = if cx.platform_info().is_mac() {
-                KeyBinding::new("cmd-o", OpenProject, Some(WORKSPACE_CONTEXT))
-            } else {
-                KeyBinding::new("ctrl-o", OpenProject, Some(WORKSPACE_CONTEXT))
-            };
-            let new_shortcut = if cx.platform_info().is_mac() {
-                KeyBinding::new("cmd-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
-            } else {
-                KeyBinding::new("ctrl-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
-            };
-            let save_shortcut = if cx.platform_info().is_mac() {
-                KeyBinding::new("cmd-s", SaveFiles, Some(WORKSPACE_CONTEXT))
-            } else {
-                KeyBinding::new("ctrl-s", SaveFiles, Some(WORKSPACE_CONTEXT))
-            };
-            let save_copy_shortcut = if cx.platform_info().is_mac() {
-                KeyBinding::new("cmd-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
-            } else {
-                KeyBinding::new("ctrl-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
-            };
-            let settings_shortcut = if cx.platform_info().is_mac() {
-                KeyBinding::new("cmd-,", OpenSettings, Some(WORKSPACE_CONTEXT))
-            } else {
-                KeyBinding::new("ctrl-,", OpenSettings, Some(WORKSPACE_CONTEXT))
-            };
-            cx.bind_keys([
-                open_shortcut,
-                new_shortcut,
-                save_shortcut,
-                save_copy_shortcut,
-                settings_shortcut,
-            ]);
+            register_keybindings(cx);
             cx.set_menus(vec![Menu::new("File").items([
                 MenuItem::action("Open Project…", OpenProject),
                 MenuItem::action("New Project…", NewProject),
@@ -1316,6 +1449,7 @@ pub(crate) fn run() {
                 MenuItem::action("New SystemVerilog File…", NewSystemVerilogFile),
                 MenuItem::action("New ACF Constraint…", NewAcfFile),
                 MenuItem::action("New Python Testbench…", NewPythonTestbench),
+                MenuItem::action("Format Document", FormatDocument),
                 MenuItem::action("Build Project", BuildProject),
                 MenuItem::action("Run Simulation", RunSimulation),
                 MenuItem::action("Cancel Job", CancelJob),

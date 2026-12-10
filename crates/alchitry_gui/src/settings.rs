@@ -16,6 +16,7 @@ pub(crate) struct ToolSettings {
     pub icecube_path: Option<PathBuf>,
     pub icecube_license: Option<PathBuf>,
     pub tclsh_path: Option<PathBuf>,
+    pub last_project: Option<PathBuf>,
 }
 
 impl ToolSettings {
@@ -163,30 +164,47 @@ impl SettingsStore {
 
     pub fn update(&mut self, settings: ToolSettings) -> Result<(), String> {
         settings.validate_for_save()?;
-        if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    format!(
-                        "Could not create settings directory `{}`: {error}",
-                        parent.display()
-                    )
-                })?;
-            }
-            let json = serde_json::to_string_pretty(&settings)
-                .map_err(|error| format!("Could not serialize settings: {error}"))?;
-            let temp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-            fs::write(&temp, json).map_err(|error| {
+        self.write_to_disk(&settings)?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    pub fn set_last_project(&mut self, path: Option<PathBuf>) {
+        if self.settings.last_project == path {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.last_project = path;
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    fn write_to_disk(&self, settings: &ToolSettings) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
                 format!(
-                    "Could not write settings file `{}`: {error}",
-                    path.display()
+                    "Could not create settings directory `{}`: {error}",
+                    parent.display()
                 )
             })?;
-            fs::rename(&temp, path).map_err(|error| {
-                let _ = fs::remove_file(&temp);
-                format!("Could not save settings file `{}`: {error}", path.display())
-            })?;
         }
-        self.settings = settings;
+        let json = serde_json::to_string_pretty(settings)
+            .map_err(|error| format!("Could not serialize settings: {error}"))?;
+        let temp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&temp, json).map_err(|error| {
+            format!(
+                "Could not write settings file `{}`: {error}",
+                path.display()
+            )
+        })?;
+        fs::rename(&temp, path).map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            format!("Could not save settings file `{}`: {error}", path.display())
+        })?;
         Ok(())
     }
 }
@@ -231,6 +249,7 @@ mod tests {
             icecube_path: Some(icecube_dir.clone()),
             icecube_license: Some(license.clone()),
             tclsh_path: None,
+            last_project: Some(root.join("demo/demo.alp")),
         };
         store.update(saved.clone()).unwrap();
 

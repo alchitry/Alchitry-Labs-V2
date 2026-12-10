@@ -52,6 +52,57 @@ pub(super) fn highlighter_factory() -> InputHighlighterFactory {
     })
 }
 
+pub(super) fn highlight_code_block(
+    language: &str,
+    code: &str,
+) -> Vec<(ByteRange<usize>, HighlightStyle)> {
+    let normalized = language.trim().to_ascii_lowercase();
+    let tokens = tokens_for_language(normalized.as_str(), code);
+    styles_from_tokens(&tokens, &(0..code.len()), code.len())
+}
+
+fn tokens_for_language(language: &str, source: &str) -> Vec<(ByteRange<usize>, &'static str)> {
+    match language {
+        "lucid" => lucid_tokens(source),
+        "acf" => acf_tokens(source),
+        "verilog" | "systemverilog" | "sv" => generic_tokens(source, false),
+        "python" | "py" => generic_tokens(source, true),
+        _ => Vec::new(),
+    }
+}
+
+fn styles_from_tokens(
+    tokens: &[(ByteRange<usize>, &'static str)],
+    range: &ByteRange<usize>,
+    source_len: usize,
+) -> Vec<(ByteRange<usize>, HighlightStyle)> {
+    let start = range.start.min(source_len);
+    let end = range.end.min(source_len).max(start);
+    let mut styles = Vec::new();
+    let mut cursor = start;
+    for (token, kind) in tokens
+        .iter()
+        .filter(|(token, _)| token.end > start && token.start < end)
+    {
+        let token_start = token.start.max(start);
+        let token_end = token.end.min(end);
+        if cursor < token_start {
+            styles.push((cursor..token_start, HighlightStyle::default()));
+        }
+        if token_start < token_end {
+            styles.push((token_start..token_end, highlight_style(kind)));
+            cursor = token_end;
+        }
+    }
+    if cursor < end {
+        styles.push((cursor..end, HighlightStyle::default()));
+    }
+    if styles.is_empty() && start < end {
+        styles.push((start..end, HighlightStyle::default()));
+    }
+    styles
+}
+
 impl InputHighlighter for AlchitryHighlighter {
     fn language(&self) -> SharedString {
         self.language.clone()
@@ -66,13 +117,7 @@ impl InputHighlighter for AlchitryHighlighter {
         _: &mut Context<EditorState>,
     ) {
         self.source = text.to_string();
-        self.tokens = match self.language.as_ref() {
-            "lucid" => lucid_tokens(&self.source),
-            "acf" => acf_tokens(&self.source),
-            "verilog" | "systemverilog" => generic_tokens(&self.source, false),
-            "python" => generic_tokens(&self.source, true),
-            _ => Vec::new(),
-        };
+        self.tokens = tokens_for_language(self.language.as_ref(), &self.source);
     }
 
     fn styles(
@@ -80,36 +125,18 @@ impl InputHighlighter for AlchitryHighlighter {
         range: &ByteRange<usize>,
         _: &dyn gpui_kit::base::input::HighlightStyleResolver,
     ) -> Vec<(ByteRange<usize>, HighlightStyle)> {
-        let start = range.start.min(self.source.len());
-        let end = range.end.min(self.source.len()).max(start);
-        let mut styles = Vec::new();
-        let mut cursor = start;
-        for (token, kind) in self
-            .tokens
-            .iter()
-            .filter(|(token, _)| token.end > start && token.start < end)
-        {
-            let token_start = token.start.max(start);
-            let token_end = token.end.min(end);
-            if cursor < token_start {
-                styles.push((cursor..token_start, HighlightStyle::default()));
-            }
-            if token_start < token_end {
-                styles.push((token_start..token_end, highlight_style(kind)));
-                cursor = token_end;
-            }
-        }
-        if cursor < end {
-            styles.push((cursor..end, HighlightStyle::default()));
-        }
-        if styles.is_empty() && start < end {
-            styles.push((start..end, HighlightStyle::default()));
-        }
-        styles
+        styles_from_tokens(&self.tokens, range, self.source.len())
     }
 
-    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
-        Vec::new()
+    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        let source = text.to_string();
+        match self.language.as_ref() {
+            "lucid" => lucid_fold_ranges(&source),
+            "acf" => acf_fold_ranges(&source),
+            "verilog" | "systemverilog" => sv_fold_ranges(&source),
+            "python" => python_fold_ranges(&source),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -217,7 +244,15 @@ fn acf_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
                     | "FAST" | "SLOW" | "TRUE" | "FALSE" => Some("constant"),
                     _ => None,
                 },
-                Kind::DOT | Kind::COMMA | Kind::SEMICOLON => Some("operator"),
+                Kind::DOT
+                | Kind::COMMA
+                | Kind::SEMICOLON
+                | Kind::L_PAREN
+                | Kind::R_PAREN
+                | Kind::L_BRACKET
+                | Kind::R_BRACKET
+                | Kind::L_BRACE
+                | Kind::R_BRACE => Some("operator"),
                 _ => None,
             }?;
             (start < offset).then_some((start..offset, kind))
@@ -509,24 +544,44 @@ impl HoverProvider for WorkspaceLanguageProvider {
                 Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
                 Err(_) => return Ok(None),
             };
-            Ok(hover.map(|hover| {
-                let index = LineIndex::new(&text);
-                Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::PlainText,
-                        value: hover.text,
-                    }),
-                    range: Some(range_to_lsp(&index, hover.range)),
-                }
-            }))
+            Ok(hover.map(|hover| format_hover(&text, hover)))
         })
+    }
+}
+
+pub(super) fn format_hover(text: &str, hover: alchitry_project::WorkspaceHover) -> Hover {
+    let index = LineIndex::new(text);
+    let contents = if let Some(declaration) = hover.declaration {
+        let fence = match declaration.language {
+            alchitry_project::Language::Lucid => "lucid",
+            alchitry_project::Language::SystemVerilog
+            | alchitry_project::Language::SystemVerilogHeader => "systemverilog",
+            alchitry_project::Language::Acf => "acf",
+            alchitry_project::Language::Python => "python",
+            alchitry_project::Language::NativeConstraint(_) | alchitry_project::Language::Alp => {
+                "text"
+            }
+        };
+        HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: format!("```{fence}\n{}\n```", declaration.line),
+        })
+    } else {
+        HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::PlainText,
+            value: hover.text,
+        })
+    };
+    Hover {
+        contents,
+        range: Some(range_to_lsp(&index, hover.range)),
     }
 }
 
 impl DefinitionProvider for WorkspaceLanguageProvider {
     fn definitions(
         &self,
-        _: &Rope,
+        text: &Rope,
         offset: usize,
         _: &mut Window,
         cx: &mut App,
@@ -534,6 +589,7 @@ impl DefinitionProvider for WorkspaceLanguageProvider {
         if !self.is_current() {
             return Task::ready(Ok(Vec::new()));
         }
+        let source_text = text.to_string();
         let revision = self
             .shared
             .documents
@@ -569,9 +625,13 @@ impl DefinitionProvider for WorkspaceLanguageProvider {
             let Some(uri) = uri_for_path(&target.path) else {
                 return Ok(Vec::new());
             };
+            let origin_selection_range = target.origin_range.map(|origin| {
+                let origin_index = LineIndex::new(&source_text);
+                range_to_lsp(&origin_index, origin)
+            });
             let range = range_to_lsp(&LineIndex::new(&target.text), target.range);
             Ok(vec![LocationLink {
-                origin_selection_range: None,
+                origin_selection_range,
                 target_uri: uri,
                 target_range: range,
                 target_selection_range: range,
@@ -659,12 +719,469 @@ fn range_to_lsp(index: &LineIndex, range: TextRange) -> Range {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BracketKind {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+#[derive(Clone)]
+struct BracketToken {
+    range: ByteRange<usize>,
+    kind: BracketKind,
+    open: bool,
+}
+
+fn collect_brackets(language: &str, text: &str) -> Vec<BracketToken> {
+    match language {
+        "lucid" => {
+            use lucid_syntax::SyntaxKind as Kind;
+            let mut offset = 0;
+            let mut out = Vec::new();
+            for token in lucid_syntax::lex(text) {
+                let len = u32::from(token.len) as usize;
+                let start = offset;
+                offset += len;
+                match token.kind {
+                    Kind::L_PAREN => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Paren,
+                        open: true,
+                    }),
+                    Kind::HASH_PAREN if len >= 1 => out.push(BracketToken {
+                        range: (offset - 1)..offset,
+                        kind: BracketKind::Paren,
+                        open: true,
+                    }),
+                    Kind::R_PAREN => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Paren,
+                        open: false,
+                    }),
+                    Kind::L_BRACKET => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Bracket,
+                        open: true,
+                    }),
+                    Kind::R_BRACKET => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Bracket,
+                        open: false,
+                    }),
+                    Kind::L_BRACE => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Brace,
+                        open: true,
+                    }),
+                    Kind::R_BRACE => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Brace,
+                        open: false,
+                    }),
+                    _ => {}
+                }
+            }
+            out
+        }
+        "acf" => {
+            use acf_syntax::SyntaxKind as Kind;
+            let mut offset = 0;
+            let mut out = Vec::new();
+            for token in acf_syntax::lex(text) {
+                let len = u32::from(token.len) as usize;
+                let start = offset;
+                offset += len;
+                match token.kind {
+                    Kind::L_PAREN => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Paren,
+                        open: true,
+                    }),
+                    Kind::R_PAREN => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Paren,
+                        open: false,
+                    }),
+                    Kind::L_BRACKET => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Bracket,
+                        open: true,
+                    }),
+                    Kind::R_BRACKET => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Bracket,
+                        open: false,
+                    }),
+                    Kind::L_BRACE => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Brace,
+                        open: true,
+                    }),
+                    Kind::R_BRACE => out.push(BracketToken {
+                        range: start..offset,
+                        kind: BracketKind::Brace,
+                        open: false,
+                    }),
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => collect_generic_brackets(text, language == "python"),
+    }
+}
+
+fn collect_generic_brackets(text: &str, python: bool) -> Vec<BracketToken> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut out = Vec::new();
+    while index < bytes.len() {
+        if python && bytes[index] == b'#' {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if !python && bytes[index..].starts_with(b"//") {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if !python && bytes[index..].starts_with(b"/*") {
+            index += 2;
+            while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[index] == b'"' || (python && bytes[index] == b'\'') {
+            let quote = bytes[index];
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                } else if bytes[index] == quote {
+                    index += 1;
+                    break;
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        let token = match bytes[index] {
+            b'(' => Some((BracketKind::Paren, true)),
+            b')' => Some((BracketKind::Paren, false)),
+            b'[' => Some((BracketKind::Bracket, true)),
+            b']' => Some((BracketKind::Bracket, false)),
+            b'{' => Some((BracketKind::Brace, true)),
+            b'}' => Some((BracketKind::Brace, false)),
+            _ => None,
+        };
+        if let Some((kind, open)) = token {
+            out.push(BracketToken {
+                range: index..(index + 1),
+                kind,
+                open,
+            });
+        }
+        index += 1;
+    }
+    out
+}
+
+pub(super) fn matching_bracket_pair(
+    language: &str,
+    text: &str,
+    cursor: usize,
+) -> Option<(ByteRange<usize>, ByteRange<usize>)> {
+    let tokens = collect_brackets(language, text);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs: Vec<Option<usize>> = vec![None; tokens.len()];
+    for (index, token) in tokens.iter().enumerate() {
+        if token.open {
+            stack.push(index);
+        } else if let Some(pos) = stack
+            .iter()
+            .rposition(|&open_idx| tokens[open_idx].kind == token.kind)
+        {
+            let open_idx = stack.remove(pos);
+            pairs[open_idx] = Some(index);
+            pairs[index] = Some(open_idx);
+        }
+    }
+
+    let target_idx = tokens
+        .iter()
+        .position(|token| token.range.start == cursor)
+        .or_else(|| tokens.iter().position(|token| token.range.end == cursor))?;
+    let partner_idx = pairs[target_idx]?;
+    let (first, second) = if target_idx < partner_idx {
+        (
+            tokens[target_idx].range.clone(),
+            tokens[partner_idx].range.clone(),
+        )
+    } else {
+        (
+            tokens[partner_idx].range.clone(),
+            tokens[target_idx].range.clone(),
+        )
+    };
+    Some((first, second))
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn line_for_offset(starts: &[usize], offset: usize) -> usize {
+    match starts.binary_search(&offset) {
+        Ok(line) => line,
+        Err(next) => next.saturating_sub(1),
+    }
+}
+
+fn lucid_fold_ranges(text: &str) -> Vec<FoldRange> {
+    use lucid_syntax::SyntaxKind as Kind;
+    let starts = line_starts(text);
+    let mut offset = 0;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut folds = Vec::new();
+    for token in lucid_syntax::lex(text) {
+        let len = u32::from(token.len) as usize;
+        let start = offset;
+        offset += len;
+        match token.kind {
+            Kind::L_BRACE => stack.push(line_for_offset(&starts, start)),
+            Kind::R_BRACE => {
+                if let Some(start_line) = stack.pop() {
+                    let end_line = line_for_offset(&starts, start);
+                    if end_line.saturating_sub(start_line) >= 2 {
+                        folds.push(FoldRange::new(start_line, end_line));
+                    }
+                }
+            }
+            Kind::BLOCK_COMMENT => {
+                let start_line = line_for_offset(&starts, start);
+                let end_line = line_for_offset(&starts, offset.saturating_sub(1));
+                if end_line.saturating_sub(start_line) >= 2 {
+                    folds.push(FoldRange::new(start_line, end_line));
+                }
+            }
+            _ => {}
+        }
+    }
+    folds.sort_by_key(|fold| fold.start_line);
+    folds.dedup_by_key(|fold| fold.start_line);
+    folds
+}
+
+fn acf_fold_ranges(text: &str) -> Vec<FoldRange> {
+    use acf_syntax::SyntaxKind as Kind;
+    let starts = line_starts(text);
+    let mut offset = 0;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut folds = Vec::new();
+    for token in acf_syntax::lex(text) {
+        let len = u32::from(token.len) as usize;
+        let start = offset;
+        offset += len;
+        match token.kind {
+            Kind::L_BRACE => stack.push(line_for_offset(&starts, start)),
+            Kind::R_BRACE => {
+                if let Some(start_line) = stack.pop() {
+                    let end_line = line_for_offset(&starts, start);
+                    if end_line.saturating_sub(start_line) >= 2 {
+                        folds.push(FoldRange::new(start_line, end_line));
+                    }
+                }
+            }
+            Kind::BLOCK_COMMENT => {
+                let start_line = line_for_offset(&starts, start);
+                let end_line = line_for_offset(&starts, offset.saturating_sub(1));
+                if end_line.saturating_sub(start_line) >= 2 {
+                    folds.push(FoldRange::new(start_line, end_line));
+                }
+            }
+            _ => {}
+        }
+    }
+    folds.sort_by_key(|fold| fold.start_line);
+    folds.dedup_by_key(|fold| fold.start_line);
+    folds
+}
+
+fn sv_fold_ranges(text: &str) -> Vec<FoldRange> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SvBlock {
+        Brace,
+        Begin,
+        Module,
+        Function,
+        Task,
+        Generate,
+        Case,
+    }
+    let starts = line_starts(text);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut stack: Vec<(SvBlock, usize)> = Vec::new();
+    let mut folds = Vec::new();
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"//") {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            let start_line = line_for_offset(&starts, index);
+            index += 2;
+            while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            let end_line = line_for_offset(&starts, index.saturating_sub(1));
+            if end_line.saturating_sub(start_line) >= 2 {
+                folds.push(FoldRange::new(start_line, end_line));
+            }
+            continue;
+        }
+        if bytes[index] == b'"' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                } else if bytes[index] == b'"' {
+                    index += 1;
+                    break;
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[index] == b'{' {
+            stack.push((SvBlock::Brace, line_for_offset(&starts, index)));
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b'}' {
+            if let Some(pos) = stack.iter().rposition(|(kind, _)| *kind == SvBlock::Brace) {
+                let (_, start_line) = stack.remove(pos);
+                let end_line = line_for_offset(&starts, index);
+                if end_line.saturating_sub(start_line) >= 2 {
+                    folds.push(FoldRange::new(start_line, end_line));
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+            let word_start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            let word = &text[word_start..index];
+            let line = line_for_offset(&starts, word_start);
+            let close_block = |stack: &mut Vec<(SvBlock, usize)>,
+                               target: SvBlock,
+                               end_line: usize,
+                               folds: &mut Vec<FoldRange>| {
+                if let Some(pos) = stack.iter().rposition(|(kind, _)| *kind == target) {
+                    let (_, start_line) = stack.remove(pos);
+                    if end_line.saturating_sub(start_line) >= 2 {
+                        folds.push(FoldRange::new(start_line, end_line));
+                    }
+                }
+            };
+            match word {
+                "begin" => stack.push((SvBlock::Begin, line)),
+                "end" => close_block(&mut stack, SvBlock::Begin, line, &mut folds),
+                "module" => stack.push((SvBlock::Module, line)),
+                "endmodule" => close_block(&mut stack, SvBlock::Module, line, &mut folds),
+                "function" => stack.push((SvBlock::Function, line)),
+                "endfunction" => close_block(&mut stack, SvBlock::Function, line, &mut folds),
+                "task" => stack.push((SvBlock::Task, line)),
+                "endtask" => close_block(&mut stack, SvBlock::Task, line, &mut folds),
+                "generate" => stack.push((SvBlock::Generate, line)),
+                "endgenerate" => close_block(&mut stack, SvBlock::Generate, line, &mut folds),
+                "case" | "casez" | "casex" => stack.push((SvBlock::Case, line)),
+                "endcase" => close_block(&mut stack, SvBlock::Case, line, &mut folds),
+                _ => {}
+            }
+            continue;
+        }
+        index += 1;
+    }
+    folds.sort_by_key(|fold| fold.start_line);
+    folds.dedup_by_key(|fold| fold.start_line);
+    folds
+}
+
+fn python_fold_ranges(text: &str) -> Vec<FoldRange> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut folds = Vec::new();
+    let mut last_non_empty_line = 0usize;
+    for (line_idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        while let Some(&(open_indent, start_line)) = stack.last() {
+            if indent <= open_indent {
+                stack.pop();
+                if last_non_empty_line.saturating_sub(start_line) >= 2 {
+                    folds.push(FoldRange::new(start_line, last_non_empty_line));
+                }
+            } else {
+                break;
+            }
+        }
+        let code_part = trimmed.split('#').next().unwrap_or_default().trim_end();
+        if code_part.ends_with(':') {
+            stack.push((indent, line_idx));
+        }
+        last_non_empty_line = line_idx;
+    }
+    while let Some((_, start_line)) = stack.pop() {
+        if last_non_empty_line.saturating_sub(start_line) >= 2 {
+            folds.push(FoldRange::new(start_line, last_non_empty_line));
+        }
+    }
+    folds.sort_by_key(|fold| fold.start_line);
+    folds.dedup_by_key(|fold| fold.start_line);
+    folds
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AlchitryHighlighter, acf_tokens, generic_tokens, lucid_tokens};
+    use super::{
+        AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block, lucid_fold_ranges,
+        lucid_tokens, matching_bracket_pair, python_fold_ranges, sv_fold_ranges,
+    };
     use gpui_kit::{
         HighlightStyle,
-        base::input::{HighlightStyleResolver, InputHighlighter},
+        base::input::{FoldRange, HighlightStyleResolver, InputHighlighter},
     };
 
     struct NoStyles;
@@ -772,5 +1289,58 @@ mod tests {
         assert_eq!(kind_for("TOP"), Some("constant"));
         assert_eq!(kind_for("100MHz"), Some("number"));
         assert_eq!(kind_for("clk"), None);
+        assert_eq!(kind_for("("), Some("operator"));
+        assert_eq!(kind_for(")"), Some("operator"));
+        assert_eq!(kind_for("{"), Some("operator"));
+        assert_eq!(kind_for("}"), Some("operator"));
+    }
+
+    #[test]
+    fn fold_ranges_cover_lucid_sv_and_python_blocks() {
+        let lucid = "module top () {\n    always {\n        led = 0\n    }\n}\n";
+        let lucid_folds = lucid_fold_ranges(lucid);
+        assert_eq!(
+            lucid_folds,
+            vec![FoldRange::new(0, 4), FoldRange::new(1, 3)]
+        );
+
+        let sv = "module top;\n    always_comb begin\n        a = 1;\n    end\nendmodule\n";
+        let sv_folds = sv_fold_ranges(sv);
+        assert_eq!(sv_folds, vec![FoldRange::new(0, 4), FoldRange::new(1, 3)]);
+
+        let py = "def test_case():\n    x = 1\n    return x\n";
+        let py_folds = python_fold_ranges(py);
+        assert_eq!(py_folds, vec![FoldRange::new(0, 2)]);
+    }
+
+    #[test]
+    fn matching_bracket_pair_handles_nested_and_ignores_comments_and_strings() {
+        let lucid = "module top () { // (\n    sig x[8]\n    always { x = \"(\" }\n}\n";
+        let open_paren = lucid.find('(').unwrap();
+        let close_paren = lucid.find(')').unwrap();
+        assert_eq!(
+            matching_bracket_pair("lucid", lucid, open_paren),
+            Some((open_paren..open_paren + 1, close_paren..close_paren + 1))
+        );
+        assert_eq!(
+            matching_bracket_pair("lucid", lucid, close_paren + 1),
+            Some((open_paren..open_paren + 1, close_paren..close_paren + 1))
+        );
+
+        let outer_open = lucid.find('{').unwrap();
+        let outer_close = lucid.rfind('}').unwrap();
+        assert_eq!(
+            matching_bracket_pair("lucid", lucid, outer_open),
+            Some((outer_open..outer_open + 1, outer_close..outer_close + 1))
+        );
+
+        let string_paren = lucid.rfind('(').unwrap();
+        assert_eq!(matching_bracket_pair("lucid", lucid, string_paren), None);
+    }
+
+    #[test]
+    fn highlight_code_block_colors_lucid_declaration() {
+        let styles = highlight_code_block("lucid", "sig count[8]");
+        assert!(styles.iter().any(|(_, style)| style.color.is_some()));
     }
 }

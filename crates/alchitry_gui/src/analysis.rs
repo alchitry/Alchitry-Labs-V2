@@ -35,6 +35,7 @@ pub(super) struct DefinitionTarget {
     pub path: PathBuf,
     pub text: String,
     pub range: TextRange,
+    pub origin_range: Option<TextRange>,
 }
 
 enum AnalysisRequest {
@@ -63,6 +64,11 @@ enum AnalysisRequest {
         offset: TextSize,
         revision: u64,
         reply: async_channel::Sender<Result<Option<DefinitionTarget>, String>>,
+    },
+    Format {
+        file: FileId,
+        revision: u64,
+        reply: async_channel::Sender<Result<String, String>>,
     },
 }
 
@@ -191,6 +197,20 @@ impl AnalysisController {
         });
         receiver
     }
+
+    pub fn format(
+        &self,
+        file: FileId,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<String, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::Format {
+            file,
+            revision,
+            reply,
+        });
+        receiver
+    }
 }
 
 fn run_worker(
@@ -273,6 +293,9 @@ fn run_worker(
                 if revisions.get(&file).copied().unwrap_or_default() != revision {
                     continue;
                 }
+                let origin_range = workspace
+                    .occurrence_at(file, offset)
+                    .map(|occurrence| occurrence.range);
                 let result = workspace.definition(file, offset).and_then(|definition| {
                     workspace
                         .file(definition.file)
@@ -280,9 +303,21 @@ fn run_worker(
                             path: target.path.clone(),
                             text: target.text.clone(),
                             range: definition.range,
+                            origin_range,
                         })
                 });
                 let _ = reply.send_blocking(Ok(result));
+            }
+            AnalysisRequest::Format {
+                file,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace.format(file);
+                let _ = reply.send_blocking(result);
             }
         }
     }

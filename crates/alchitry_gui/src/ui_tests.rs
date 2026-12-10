@@ -46,6 +46,7 @@ fn workspace(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<WorkspaceSh
     cx.update(|cx| {
         gpui_kit::init(cx);
         language::theme::LabsTheme::dark().apply(cx);
+        crate::workspace::register_keybindings(cx);
     });
     let mut shell = None;
     let window = cx.open_window(
@@ -1601,6 +1602,498 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         assert!(
             output_region.bottom() <= viewport.height + px(0.5),
             "output region clipped by window bottom after resize: output={output_region:?}, viewport={viewport:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let extra_luc = create_project_file(
+        &project_path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let (top_id, helper_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+
+            assert!(window.try_find("project-folder-root").is_some());
+            assert!(window.try_find("project-folder-group:Sources").is_some());
+            assert!(
+                window
+                    .try_find("project-folder-group:Constraints")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("project-folder-group:Testbenches")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("project-folder-group:Sources/Components")
+                    .is_some()
+            );
+
+            let (top_id, helper_id) = shell.read(cx).shared.documents.borrow().iter().fold(
+                (None, None),
+                |(top, helper), doc| {
+                    if doc.path.ends_with("alchitry_top.luc") {
+                        (Some(doc.id), helper)
+                    } else if doc.path == extra_luc {
+                        (top, Some(doc.id))
+                    } else {
+                        (top, helper)
+                    }
+                },
+            );
+            let (top_id, helper_id) = (top_id.unwrap(), helper_id.unwrap());
+
+            assert!(
+                window
+                    .try_find(format!("project-file-{}", helper_id.0))
+                    .is_some()
+            );
+            window.click("project-folder-group:Sources", cx);
+            window.render_frame(cx);
+            assert!(
+                shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("group:Sources")
+            );
+            assert!(
+                window
+                    .try_find(format!("project-file-{}", helper_id.0))
+                    .is_none()
+            );
+
+            window.click("project-folder-group:Sources", cx);
+            window.render_frame(cx);
+            assert!(
+                !shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("group:Sources")
+            );
+            assert!(
+                window
+                    .try_find(format!("project-file-{}", helper_id.0))
+                    .is_some()
+            );
+            (top_id, helper_id)
+        })
+        .unwrap();
+
+    // Dirty both top and helper, then rename helper while preserving dirty edits.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_file(helper_id, window, cx);
+            shell
+                .shared
+                .documents
+                .borrow_mut()
+                .update_text(top_id, "// keep dirty top\n".to_owned());
+            shell
+                .shared
+                .documents
+                .borrow_mut()
+                .update_text(helper_id, "module helper_renamed () {\n}\n".to_owned());
+            shell.start_rename_file(helper_id, window, cx);
+        });
+        window.render_frame(cx);
+
+        // Incompatible extension is rejected without losing form state.
+        shell.update(cx, |shell, cx| {
+            shell.rename_input.update(cx, |input, cx| {
+                input.set_value("bad_name.sv", window, cx);
+            });
+            shell.submit_rename_file(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(shell.read(cx).rename_error.is_some());
+        assert!(extra_luc.exists());
+
+        // Valid rename succeeds, moves disk file, and preserves dirty buffers in both files.
+        shell.update(cx, |shell, cx| {
+            shell.rename_input.update(cx, |input, cx| {
+                input.set_value("helper_renamed", window, cx);
+            });
+            shell.submit_rename_file(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(shell.read(cx).rename_target_file.is_none());
+        let renamed_path = directory.0.join("project/source/helper_renamed.luc");
+        assert!(renamed_path.is_file() && !extra_luc.exists());
+
+        let docs = shell.read(cx).shared.documents.borrow();
+        let top_doc = docs
+            .iter()
+            .find(|d| d.path.ends_with("alchitry_top.luc"))
+            .unwrap();
+        let renamed_doc = docs.iter().find(|d| d.path == renamed_path).unwrap();
+        assert!(top_doc.dirty);
+        assert_eq!(top_doc.text, "// keep dirty top\n");
+        assert!(renamed_doc.dirty);
+        assert_eq!(renamed_doc.text, "module helper_renamed () {\n}\n");
+    })
+    .unwrap();
+
+    // Deleting the renamed file removes it from disk and .alp while keeping dirty top edits.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let renamed_path = directory.0.join("project/source/helper_renamed.luc");
+        shell.update(cx, |shell, cx| {
+            shell.delete_project_file_path(project_path, renamed_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(!renamed_path.exists());
+        let docs = shell.read(cx).shared.documents.borrow();
+        assert!(docs.iter().all(|d| d.path != renamed_path));
+        let top_doc = docs
+            .iter()
+            .find(|d| d.path.ends_with("alchitry_top.luc"))
+            .unwrap();
+        assert!(top_doc.dirty);
+        assert_eq!(top_doc.text, "// keep dirty top\n");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn last_project_setting_persists_and_clears_invalid_path(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let settings_dir = TestDirectory::new();
+    let settings_file = settings_dir.0.join("gui_settings.json");
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = crate::settings::SettingsStore::load_from(settings_file.clone());
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        let reloaded = crate::settings::SettingsStore::load_from(settings_file.clone());
+        assert_eq!(
+            reloaded.settings().last_project.as_ref(),
+            Some(&project_path)
+        );
+
+        // Missing last project is cleared cleanly without panicking.
+        let missing = settings_dir.0.join("missing/missing.alp");
+        shell.update(cx, |shell, cx| {
+            shell.settings_store.set_last_project(Some(missing.clone()));
+            shell.open_project_path(missing, window, cx);
+        });
+        assert_eq!(shell.read(cx).settings_store.settings().last_project, None);
+    })
+    .unwrap();
+}
+
+#[test]
+fn hover_shows_highlighted_declaration_and_definitions_handle_enums_and_acf() {
+    use lsp_types::HoverContents;
+    use text_size::TextSize;
+
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let top_text = "module alchitry_top (input clk, output led[8]) {\n    enum State { IDLE, RUN }\n    sig my_sig[8]\n    always {\n        my_sig = State.RUN\n        led = my_sig\n    }\n}\n";
+    fs::write(&top_path, top_text).unwrap();
+    let acf_text = "pin clk C11;\n";
+    let acf_path = create_project_file(
+        &project_path,
+        "constraint/pins.acf",
+        NewFileKind::Acf,
+        acf_text,
+    )
+    .unwrap();
+
+    let session = ProjectSession::open(&project_path).unwrap();
+    let top_id = session
+        .info
+        .files
+        .iter()
+        .find(|f| f.path == top_path)
+        .unwrap()
+        .id;
+    let acf_id = session
+        .info
+        .files
+        .iter()
+        .find(|f| f.path == acf_path)
+        .unwrap()
+        .id;
+
+    let hover_offset = top_text.find("my_sig =").unwrap() + 1;
+    let workspace_hover = session
+        .analysis
+        .hover(top_id, TextSize::from(hover_offset as u32), 0)
+        .recv_blocking()
+        .unwrap()
+        .unwrap()
+        .expect("hover on signal");
+    let lsp_hover = language::format_hover(top_text, workspace_hover);
+    match lsp_hover.contents {
+        HoverContents::Markup(markup) => {
+            assert_eq!(markup.kind, lsp_types::MarkupKind::Markdown);
+            assert_eq!(markup.value, "```lucid\nsig my_sig[8]\n```");
+        }
+        other => panic!("expected markdown hover, got {other:?}"),
+    }
+    assert!(
+        language::highlight_code_block("lucid", "sig my_sig[8]")
+            .iter()
+            .any(|(_, style)| style.color.is_some())
+    );
+
+    let enum_offset = top_text.find("RUN\n").unwrap() + 1;
+    let enum_def = session
+        .analysis
+        .definition(top_id, TextSize::from(enum_offset as u32), 0)
+        .recv_blocking()
+        .unwrap()
+        .unwrap()
+        .expect("enum variant definition");
+    assert_eq!(enum_def.path, top_path);
+    assert_eq!(
+        &enum_def.text
+            [u32::from(enum_def.range.start()) as usize..u32::from(enum_def.range.end()) as usize],
+        "RUN"
+    );
+
+    let acf_port_offset = acf_text.find("clk").unwrap() + 1;
+    let acf_port_def = session
+        .analysis
+        .definition(acf_id, TextSize::from(acf_port_offset as u32), 0)
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    assert!(acf_port_def.is_some());
+
+    let acf_pin_offset = acf_text.find("C11").unwrap() + 1;
+    let acf_pin_def = session
+        .analysis
+        .definition(acf_id, TextSize::from(acf_pin_offset as u32), 0)
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    assert!(
+        acf_pin_def.is_none(),
+        "ACF pin name must not be ctrl+clickable"
+    );
+}
+
+#[gpui_kit::test]
+fn diagnostics_highlight_editor_and_project_tree(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        "module alchitry_top () {\n    always {\n        unknown_sig = 1\n    }\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+
+        let top_id = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|d| d.path == top_path)
+            .unwrap()
+            .id;
+        let panel = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == top_id)
+            .unwrap()
+            .panel
+            .clone();
+        let editor = panel.read(cx).editor.clone();
+        let diagnostics = editor.read(cx).diagnostics().expect("editor diagnostics");
+        assert!(
+            !diagnostics.is_empty(),
+            "expected editor diagnostics to be populated for broken Lucid file"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .diagnostics
+                .borrow()
+                .iter()
+                .any(|d| d.file == top_id),
+            "expected shared diagnostics to include file error for project tree highlighting"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        "module alchitry_top (input clk) {\n    always {\n        sig x\n        x = clk\n    }\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let (_panel, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            let editor = panel.read(cx).editor.clone();
+            (panel, editor)
+        })
+        .unwrap();
+
+    // Folding candidates exist and folding hides interior lines.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let candidates = editor.read(cx).fold_candidates();
+        assert!(candidates.iter().any(|range| range.start_line == 0));
+        assert!(candidates.iter().any(|range| range.start_line == 1));
+        let inner_start = editor.read(cx).value().find("sig x").unwrap();
+        let closing_brace = editor.read(cx).value().rfind('}').unwrap();
+        let before_close_bounds = editor
+            .read(cx)
+            .range_to_bounds(&(closing_brace..closing_brace + 1))
+            .expect("closing brace bounds before fold");
+        assert!(
+            editor
+                .read(cx)
+                .range_to_bounds(&(inner_start..inner_start + 5))
+                .is_some()
+        );
+        editor.update(cx, |state, cx| {
+            assert!(state.set_folded(0, true, cx));
+        });
+        window.render_frame(cx);
+        let after_close_bounds = editor
+            .read(cx)
+            .range_to_bounds(&(closing_brace..closing_brace + 1))
+            .expect("closing brace bounds while folded");
+        assert!(
+            after_close_bounds.top() < before_close_bounds.top(),
+            "expected closing brace to move up when line 0 is folded: before={before_close_bounds:?}, after={after_close_bounds:?}"
+        );
+        assert!(
+            editor
+                .read(cx)
+                .range_to_bounds(&(inner_start..inner_start + 5))
+                .is_none(),
+            "expected interior folded line to be hidden"
+        );
+        editor.update(cx, |state, cx| {
+            assert!(state.set_folded(0, false, cx));
+        });
+        window.render_frame(cx);
+        let restored_close_bounds = editor
+            .read(cx)
+            .range_to_bounds(&(closing_brace..closing_brace + 1))
+            .expect("closing brace bounds after unfold");
+        assert!((restored_close_bounds.top() - before_close_bounds.top()).abs() <= px(0.5));
+
+        // Moving cursor onto '(' updates bracket matching without error.
+        let open_paren = editor.read(cx).value().find('(').unwrap();
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(open_paren..open_paren, cx);
+        });
+        window.render_frame(cx);
+
+        // Replace text with unformatted Lucid via user paste, then format via Ctrl+Shift+F and undo.
+        let focus_handle = editor.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        window.render_frame(cx);
+        let mod_key = |key: &str| {
+            if cfg!(target_os = "macos") {
+                format!("cmd-{key}")
+            } else {
+                format!("ctrl-{key}")
+            }
+        };
+        window.press(&mod_key("a"), cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "module alchitry_top (input clk) {\nalways {\nsig x\nx=clk\n}\n}\n".to_owned(),
+        ));
+        window.press(&mod_key("v"), cx);
+        window.render_frame(cx);
+        assert!(
+            editor.read(cx).value().contains("\nx=clk\n"),
+            "expected unformatted paste to apply, got:\n{}",
+            editor.read(cx).value()
+        );
+    })
+    .unwrap();
+
+    // Let background analysis update the unformatted text before running format via shortcut.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let focus_handle = editor.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        window.render_frame(cx);
+        #[cfg(target_os = "macos")]
+        window.press("cmd-shift-f", cx);
+        #[cfg(not(target_os = "macos"))]
+        window.press("ctrl-shift-f", cx);
+    })
+    .unwrap();
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+        let done = cx
+            .update_window(window_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                editor
+                    .read(cx)
+                    .value()
+                    .contains("    always {\n        sig x")
+            })
+            .unwrap();
+        if done {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let formatted = editor.read(cx).value().to_string();
+        assert!(
+            formatted.contains("    always {\n        sig x"),
+            "expected formatted Lucid indentation, got:\n{formatted}"
+        );
+        let focus_handle = editor.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        window.render_frame(cx);
+        #[cfg(target_os = "macos")]
+        window.press("cmd-z", cx);
+        #[cfg(not(target_os = "macos"))]
+        window.press("ctrl-z", cx);
+        window.render_frame(cx);
+        let undone = editor.read(cx).value().to_string();
+        assert!(
+            undone.contains("\nx=clk\n"),
+            "expected undo after format to revert buffer, got:\n{undone}"
         );
     })
     .unwrap();

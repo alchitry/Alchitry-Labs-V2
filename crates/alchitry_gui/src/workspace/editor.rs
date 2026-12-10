@@ -1,10 +1,21 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use crate::language::{WorkspaceLanguageProvider, highlighter_factory, show_document_handler};
-use alchitry_diagnostics::FileId;
+use crate::language::{
+    WorkspaceLanguageProvider, highlighter_factory, matching_bracket_pair, show_document_handler,
+};
+use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
 use alchitry_project::Language;
 use gpui_kit::{
-    base::TestSupportExt,
+    base::{
+        TestSupportExt,
+        input::{
+            Diagnostic as EditorDiagnostic, DiagnosticSeverity, GutterDecoration,
+            GutterDecorationCollection, LineDecoration, LineDecorationCollection,
+            LineDecorationProvider, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+            OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+            RopeExt as _,
+        },
+    },
     component::{
         ActiveTheme, IconName, Sizable,
         button::{Button, ButtonVariants},
@@ -20,10 +31,18 @@ pub(crate) struct EditorTabPanel {
     pub(crate) shared: SharedWorkspace,
     pub(crate) file: FileId,
     pub(crate) editor: Entity<EditorState>,
+    language_id: &'static str,
     smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    gutter_decorations: GutterDecorationCollection,
+    overview_decorations: OverviewRulerDecorationCollection,
+    line_decorations: LineDecorationCollection,
+    bracket_decorations: RangeDecorationCollection,
+    last_bracket_state: Option<(usize, u64)>,
+    synced_revision: u64,
     shell: WeakEntity<WorkspaceShell>,
     tab_group: Option<WeakEntity<TabGroup>>,
     _subscription: Subscription,
+    _cursor_observer: Subscription,
 }
 
 impl EventEmitter<PanelEvent> for EditorTabPanel {}
@@ -146,7 +165,7 @@ impl EditorTabPanel {
             EditorState::new(window, cx)
                 .language(language)
                 .line_number(true)
-                .folding(false)
+                .folding(true)
                 .indent_guides(false)
                 .tab_size(TabSize {
                     tab_size: 4,
@@ -156,28 +175,56 @@ impl EditorTabPanel {
         });
         let provider = Rc::new(WorkspaceLanguageProvider::new(shared.clone(), file));
         let show_document = show_document_handler(shared.clone(), shell.clone());
-        editor.update(cx, |state, cx| {
-            state.set_highlighter_factory(highlighter_factory(), cx);
-            state.set_highlighter(language, cx);
-            state.lsp_mut().completion_provider = Some(provider.clone());
-            state.lsp_mut().hover_provider = Some(provider.clone());
-            state.lsp_mut().definition_provider = Some(provider);
-            state.lsp_mut().show_document = Some(show_document);
-        });
+        let (gutter_decorations, overview_decorations, line_decorations, bracket_decorations) =
+            editor.update(cx, |state, cx| {
+                state.set_highlighter_factory(highlighter_factory(), cx);
+                state.set_highlighter(language, cx);
+                state.lsp_mut().completion_provider = Some(provider.clone());
+                state.lsp_mut().hover_provider = Some(provider.clone());
+                state.lsp_mut().definition_provider = Some(provider);
+                state.lsp_mut().show_document = Some(show_document);
+                (
+                    state.create_gutter_decorations_collection(Vec::new(), cx),
+                    state.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                    state.create_line_decorations_collection(
+                        Rc::new(DiagnosticLineProvider {
+                            line_severities: BTreeMap::new(),
+                        }),
+                        cx,
+                    ),
+                    state.create_range_decorations_collection(Vec::new(), cx),
+                )
+            });
         let subscription = cx.subscribe(&editor, move |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.update_document(state.read(cx).value().to_string(), cx);
             }
         });
-        Some(Self {
+        let cursor_observer = cx.observe(&editor, move |this, _, cx| {
+            this.update_bracket_highlights(cx);
+        });
+        let initial_revision = document.revision;
+        let mut panel = Self {
             shared,
             file,
             editor,
+            language_id: language,
             smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            gutter_decorations,
+            overview_decorations,
+            line_decorations,
+            bracket_decorations,
+            last_bracket_state: None,
+            synced_revision: initial_revision,
             shell,
             tab_group: None,
             _subscription: subscription,
-        })
+            _cursor_observer: cursor_observer,
+        };
+        let initial_diagnostics = panel.shared.diagnostics.borrow().clone();
+        panel.apply_diagnostics(&initial_diagnostics, cx);
+        panel.update_bracket_highlights(cx);
+        Some(panel)
     }
 
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {
@@ -198,6 +245,7 @@ impl EditorTabPanel {
         let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
             return;
         };
+        self.synced_revision = document.revision;
         if let Some(session) = self.shared.session.borrow().as_ref() {
             match session.analysis.update_document(
                 document.id,
@@ -227,6 +275,10 @@ impl EditorTabPanel {
         let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
             return;
         };
+        if document.revision == self.synced_revision {
+            return;
+        }
+        self.synced_revision = document.revision;
         let current = self.editor.read(cx).value().to_string();
         if current == document.text {
             return;
@@ -237,6 +289,212 @@ impl EditorTabPanel {
         self.editor.update(cx, |state, cx| {
             state.replace_text_in_range(Some(range), &replacement, window, cx);
         });
+    }
+
+    pub(crate) fn apply_diagnostics(&mut self, diagnostics: &[ProjectDiagnostic], cx: &mut App) {
+        let file_diagnostics: Vec<&ProjectDiagnostic> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.file == self.file)
+            .collect();
+        let error_color = cx.theme().danger;
+        let warning_color = cx.theme().warning;
+        let info_color = cx.theme().info;
+
+        let mut gutter_marks = Vec::with_capacity(file_diagnostics.len());
+        let mut overview_marks = Vec::with_capacity(file_diagnostics.len());
+        let mut line_severities: BTreeMap<usize, Severity> = BTreeMap::new();
+
+        self.editor.update(cx, |state, cx| {
+            let text = state.text().clone();
+            let text_len = text.len();
+            if let Some(diagnostic_set) = state.diagnostics_mut() {
+                diagnostic_set.clear();
+                for diagnostic in &file_diagnostics {
+                    let raw_start = (u32::from(diagnostic.range.start()) as usize).min(text_len);
+                    let mut raw_end = (u32::from(diagnostic.range.end()) as usize).min(text_len);
+                    if raw_end <= raw_start && raw_start < text_len {
+                        raw_end = text
+                            .slice(raw_start..)
+                            .chars()
+                            .next()
+                            .map_or(raw_start, |ch| raw_start + ch.len_utf8())
+                            .min(text_len);
+                    }
+                    let start_pos = text.offset_to_position(raw_start);
+                    let end_pos = text.offset_to_position(raw_end);
+                    let severity = match diagnostic.severity {
+                        Severity::Error => DiagnosticSeverity::Error,
+                        Severity::Warning => DiagnosticSeverity::Warning,
+                        Severity::Info => DiagnosticSeverity::Info,
+                    };
+                    let color = match diagnostic.severity {
+                        Severity::Error => error_color,
+                        Severity::Warning => warning_color,
+                        Severity::Info => info_color,
+                    };
+                    let message = if diagnostic.code.is_empty() {
+                        diagnostic.message.clone()
+                    } else {
+                        format!("[{}] {}", diagnostic.code, diagnostic.message)
+                    };
+                    diagnostic_set.push(
+                        EditorDiagnostic::new(start_pos..end_pos, message).with_severity(severity),
+                    );
+                    gutter_marks.push(GutterDecoration::new(raw_start..raw_end).with_color(color));
+                    overview_marks.push(
+                        OverviewRulerDecoration::new(raw_start..raw_end)
+                            .with_lane(OverviewRulerLane::Right)
+                            .with_color(color),
+                    );
+                    let line = start_pos.line as usize;
+                    line_severities
+                        .entry(line)
+                        .and_modify(|existing| {
+                            if severity_rank(diagnostic.severity) > severity_rank(*existing) {
+                                *existing = diagnostic.severity;
+                            }
+                        })
+                        .or_insert(diagnostic.severity);
+                }
+            }
+            cx.notify();
+        });
+
+        self.gutter_decorations.set(gutter_marks, cx);
+        self.overview_decorations.set(overview_marks, cx);
+        if line_severities.is_empty() {
+            self.line_decorations.clear(cx);
+        } else {
+            self.line_decorations
+                .set_provider(Rc::new(DiagnosticLineProvider { line_severities }), cx);
+        }
+    }
+
+    pub(crate) fn update_bracket_highlights(&mut self, cx: &mut App) {
+        let revision = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|document| document.revision)
+            .unwrap_or_default();
+        let (cursor, text) = {
+            let state = self.editor.read(cx);
+            (state.cursor(), state.value().to_string())
+        };
+        if self.last_bracket_state == Some((cursor, revision)) {
+            return;
+        }
+        self.last_bracket_state = Some((cursor, revision));
+        let Some((left, right)) = matching_bracket_pair(self.language_id, &text, cursor) else {
+            self.bracket_decorations.clear(cx);
+            return;
+        };
+        let color = cx.theme().primary;
+        self.bracket_decorations.set(
+            vec![
+                RangeDecoration::new(left)
+                    .with_style(RangeDecorationStyle::Frame)
+                    .with_color(color),
+                RangeDecoration::new(right)
+                    .with_style(RangeDecorationStyle::Frame)
+                    .with_color(color),
+            ],
+            cx,
+        );
+    }
+
+    pub(crate) fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
+            return;
+        };
+        if document.read_only {
+            *self.shared.status.borrow_mut() =
+                "Read-only component files cannot be formatted.".to_owned();
+            cx.notify();
+            return;
+        }
+        let receiver = {
+            let session_ref = self.shared.session.borrow();
+            let Some(session) = session_ref.as_ref() else {
+                return;
+            };
+            session.analysis.format(self.file, document.revision)
+        };
+        let expected_revision = document.revision;
+        let expected_generation = self.shared.generation.get();
+        let file = self.file;
+        let editor = self.editor.clone();
+        let shared = self.shared.clone();
+        let shell = self.shell.clone();
+        let panel = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let result = match receiver.recv().await {
+                    Ok(result) => result,
+                    Err(_) => return,
+                };
+                let _ = cx.update(|window, cx| {
+                    if shared.generation.get() != expected_generation {
+                        return;
+                    }
+                    let current_revision =
+                        shared.documents.borrow().get(file).map(|doc| doc.revision);
+                    if current_revision != Some(expected_revision) {
+                        return;
+                    }
+                    match result {
+                        Ok(formatted) => {
+                            let current = editor.read(cx).value().to_string();
+                            if current != formatted {
+                                editor.update(cx, |state, cx| {
+                                    state.replace_all(formatted.clone(), window, cx);
+                                });
+                                let _ = panel.update(cx, |panel, cx| {
+                                    panel.update_document(formatted, cx);
+                                });
+                            }
+                            *shared.status.borrow_mut() = "Formatted document.".to_owned();
+                        }
+                        Err(error) => {
+                            *shared.status.borrow_mut() = error;
+                        }
+                    }
+                    let _ = shell.update(cx, |_, cx| cx.notify());
+                });
+            })
+            .detach();
+    }
+}
+
+fn severity_rank(severity: Severity) -> u8 {
+    match severity {
+        Severity::Info => 1,
+        Severity::Warning => 2,
+        Severity::Error => 3,
+    }
+}
+
+struct DiagnosticLineProvider {
+    line_severities: BTreeMap<usize, Severity>,
+}
+
+impl LineDecorationProvider for DiagnosticLineProvider {
+    fn line_decorations(&self, rows: std::ops::Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        let error_bg = cx.theme().danger.alpha(0.08);
+        let warning_bg = cx.theme().warning.alpha(0.08);
+        let info_bg = cx.theme().info.alpha(0.06);
+        self.line_severities
+            .range(rows)
+            .map(|(&row, &severity)| {
+                let color = match severity {
+                    Severity::Error => error_bg,
+                    Severity::Warning => warning_bg,
+                    Severity::Info => info_bg,
+                };
+                LineDecoration::new(row).with_background(color)
+            })
+            .collect()
     }
 }
 

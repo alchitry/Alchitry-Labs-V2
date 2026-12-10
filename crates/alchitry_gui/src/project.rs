@@ -4,18 +4,24 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_diagnostics::{Diagnostic, FileId};
+use alchitry_diagnostics::Diagnostic;
+#[cfg(test)]
+use alchitry_diagnostics::FileId;
 use alchitry_library::{ComponentLibrary, Template, create_project};
-use alchitry_project::{FileRole, Language, ProjectFileInfo, ProjectInfo, Workspace};
+use alchitry_project::{FileRole, ProjectInfo, Workspace};
+#[cfg(test)]
+use alchitry_project::{Language, ProjectFileInfo};
 
 use crate::{analysis::AnalysisController, document::DocumentStore};
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectFileGroup {
     pub name: &'static str,
     pub files: Vec<ProjectFileEntry>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectFileEntry {
     pub id: FileId,
@@ -102,6 +108,7 @@ impl ProjectSession {
         Ok(session)
     }
 
+    #[cfg(test)]
     pub fn file_groups(&self) -> Vec<ProjectFileGroup> {
         let root = self.info.path.parent().unwrap_or_else(|| Path::new("."));
         let mut sources = Vec::new();
@@ -149,6 +156,7 @@ pub fn load_saved_workspace(path: impl AsRef<Path>) -> Result<(Workspace, Projec
     Ok((workspace, info))
 }
 
+#[cfg(test)]
 fn project_file_entry(file: &ProjectFileInfo, root: &Path) -> ProjectFileEntry {
     let relative = file.path.strip_prefix(root).unwrap_or(&file.path);
     let label = relative

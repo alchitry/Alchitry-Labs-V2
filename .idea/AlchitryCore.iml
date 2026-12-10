@@ -32,6 +32,8 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_sim/tests" isTestSource="true" />
       <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_toolchain/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/xtask/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_interface/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/alchitry_interface/tests" isTestSource="true" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

@@ -152,8 +152,18 @@ impl LabsTheme {
             colors.success = rgb(0x1bc91b).into();
             colors.warning = rgb(0xcbcb18).into();
             colors.danger = rgb(0xce1111).into();
+            colors.red = colors.danger;
+            colors.yellow = colors.warning;
             colors.info = rgb(0x29a2cc).into();
         });
+        gpui_kit::base::text::TextViewDefaults::global(cx)
+            .with_code_block_highlighter(|block| {
+                let Some(language) = block.lang() else {
+                    return Vec::new();
+                };
+                super::highlight_code_block(language.as_ref(), block.code().as_ref())
+            })
+            .install(cx);
     }
 }
 

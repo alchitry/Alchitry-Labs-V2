@@ -77,6 +77,7 @@ impl WorkspaceShell {
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
             tclsh_path: clean_input_path(&self.tclsh_path_input.read(cx).value()),
+            last_project: self.settings_store.settings().last_project.clone(),
         };
         match self.settings_store.update(updated) {
             Ok(()) => {

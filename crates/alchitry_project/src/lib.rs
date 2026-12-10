@@ -4,7 +4,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use acf_syntax::{SyntaxKind as AcfKind, ast::AstNode as AcfAstNode, parse as parse_acf};
 use alchitry_boards::Board;
 use alchitry_constraints::{
     ConstraintFile, ConstraintFormat, ConstraintSet, PortDirection, PortType, TopPort, TopPorts,
@@ -28,7 +27,10 @@ mod symbols;
 mod xci;
 
 pub use alp::{IpCoreInfo, ProjectFileInfo, ProjectInfo};
-pub use project_ops::{NewFileKind, create_project_file, register_project_file, save_project_as};
+pub use project_ops::{
+    NewFileKind, create_project_file, delete_project_file, register_project_file,
+    rename_project_file, save_project_as,
+};
 pub use symbols::{SymbolKey, SymbolOccurrence};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,9 +80,16 @@ pub struct WorkspaceCompletion {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverDeclaration {
+    pub line: String,
+    pub language: Language,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceHover {
     pub range: TextRange,
     pub text: String,
+    pub declaration: Option<HoverDeclaration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -764,7 +773,8 @@ impl Workspace {
                     SymbolKey::Module(_) => "Module",
                     SymbolKey::Port(_, _) => "Port",
                     SymbolKey::Param(_, _) => "Parameter",
-                    SymbolKey::Global(namespace, _) => namespace.as_str(),
+                    SymbolKey::Global(namespace, _)
+                    | SymbolKey::GlobalEnumVariant(namespace, _, _) => namespace.as_str(),
                     SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => "Local symbol",
                 };
                 candidates.entry(name).or_insert_with(|| detail.to_owned());
@@ -788,9 +798,14 @@ impl Workspace {
             return Some(WorkspaceHover {
                 range: diagnostic.range,
                 text: format!("{}: {}", diagnostic.severity.as_str(), diagnostic.message),
+                declaration: None,
             });
         }
-        let occurrence = self.occurrence_at(file, offset)?;
+        let occurrences = self.symbol_occurrences();
+        let occurrence = occurrences
+            .iter()
+            .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))?
+            .clone();
         let name = symbol_key_name(&occurrence.key).or_else(|| {
             self.file(occurrence.file).and_then(|file| {
                 file.text
@@ -807,10 +822,23 @@ impl Workspace {
             SymbolKey::Param(_, _) => "parameter",
             SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => "local symbol",
             SymbolKey::Global(_, _) => "global symbol",
+            SymbolKey::GlobalEnumVariant(_, _, _) => "enum variant",
         };
+        let declaration = occurrences
+            .iter()
+            .find(|candidate| candidate.key == occurrence.key && candidate.decl)
+            .and_then(|decl| {
+                let decl_file = self.file(decl.file)?;
+                let line = line_containing_offset(&decl_file.text, decl.range.start())?;
+                Some(HoverDeclaration {
+                    line,
+                    language: decl_file.language,
+                })
+            });
         Some(WorkspaceHover {
             range: occurrence.range,
             text: format!("{kind} {name}"),
+            declaration,
         })
     }
 
@@ -831,35 +859,11 @@ impl Workspace {
 
     pub fn definition(&mut self, file: FileId, offset: TextSize) -> Option<SymbolOccurrence> {
         let occurrences = self.symbol_occurrences();
-        let key = if let Some(target) = occurrences
+        let key = occurrences
             .iter()
-            .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))
-        {
-            target.key.clone()
-        } else {
-            let source = self.file(file)?;
-            if source.language != Language::Acf {
-                return None;
-            }
-            let parsed = parse_acf(&source.text);
-            let pin = parsed
-                .tree()
-                .pins()
-                .find(|pin| pin.pin_range().is_some_and(|range| range.contains(offset)))?;
-            let port = pin.port()?;
-            let port_name = port
-                .syntax()
-                .children_with_tokens()
-                .filter_map(|element| element.into_token())
-                .find(|token| matches!(token.kind(), AcfKind::BASIC_NAME | AcfKind::FREQ_UNIT))?;
-            occurrences
-                .iter()
-                .find(|occurrence| {
-                    occurrence.file == file && occurrence.range == port_name.text_range()
-                })?
-                .key
-                .clone()
-        };
+            .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))?
+            .key
+            .clone();
         occurrences
             .into_iter()
             .find(|occurrence| occurrence.key == key && occurrence.decl)
@@ -1178,12 +1182,23 @@ fn is_identifier_continue(character: char) -> bool {
     character == '_' || character == '$' || character.is_alphanumeric()
 }
 
+fn line_containing_offset(text: &str, offset: TextSize) -> Option<String> {
+    let offset = (u32::from(offset) as usize).min(text.len());
+    let start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let end = text[offset..]
+        .find('\n')
+        .map_or(text.len(), |index| offset + index);
+    let line = text[start..end].trim_end_matches('\r').trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
 fn symbol_key_name(key: &SymbolKey) -> Option<String> {
     match key {
         SymbolKey::Module(name)
         | SymbolKey::Port(_, name)
         | SymbolKey::Param(_, name)
-        | SymbolKey::Global(_, name) => Some(name.clone()),
+        | SymbolKey::Global(_, name)
+        | SymbolKey::GlobalEnumVariant(_, _, name) => Some(name.clone()),
         SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => None,
     }
 }

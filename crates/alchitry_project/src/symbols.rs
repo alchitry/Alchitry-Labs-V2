@@ -16,6 +16,7 @@ pub enum SymbolKey {
     LucidLocal(FileId, TextRange),
     SvLocal(FileId, TextRange),
     Global(String, String),
+    GlobalEnumVariant(String, String, String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +56,7 @@ struct ModuleRecord {
     params: HashMap<String, SymbolKey>,
     ports: HashMap<String, SymbolKey>,
     locals: HashMap<String, LocalSymbol>,
+    enum_variants: HashMap<String, HashMap<String, SymbolKey>>,
     repeat_vars: HashMap<TextRange, RepeatVariable>,
 }
 
@@ -72,6 +74,7 @@ struct GlobalRecord {
 #[derive(Default)]
 struct GlobalIndex {
     entities: HashMap<String, HashMap<String, SymbolKey>>,
+    enum_variants: HashMap<(String, String), HashMap<String, SymbolKey>>,
 }
 
 impl GlobalIndex {
@@ -85,8 +88,33 @@ impl GlobalIndex {
         key
     }
 
+    fn insert_enum_variant(
+        &mut self,
+        namespace: &str,
+        enum_name: &str,
+        variant: &str,
+    ) -> SymbolKey {
+        let key = SymbolKey::GlobalEnumVariant(
+            namespace.to_owned(),
+            enum_name.to_owned(),
+            variant.to_owned(),
+        );
+        self.enum_variants
+            .entry((namespace.to_owned(), enum_name.to_owned()))
+            .or_default()
+            .entry(variant.to_owned())
+            .or_insert_with(|| key.clone());
+        key
+    }
+
     fn entity(&self, namespace: &str, name: &str) -> Option<&SymbolKey> {
         self.entities.get(namespace)?.get(name)
+    }
+
+    fn enum_variant(&self, namespace: &str, enum_name: &str, variant: &str) -> Option<&SymbolKey> {
+        self.enum_variants
+            .get(&(namespace.to_owned(), enum_name.to_owned()))?
+            .get(variant)
     }
 
     fn has_namespace(&self, namespace: &str) -> bool {
@@ -375,6 +403,7 @@ fn module_record(
         params: HashMap::new(),
         ports: HashMap::new(),
         locals: HashMap::new(),
+        enum_variants: HashMap::new(),
         repeat_vars: HashMap::new(),
     };
 
@@ -454,6 +483,30 @@ fn module_record(
                         emit_declarations,
                         occurrences,
                     );
+                    if let Some(enum_name) = dec
+                        .name()
+                        .and_then(|name| name_info(&name))
+                        .map(|(text, _)| text)
+                    {
+                        let mut variants = HashMap::new();
+                        for variant in dec.variants() {
+                            if let Some((variant_text, variant_range)) = name_info(&variant) {
+                                let key = SymbolKey::LucidLocal(file, variant_range);
+                                variants.entry(variant_text).or_insert_with(|| key.clone());
+                                if emit_declarations {
+                                    push_occurrence(
+                                        occurrences,
+                                        file,
+                                        Language::Lucid,
+                                        variant_range,
+                                        key,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        record.enum_variants.entry(enum_name).or_insert(variants);
+                    }
                 }
             }
             SyntaxKind::STRUCT_DEC => {
@@ -573,17 +626,52 @@ fn index_global(
         return;
     };
     for stat in global.stats() {
-        let name = match stat {
-            ast::GlobalStat::Const(dec) => dec.name(),
-            ast::GlobalStat::Enum(dec) => dec.name(),
-            ast::GlobalStat::Struct(dec) => dec.name(),
-        };
-        if let Some(name) = name
-            && let Some((text, range)) = name_info(&name)
-        {
-            let key = globals.insert(&namespace, &text);
-            if emit_declarations {
-                push_occurrence(occurrences, file, Language::Lucid, range, key, true);
+        match stat {
+            ast::GlobalStat::Const(dec) => {
+                if let Some(name) = dec.name()
+                    && let Some((text, range)) = name_info(&name)
+                {
+                    let key = globals.insert(&namespace, &text);
+                    if emit_declarations {
+                        push_occurrence(occurrences, file, Language::Lucid, range, key, true);
+                    }
+                }
+            }
+            ast::GlobalStat::Struct(dec) => {
+                if let Some(name) = dec.name()
+                    && let Some((text, range)) = name_info(&name)
+                {
+                    let key = globals.insert(&namespace, &text);
+                    if emit_declarations {
+                        push_occurrence(occurrences, file, Language::Lucid, range, key, true);
+                    }
+                }
+            }
+            ast::GlobalStat::Enum(dec) => {
+                if let Some(name) = dec.name()
+                    && let Some((enum_text, range)) = name_info(&name)
+                {
+                    let key = globals.insert(&namespace, &enum_text);
+                    if emit_declarations {
+                        push_occurrence(occurrences, file, Language::Lucid, range, key, true);
+                    }
+                    for variant in dec.variants() {
+                        if let Some((variant_text, variant_range)) = name_info(&variant) {
+                            let variant_key =
+                                globals.insert_enum_variant(&namespace, &enum_text, &variant_text);
+                            if emit_declarations {
+                                push_occurrence(
+                                    occurrences,
+                                    file,
+                                    Language::Lucid,
+                                    variant_range,
+                                    variant_key,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -690,20 +778,43 @@ fn collect_signal_reference(
             local.key.clone(),
             false,
         );
-        if let (LocalKind::Instance(module), Some(port)) = (&local.kind, names.get(1))
-            && let Some((port_name, range)) = name_info(port)
-            && module_members
-                .get(module)
-                .is_some_and(|members| members.ports.contains(&port_name))
-        {
-            push_occurrence(
-                occurrences,
-                record.file,
-                Language::Lucid,
-                range,
-                SymbolKey::Port(module.clone(), port_name),
-                false,
-            );
+        match &local.kind {
+            LocalKind::Instance(module) => {
+                if let Some(port) = names.get(1)
+                    && let Some((port_name, range)) = name_info(port)
+                    && module_members
+                        .get(module)
+                        .is_some_and(|members| members.ports.contains(&port_name))
+                {
+                    push_occurrence(
+                        occurrences,
+                        record.file,
+                        Language::Lucid,
+                        range,
+                        SymbolKey::Port(module.clone(), port_name),
+                        false,
+                    );
+                }
+            }
+            LocalKind::Enum => {
+                if let Some(variant) = names.get(1)
+                    && let Some((variant_name, range)) = name_info(variant)
+                    && let Some(variant_key) = record
+                        .enum_variants
+                        .get(&first_text)
+                        .and_then(|variants| variants.get(&variant_name))
+                {
+                    push_occurrence(
+                        occurrences,
+                        record.file,
+                        Language::Lucid,
+                        range,
+                        variant_key.clone(),
+                        false,
+                    );
+                }
+            }
+            LocalKind::Dff | LocalKind::Struct | LocalKind::Other => {}
         }
         return;
     }
@@ -742,6 +853,19 @@ fn collect_signal_reference(
             key.clone(),
             false,
         );
+        if let Some(third) = names.get(2)
+            && let Some((third_text, variant_range)) = name_info(third)
+            && let Some(variant_key) = globals.enum_variant(&first_text, &second_text, &third_text)
+        {
+            push_occurrence(
+                occurrences,
+                record.file,
+                Language::Lucid,
+                variant_range,
+                variant_key.clone(),
+                false,
+            );
+        }
     }
 }
 
@@ -886,7 +1010,7 @@ fn collect_global_references(
     for node in record.global.syntax().descendants() {
         if let Some(signal) = ast::Signal::cast(node.clone()) {
             let names: Vec<_> = signal.names().collect();
-            if let [namespace, entity, ..] = names.as_slice()
+            if let [namespace, entity, rest @ ..] = names.as_slice()
                 && let Some((namespace, _)) = name_info(namespace)
                 && let Some((entity, range)) = name_info(entity)
                 && let Some(key) = globals.entity(&namespace, &entity)
@@ -899,6 +1023,20 @@ fn collect_global_references(
                     key.clone(),
                     false,
                 );
+                if let Some(variant) = rest.first()
+                    && let Some((variant_text, variant_range)) = name_info(variant)
+                    && let Some(variant_key) =
+                        globals.enum_variant(&namespace, &entity, &variant_text)
+                {
+                    push_occurrence(
+                        occurrences,
+                        record.file,
+                        Language::Lucid,
+                        variant_range,
+                        variant_key.clone(),
+                        false,
+                    );
+                }
             }
         }
         if let Some(struct_type) = ast::StructType::cast(node) {

@@ -6,7 +6,8 @@ use std::{
 
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{
-    FileRole, NewFileKind, Workspace, create_project_file, register_project_file, save_project_as,
+    FileRole, NewFileKind, Workspace, create_project_file, delete_project_file,
+    register_project_file, rename_project_file, save_project_as,
 };
 use serde_json::{Value, json};
 
@@ -115,6 +116,37 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
     fs::write(source.join("source/manual.v"), "module manual; endmodule\n").unwrap();
     register_project_file(&alp, "source/manual.v", NewFileKind::SystemVerilog).unwrap();
     assert!(register_project_file(&alp, "source/manual.v", NewFileKind::SystemVerilog).is_err());
+
+    let renamed = rename_project_file(&alp, &lucid, "renamed_module").unwrap();
+    assert_eq!(renamed, source.join("source/renamed_module.luc"));
+    assert!(renamed.is_file() && !lucid.exists());
+    assert!(
+        rename_project_file(&alp, &renamed, "new_module.sv").is_err(),
+        "renaming to incompatible extension should fail"
+    );
+    assert!(
+        rename_project_file(&alp, &renamed, "alchitry_top").is_err(),
+        "renaming onto existing file should fail"
+    );
+    let json = project_json(&alp);
+    assert!(
+        json["project"]["sourceFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["file"]["path"] == "source/renamed_module.luc")
+    );
+
+    delete_project_file(&alp, &renamed).unwrap();
+    assert!(!renamed.exists());
+    let json = project_json(&alp);
+    assert!(
+        !json["project"]["sourceFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["file"]["path"] == "source/renamed_module.luc")
+    );
 }
 
 #[test]

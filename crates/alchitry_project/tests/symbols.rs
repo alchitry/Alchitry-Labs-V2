@@ -72,6 +72,61 @@ fn completion_and_hover_share_lucid_symbols_keywords_and_ranges() {
         .expect("hover for local symbol");
     assert_eq!(hover.text, "local symbol ready");
     assert_eq!(hover.range.start(), at(text, "ready ="));
+    let declaration = hover.declaration.expect("declaration line");
+    assert_eq!(declaration.line, "sig ready");
+    assert_eq!(declaration.language, Language::Lucid);
+}
+
+#[test]
+fn enum_values_support_definition_and_hover_and_acf_pins_are_not_definitions() {
+    let globals = "global States {\n    enum Mode { IDLE, ACTIVE }\n}\n";
+    let top = "module top (input clk, output led) {\n    enum Local { OFF, ON }\n    sig mode[2]\n    always {\n        mode = States.Mode.ACTIVE\n        led = Local.ON\n    }\n}\n";
+    let acf = "pin clk C11;\npin led D12;\n";
+    let mut workspace = Workspace::new();
+    let globals_file = add_lucid(&mut workspace, "globals.luc", globals);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+    let acf_file = workspace
+        .upsert_file("pins.acf", acf, FileRole::Source)
+        .unwrap();
+    workspace.set_top(Some("top".to_owned()));
+
+    let global_enum_decl = workspace
+        .definition(top_file, at(top, "Mode.ACTIVE"))
+        .expect("global enum base definition");
+    assert_eq!(global_enum_decl.file, globals_file);
+
+    let global_variant_decl = workspace
+        .definition(top_file, at(top, "ACTIVE"))
+        .expect("global enum variant definition");
+    assert_eq!(global_variant_decl.file, globals_file);
+    assert_eq!(
+        &globals[usize::from(global_variant_decl.range.start())
+            ..usize::from(global_variant_decl.range.end())],
+        "ACTIVE"
+    );
+
+    let local_variant_decl = workspace
+        .definition(top_file, at(top, "ON"))
+        .expect("local enum variant definition");
+    assert_eq!(local_variant_decl.file, top_file);
+    assert_eq!(
+        &top[usize::from(local_variant_decl.range.start())
+            ..usize::from(local_variant_decl.range.end())],
+        "ON"
+    );
+
+    let port_def = workspace
+        .definition(acf_file, at(acf, "clk"))
+        .expect("ACF port name jumps to declaration");
+    assert_eq!(port_def.file, top_file);
+    assert!(
+        workspace.definition(acf_file, at(acf, "C11")).is_none(),
+        "ACF pin name must not be ctrl+clickable"
+    );
+    assert!(
+        workspace.definition(acf_file, at(acf, "D12")).is_none(),
+        "ACF pin name must not be ctrl+clickable"
+    );
 }
 
 #[test]

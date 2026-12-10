@@ -310,11 +310,11 @@ fn acf_ports_join_lucid_symbols_for_rename_and_definition() {
         .unwrap()
         + "pin clk ".len()
         + 1;
-    let pin_definition = workspace
-        .definition(acf, TextSize::from(pin_offset as u32))
-        .expect("board pin should navigate to the connected top-level port");
-    assert!(pin_definition.decl);
-    assert_eq!(pin_definition.file, info.top_file.unwrap());
+    let pin_definition = workspace.definition(acf, TextSize::from(pin_offset as u32));
+    assert!(
+        pin_definition.is_none(),
+        "ACF pin name must not resolve to a definition"
+    );
     assert!(
         workspace
             .rename(acf, TextSize::from(pin_offset as u32), "A3")
@@ -347,12 +347,17 @@ fn library_acf_pin_navigates_to_explicit_top_without_project() {
         .unwrap();
     workspace.set_top(Some("top".to_owned()));
 
-    let offset = TextSize::from(("pin clk ".len() + 1) as u32);
+    let port_offset = TextSize::from("pin ".len() as u32 + 1);
     let definition = workspace
-        .definition(acf, offset)
-        .expect("library ACF board pin should navigate to the top port");
+        .definition(acf, port_offset)
+        .expect("library ACF port name should navigate to the top port");
     assert!(definition.decl);
     assert_eq!(definition.file, top);
+    let pin_offset = TextSize::from(("pin clk ".len() + 1) as u32);
+    assert!(
+        workspace.definition(acf, pin_offset).is_none(),
+        "library ACF board pin name must not be clickable"
+    );
     assert!(
         workspace
             .rename(
