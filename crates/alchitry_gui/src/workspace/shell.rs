@@ -1126,43 +1126,74 @@ impl Render for WorkspaceShell {
                     ),
             )
             .child(if self.new_file_kind.is_some() {
-                self.render_new_file_form(cx).into_any_element()
+                div()
+                    .id("workspace-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(self.render_new_file_form(cx))
+                    .into_any_element()
             } else if self.show_create_project {
-                self.render_create_form(cx).into_any_element()
+                div()
+                    .id("workspace-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(self.render_create_form(cx))
+                    .into_any_element()
             } else if self.show_settings {
-                self.render_settings_form(cx).into_any_element()
+                div()
+                    .id("workspace-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(self.render_settings_form(cx))
+                    .into_any_element()
             } else {
-                v_resizable("workspace-vertical")
-                    .with_state(&self.vertical_resizable)
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
                     .child(
-                        resizable_panel().child(
-                            h_resizable("workspace-horizontal")
-                                .with_state(&self.horizontal_resizable)
-                                .child(
-                                    resizable_panel()
-                                        .size(px(260.))
-                                        .fixed()
-                                        .child(self.project_panel.clone()),
-                                )
-                                .child(resizable_panel().child(self.dock_area.clone())),
-                        ),
-                    )
-                    .child(
-                        resizable_panel()
-                            .size(px(220.))
-                            .fixed()
-                            .child(self.output_dock_area.clone()),
+                        v_resizable("workspace-vertical")
+                            .with_state(&self.vertical_resizable)
+                            .child(
+                                resizable_panel().child(
+                                    h_resizable("workspace-horizontal")
+                                        .with_state(&self.horizontal_resizable)
+                                        .child(
+                                            resizable_panel()
+                                                .size(px(260.))
+                                                .fixed()
+                                                .child(self.project_panel.clone()),
+                                        )
+                                        .child(resizable_panel().child(self.dock_area.clone())),
+                                ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size(px(220.))
+                                    .fixed()
+                                    .child(self.output_dock_area.clone()),
+                            ),
                     )
                     .into_any_element()
             })
             .child(
                 div()
+                    .id("workspace-status-bar")
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .h(px(26.))
                     .px_3()
                     .bg(cx.theme().status_bar)
                     .text_xs()
+                    .test_support()
                     .child(self.shared.status.borrow().clone()),
             )
     }

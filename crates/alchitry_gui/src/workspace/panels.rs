@@ -168,7 +168,6 @@ impl OutputPanel {
             });
         } else {
             let old_header_len = self.last_header_text.len();
-            let old_total_len = old_header_len + self.last_job_text.len();
             let job_edit =
                 minimal_text_edit(&self.last_job_text, &job_text).map(|(range, text)| {
                     (
@@ -177,10 +176,7 @@ impl OutputPanel {
                     )
                 });
             let header_edit = minimal_text_edit(&self.last_header_text, &header_text);
-            let is_pure_append = header_edit.is_none()
-                && job_edit.as_ref().is_some_and(|(range, replacement)| {
-                    range.start == old_total_len && range.is_empty() && !replacement.is_empty()
-                });
+            let job_updated = job_text != self.last_job_text && !job_text.is_empty();
 
             let mut tailing_to_bottom = false;
             self.editor.update(cx, |state, cx| {
@@ -241,7 +237,7 @@ impl OutputPanel {
                 }
                 state.set_readonly(true, cx);
 
-                if !(is_pure_append && !had_selection && was_at_bottom) {
+                if !(job_updated && !had_selection && was_at_bottom) {
                     state.set_selections(selections, cx);
                     let smooth = self.smooth_scroll.borrow();
                     if smooth.is_animating() {
@@ -254,6 +250,9 @@ impl OutputPanel {
                         state.set_scroll_y_f64(prev_scroll_y, cx);
                     }
                 } else {
+                    let end = state.text().len();
+                    state.set_selected_range(end..end, cx);
+                    state.set_scroll_y_f64(-1_000_000_000.0, cx);
                     tailing_to_bottom = true;
                 }
             });

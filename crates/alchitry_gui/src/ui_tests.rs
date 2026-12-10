@@ -984,6 +984,14 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
         window.render_frame(cx);
         assert_eq!(output_editor.read(cx).value().as_ref(), before);
 
+        // Populating job output while at the bottom tails to the end; reset to top to test scrolling down.
+        assert!(output_editor.read(cx).scroll_y_f64() < -100.0);
+        output_editor.update(cx, |state, cx| {
+            state.set_selected_range(0..0, cx);
+            state.set_scroll_y_f64(0.0, cx);
+        });
+        window.render_frame(cx);
+
         // Scrolling via mouse wheel moves viewport down and back up.
         assert_eq!(output_editor.read(cx).scroll_y_f64(), 0.0);
         window.scroll(
@@ -1174,6 +1182,11 @@ fn editor_and_console_smooth_scroll_on_wheel_input(cx: &mut TestAppContext) {
             window.render_frame(cx);
 
             let output_editor = shell.read(cx).output_panel.read(cx).editor.clone();
+            output_editor.update(cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+                state.set_scroll_y_f64(0.0, cx);
+            });
+            window.render_frame(cx);
             (source_editor, output_editor)
         })
         .unwrap();
@@ -1473,6 +1486,121 @@ fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
         assert!(
             (after_tick - external_y).abs() < 1.0,
             "project panel: expected external scroll to stay at {external_y}, got {after_tick}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let output_editor = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                *shell.shared.status.borrow_mut() = "Building project".to_owned();
+                *shell.shared.job_output.borrow_mut() = Vec::new();
+                shell.output_panel.update(cx, |_, cx| cx.notify());
+            });
+            window.render_frame(cx);
+
+            for chunk in 0..4 {
+                shell.update(cx, |shell, cx| {
+                    let mut out = shell.shared.job_output.borrow_mut();
+                    for i in 0..20 {
+                        out.push(format!("INFO: chunk {chunk} line {i:02} Vivado build step"));
+                    }
+                    shell.output_panel.update(cx, |_, cx| cx.notify());
+                });
+                window.render_frame(cx);
+            }
+            shell.update(cx, |shell, cx| {
+                *shell.shared.status.borrow_mut() = "Build succeeded in 12.3s".to_owned();
+                shell
+                    .shared
+                    .job_output
+                    .borrow_mut()
+                    .push("FINAL_BUILD_FINISHED_LINE".to_owned());
+                shell.output_panel.update(cx, |_, cx| cx.notify());
+            });
+            window.render_frame(cx);
+            shell.read(cx).output_panel.read(cx).editor.clone()
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let viewport = window.viewport_size();
+        let status_bounds = window.find("workspace-status-bar").bounds();
+        let output_region = window.find("output-region").bounds();
+        let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
+        assert!(
+            (status_bounds.size.height - px(26.)).abs() <= px(0.5),
+            "expected 26px status bar, got {status_bounds:?}"
+        );
+        assert!(
+            (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
+            "expected status bar flush with window bottom: status={status_bounds:?}, viewport={viewport:?}"
+        );
+        assert!(
+            output_dock_bounds.bottom() <= status_bounds.top() + px(0.5),
+            "output dock overlapped status bar: output={output_dock_bounds:?}, status={status_bounds:?}"
+        );
+        assert!(
+            output_region.bottom() <= status_bounds.top() + px(0.5),
+            "output region overlapped status bar: output={output_region:?}, status={status_bounds:?}"
+        );
+
+        let state = output_editor.read(cx);
+        let input_bounds = state.input_bounds();
+        let content_h = state.content_height_f64();
+        let min_scroll_y = -(content_h - f64::from(f32::from(input_bounds.size.height))).max(0.0);
+        assert!(
+            (state.scroll_y_f64() - min_scroll_y).abs() <= 1.0,
+            "expected output to tail to bottom ({min_scroll_y}), got {}",
+            state.scroll_y_f64()
+        );
+        let text = state.value().to_string();
+        let marker_start = text.find("FINAL_BUILD_FINISHED_LINE").unwrap();
+        let last_line_bounds = state
+            .range_to_bounds(&(marker_start..text.len()))
+            .expect("expected final build line to have laid-out bounds");
+        assert!(
+            last_line_bounds.top() >= input_bounds.top() - px(0.5)
+                && last_line_bounds.bottom() <= input_bounds.bottom() + px(0.5),
+            "expected final build line inside input viewport: last={last_line_bounds:?}, input={input_bounds:?}"
+        );
+        assert!(
+            last_line_bounds.bottom() <= status_bounds.top() + px(0.5),
+            "expected final build line above status bar: last={last_line_bounds:?}, status={status_bounds:?}"
+        );
+    })
+    .unwrap();
+
+    // Resizing to a shorter window keeps the output dock above the status bar and inside the viewport.
+    cx.simulate_window_resize(window_handle.into(), size(px(800.), px(400.)));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.viewport_size();
+        let status_bounds = window.find("workspace-status-bar").bounds();
+        let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
+        let output_region = window.find("output-region").bounds();
+        assert!(
+            (status_bounds.size.height - px(26.)).abs() <= px(0.5),
+            "expected 26px status bar after resize, got {status_bounds:?}"
+        );
+        assert!(
+            (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
+            "expected status bar at bottom after resize: status={status_bounds:?}, viewport={viewport:?}"
+        );
+        assert!(
+            output_dock_bounds.bottom() <= status_bounds.top() + px(0.5),
+            "output dock extended past status bar after resize: output={output_dock_bounds:?}, status={status_bounds:?}"
+        );
+        assert!(
+            output_region.bottom() <= viewport.height + px(0.5),
+            "output region clipped by window bottom after resize: output={output_region:?}, viewport={viewport:?}"
         );
     })
     .unwrap();
