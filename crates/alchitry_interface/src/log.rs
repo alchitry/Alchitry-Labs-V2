@@ -1,0 +1,191 @@
+use std::io::Write;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+pub trait ProgressBarHandle: Send {
+    fn step(&mut self);
+    fn step_by(&mut self, n: u64);
+    fn step_to(&mut self, pos: u64);
+    fn finish(&mut self);
+}
+
+pub trait LogListener: Send + Sync {
+    fn on_message(&self, message: &str);
+    fn on_error(&self, message: &str);
+    fn on_success(&self, message: &str);
+    fn start_progress(&self, task_name: &str, total: u64) -> Box<dyn ProgressBarHandle>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopLogger;
+
+struct NoopProgressBar;
+
+impl ProgressBarHandle for NoopProgressBar {
+    fn step(&mut self) {}
+    fn step_by(&mut self, _n: u64) {}
+    fn step_to(&mut self, _pos: u64) {}
+    fn finish(&mut self) {}
+}
+
+impl LogListener for NoopLogger {
+    fn on_message(&self, _message: &str) {}
+    fn on_error(&self, _message: &str) {}
+    fn on_success(&self, _message: &str) {}
+    fn start_progress(&self, _task_name: &str, _total: u64) -> Box<dyn ProgressBarHandle> {
+        Box::new(NoopProgressBar)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StdoutLogger;
+
+struct ConsoleProgressBar {
+    task_name: String,
+    total: u64,
+    current: u64,
+    last_draw: Instant,
+    finished: bool,
+}
+
+impl ConsoleProgressBar {
+    fn new(task_name: &str, total: u64) -> Self {
+        let mut bar = Self {
+            task_name: task_name.to_owned(),
+            total: total.max(1),
+            current: 0,
+            last_draw: Instant::now() - Duration::from_secs(1),
+            finished: false,
+        };
+        bar.render(true);
+        bar
+    }
+
+    fn render(&mut self, force: bool) {
+        if !force && self.last_draw.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.last_draw = Instant::now();
+        let width = 30usize;
+        let clamped = self.current.min(self.total);
+        let filled = ((clamped as u128 * width as u128) / self.total as u128) as usize;
+        let pct = (clamped as u128 * 100) / self.total as u128;
+
+        #[cfg(target_os = "windows")]
+        {
+            let bar: String = (0..width)
+                .map(|i| if i < filled { '=' } else { ' ' })
+                .collect();
+            print!("\r{} [{}] {:3}%", self.task_name, bar, pct);
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let bar: String = (0..width)
+                .map(|i| if i < filled { '█' } else { ' ' })
+                .collect();
+            print!(
+                "\r{} \x1b[38;2;225;154;26m│\x1b[0m{}\x1b[38;2;225;154;26m│\x1b[0m {:3}%",
+                self.task_name, bar, pct
+            );
+        }
+
+        let _ = std::io::stdout().flush();
+    }
+}
+
+impl ProgressBarHandle for ConsoleProgressBar {
+    fn step(&mut self) {
+        self.step_by(1);
+    }
+
+    fn step_by(&mut self, n: u64) {
+        self.current = self.current.saturating_add(n);
+        self.render(false);
+    }
+
+    fn step_to(&mut self, pos: u64) {
+        self.current = pos;
+        self.render(false);
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.current = self.total;
+            self.render(true);
+            println!();
+        }
+    }
+}
+
+impl Drop for ConsoleProgressBar {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl LogListener for StdoutLogger {
+    fn on_message(&self, message: &str) {
+        println!("{message}");
+    }
+
+    fn on_error(&self, message: &str) {
+        eprintln!("ERROR: {message}");
+    }
+
+    fn on_success(&self, message: &str) {
+        println!("{message}");
+    }
+
+    fn start_progress(&self, task_name: &str, total: u64) -> Box<dyn ProgressBarHandle> {
+        Box::new(ConsoleProgressBar::new(task_name, total))
+    }
+}
+
+fn global_listener() -> &'static RwLock<Option<Arc<dyn LogListener>>> {
+    static LISTENER: OnceLock<RwLock<Option<Arc<dyn LogListener>>>> = OnceLock::new();
+    LISTENER.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_log_listener(listener: Option<Arc<dyn LogListener>>) {
+    if let Ok(mut guard) = global_listener().write() {
+        *guard = listener;
+    }
+}
+
+pub fn log_listener() -> Arc<dyn LogListener> {
+    if let Ok(guard) = global_listener().read()
+        && let Some(listener) = guard.as_ref()
+    {
+        return Arc::clone(listener);
+    }
+    static DEFAULT: OnceLock<Arc<dyn LogListener>> = OnceLock::new();
+    Arc::clone(DEFAULT.get_or_init(|| Arc::new(StdoutLogger)))
+}
+
+pub struct Log;
+
+impl Log {
+    pub fn println(message: impl AsRef<str>) {
+        log_listener().on_message(message.as_ref());
+    }
+
+    pub fn error(message: impl AsRef<str>) {
+        log_listener().on_error(message.as_ref());
+    }
+
+    pub fn success(message: impl AsRef<str>) {
+        log_listener().on_success(message.as_ref());
+    }
+
+    pub fn progress_bar<F, R>(name: &str, max: u64, f: F) -> R
+    where
+        F: FnOnce(&mut dyn ProgressBarHandle) -> R,
+    {
+        let mut bar = log_listener().start_progress(name, max);
+        let result = f(bar.as_mut());
+        bar.finish();
+        result
+    }
+}
