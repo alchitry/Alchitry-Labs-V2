@@ -4,6 +4,7 @@ mod scripts;
 mod stage;
 mod timing;
 mod tools;
+mod utilization;
 
 use std::{
     error::Error,
@@ -18,12 +19,15 @@ use alchitry_diagnostics::Severity;
 use alchitry_project::Workspace;
 use lucid_sv::Translation;
 
-pub use runner::board_bin_path;
+pub use runner::{BuildReports, board_bin_path, read_build_reports};
 pub use stage::stage_sources;
 pub use timing::{ClockTiming, TimingSummary, parse_icecube_timing, parse_vivado_timing};
 pub use tools::{
     IceCubePaths, detect_icecube_dir, detect_vivado_dir, resolve_icecube_license,
     resolve_icecube_paths, resolve_tclsh, resolve_vivado_executable,
+};
+pub use utilization::{
+    ResourceUsage, UtilizationSummary, parse_icecube_utilization, parse_vivado_utilization,
 };
 
 #[derive(Clone, Debug)]
@@ -79,6 +83,7 @@ pub struct BuildResult {
     pub status: ExitStatus,
     pub bitstream: Option<PathBuf>,
     pub timing: Option<TimingSummary>,
+    pub utilization: Option<UtilizationSummary>,
 }
 
 #[derive(Debug)]

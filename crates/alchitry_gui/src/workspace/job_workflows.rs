@@ -1,6 +1,7 @@
 use crate::jobs::{JobEvent, JobHandle, LoadTarget};
 use gpui_kit::{Context, Window, component::dock::PanelId};
 
+use super::shared::BuildState;
 use super::shell::WorkspaceShell;
 
 impl WorkspaceShell {
@@ -37,6 +38,7 @@ impl WorkspaceShell {
                 };
                 let config = shell.settings_store.settings().to_build_config();
                 shell.focus_output_panel(window, cx);
+                *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
                 shell.launch_job(JobHandle::build(project, config), "Building project", cx);
             },
         );
@@ -170,7 +172,34 @@ impl WorkspaceShell {
                 }
                 self.append_job_output(&report.output);
             }
+            JobEvent::BuildReport {
+                timing,
+                utilization,
+            } => {
+                if matches!(
+                    self.shared.last_build.borrow().as_ref(),
+                    Some(BuildState::Running)
+                ) {
+                    *self.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                        timing,
+                        utilization,
+                    });
+                }
+            }
             JobEvent::Finished { message, success } => {
+                if matches!(
+                    self.shared.last_build.borrow().as_ref(),
+                    Some(BuildState::Running)
+                ) {
+                    *self.shared.last_build.borrow_mut() = Some(if success {
+                        BuildState::Succeeded {
+                            timing: None,
+                            utilization: None,
+                        }
+                    } else {
+                        BuildState::Failed(message.clone())
+                    });
+                }
                 *self.shared.status.borrow_mut() = message.clone();
                 self.append_job_output(&message);
                 if !success {
@@ -180,11 +209,23 @@ impl WorkspaceShell {
                 self.active_job = None;
             }
             JobEvent::Failed(error) => {
+                if matches!(
+                    self.shared.last_build.borrow().as_ref(),
+                    Some(BuildState::Running)
+                ) {
+                    *self.shared.last_build.borrow_mut() = Some(BuildState::Failed(error.clone()));
+                }
                 *self.shared.status.borrow_mut() = format!("Job failed: {error}");
                 self.append_job_output(&error);
                 self.active_job = None;
             }
             JobEvent::Cancelled => {
+                if matches!(
+                    self.shared.last_build.borrow().as_ref(),
+                    Some(BuildState::Running)
+                ) {
+                    *self.shared.last_build.borrow_mut() = Some(BuildState::Cancelled);
+                }
                 *self.shared.status.borrow_mut() = "Job cancelled.".to_owned();
                 self.append_job_output("Job cancelled.");
                 self.active_job = None;

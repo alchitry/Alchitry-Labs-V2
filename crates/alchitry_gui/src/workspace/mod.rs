@@ -24,7 +24,7 @@ pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel};
 pub(crate) use frame_rate::FrameRateTracker;
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;
-pub(crate) use shared::SharedWorkspace;
+pub(crate) use shared::{BuildState, SharedWorkspace};
 pub(crate) use shell::{WorkspaceShell, run};
 #[cfg(test)]
 pub(crate) use smooth_scroll::band_side_strips;

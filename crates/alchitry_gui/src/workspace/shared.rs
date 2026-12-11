@@ -4,7 +4,23 @@ use std::{
 };
 
 use crate::{document::DocumentStore, project::ProjectSession};
+use alchitry_build::{TimingSummary, UtilizationSummary};
 use alchitry_diagnostics::{Diagnostic, FileId};
+
+#[derive(Clone, Debug)]
+pub(crate) enum BuildState {
+    Running,
+    Succeeded {
+        timing: Option<TimingSummary>,
+        utilization: Option<UtilizationSummary>,
+    },
+    Previous {
+        timing: Option<TimingSummary>,
+        utilization: Option<UtilizationSummary>,
+    },
+    Failed(String),
+    Cancelled,
+}
 
 #[derive(Clone)]
 pub(crate) struct SharedWorkspace {
@@ -15,6 +31,7 @@ pub(crate) struct SharedWorkspace {
     pub(crate) diagnostics: Rc<RefCell<Vec<Diagnostic>>>,
     pub(crate) status: Rc<RefCell<String>>,
     pub(crate) job_output: Rc<RefCell<Vec<String>>>,
+    pub(crate) last_build: Rc<RefCell<Option<BuildState>>>,
     pub(crate) editor_line_wrap: Rc<Cell<bool>>,
     pub(crate) build_log_line_wrap: Rc<Cell<bool>>,
 }

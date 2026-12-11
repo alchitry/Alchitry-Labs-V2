@@ -8,7 +8,7 @@ use std::{
 };
 
 use alchitry_boards::FpgaFamily;
-use alchitry_build::{BuildConfig, board_bin_path, build};
+use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary, board_bin_path, build};
 use alchitry_interface::{
     LogListener, ProgressBarHandle, UsbUtil, erase, load_file, set_log_listener,
 };
@@ -42,7 +42,14 @@ pub(super) struct JobHandle {
 pub(super) enum JobEvent {
     Output(String),
     TestReport(alchitry_sim::TestReport),
-    Finished { message: String, success: bool },
+    BuildReport {
+        timing: Option<TimingSummary>,
+        utilization: Option<UtilizationSummary>,
+    },
+    Finished {
+        message: String,
+        success: bool,
+    },
     Failed(String),
     Cancelled,
 }
@@ -303,6 +310,10 @@ fn run_build(
             let _ = events.send_blocking(JobEvent::Output(line.to_owned()));
         })
         .map_err(|error| error.to_string())?;
+        let _ = events.send_blocking(JobEvent::BuildReport {
+            timing: result.timing.clone(),
+            utilization: result.utilization.clone(),
+        });
         let mut message = format!("Build completed: {}", result.prepared.directory.display());
         if let Some(bitstream) = result.bitstream {
             message.push_str(&format!("\nBitstream: {}", bitstream.display()));

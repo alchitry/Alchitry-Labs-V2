@@ -20,8 +20,9 @@ use crate::{
     language,
     project::ProjectSession,
     svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
-    workspace::{SplitEditorRight, WorkspaceShell},
+    workspace::{BuildState, SplitEditorRight, WorkspaceShell},
 };
+use alchitry_build::{ResourceUsage, TimingSummary, UtilizationSummary};
 use alchitry_library::list_templates;
 use alchitry_project::{Language, NewFileKind, create_project_file};
 use lsp_types::{Position, Range, ShowDocumentParams};
@@ -3410,6 +3411,8 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
     let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        led = 8b0\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
     fs::write(&top_path, top_text).unwrap();
     let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(1200.)));
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
@@ -3486,9 +3489,64 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
             "unexpected problem count label: {:?}",
             count.label()
         );
+        assert!(
+            window
+                .find("summary-build-status")
+                .label()
+                .is_some_and(|label| label.contains("Not built")),
+            "expected the initial build status to be not built"
+        );
+
+        shell.update(cx, |shell, cx| {
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                timing: Some(TimingSummary {
+                    constraints_met: true,
+                    wns_ns: Some(0.125),
+                    tns_ns: Some(0.0),
+                    ..Default::default()
+                }),
+                utilization: Some(UtilizationSummary {
+                    resources: vec![ResourceUsage {
+                        name: "LUT".to_owned(),
+                        used: 26.0,
+                        available: Some(20_800.0),
+                    }],
+                }),
+            });
+            shell.summary_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("summary-build-status")
+                .label()
+                .is_some_and(|label| label.contains("Succeeded")),
+            "expected a successful build status"
+        );
+        assert!(
+            window
+                .find("summary-timing")
+                .label()
+                .is_some_and(|label| label.contains("Timing met") && label.contains("WNS")),
+            "expected the timing report details"
+        );
+        assert!(
+            window
+                .find("summary-utilization-0")
+                .label()
+                .is_some_and(|label| label.contains("LUT 26 / 20800 (0.1%)")),
+            "expected the LUT utilization details"
+        );
 
         // Clicking a problem opens its file with the caret at the problem.
-        window.click(("summary-problem", 0usize), cx);
+        let problem_index = 0usize;
+        let problem_row = window.find(("summary-problem", problem_index));
+        assert!(
+            problem_row.visible(),
+            "first problem row is outside the viewport: {:?}",
+            problem_row.bounds()
+        );
+        window.click(("summary-problem", problem_index), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -3505,6 +3563,76 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
             .expect("problem file should be open");
         let cursor = panel.read(cx).editor.read(cx).cursor();
         assert_eq!(cursor, first.offset);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_loads_previous_build_reports(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let mut session = ProjectSession::open(&project_path).unwrap();
+    drop(session.analysis.take_events());
+    let board = session.info.board.unwrap();
+    let build_directory = project_path.parent().unwrap().join("build");
+    fs::create_dir_all(&build_directory).unwrap();
+    fs::write(
+        build_directory.join("timing_summary_routed.rpt"),
+        if board.family() == alchitry_boards::FpgaFamily::Artix7 {
+            "WNS(ns): 0.125 TNS(ns): 0.000"
+        } else {
+            "Worst Slack : 0.125\nTotal Negative Slack : 0.000"
+        },
+    )
+    .unwrap();
+    if board.family() == alchitry_boards::FpgaFamily::Artix7 {
+        fs::write(
+            build_directory.join("utilization_routed.rpt"),
+            "+----------------------+--------+-----------+--------+\n| Site Type            | Used   | Available | Util%  |\n+----------------------+--------+-----------+--------+\n| Slice LUTs*          | 26     | 20800     | 0.12   |\n",
+        )
+        .unwrap();
+    } else {
+        fs::write(
+            build_directory.join("placer.log"),
+            "Final Design Statistics\nNumber of LUTs: 26\nNumber of DFFs: 18\nLogicCells: 20800\nDevice Utilization Summary\nLogicCells: 26/20800 (0%)\nPLBs: 2/100\nBRAMs: 0/2\nIOs and GBIOs: 9/20\n",
+        )
+        .unwrap();
+    }
+
+    let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(900.)));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.set_session(session, window, cx);
+        });
+        let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(summary_id, window, cx);
+            });
+        });
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .find("summary-build-status")
+                .label()
+                .is_some_and(|label| label.contains("Previous build")),
+            "expected the previous build status"
+        );
+        assert!(
+            window
+                .find("summary-timing")
+                .label()
+                .is_some_and(|label| label.contains("Timing met") && label.contains("WNS")),
+            "expected the previous timing report details"
+        );
+        assert!(
+            window
+                .find("summary-utilization-0")
+                .label()
+                .is_some_and(|label| label.contains("LUT 26 / 20800 (0.1%)")),
+            "expected the previous LUT utilization details"
+        );
     })
     .unwrap();
 }

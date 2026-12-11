@@ -8,9 +8,55 @@ use std::{
 use alchitry_boards::{Board, FpgaFamily};
 
 use crate::{
-    BuildConfig, BuildError, BuildResult, PreparedBuild, parse_icecube_timing, parse_vivado_timing,
+    BuildConfig, BuildError, BuildResult, PreparedBuild, TimingSummary, UtilizationSummary,
+    parse_icecube_timing, parse_icecube_utilization, parse_vivado_timing, parse_vivado_utilization,
     process, tools,
 };
+
+#[derive(Clone, Debug, Default)]
+pub struct BuildReports {
+    pub timing: Option<TimingSummary>,
+    pub utilization: Option<UtilizationSummary>,
+}
+
+pub fn read_build_reports(
+    directory: &Path,
+    board: Board,
+    captured_output: Option<&str>,
+) -> BuildReports {
+    let timing = find_timing_report(directory)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| {
+            if board.family() == FpgaFamily::Artix7 {
+                parse_vivado_timing(&text)
+            } else {
+                parse_icecube_timing(&text)
+            }
+        });
+    let utilization_report = find_utilization_report(directory)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| {
+            if board.family() == FpgaFamily::Artix7 {
+                parse_vivado_utilization(&text)
+            } else {
+                parse_icecube_utilization(&text)
+            }
+        })
+        .filter(|summary| !summary.resources.is_empty());
+    let utilization = utilization_report.or_else(|| {
+        if board.family() == FpgaFamily::Artix7 {
+            None
+        } else {
+            captured_output
+                .map(parse_icecube_utilization)
+                .filter(|summary| !summary.resources.is_empty())
+        }
+    });
+    BuildReports {
+        timing,
+        utilization,
+    }
+}
 
 pub fn board_bin_path(build_dir: impl AsRef<Path>, board: Board) -> PathBuf {
     build_dir
@@ -24,10 +70,22 @@ pub(crate) fn run_prepared(
     cancelled: &AtomicBool,
     mut output: impl FnMut(&str),
 ) -> Result<BuildResult, BuildError> {
+    let mut captured_output = String::new();
+    let mut capture_output = |line: &str| {
+        captured_output.push_str(line);
+        captured_output.push('\n');
+        output(line);
+    };
     let status = if prepared.board.family() == FpgaFamily::Artix7 {
         let vivado = tools::resolve_vivado_executable(config.vivado_path.as_deref())?;
         let mut command = tools::vivado_command(&vivado, &prepared);
-        run_tool(&mut command, "Vivado", &vivado, cancelled, &mut output)?
+        run_tool(
+            &mut command,
+            "Vivado",
+            &vivado,
+            cancelled,
+            &mut capture_output,
+        )?
     } else {
         let icecube = tools::resolve_icecube_paths(config.icecube_path.as_deref())?;
         let license = tools::resolve_icecube_license(config.icecube_license.as_deref())?;
@@ -40,7 +98,7 @@ pub(crate) fn run_prepared(
             "iCEcube2 synthesis",
             &icecube.synpwrap,
             cancelled,
-            &mut output,
+            &mut capture_output,
         )?;
         if !synthesis_status.success() {
             return Err(BuildError::ToolFailed {
@@ -49,8 +107,9 @@ pub(crate) fn run_prepared(
             });
         }
         let mut flow = tools::icecube_flow_command(&tclsh, &icecube, license.as_deref(), &prepared);
-        run_tool(&mut flow, "tclsh", &tclsh, cancelled, &mut output)?
+        run_tool(&mut flow, "tclsh", &tclsh, cancelled, &mut capture_output)?
     };
+    drop(capture_output);
     if !status.success() {
         return Err(BuildError::ToolFailed {
             tool: if prepared.board.family() == FpgaFamily::Artix7 {
@@ -62,17 +121,7 @@ pub(crate) fn run_prepared(
             status,
         });
     }
-    let report = find_timing_report(&prepared.directory);
-    let timing = report
-        .as_ref()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|text| {
-            if prepared.board.family() == FpgaFamily::Artix7 {
-                parse_vivado_timing(&text)
-            } else {
-                parse_icecube_timing(&text)
-            }
-        });
+    let reports = read_build_reports(&prepared.directory, prepared.board, Some(&captured_output));
     let board_bin_destination = board_bin_path(&prepared.directory, prepared.board);
     let bitstream = find_bitstream(&prepared, &board_bin_destination)
         .map(|bitstream| {
@@ -94,7 +143,8 @@ pub(crate) fn run_prepared(
         prepared,
         status,
         bitstream,
-        timing,
+        timing: reports.timing,
+        utilization: reports.utilization,
     })
 }
 
@@ -140,6 +190,11 @@ fn find_timing_report(directory: &Path) -> Option<PathBuf> {
             || name.ends_with("_timing_summary_routed.rpt")
             || name.ends_with(".srr")
     })
+}
+
+fn find_utilization_report(directory: &Path) -> Option<PathBuf> {
+    find_file(directory, |name| name == "utilization_routed.rpt")
+        .or_else(|| find_file(directory, |name| name == "placer.log"))
 }
 
 fn find_bitstream(prepared: &PreparedBuild, board_bin_destination: &Path) -> Option<PathBuf> {
@@ -207,7 +262,7 @@ mod tests {
 
     use alchitry_boards::Board;
 
-    use super::{board_bin_path, find_bitstream, find_timing_report};
+    use super::{board_bin_path, find_bitstream, find_timing_report, find_utilization_report};
     use crate::PreparedBuild;
 
     #[test]
@@ -231,9 +286,11 @@ mod tests {
         let fresh_bitmap = bitmap_dir.join("alchitry_top_bitmap.bin");
         let stale_copy = root.join("alchitry_cu.bin");
         let timing = root.join("timing_summary_routed.rpt");
+        let utilization = root.join("placer.log");
         std::fs::write(&fresh_bitmap, "new").unwrap();
         std::fs::write(&stale_copy, "old").unwrap();
         std::fs::write(&timing, "WNS(ns): 0.1 TNS(ns): 0.0").unwrap();
+        std::fs::write(&utilization, "Device Utilization Summary").unwrap();
 
         let prepared = PreparedBuild {
             directory: root.clone(),
@@ -251,6 +308,7 @@ mod tests {
         };
         assert_eq!(find_bitstream(&prepared, &stale_copy), Some(fresh_bitmap));
         assert_eq!(find_timing_report(&root), Some(timing));
+        assert_eq!(find_utilization_report(&root), Some(utilization));
 
         std::fs::remove_dir_all(root).unwrap();
     }

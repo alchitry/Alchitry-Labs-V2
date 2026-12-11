@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use super::{
-    SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
+    BuildState, SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
     actions::ToggleBuildLogLineWrap, editor::minimal_text_edit,
 };
 
@@ -187,6 +187,155 @@ impl Render for ProjectSummaryPanel {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let hover_bg = theme.muted;
+        let (build_status, build_status_color, timing, utilization, build_started) =
+            match self.shared.last_build.borrow().clone() {
+                None => ("Not built".to_owned(), muted, None, None, false),
+                Some(BuildState::Running) => {
+                    ("Running".to_owned(), theme.warning, None, None, true)
+                }
+                Some(BuildState::Succeeded {
+                    timing,
+                    utilization,
+                }) => (
+                    "Succeeded".to_owned(),
+                    theme.success,
+                    timing,
+                    utilization,
+                    true,
+                ),
+                Some(BuildState::Previous {
+                    timing,
+                    utilization,
+                }) => (
+                    "Previous build".to_owned(),
+                    muted,
+                    timing,
+                    utilization,
+                    true,
+                ),
+                Some(BuildState::Failed(error)) => {
+                    (format!("Failed: {error}"), theme.danger, None, None, true)
+                }
+                Some(BuildState::Cancelled) => {
+                    ("Cancelled".to_owned(), theme.warning, None, None, true)
+                }
+            };
+        let status_line = div()
+            .id("summary-build-status")
+            .test_support()
+            .aria_label(format!("Build status: {build_status}"))
+            .text_color(build_status_color)
+            .child(format!("Build · {build_status}"));
+        let timing_line = if let Some(timing) = timing {
+            let mut label = format!(
+                "Timing {}",
+                if timing.constraints_met {
+                    "met"
+                } else {
+                    "not met"
+                }
+            );
+            if let Some(wns) = timing.wns_ns {
+                label.push_str(&format!(" · WNS {wns:.3} ns"));
+            }
+            if let Some(tns) = timing.tns_ns {
+                label.push_str(&format!(" · TNS {tns:.3} ns"));
+            }
+            Some(
+                div()
+                    .id("summary-timing")
+                    .test_support()
+                    .aria_label(label.clone())
+                    .text_color(if timing.constraints_met {
+                        theme.success
+                    } else {
+                        theme.danger
+                    })
+                    .child(label),
+            )
+        } else if build_started && matches!(build_status.as_str(), "Succeeded" | "Previous build") {
+            Some(
+                div()
+                    .id("summary-timing")
+                    .test_support()
+                    .aria_label("Timing report not found")
+                    .text_color(muted)
+                    .child("Timing report not found"),
+            )
+        } else {
+            None
+        };
+        let utilization_rows = utilization
+            .map(|summary| {
+                summary
+                    .resources
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, resource)| {
+                        let percent = resource.percent();
+                        let count = |value: f64| {
+                            if value.fract() == 0.0 {
+                                format!("{value:.0}")
+                            } else {
+                                format!("{value:.1}")
+                            }
+                        };
+                        let label = match (resource.available, percent) {
+                            (Some(available), Some(percent)) => format!(
+                                "{} {} / {} ({percent:.1}%)",
+                                resource.name,
+                                count(resource.used),
+                                count(available)
+                            ),
+                            (Some(available), None) => format!(
+                                "{} {} / {}",
+                                resource.name,
+                                count(resource.used),
+                                count(available)
+                            ),
+                            (None, _) => format!("{} {}", resource.name, count(resource.used)),
+                        };
+                        let bar_color = match percent {
+                            Some(percent) if percent >= 100.0 => theme.danger,
+                            Some(percent) if percent >= 80.0 => theme.warning,
+                            Some(_) => theme.success,
+                            None => muted,
+                        };
+                        let bar = div()
+                            .w(px(100.))
+                            .h(px(3.))
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32))
+                                    .bg(bar_color),
+                            );
+                        div()
+                            .id(format!("summary-utilization-{index}"))
+                            .test_support()
+                            .aria_label(label.clone())
+                            .flex()
+                            .flex_col()
+                            .gap_y_1()
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .px_2()
+                            .py_1()
+                            .child(label)
+                            .child(bar)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let build_section = div()
+            .flex()
+            .flex_col()
+            .gap_y_1()
+            .child(status_line.font_semibold())
+            .children(timing_line)
+            .child(div().flex().flex_wrap().gap_2().children(utilization_rows));
         let rows = problems.into_iter().enumerate().map(|(index, problem)| {
             let (label, color) = match problem.severity {
                 Severity::Error => ("Error", theme.danger),
@@ -250,6 +399,7 @@ impl Render for ProjectSummaryPanel {
             .min_h_0()
             .text_sm()
             .child(div().flex_none().px_3().pt_2().pb_1().child(header))
+            .child(div().flex_none().px_3().py_1().child(build_section))
             .child(
                 div()
                     .id("summary-problem-count")

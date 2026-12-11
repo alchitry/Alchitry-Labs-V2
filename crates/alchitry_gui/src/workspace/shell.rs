@@ -12,6 +12,7 @@ use crate::{
     project::ProjectSession,
     settings::{LineWrapTarget, SettingsStore},
 };
+use alchitry_build::read_build_reports;
 use alchitry_diagnostics::FileId;
 use alchitry_library::{Template, list_templates};
 use alchitry_project::NewFileKind;
@@ -31,8 +32,8 @@ use gpui_kit::{
 };
 
 use super::{
-    AlchitryDockRenderer, DocumentChanged, EditorTabPanel, EmptyEditorPanel, FrameRateTracker,
-    OutputPanel, ProjectPanel, ProjectSummaryPanel, SharedWorkspace,
+    AlchitryDockRenderer, BuildState, DocumentChanged, EditorTabPanel, EmptyEditorPanel,
+    FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel, SharedWorkspace,
     actions::{register_keybindings, register_menus},
     sash_handle_appearance,
 };
@@ -107,6 +108,7 @@ impl WorkspaceShell {
             diagnostics: Rc::new(RefCell::new(Vec::new())),
             status: Rc::new(RefCell::new("Ready".to_owned())),
             job_output: Rc::new(RefCell::new(Vec::new())),
+            last_build: Rc::new(RefCell::new(None)),
             editor_line_wrap: Rc::new(Cell::new(settings_store.line_wrap(LineWrapTarget::Editor))),
             build_log_line_wrap: Rc::new(Cell::new(
                 settings_store.line_wrap(LineWrapTarget::BuildLog),
@@ -626,6 +628,22 @@ impl WorkspaceShell {
         *self.shared.active_file.borrow_mut() = active_file;
         *self.shared.diagnostics.borrow_mut() = initial_diagnostics;
         self.shared.generation.set(generation);
+        let last_build = session.info.board.and_then(|board| {
+            let project_directory = session
+                .info
+                .path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let build_directory = project_directory.join("build");
+            build_directory.is_dir().then(|| {
+                let reports = read_build_reports(&build_directory, board, None);
+                BuildState::Previous {
+                    timing: reports.timing,
+                    utilization: reports.utilization,
+                }
+            })
+        });
+        *self.shared.last_build.borrow_mut() = last_build;
         let project_path = session.info.path.clone();
         *self.shared.session.borrow_mut() = Some(session);
         self.reset_editor_tabs(window, cx);

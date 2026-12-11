@@ -61,10 +61,11 @@ pub(super) fn vivado_script(
         }
     }
     script.push_str(&format!(
-        "synth_design -top {} -part {} -include_dirs [list {}]\nopt_design\nplace_design\nroute_design\nreport_timing_summary -file {} -max_paths 10\nset_property BITSTREAM.CONFIG.SPI_BUSWIDTH {} [current_design]\nwrite_bitstream -bin_file -force {}\n",
+        "synth_design -top {} -part {} -include_dirs [list {}]\nopt_design\nplace_design\nroute_design\nreport_utilization -file {}\nreport_timing_summary -file {} -max_paths 10\nset_property BITSTREAM.CONFIG.SPI_BUSWIDTH {} [current_design]\nwrite_bitstream -bin_file -force {}\n",
         tcl_text(top),
         board.fpga_part(),
         tcl(source_directory),
+        tcl(&project_directory.join("utilization_routed.rpt")),
         tcl(&project_directory.join("timing_summary_routed.rpt")),
         board.spi_bus_width(),
         tcl(&project_directory.join("alchitry.bit"))
@@ -264,6 +265,7 @@ mod tests {
         assert!(vivado.contains("read_ip [list {/build/cores/clk/clk.xci}]"));
         assert!(vivado.contains("alchitry.xdc"));
         assert!(vivado.contains("-include_dirs [list {/build/source}]"));
+        assert!(vivado.contains("report_utilization -file {/build/utilization_routed.rpt}"));
 
         let prj = icecube_project(Board::Cu, "M_top", &sources, Path::new("/build/constraint"));
         assert!(prj.contains("iCE40HX8K"));
