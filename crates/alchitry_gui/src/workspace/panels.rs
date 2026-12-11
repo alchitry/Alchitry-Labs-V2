@@ -208,7 +208,18 @@ impl Render for ProjectSummaryPanel {
                 .rounded_sm()
                 .cursor_pointer()
                 .hover(move |row| row.bg(hover_bg))
-                .child(div().flex_none().w(px(56.)).text_color(color).child(label))
+                // The label column scales with the window's rem size (which tracks the
+                // theme font size) so a larger UI font cannot split it onto two lines.
+                .child(
+                    div()
+                        .id(("summary-problem-label", index))
+                        .test_support()
+                        .flex_none()
+                        .w(rems(4.))
+                        .whitespace_nowrap()
+                        .text_color(color)
+                        .child(label),
+                )
                 .child(div().flex_1().min_w_0().child(problem.message))
                 .child(div().flex_none().text_color(muted).child(problem.location))
                 .on_click(move |_, window, cx| {

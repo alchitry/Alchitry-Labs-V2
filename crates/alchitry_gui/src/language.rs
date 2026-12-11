@@ -937,13 +937,15 @@ pub(super) fn matching_bracket_pair(
         }
     }
 
+    // Multi-character openers such as `c{`/`x{` span two bytes, so a caret
+    // landing inside the token still counts as touching the bracket.
     let left = tokens
         .iter()
-        .position(|token| token.range.end == cursor)
+        .position(|token| token.range.start < cursor && cursor <= token.range.end)
         .filter(|&index| pairs[index].is_some());
     let right = tokens
         .iter()
-        .position(|token| token.range.start == cursor)
+        .position(|token| token.range.start <= cursor && cursor < token.range.end)
         .filter(|&index| pairs[index].is_some());
     // Prefer the innermost pair: the right bracket only wins when both neighbours open a
     // group, e.g. `(|())`; otherwise the left one does, e.g. `(()|)` and `()|()`.
@@ -1367,6 +1369,36 @@ mod tests {
 
         let folds = lucid_fold_ranges(dup);
         assert!(folds.contains(&FoldRange::new(2, 5)));
+    }
+
+    #[test]
+    fn matching_bracket_pair_highlights_c_and_x_openers_with_caret_inside() {
+        let text = "module top () {\n    always {\n        a = c{1, 2}\n    }\n}\n";
+        let open = text.find("c{").unwrap();
+        let close = text.find('}').unwrap();
+        // A caret between `c` and `{` still highlights the pair.
+        assert_eq!(
+            matching_bracket_pair("lucid", text, open + 1),
+            Some((open..open + 2, close..close + 1))
+        );
+
+        let dup = "module top () {\n    always {\n        b = x{1, 2}\n    }\n}\n";
+        let dup_open = dup.find("x{").unwrap();
+        let dup_close = dup.find('}').unwrap();
+        assert_eq!(
+            matching_bracket_pair("lucid", dup, dup_open + 1),
+            Some((dup_open..dup_open + 2, dup_close..dup_close + 1))
+        );
+
+        // Single-character brackets are unaffected: the caret between `(` and `)`
+        // still matches from either side.
+        let parens = "module top () {\n    always {\n        led = clk\n    }\n}\n";
+        let open_paren = parens.find('(').unwrap();
+        let close_paren = parens.find(')').unwrap();
+        assert_eq!(
+            matching_bracket_pair("lucid", parens, open_paren + 1),
+            Some((open_paren..open_paren + 1, close_paren..close_paren + 1))
+        );
     }
 
     #[test]

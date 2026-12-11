@@ -816,7 +816,9 @@ pub(crate) fn run() {
             language::theme::LabsTheme::dark().apply(cx);
             register_keybindings(cx);
             register_menus(cx);
-            open_window(TitleBar::window_options(), cx, |window, cx| {
+            let mut window_options = TitleBar::window_options();
+            window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
+            open_window(window_options, cx, |window, cx| {
                 let shell = cx.new(|cx| WorkspaceShell::new(window, cx));
                 let weak_shell = shell.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {

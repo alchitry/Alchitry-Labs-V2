@@ -3444,6 +3444,45 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn project_summary_severity_label_column_scales_with_font_size(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        led = 8b0\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+    fs::write(&top_path, top_text).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(summary_id, window, cx);
+            });
+        });
+        window.render_frame(cx);
+
+        // The app theme bumps the base font size and the rem size grows with it, so the
+        // severity label column has to scale: "Warning" must stay on a single line.
+        let rem = window.rem_size();
+        assert_eq!(rem, px(24.), "expected the app's bumped font size");
+        let mut checked = 0;
+        let mut index = 0usize;
+        while let Some(label) = window.try_find(("summary-problem-label", index)) {
+            checked += 1;
+            assert!(
+                label.bounds().size.height < rem * 1.6,
+                "severity label {index} wrapped onto multiple lines: {:?}",
+                label.bounds()
+            );
+            index += 1;
+        }
+        assert!(checked > 0, "expected summary problem rows to render");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn line_wrap_toggles_for_editor_and_build_log_and_persists(cx: &mut TestAppContext) {
     use crate::{
         settings::LineWrapTarget,
