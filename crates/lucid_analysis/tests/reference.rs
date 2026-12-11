@@ -1,0 +1,463 @@
+use std::path::PathBuf;
+
+use alchitry_diagnostics::FileId;
+use lucid_analysis::{
+    AnalysisDatabase, Project, Scope, SourceFile,
+    eval::{EvalDiagnostic, Evaluator},
+    project_diagnostics,
+    value::{Bit, BitList, Constness, ExprInfo, Value, Width},
+};
+use lucid_syntax::{ast, parse};
+use num_bigint::BigInt;
+
+fn expression(source: &str) -> ast::Expr {
+    let parsed = parse(&format!(
+        "module m () {{\n    const RESULT = {source}\n}}\n"
+    ));
+    assert!(parsed.errors().is_empty(), "{}", parsed.debug_tree());
+    let module = parsed
+        .tree()
+        .items()
+        .find_map(|item| match item {
+            ast::Item::Module(module) => Some(module),
+            _ => None,
+        })
+        .unwrap();
+    module
+        .body()
+        .unwrap()
+        .stats()
+        .find_map(|stat| match stat {
+            ast::Stat::Const(constant) => constant.value(),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn evaluate(source: &str) -> (ExprInfo, Vec<EvalDiagnostic>) {
+    let expression = expression(source);
+    let mut diagnostics = Vec::new();
+    let value = Evaluator::new(&Scope::default(), &mut diagnostics).evaluate(&expression);
+    (value, diagnostics)
+}
+
+fn bits(info: &ExprInfo) -> &BitList {
+    match &info.value {
+        Value::Bits(bits) => bits,
+        value => panic!("expected bits, got {value:?}"),
+    }
+}
+
+fn integer(info: &ExprInfo) -> BigInt {
+    info.value
+        .integer()
+        .expect("expected a fully known integer")
+}
+
+fn analyze(source: &str) -> Vec<alchitry_diagnostics::Diagnostic> {
+    let parsed = parse(source);
+    assert!(parsed.errors().is_empty(), "{}", parsed.debug_tree());
+    let db = AnalysisDatabase::default();
+    let file = SourceFile::new(
+        &db,
+        FileId(0),
+        PathBuf::from("reference.luc"),
+        source.to_owned(),
+    );
+    project_diagnostics(
+        &db,
+        Project::new(&db, vec![file], Vec::new(), Vec::new(), None),
+    )
+}
+
+fn contains_code(diagnostics: &[alchitry_diagnostics::Diagnostic], code: &str) -> bool {
+    diagnostics.iter().any(|diagnostic| diagnostic.code == code)
+}
+
+#[test]
+fn evaluator_operator_precedence_and_values_match_reference_examples() {
+    for (source, expected) in [
+        ("5 + 2 * 6", 17),
+        ("(5 + 2) * 6", 42),
+        ("-2b11", -3),
+        ("~4b0101", 10),
+        ("!4b0101", 0),
+        ("4b0110 << 1", 12),
+        ("4b1100 >> 1", 6),
+        ("4b1100 & 4b1010", 8),
+        ("4b1100 | 4b1010", 14),
+        ("4b1100 ^ 4b1010", 6),
+        ("&4b1111", 1),
+        ("|4b0000", 0),
+        ("^4b0111", 1),
+        ("$signed(4b1111) < $signed(4b0001)", 1),
+        ("4b1111 < $signed(4b0001)", 0),
+        ("4d3 == 4d3", 1),
+        ("2 && 0", 0),
+        ("2 || 0", 1),
+        ("1 ? 4b1010 : 4b0101", 10),
+    ] {
+        let (value, diagnostics) = evaluate(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:#?}");
+        assert_eq!(integer(&value), BigInt::from(expected), "{source}");
+    }
+
+    let (shift, diagnostics) = evaluate("$signed(4b1100) >>> 1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&shift), BigInt::from(-2));
+    assert!(bits(&shift).signed);
+}
+
+#[test]
+fn concatenation_duplication_arrays_and_strings_preserve_reference_order() {
+    let (concat, diagnostics) = evaluate("c{4b1111, 4b0000}");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&concat), BigInt::from(240));
+    assert_eq!(concat.width(), Width::Bits(8));
+
+    let (dup, diagnostics) = evaluate("3x{2b11}");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&dup), BigInt::from(63));
+
+    let (array, diagnostics) = evaluate("{2d2, 2d1, 2d0}");
+    assert!(diagnostics.is_empty());
+    assert_eq!(array.width(), Width::Array(3, Box::new(Width::Bits(2))));
+    let Value::Array(values) = &array.value else {
+        panic!("expected array value")
+    };
+    assert_eq!(values[0].as_bigint(false), Some(BigInt::from(0)));
+    assert_eq!(values[1].as_bigint(false), Some(BigInt::from(1)));
+    assert_eq!(values[2].as_bigint(false), Some(BigInt::from(2)));
+
+    let (text, diagnostics) = evaluate("\"Hi\"");
+    assert!(diagnostics.is_empty());
+    let Value::Array(characters) = &text.value else {
+        panic!("expected string array")
+    };
+    assert_eq!(characters[0].as_bigint(false), Some(BigInt::from(b'i')));
+}
+
+#[test]
+fn evaluator_literal_widths_unknown_padding_and_truncation_match_reference() {
+    let (unknown, diagnostics) = evaluate("b01xz");
+    assert!(diagnostics.is_empty());
+    assert_eq!(
+        bits(&unknown).bits,
+        vec![Bit::Bz, Bit::Bx, Bit::B1, Bit::B0]
+    );
+
+    let (padded, diagnostics) = evaluate("12hx0");
+    assert!(diagnostics.is_empty());
+    assert_eq!(bits(&padded).bits.len(), 12);
+    assert!(bits(&padded).bits[4..8].iter().all(|bit| *bit == Bit::Bx));
+    assert!(bits(&padded).bits[8..].iter().all(|bit| *bit == Bit::B0));
+
+    let (z_padded, diagnostics) = evaluate("12hz0");
+    assert!(diagnostics.is_empty());
+    assert!(bits(&z_padded).bits[4..8].iter().all(|bit| *bit == Bit::Bz));
+
+    let (truncated, diagnostics) = evaluate("4d300");
+    assert_eq!(integer(&truncated), BigInt::from(12));
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "L0205");
+}
+
+#[test]
+fn evaluator_builtins_and_fixed_point_examples_match_reference() {
+    for (source, expected) in [
+        ("$clog2(1024)", 10),
+        ("$cdiv(7, 2)", 4),
+        ("$pow(3, 4)", 81),
+        ("$fixed_point(3.14, 8, 4)", 50),
+        ("$c_fixed_point(3.14, 8, 4)", 51),
+        ("$f_fixed_point(3.14, 8, 4)", 50),
+    ] {
+        let (value, diagnostics) = evaluate(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:#?}");
+        assert_eq!(integer(&value), BigInt::from(expected), "{source}");
+    }
+
+    let (positive_cdiv, diagnostics) = evaluate("$cdiv(7, 2)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(positive_cdiv.width(), Width::Bits(3));
+    assert!(!bits(&positive_cdiv).signed);
+    assert_eq!(integer(&positive_cdiv), BigInt::from(4));
+
+    let (negative_cdiv, diagnostics) = evaluate("$cdiv(-8d7, 8d2)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(negative_cdiv.width(), Width::Bits(3));
+    assert!(bits(&negative_cdiv).signed);
+    assert_eq!(integer(&negative_cdiv), BigInt::from(-3));
+
+    let (resized, diagnostics) = evaluate("$resize($signed(4b1000), 8)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(resized.width(), Width::Bits(8));
+    assert_eq!(integer(&resized), BigInt::from(-8));
+    assert!(bits(&resized).signed);
+
+    let (built, diagnostics) = evaluate("$build(b111000, 2)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(built.width(), Width::Array(2, Box::new(Width::Bits(3))));
+    let (reversed, diagnostics) = evaluate("$reverse(4b1000)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&reversed), BigInt::from(1));
+
+    let (is_sim, diagnostics) = evaluate("$is_sim()");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&is_sim), BigInt::from(0));
+    assert_eq!(is_sim.constness, Constness::Fixed);
+}
+
+#[test]
+fn width_builtin_reports_total_bits_for_multidimensional_arrays() {
+    let (value, diagnostics) = evaluate("$width({4b0, 4b0})");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&value), BigInt::from(8));
+}
+
+#[test]
+fn evaluator_reports_test_only_functions_as_unsupported() {
+    for source in ["$tick()", "$silent_tick()", "$assert(1)", "$print(1)"] {
+        let (_, diagnostics) = evaluate(source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "L0003"),
+            "{source}: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn parameter_constraints_later_references_and_outer_array_compatibility_are_checked() {
+    let constrained = analyze(
+        "module child #(W = 8 : W > 4) (output o) {\n    always {\n        o = 0\n    }\n}\nmodule top (output o) {\n    child c (#W(2), .o(o))\n}\n",
+    );
+    assert!(contains_code(&constrained, "L0410"), "{constrained:#?}");
+
+    let later_parameter = analyze("module child #(A = 1 : A < B, B = 2) (output o) {}\n");
+    assert!(
+        contains_code(&later_parameter, "L0110"),
+        "{later_parameter:#?}"
+    );
+
+    let compatible = analyze(
+        "module child #(PARAM = {{8d1, 8d2}, {8d3, 8d4}, {8d5, 8d6}}) (output o) {\n    always {\n        o = PARAM[0][0][0]\n    }\n}\nmodule top (output o) {\n    child c (#PARAM({{8d1, 8d2}, {8d3, 8d4}}), .o(o))\n}\n",
+    );
+    assert!(!contains_code(&compatible, "L0201"), "{compatible:#?}");
+
+    let incompatible = analyze(
+        "module child #(PARAM = {{8d1, 8d2}, {8d3, 8d4}, {8d5, 8d6}}) (output o) {\n    always {\n        o = PARAM[0][0][0]\n    }\n}\nmodule top (output o) {\n    child c (#PARAM({{8d1, 8d2, 8d3}, {8d4, 8d5, 8d6}}), .o(o))\n}\n",
+    );
+    assert!(contains_code(&incompatible, "L0201"), "{incompatible:#?}");
+
+    let bit_width_mismatch = analyze(
+        "module child #(PARAM = {8d1, 8d2, 8d3}) (output o) {}\nmodule top (output o) {\n    child c (#PARAM({4d1, 4d2}), .o(o))\n}\n",
+    );
+    assert!(!contains_code(&bit_width_mismatch, "L0201"));
+
+    let instance_array_compatible = analyze(
+        "module child #(PARAM = 8d0) (output o[8]) {\n    always {\n        o = PARAM\n    }\n}\nmodule top (output o[4][8]) {\n    child c[4] (#PARAM({8d1, 8d2, 8d3, 8d4}), .o(o))\n}\n",
+    );
+    assert!(
+        !contains_code(&instance_array_compatible, "L0201"),
+        "{instance_array_compatible:#?}"
+    );
+
+    let instance_array_incompatible = analyze(
+        "module child #(PARAM = 8d0) (output o[8]) {\n    always {\n        o = PARAM\n    }\n}\nmodule top (output o[4][8]) {\n    child c[4] (#PARAM({8d1, 8d2, 8d3}), .o(o))\n}\n",
+    );
+    assert!(
+        contains_code(&instance_array_incompatible, "L0201"),
+        "{instance_array_incompatible:#?}"
+    );
+
+    let missing_required = analyze(
+        "module child #(W ~ 8) (output o) {}\nmodule top (output o) {\n    child c (.o(o))\n}\n",
+    );
+    assert!(!contains_code(&missing_required, "L0402"));
+}
+
+#[test]
+fn connection_blocks_dff_holds_and_reset_rules_are_analyzed() {
+    let valid_connections = analyze(
+        "module child #(P = 8d0) (input i, output o[8]) {\n    always { o = P + i; }\n}\nmodule top (input clk, input rst, input i, output o[8][8]) {\n    #P(10) {\n        child a[8] (.i(i))\n    }\n    .clk(clk) {\n        .rst(rst) { dff state[8]; }\n    }\n    always { o = a.o; }\n}\n",
+    );
+    assert!(
+        !contains_code(&valid_connections, "L0411"),
+        "{valid_connections:#?}"
+    );
+
+    let implicit_hold = analyze(
+        "module top (input clk, input button_pressed, output o[8]) {\n    dff state[8] (.clk(clk))\n    always {\n        if (button_pressed) { state.d = state.q + 1; }\n        o = state.q;\n    }\n}\n",
+    );
+    assert!(
+        !contains_code(&implicit_hold, "L0509"),
+        "{implicit_hold:#?}"
+    );
+
+    let conflicting_resets = analyze(
+        "module top (input clk, input rst, input arst) {\n    dff state (.clk(clk), .rst(rst), .arst(arst));\n}\n",
+    );
+    assert!(
+        contains_code(&conflicting_resets, "L0412"),
+        "{conflicting_resets:#?}"
+    );
+}
+
+#[test]
+fn driver_read_only_and_latch_rules_match_reference_diagnostics() {
+    let latch = analyze(
+        "module top (input enable, output o) {\n    sig value\n    always {\n        if (enable) {\n            value = 1\n        }\n        o = value\n    }\n}\n",
+    );
+    assert!(contains_code(&latch, "L0513"), "{latch:#?}");
+    assert!(contains_code(&latch, "L0514"), "{latch:#?}");
+
+    let multiple_drivers = analyze(
+        "module top (output o) {\n    sig value\n    always {\n        value = 0\n    }\n    always {\n        value = 1\n        o = value\n    }\n}\n",
+    );
+    assert!(
+        contains_code(&multiple_drivers, "L0512"),
+        "{multiple_drivers:#?}"
+    );
+
+    let read_only = analyze(
+        "module top (input i, output o) {\n    always {\n        i = 1\n        o = i\n    }\n}\n",
+    );
+    assert!(contains_code(&read_only, "L0303"), "{read_only:#?}");
+
+    let inout_mismatch = analyze(
+        "module child (inout pin) {}\nmodule top (input x) {\n    sig internal\n    child c (.pin(internal))\n    always { internal = x; }\n}\n",
+    );
+    assert!(
+        contains_code(&inout_mismatch, "L0408"),
+        "{inout_mismatch:#?}"
+    );
+
+    let partial_assignment =
+        analyze("module top (output value[8]) {\n    always {\n        value[0] = 1\n    }\n}\n");
+    assert!(
+        !contains_code(&partial_assignment, "L0513"),
+        "{partial_assignment:#?}"
+    );
+
+    let internal_high_impedance = analyze(
+        "module top (output o) {\n    sig internal\n    always {\n        internal = 1bz\n        o = internal\n    }\n}\n",
+    );
+    assert!(
+        internal_high_impedance.is_empty(),
+        "{internal_high_impedance:#?}"
+    );
+
+    let port_width_mismatch = analyze(
+        "module child (input data[8]) {}\nmodule top (input data[4]) {\n    child c (.data(data))\n}\n",
+    );
+    assert!(!contains_code(&port_width_mismatch, "L0201"));
+}
+
+#[test]
+fn naming_enum_struct_and_struct_literal_rules_are_checked() {
+    let names = analyze(
+        "global lowerGlobal {\n    const A = 1\n}\nglobal UPPER {\n    const A = 1\n}\nglobal GoodGlobal {\n    const bad = 1\n}\nmodule top (output o) {\n    enum states { IDLE }\n    enum States { idle }\n    struct Color { R[8] }\n    struct color { r[8], r[8] }\n    const BadConst = 1\n    sig Bad\n    dff BadDff (.clk(o))\n    always {\n        o = 0\n    }\n}\n",
+    );
+    assert!(contains_code(&names, "L0104"), "{names:#?}");
+    assert!(contains_code(&names, "L0301"), "{names:#?}");
+    assert!(contains_code(&names, "L0302"), "{names:#?}");
+
+    let enum_uses = analyze(
+        "module top (input clk, output o[2]) {\n    enum States { IDLE, RUN, STOP }\n    dff state[$width(States)] (#INIT(States.RUN), .clk(clk))\n    always {\n        case (state.q) {\n            States.IDLE: state.d = States.RUN\n            States.RUN: state.d = States.STOP\n            default: state.d = States.IDLE\n        }\n        o = state.q;\n    }\n}\n",
+    );
+    assert!(!contains_code(&enum_uses, "L0110"), "{enum_uses:#?}");
+
+    let struct_array = analyze(
+        "module top (output o, output p[8]) {\n    struct color { r[8], g[8], b[8] }\n    sig colors[16]<color>\n    always {\n        o = colors[2].g[0]\n        p = colors[9].r\n    }\n}\n",
+    );
+    assert!(!contains_code(&struct_array, "L0201"), "{struct_array:#?}");
+
+    let missing_member = analyze(
+        "module top (output o[24]) {\n    struct color { red[8], green[8], blue[8] }\n    const GOLD = <color>(.red(250), .green(172))\n    always { o = $flatten(GOLD); }\n}\n",
+    );
+    assert!(
+        contains_code(&missing_member, "L0201"),
+        "{missing_member:#?}"
+    );
+}
+
+#[test]
+fn flatten_rejects_struct_values_despite_reference_support() {
+    let diagnostics = analyze(
+        "module top () {\n    struct color { red[8], green[8] }\n    const COLOR = <color>(.red(8d1), .green(8d2))\n    const FLAT = $flatten(COLOR)\n}\n",
+    );
+    assert!(contains_code(&diagnostics, "L0204"), "{diagnostics:#?}");
+}
+
+#[test]
+fn constant_repeat_case_selector_and_dimension_rules_are_checked() {
+    let duplicate_case = analyze(
+        "module top (output o) {\n    always {\n        case (1) {\n            0: o = 0\n            0: o = 1;\n        }\n    }\n}\n",
+    );
+    assert!(
+        contains_code(&duplicate_case, "L0310"),
+        "{duplicate_case:#?}"
+    );
+
+    let nonconstant_repeat = analyze(
+        "module top (input count, output o) {\n    always {\n        repeat(i, count) { o = i; }\n    }\n}\n",
+    );
+    assert!(
+        contains_code(&nonconstant_repeat, "L0202"),
+        "{nonconstant_repeat:#?}"
+    );
+
+    let nonconstant_duplication = analyze(
+        "module top (input a[4], input count[2], output o[8]) {\n    always { o = count x{a}; }\n}\n",
+    );
+    assert!(
+        contains_code(&nonconstant_duplication, "L0202"),
+        "{nonconstant_duplication:#?}"
+    );
+
+    let reversed_range =
+        analyze("module top (input a[8], output o[4]) {\n    always { o = a[0:3]; }\n}\n");
+    assert!(
+        contains_code(&reversed_range, "L0203"),
+        "{reversed_range:#?}"
+    );
+
+    let dynamic_fixed_width = analyze(
+        "module top (input a[8], input size[3], output o[3]) {\n    always { o = a[0+:size]; }\n}\n",
+    );
+    assert!(
+        contains_code(&dynamic_fixed_width, "L0202"),
+        "{dynamic_fixed_width:#?}"
+    );
+
+    let negative_index =
+        analyze("module top (input a[8], output o) {\n    always { o = a[-9]; }\n}\n");
+    assert!(
+        contains_code(&negative_index, "L0203"),
+        "{negative_index:#?}"
+    );
+
+    let dimensions = analyze(
+        "module top (input a[2][4], input b[2][4], output o[2][4], output p[8]) {\n    always {\n        o = -a\n        p = a >> b;\n    }\n}\n",
+    );
+    assert!(contains_code(&dimensions, "L0201"), "{dimensions:#?}");
+}
+
+#[test]
+fn testbench_constructs_keep_the_unsupported_reference_diagnostic() {
+    let source = "testbench tb {\n    sig clk\n    test t { clk = 0 }\n}\n";
+    let db = AnalysisDatabase::default();
+    let file = SourceFile::new(
+        &db,
+        FileId(0),
+        PathBuf::from("reference_testbench.luc"),
+        source.to_owned(),
+    );
+    let diagnostics = project_diagnostics(
+        &db,
+        Project::new(&db, vec![file], Vec::new(), Vec::new(), None),
+    );
+    assert!(contains_code(&diagnostics, "L0002"), "{diagnostics:#?}");
+}

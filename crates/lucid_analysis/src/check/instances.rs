@@ -595,14 +595,29 @@ fn parameter_width_compatible(
     default_width: &Width,
     actual_width: &Width,
 ) -> bool {
-    if array_sizes.is_empty() || actual_width.is_simple() {
-        return default_width.can_assign(actual_width);
+    let parameter_width = if array_sizes.is_empty() || actual_width.is_simple() {
+        actual_width
+    } else {
+        let Some(width) = strip_instance_dimensions(actual_width, array_sizes) else {
+            return false;
+        };
+        width
+    };
+    match default_width {
+        Width::Array(_, element) => {
+            Width::UnknownArray(element.clone()).can_assign(parameter_width)
+        }
+        _ => default_width.can_assign(parameter_width),
     }
-    let expected = array_sizes
-        .iter()
-        .rev()
-        .fold(default_width.clone(), |width, size| {
-            Width::Array(*size, Box::new(width))
-        });
-    expected.can_assign(actual_width)
+}
+
+fn strip_instance_dimensions<'a>(width: &'a Width, sizes: &[u32]) -> Option<&'a Width> {
+    let mut width = width;
+    for size in sizes {
+        match width {
+            Width::Array(actual_size, element) if actual_size == size => width = element,
+            _ => return None,
+        }
+    }
+    Some(width)
 }

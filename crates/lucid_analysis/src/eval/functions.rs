@@ -423,8 +423,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             quotient
         };
         let width = BitList::minimum_bits(&result);
+        let signed = result.sign() == num_bigint::Sign::Minus;
         ExprInfo::new(
-            Value::Bits(BitList::from_bigint(&result, width, true)),
+            Value::Bits(BitList::from_bigint(&result, width, signed)),
             constness,
         )
     }
