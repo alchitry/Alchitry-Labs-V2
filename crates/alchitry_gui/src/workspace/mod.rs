@@ -10,11 +10,12 @@ mod settings_workflows;
 mod shared;
 mod shell;
 mod smooth_scroll;
+mod symbol_hover;
 mod toolbar;
 
 #[cfg(test)]
-pub(crate) use actions::register_keybindings;
-pub(crate) use dock_skin::AlchitryDockRenderer;
+pub(crate) use actions::{ToggleBuildLogLineWrap, ToggleEditorLineWrap, register_keybindings};
+pub(crate) use dock_skin::{AlchitryDockRenderer, sash_handle_appearance};
 pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel};
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;

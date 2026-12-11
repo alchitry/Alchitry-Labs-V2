@@ -16,6 +16,8 @@ pub enum LucidSymbolKey {
     Local(FileId, TextRange),
     Global(String, String),
     GlobalEnumVariant(String, String, String),
+    LocalStructMember(FileId, TextRange),
+    GlobalStructMember(String, String, String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -41,10 +43,19 @@ enum LocalKind {
     Other,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum StructRef {
+    Local(String),
+    Global(String, String),
+}
+
+type StructMemberMap = HashMap<String, (LucidSymbolKey, Option<StructRef>)>;
+
 #[derive(Default)]
 struct ModuleMembers {
     ports: HashSet<String>,
     params: HashSet<String>,
+    port_structs: HashMap<String, StructRef>,
 }
 
 struct ModuleRecord {
@@ -53,7 +64,10 @@ struct ModuleRecord {
     name: String,
     params: HashMap<String, LucidSymbolKey>,
     ports: HashMap<String, LucidSymbolKey>,
+    port_structs: HashMap<String, StructRef>,
     locals: HashMap<String, LocalSymbol>,
+    local_structs: HashMap<String, StructRef>,
+    struct_members: HashMap<String, StructMemberMap>,
     enum_variants: HashMap<String, HashMap<String, LucidSymbolKey>>,
     repeat_vars: HashMap<TextRange, RepeatVariable>,
 }
@@ -73,6 +87,8 @@ struct GlobalRecord {
 struct GlobalIndex {
     entities: HashMap<String, HashMap<String, LucidSymbolKey>>,
     enum_variants: HashMap<(String, String), HashMap<String, LucidSymbolKey>>,
+    struct_members: HashMap<(String, String), StructMemberMap>,
+    const_structs: HashMap<(String, String), StructRef>,
 }
 
 impl GlobalIndex {
@@ -105,6 +121,31 @@ impl GlobalIndex {
         key
     }
 
+    fn insert_struct_member(
+        &mut self,
+        namespace: &str,
+        struct_name: &str,
+        member_name: &str,
+        nested_struct: Option<StructRef>,
+    ) -> LucidSymbolKey {
+        let key = LucidSymbolKey::GlobalStructMember(
+            namespace.to_owned(),
+            struct_name.to_owned(),
+            member_name.to_owned(),
+        );
+        self.struct_members
+            .entry((namespace.to_owned(), struct_name.to_owned()))
+            .or_default()
+            .entry(member_name.to_owned())
+            .or_insert_with(|| (key.clone(), nested_struct));
+        key
+    }
+
+    fn insert_const_struct(&mut self, namespace: &str, name: &str, struct_ref: StructRef) {
+        self.const_structs
+            .insert((namespace.to_owned(), name.to_owned()), struct_ref);
+    }
+
     fn entity(&self, namespace: &str, name: &str) -> Option<&LucidSymbolKey> {
         self.entities.get(namespace)?.get(name)
     }
@@ -118,6 +159,22 @@ impl GlobalIndex {
         self.enum_variants
             .get(&(namespace.to_owned(), enum_name.to_owned()))?
             .get(variant)
+    }
+
+    fn struct_member(
+        &self,
+        namespace: &str,
+        struct_name: &str,
+        member_name: &str,
+    ) -> Option<&(LucidSymbolKey, Option<StructRef>)> {
+        self.struct_members
+            .get(&(namespace.to_owned(), struct_name.to_owned()))?
+            .get(member_name)
+    }
+
+    fn const_struct(&self, namespace: &str, name: &str) -> Option<&StructRef> {
+        self.const_structs
+            .get(&(namespace.to_owned(), name.to_owned()))
     }
 
     fn has_namespace(&self, namespace: &str) -> bool {
@@ -192,6 +249,7 @@ pub fn project_lucid_symbols(db: &dyn Db, project: Project) -> Vec<LucidSymbolOc
                         .iter()
                         .map(|param| param.name.clone())
                         .collect(),
+                    port_structs: HashMap::new(),
                 },
             );
         }
@@ -232,7 +290,10 @@ fn module_record(
         name,
         params: HashMap::new(),
         ports: HashMap::new(),
+        port_structs: HashMap::new(),
         locals: HashMap::new(),
+        local_structs: HashMap::new(),
+        struct_members: HashMap::new(),
         enum_variants: HashMap::new(),
         repeat_vars: HashMap::new(),
     };
@@ -256,7 +317,17 @@ fn module_record(
                 && let Some((text, range)) = name_info(&name)
             {
                 let key = LucidSymbolKey::Port(record.name.clone(), text.clone());
-                record.ports.entry(text).or_insert_with(|| key.clone());
+                record
+                    .ports
+                    .entry(text.clone())
+                    .or_insert_with(|| key.clone());
+                if let Some(struct_ref) = port
+                    .width()
+                    .and_then(|width| width.struct_type())
+                    .and_then(|struct_type| parse_struct_type_ref(&struct_type, None))
+                {
+                    record.port_structs.entry(text).or_insert(struct_ref);
+                }
                 if emit_declarations {
                     push_occurrence(occurrences, file, range, key, true);
                 }
@@ -269,6 +340,15 @@ fn module_record(
         match node.kind() {
             SyntaxKind::SIG_DEC => {
                 if let Some(dec) = ast::SigDec::cast(node.clone()) {
+                    if let Some(name) = dec.name()
+                        && let Some((text, _)) = name_info(&name)
+                        && let Some(struct_ref) = dec
+                            .width()
+                            .and_then(|width| width.struct_type())
+                            .and_then(|struct_type| parse_struct_type_ref(&struct_type, None))
+                    {
+                        record.local_structs.entry(text).or_insert(struct_ref);
+                    }
                     add_local(
                         file,
                         dec.name(),
@@ -281,6 +361,15 @@ fn module_record(
             }
             SyntaxKind::DFF_DEC => {
                 if let Some(dec) = ast::DffDec::cast(node.clone()) {
+                    if let Some(name) = dec.name()
+                        && let Some((text, _)) = name_info(&name)
+                        && let Some(struct_ref) = dec
+                            .width()
+                            .and_then(|width| width.struct_type())
+                            .and_then(|struct_type| parse_struct_type_ref(&struct_type, None))
+                    {
+                        record.local_structs.entry(text).or_insert(struct_ref);
+                    }
                     add_local(
                         file,
                         dec.name(),
@@ -293,6 +382,14 @@ fn module_record(
             }
             SyntaxKind::CONST_DEC => {
                 if let Some(dec) = ast::ConstDec::cast(node.clone()) {
+                    if let Some(name) = dec.name()
+                        && let Some((text, _)) = name_info(&name)
+                        && let Some(ast::Expr::StructConst(struct_const)) = dec.value()
+                        && let Some(struct_type) = struct_const.struct_type()
+                        && let Some(struct_ref) = parse_struct_type_ref(&struct_type, None)
+                    {
+                        record.local_structs.entry(text).or_insert(struct_ref);
+                    }
                     add_local(
                         file,
                         dec.name(),
@@ -342,6 +439,33 @@ fn module_record(
                         emit_declarations,
                         occurrences,
                     );
+                    if let Some(struct_name) = dec
+                        .name()
+                        .and_then(|name| name_info(&name))
+                        .map(|(text, _)| text)
+                    {
+                        let mut members = HashMap::new();
+                        for member in dec.members() {
+                            if let Some(name) = member.name()
+                                && let Some((member_text, member_range)) = name_info(&name)
+                            {
+                                let nested = member
+                                    .width()
+                                    .and_then(|width| width.struct_type())
+                                    .and_then(|struct_type| {
+                                        parse_struct_type_ref(&struct_type, None)
+                                    });
+                                let key = LucidSymbolKey::LocalStructMember(file, member_range);
+                                members
+                                    .entry(member_text)
+                                    .or_insert_with(|| (key.clone(), nested));
+                                if emit_declarations {
+                                    push_occurrence(occurrences, file, member_range, key, true);
+                                }
+                            }
+                        }
+                        record.struct_members.entry(struct_name).or_insert(members);
+                    }
                 }
             }
             SyntaxKind::MODULE_INST => {
@@ -448,6 +572,13 @@ fn index_global(
                     && let Some((text, range)) = name_info(&name)
                 {
                     let key = globals.insert(&namespace, &text);
+                    if let Some(ast::Expr::StructConst(struct_const)) = dec.value()
+                        && let Some(struct_type) = struct_const.struct_type()
+                        && let Some(struct_ref) =
+                            parse_struct_type_ref(&struct_type, Some(&namespace))
+                    {
+                        globals.insert_const_struct(&namespace, &text, struct_ref);
+                    }
                     if emit_declarations {
                         push_occurrence(occurrences, file, range, key, true);
                     }
@@ -460,6 +591,27 @@ fn index_global(
                     let key = globals.insert(&namespace, &text);
                     if emit_declarations {
                         push_occurrence(occurrences, file, range, key, true);
+                    }
+                    for member in dec.members() {
+                        if let Some(member_name) = member.name()
+                            && let Some((member_text, member_range)) = name_info(&member_name)
+                        {
+                            let nested = member
+                                .width()
+                                .and_then(|width| width.struct_type())
+                                .and_then(|struct_type| {
+                                    parse_struct_type_ref(&struct_type, Some(&namespace))
+                                });
+                            let member_key = globals.insert_struct_member(
+                                &namespace,
+                                &text,
+                                &member_text,
+                                nested,
+                            );
+                            if emit_declarations {
+                                push_occurrence(occurrences, file, member_range, member_key, true);
+                            }
+                        }
                     }
                 }
             }
@@ -516,6 +668,16 @@ fn collect_module_references(
         }
         if let Some(struct_type) = ast::StructType::cast(node.clone()) {
             collect_struct_type_reference(record, &struct_type, globals, occurrences);
+        }
+        if let Some(struct_const) = ast::StructConst::cast(node.clone()) {
+            collect_struct_const_member_references(
+                record.file,
+                Some(record),
+                None,
+                &struct_const,
+                globals,
+                occurrences,
+            );
         }
         if let Some(inst) = ast::ModuleInst::cast(node.clone()) {
             if let Some(name) = inst.module_name()
@@ -582,6 +744,9 @@ fn collect_signal_reference(
         return;
     }
 
+    let mut current_struct: Option<StructRef> = None;
+    let mut next_idx = 1usize;
+
     if let Some(local) = record.locals.get(&first_text) {
         push_occurrence(
             occurrences,
@@ -602,9 +767,16 @@ fn collect_signal_reference(
                         occurrences,
                         record.file,
                         range,
-                        LucidSymbolKey::Port(module.clone(), port_name),
+                        LucidSymbolKey::Port(module.clone(), port_name.clone()),
                         false,
                     );
+                    if let Some(struct_ref) = module_members
+                        .get(module)
+                        .and_then(|members| members.port_structs.get(&port_name))
+                    {
+                        current_struct = Some(struct_ref.clone());
+                        next_idx = 2;
+                    }
                 }
             }
             LocalKind::Enum => {
@@ -618,19 +790,34 @@ fn collect_signal_reference(
                     push_occurrence(occurrences, record.file, range, variant_key.clone(), false);
                 }
             }
-            LocalKind::Dff | LocalKind::Struct | LocalKind::Other => {}
+            LocalKind::Dff => {
+                if let Some(struct_ref) = record.local_structs.get(&first_text)
+                    && names
+                        .get(1)
+                        .and_then(name_info)
+                        .is_some_and(|(name, _)| matches!(name.as_str(), "q" | "d"))
+                {
+                    current_struct = Some(struct_ref.clone());
+                    next_idx = 2;
+                }
+            }
+            LocalKind::Other => {
+                if let Some(struct_ref) = record.local_structs.get(&first_text) {
+                    current_struct = Some(struct_ref.clone());
+                    next_idx = 1;
+                }
+            }
+            LocalKind::Struct => {}
         }
-        return;
-    }
-    if let Some(key) = record.params.get(&first_text) {
+    } else if let Some(key) = record.params.get(&first_text) {
         push_occurrence(occurrences, record.file, first_range, key.clone(), false);
-        return;
-    }
-    if let Some(key) = record.ports.get(&first_text) {
+    } else if let Some(key) = record.ports.get(&first_text) {
         push_occurrence(occurrences, record.file, first_range, key.clone(), false);
-        return;
-    }
-    if globals.has_namespace(&first_text)
+        if let Some(struct_ref) = record.port_structs.get(&first_text) {
+            current_struct = Some(struct_ref.clone());
+            next_idx = 1;
+        }
+    } else if globals.has_namespace(&first_text)
         && let Some(second) = names.get(1)
         && let Some((second_text, range)) = name_info(second)
         && let Some(key) = globals.entity(&first_text, &second_text)
@@ -647,7 +834,27 @@ fn collect_signal_reference(
                 variant_key.clone(),
                 false,
             );
+        } else if let Some(struct_ref) = globals.const_struct(&first_text, &second_text) {
+            current_struct = Some(struct_ref.clone());
+            next_idx = 2;
         }
+    }
+
+    while let Some(struct_ref) = current_struct
+        && let Some(member_ast) = names.get(next_idx)
+        && let Some((member_name, member_range)) = name_info(member_ast)
+        && let Some((member_key, nested_struct)) =
+            resolve_struct_member(Some(record), globals, &struct_ref, &member_name)
+    {
+        push_occurrence(
+            occurrences,
+            record.file,
+            member_range,
+            member_key.clone(),
+            false,
+        );
+        current_struct = nested_struct.clone();
+        next_idx += 1;
     }
 }
 
@@ -775,6 +982,11 @@ fn collect_global_references(
     globals: &GlobalIndex,
     occurrences: &mut Vec<LucidSymbolOccurrence>,
 ) {
+    let global_namespace = record
+        .global
+        .name()
+        .and_then(|name| name_info(&name))
+        .map(|(text, _)| text);
     for node in record.global.syntax().descendants() {
         if let Some(signal) = ast::Signal::cast(node.clone()) {
             let names: Vec<_> = signal.names().collect();
@@ -796,18 +1008,128 @@ fn collect_global_references(
                         variant_key.clone(),
                         false,
                     );
+                } else if let Some(mut current_struct) = globals.const_struct(&namespace, &entity) {
+                    for member_ast in rest {
+                        let Some((member_name, member_range)) = name_info(member_ast) else {
+                            break;
+                        };
+                        let Some((member_key, nested)) =
+                            resolve_struct_member(None, globals, current_struct, &member_name)
+                        else {
+                            break;
+                        };
+                        push_occurrence(
+                            occurrences,
+                            record.file,
+                            member_range,
+                            member_key.clone(),
+                            false,
+                        );
+                        let Some(nested) = nested.as_ref() else {
+                            break;
+                        };
+                        current_struct = nested;
+                    }
                 }
             }
         }
+        if let Some(struct_const) = ast::StructConst::cast(node.clone()) {
+            collect_struct_const_member_references(
+                record.file,
+                None,
+                global_namespace.as_deref(),
+                &struct_const,
+                globals,
+                occurrences,
+            );
+        }
         if let Some(struct_type) = ast::StructType::cast(node) {
             let names: Vec<_> = struct_type.names().collect();
-            if let [namespace, entity] = names.as_slice()
-                && let Some((namespace, _)) = name_info(namespace)
-                && let Some((entity, range)) = name_info(entity)
-                && let Some(key) = globals.entity(&namespace, &entity)
-            {
-                push_occurrence(occurrences, record.file, range, key.clone(), false);
+            match names.as_slice() {
+                [entity] if global_namespace.is_some() => {
+                    let ns = global_namespace.as_deref().unwrap_or_default();
+                    if let Some((entity, range)) = name_info(entity)
+                        && let Some(key) = globals.entity(ns, &entity)
+                    {
+                        push_occurrence(occurrences, record.file, range, key.clone(), false);
+                    }
+                }
+                [namespace, entity] => {
+                    if let Some((namespace, _)) = name_info(namespace)
+                        && let Some((entity, range)) = name_info(entity)
+                        && let Some(key) = globals.entity(&namespace, &entity)
+                    {
+                        push_occurrence(occurrences, record.file, range, key.clone(), false);
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+}
+
+fn parse_struct_type_ref(
+    struct_type: &ast::StructType,
+    current_global: Option<&str>,
+) -> Option<StructRef> {
+    let names: Vec<_> = struct_type.names().collect();
+    match names.as_slice() {
+        [name] => {
+            let (name, _) = name_info(name)?;
+            if let Some(global) = current_global {
+                Some(StructRef::Global(global.to_owned(), name))
+            } else {
+                Some(StructRef::Local(name))
+            }
+        }
+        [namespace, name] => {
+            let (namespace, _) = name_info(namespace)?;
+            let (name, _) = name_info(name)?;
+            Some(StructRef::Global(namespace, name))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_struct_member<'a>(
+    record: Option<&'a ModuleRecord>,
+    globals: &'a GlobalIndex,
+    struct_ref: &StructRef,
+    member_name: &str,
+) -> Option<&'a (LucidSymbolKey, Option<StructRef>)> {
+    match struct_ref {
+        StructRef::Local(struct_name) => record?.struct_members.get(struct_name)?.get(member_name),
+        StructRef::Global(namespace, struct_name) => {
+            globals.struct_member(namespace, struct_name, member_name)
+        }
+    }
+}
+
+fn collect_struct_const_member_references(
+    file: FileId,
+    record: Option<&ModuleRecord>,
+    current_global: Option<&str>,
+    struct_const: &ast::StructConst,
+    globals: &GlobalIndex,
+    occurrences: &mut Vec<LucidSymbolOccurrence>,
+) {
+    let Some(struct_type) = struct_const.struct_type() else {
+        return;
+    };
+    let Some(struct_ref) = parse_struct_type_ref(&struct_type, current_global) else {
+        return;
+    };
+    for member_const in struct_const.members() {
+        let Some(name) = member_const.name() else {
+            continue;
+        };
+        let Some((member_text, member_range)) = name_info(&name) else {
+            continue;
+        };
+        if let Some((member_key, _)) =
+            resolve_struct_member(record, globals, &struct_ref, &member_text)
+        {
+            push_occurrence(occurrences, file, member_range, member_key.clone(), false);
         }
     }
 }
@@ -816,6 +1138,7 @@ fn members(record: &ModuleRecord) -> ModuleMembers {
     ModuleMembers {
         ports: record.ports.keys().cloned().collect(),
         params: record.params.keys().cloned().collect(),
+        port_structs: record.port_structs.clone(),
     }
 }
 

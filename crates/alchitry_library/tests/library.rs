@@ -52,13 +52,16 @@ fn embedded_components_include_lucid_verilog_and_constraint_sources() {
 }
 
 #[test]
-fn metadata_is_read_without_modifying_component_text() {
+fn metadata_is_read_and_library_header_is_stripped_from_component_text() {
     let library = ComponentLibrary::default();
     let component = library.find("resetConditioner.luc").unwrap();
     assert_eq!(component.name, "Reset Conditioner");
     assert!(component.description.contains("asynchronous reset"));
     assert_eq!(component.origin, ComponentOrigin::Builtin);
-    assert!(component.text.starts_with("/**"));
+    assert!(!component.text.contains("\"name\""));
+    assert!(!component.text.contains("**/"));
+    assert!(component.text.starts_with("/****"));
+    assert!(component.text.contains("module reset_conditioner"));
 }
 
 #[test]
@@ -76,7 +79,8 @@ fn builtins_take_precedence_and_filename_camel_case_is_normalized() {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_data/user_components")
         )
     );
-    assert!(custom.text.starts_with("/**"));
+    assert!(!custom.text.starts_with("/**"));
+    assert!(custom.text.starts_with("module custom_component"));
 }
 
 #[test]

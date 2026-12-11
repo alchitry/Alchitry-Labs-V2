@@ -499,3 +499,231 @@ fn rejects_language_keywords_and_formats_both_file_types() {
         Language::SystemVerilog
     );
 }
+
+#[test]
+fn hover_skips_declaration_sites_and_formats_clean_declarations() {
+    let child = "module child #(\n    DIV = 4 : DIV > 1 // divider\n)(\n    input clk, // clock\n    output out[2]\n) {\n    always { out = {clk, clk} }\n}\n";
+    let top = "module top (\n    input clk, // 100MHz\n    output led[8]\n) {\n    const LIMIT = 16 // max\n    sig ready[8] = 8b0 // ready signal\n    dff counter[24] (\n        .clk(clk),\n        #INIT(0)\n    ) // counter\n    child u (.clk(clk))\n    always {\n        ready = LIMIT\n        counter.d = counter.q + ready + u.out\n        led = counter.q[7:0]\n    }\n}\n";
+    let sv = "module sv_child (\n    input logic [7:0] data, // bus\n    output logic valid\n);\n    logic [3:0] tmp = 0; // local\n    assign valid = |data;\nendmodule\n";
+
+    let mut workspace = Workspace::new();
+    let child_file = add_lucid(&mut workspace, "child.luc", child);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+    let sv_file = workspace
+        .upsert_file("sv_child.sv", sv, FileRole::Source)
+        .unwrap();
+
+    // Declaration sites without diagnostics must not produce hover tooltips.
+    assert!(
+        workspace
+            .hover(top_file, at(top, "ready[8]") + TextSize::from(1))
+            .is_none(),
+        "signal declaration site should not show hover tooltip"
+    );
+    assert!(
+        workspace
+            .hover(top_file, at(top, "counter[24]") + TextSize::from(1))
+            .is_none(),
+        "dff declaration site should not show hover tooltip"
+    );
+    assert!(
+        workspace
+            .hover(top_file, at(top, "clk, // 100MHz") + TextSize::from(1))
+            .is_none(),
+        "port declaration site should not show hover tooltip"
+    );
+    assert!(
+        workspace
+            .hover(top_file, at(top, "LIMIT = 16") + TextSize::from(1))
+            .is_none(),
+        "const declaration site should not show hover tooltip"
+    );
+    assert!(
+        workspace
+            .hover(child_file, at(child, "DIV = 4") + TextSize::from(1))
+            .is_none(),
+        "param declaration site should not show hover tooltip"
+    );
+
+    // Usage sites must show cleaned-up declarations without comments or extra connections.
+    let sig_hover = workspace
+        .hover(top_file, at(top, "ready = LIMIT") + TextSize::from(1))
+        .expect("hover at signal usage");
+    assert_eq!(sig_hover.declaration.unwrap().line, "sig ready[8]");
+
+    let dff_hover = workspace
+        .hover(top_file, at(top, "counter.d =") + TextSize::from(1))
+        .expect("hover at dff usage");
+    assert_eq!(dff_hover.declaration.unwrap().line, "dff counter[24]");
+
+    let port_hover = workspace
+        .hover(top_file, at(top, ".clk(clk))") + TextSize::from(6))
+        .expect("hover at port usage");
+    assert_eq!(port_hover.declaration.unwrap().line, "input clk");
+
+    let led_hover = workspace
+        .hover(top_file, at(top, "led = counter") + TextSize::from(1))
+        .expect("hover at output port usage");
+    assert_eq!(led_hover.declaration.unwrap().line, "output led[8]");
+
+    let const_hover = workspace
+        .hover(top_file, at(top, "LIMIT\n") + TextSize::from(1))
+        .expect("hover at const usage");
+    assert_eq!(const_hover.declaration.unwrap().line, "const LIMIT = 16");
+
+    let inst_hover = workspace
+        .hover(top_file, at(top, "u.out") + TextSize::from(0))
+        .expect("hover at instance usage");
+    assert_eq!(inst_hover.declaration.unwrap().line, "child u");
+
+    let sv_port_hover = workspace
+        .hover(sv_file, at(sv, "|data") + TextSize::from(2))
+        .expect("hover at SV port usage");
+    assert_eq!(
+        sv_port_hover.declaration.unwrap().line,
+        "input logic [7:0] data"
+    );
+}
+
+#[test]
+fn hover_prioritizes_highest_severity_diagnostic_and_formats_markdown() {
+    use alchitry_project::lsp_convert::{LineIndex, to_lsp_hover};
+    use lsp_types::{HoverContents, MarkupKind};
+
+    let text = "module top (input clk, output led) {\n    sig err_sig[4]\n    always {\n        err_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let file = add_lucid(&mut workspace, "top.luc", text);
+    let err_offset = TextSize::from(text.rfind("err_sig =").unwrap() as u32 + 2);
+    let hover = workspace
+        .hover(file, err_offset)
+        .expect("diagnostic hover on err_sig");
+    assert!(hover.declaration.is_none());
+    assert!(hover.text.starts_with("error: "), "{}", hover.text);
+    let lsp_hover = to_lsp_hover(&LineIndex::new(text), &hover);
+    match lsp_hover.contents {
+        HoverContents::Markup(markup) => {
+            assert_eq!(markup.kind, MarkupKind::Markdown);
+            assert!(markup.value.starts_with("**Error:** "));
+            assert!(markup.value.contains("err\\_sig"));
+        }
+        other => panic!("expected markdown diagnostic hover, got {other:?}"),
+    }
+}
+
+#[test]
+fn hover_shows_parameter_constraints() {
+    let text = "module top #(\n    DIV = 4 : DIV > 1,\n    WIDTH : WIDTH >= 2 && WIDTH <= 16\n)(\n    input clk,\n    output led[WIDTH]\n) {\n    always {\n        led = DIV\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let file = add_lucid(&mut workspace, "top.luc", text);
+
+    let div_hover = workspace
+        .hover(file, at(text, "led = DIV") + TextSize::from(6))
+        .expect("hover on DIV parameter usage");
+    assert_eq!(div_hover.declaration.unwrap().line, "#DIV = 4 : DIV > 1");
+
+    let width_hover = workspace
+        .hover(file, at(text, "led[WIDTH]") + TextSize::from(4))
+        .expect("hover on WIDTH parameter usage");
+    assert_eq!(
+        width_hover.declaration.unwrap().line,
+        "#WIDTH : WIDTH >= 2 && WIDTH <= 16"
+    );
+}
+
+#[test]
+fn struct_member_hover_and_definition_cover_local_and_global_structs() {
+    use alchitry_project::lsp_convert::{LineIndex, to_lsp_hover};
+    use lsp_types::{HoverContents, MarkupKind};
+
+    let globals = "global Types {\n    const DATA_W = 8\n    struct inner {\n        flag,\n        code[4]\n    }\n    struct packet {\n        valid,\n        data[DATA_W],\n        sub<inner>\n    }\n}\n";
+    let top = "module top (\n    input clk,\n    input in_pkt<Types.packet>,\n    output out_valid,\n    output out_data[8],\n    output out_flag\n) {\n    struct local_item {\n        signed delta[6],\n        ready\n    }\n    sig item<local_item>\n    dff reg_pkt<Types.packet> (.clk(clk))\n    always {\n        item = <local_item>(.delta(6b0), .ready(1))\n        reg_pkt.d = in_pkt\n        out_valid = reg_pkt.q.valid & item.ready\n        out_data = in_pkt.data\n        out_flag = in_pkt.sub.flag\n        if (item.delta == 0) {\n            out_valid = 0\n        }\n    }\n}\n";
+
+    let mut workspace = Workspace::new();
+    let globals_file = add_lucid(&mut workspace, "globals.luc", globals);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+
+    // Declaration sites must not show hover.
+    assert!(
+        workspace
+            .hover(
+                globals_file,
+                at(globals, "data[DATA_W]") + TextSize::from(1)
+            )
+            .is_none()
+    );
+    assert!(
+        workspace
+            .hover(top_file, at(top, "ready\n") + TextSize::from(1))
+            .is_none()
+    );
+
+    // Usage site on global struct 1-bit member via dff.q.valid
+    let valid_hover = workspace
+        .hover(top_file, at(top, "reg_pkt.q.valid") + TextSize::from(10))
+        .expect("hover on reg_pkt.q.valid");
+    let valid_decl = valid_hover.declaration.as_ref().unwrap();
+    assert_eq!(valid_decl.line, "struct Types.packet {\n    valid\n}");
+    assert_eq!(valid_decl.detail.as_deref(), Some("Width: 1 bit"));
+
+    // Usage site on global struct evaluated-width member via port
+    let data_hover = workspace
+        .hover(top_file, at(top, "in_pkt.data") + TextSize::from(7))
+        .expect("hover on in_pkt.data");
+    let data_decl = data_hover.declaration.as_ref().unwrap();
+    assert_eq!(data_decl.line, "struct Types.packet {\n    data[DATA_W]\n}");
+    assert_eq!(data_decl.detail.as_deref(), Some("Width: 8 bits"));
+
+    let lsp_hover = to_lsp_hover(&LineIndex::new(top), &data_hover);
+    match lsp_hover.contents {
+        HoverContents::Markup(markup) => {
+            assert_eq!(markup.kind, MarkupKind::Markdown);
+            assert!(markup.value.contains("struct Types.packet"));
+            assert!(markup.value.contains("Width: 8 bits"));
+        }
+        other => panic!("expected markdown hover, got {other:?}"),
+    }
+
+    // Nested struct member
+    let flag_hover = workspace
+        .hover(top_file, at(top, "in_pkt.sub.flag") + TextSize::from(11))
+        .expect("hover on nested member");
+    assert_eq!(
+        flag_hover.declaration.as_ref().unwrap().line,
+        "struct Types.inner {\n    flag\n}"
+    );
+    assert_eq!(
+        flag_hover.declaration.as_ref().unwrap().detail.as_deref(),
+        Some("Width: 1 bit")
+    );
+
+    // Local struct signed member via struct constant `.delta(...)` and signal `.delta`
+    let delta_const_hover = workspace
+        .hover(top_file, at(top, ".delta(6b0)") + TextSize::from(2))
+        .expect("hover on struct literal member");
+    assert_eq!(
+        delta_const_hover.declaration.as_ref().unwrap().line,
+        "struct local_item {\n    signed delta[6]\n}"
+    );
+    assert_eq!(
+        delta_const_hover
+            .declaration
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_deref(),
+        Some("Width: signed 6 bits")
+    );
+
+    // Go-to-definition from struct member opens struct declaration in globals.luc / top.luc.
+    let data_def = workspace
+        .definition(top_file, at(top, "in_pkt.data") + TextSize::from(7))
+        .expect("definition for struct member");
+    assert_eq!(data_def.file, globals_file);
+    assert_eq!(data_def.range.start(), at(globals, "data[DATA_W]"));
+
+    let ready_def = workspace
+        .definition(top_file, at(top, "item.ready") + TextSize::from(5))
+        .expect("definition for local struct member");
+    assert_eq!(ready_def.file, top_file);
+    assert_eq!(ready_def.range.start(), at(top, "ready\n"));
+}

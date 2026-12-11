@@ -5,8 +5,11 @@ use std::{
 };
 
 use crate::{
-    document::DocumentStore, jobs::JobControl, language, project::ProjectSession,
-    settings::SettingsStore,
+    document::DocumentStore,
+    jobs::JobControl,
+    language,
+    project::ProjectSession,
+    settings::{LineWrapTarget, SettingsStore},
 };
 use alchitry_diagnostics::FileId;
 use alchitry_library::{Template, list_templates};
@@ -29,6 +32,7 @@ use super::{
     AlchitryDockRenderer, DocumentChanged, EditorTabPanel, EmptyEditorPanel, OutputPanel,
     ProjectPanel, ProjectSummaryPanel, SharedWorkspace, SplitOrientation,
     actions::{register_keybindings, register_menus},
+    sash_handle_appearance,
 };
 
 pub(crate) struct EditorTabEntry {
@@ -82,6 +86,16 @@ impl WorkspaceShell {
             Ok(templates) => (templates, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
+        let settings_store = {
+            #[cfg(test)]
+            {
+                SettingsStore::in_memory(Default::default())
+            }
+            #[cfg(not(test))]
+            {
+                SettingsStore::load_default()
+            }
+        };
         let shared = SharedWorkspace {
             session: Rc::new(RefCell::new(None)),
             documents: Rc::new(RefCell::new(DocumentStore::default())),
@@ -90,10 +104,14 @@ impl WorkspaceShell {
             diagnostics: Rc::new(RefCell::new(Vec::new())),
             status: Rc::new(RefCell::new("Ready".to_owned())),
             job_output: Rc::new(RefCell::new(Vec::new())),
+            editor_line_wrap: Rc::new(Cell::new(settings_store.line_wrap(LineWrapTarget::Editor))),
+            build_log_line_wrap: Rc::new(Cell::new(
+                settings_store.line_wrap(LineWrapTarget::BuildLog),
+            )),
         };
         let shell_weak = cx.entity().downgrade();
         let project_panel =
-            cx.new(|cx| ProjectPanel::new(cx.focus_handle(), shared.clone(), shell_weak));
+            cx.new(|cx| ProjectPanel::new(cx.focus_handle(), shared.clone(), shell_weak.clone()));
         let empty_editor_panel = cx.new(|cx| EmptyEditorPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
@@ -101,6 +119,8 @@ impl WorkspaceShell {
         let summary_panel = cx.new(|cx| ProjectSummaryPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
+            shell: shell_weak,
+            scroll_handle: ScrollHandle::new(),
         });
         let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
         let (dock_area, dock_skin) =
@@ -166,16 +186,7 @@ impl WorkspaceShell {
             rename_error: None,
             show_settings: false,
             settings_error: None,
-            settings_store: {
-                #[cfg(test)]
-                {
-                    SettingsStore::in_memory(Default::default())
-                }
-                #[cfg(not(test))]
-                {
-                    SettingsStore::load_default()
-                }
-            },
+            settings_store,
             vivado_path_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Auto-detect or PATH (e.g. /opt/Xilinx/2025.2/Vivado)")
@@ -748,10 +759,12 @@ impl Render for WorkspaceShell {
                 .child(
                     v_resizable("workspace-vertical")
                         .with_state(&self.vertical_resizable)
+                        .with_handle_appearance(sash_handle_appearance())
                         .child(
                             resizable_panel().child(
                                 h_resizable("workspace-horizontal")
                                     .with_state(&self.horizontal_resizable)
+                                    .with_handle_appearance(sash_handle_appearance())
                                     .child(
                                         resizable_panel()
                                             .size(px(260.))
@@ -790,6 +803,8 @@ impl Render for WorkspaceShell {
                 .items_center()
                 .h(px(26.))
                 .px_3()
+                .border_t_1()
+                .border_color(cx.theme().status_bar_border)
                 .bg(cx.theme().status_bar)
                 .text_xs()
                 .test_support()

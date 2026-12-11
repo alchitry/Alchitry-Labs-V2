@@ -9,7 +9,7 @@ use alchitry_build::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ToolSettings {
     pub vivado_path: Option<PathBuf>,
@@ -17,6 +17,28 @@ pub(crate) struct ToolSettings {
     pub icecube_license: Option<PathBuf>,
     pub tclsh_path: Option<PathBuf>,
     pub last_project: Option<PathBuf>,
+    pub editor_line_wrap: bool,
+    pub build_log_line_wrap: bool,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            vivado_path: None,
+            icecube_path: None,
+            icecube_license: None,
+            tclsh_path: None,
+            last_project: None,
+            editor_line_wrap: false,
+            build_log_line_wrap: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineWrapTarget {
+    Editor,
+    BuildLog,
 }
 
 impl ToolSettings {
@@ -180,6 +202,23 @@ impl SettingsStore {
         }
     }
 
+    pub fn line_wrap(&self, target: LineWrapTarget) -> bool {
+        match target {
+            LineWrapTarget::Editor => self.settings.editor_line_wrap,
+            LineWrapTarget::BuildLog => self.settings.build_log_line_wrap,
+        }
+    }
+
+    /// Persist a line-wrap preference; the in-memory value changes even when the
+    /// settings file cannot be written so the toggle still takes effect.
+    pub fn set_line_wrap(&mut self, target: LineWrapTarget, wrap: bool) -> Result<(), String> {
+        match target {
+            LineWrapTarget::Editor => self.settings.editor_line_wrap = wrap,
+            LineWrapTarget::BuildLog => self.settings.build_log_line_wrap = wrap,
+        }
+        self.write_to_disk(&self.settings)
+    }
+
     fn write_to_disk(&self, settings: &ToolSettings) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -213,7 +252,7 @@ impl SettingsStore {
 mod tests {
     use std::{fs, path::PathBuf};
 
-    use super::{SettingsStore, ToolSettings};
+    use super::{LineWrapTarget, SettingsStore, ToolSettings};
 
     #[test]
     fn settings_store_round_trips_and_validates_paths() {
@@ -250,6 +289,8 @@ mod tests {
             icecube_license: Some(license.clone()),
             tclsh_path: None,
             last_project: Some(root.join("demo/demo.alp")),
+            editor_line_wrap: true,
+            build_log_line_wrap: false,
         };
         store.update(saved.clone()).unwrap();
 
@@ -266,6 +307,38 @@ mod tests {
             ..Default::default()
         };
         assert!(store.update(invalid).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn line_wrap_preferences_default_and_persist() {
+        let root = std::env::temp_dir().join(format!("alchitry-gui-wrap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let settings_path = root.join("gui_settings.json");
+
+        // Older settings files without wrap fields keep their paths and use defaults.
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(
+            store.settings().last_project,
+            Some(PathBuf::from("/tmp/demo.alp"))
+        );
+        assert!(!store.line_wrap(LineWrapTarget::Editor));
+        assert!(store.line_wrap(LineWrapTarget::BuildLog));
+
+        store.set_line_wrap(LineWrapTarget::Editor, true).unwrap();
+        store
+            .set_line_wrap(LineWrapTarget::BuildLog, false)
+            .unwrap();
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert!(reloaded.line_wrap(LineWrapTarget::Editor));
+        assert!(!reloaded.line_wrap(LineWrapTarget::BuildLog));
+        assert_eq!(
+            reloaded.settings().last_project,
+            Some(PathBuf::from("/tmp/demo.alp"))
+        );
 
         let _ = fs::remove_dir_all(root);
     }

@@ -15,7 +15,7 @@ pub(crate) fn prepare(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
 ) -> Result<PreparedBuild, BuildError> {
-    let directory = directory.as_ref().to_path_buf();
+    let directory = std::path::absolute(directory.as_ref())?;
     let staged = stage_sources(workspace, &directory, StageTarget::Build)?;
     let inputs = workspace.build_inputs();
     let board = inputs.board.ok_or(BuildError::MissingBoard)?;
@@ -37,19 +37,12 @@ pub(crate) fn prepare(
     let mut source_list = staged.sources;
 
     let mut xci_files = Vec::new();
+    let cores_directory = directory.join("cores");
+    if cores_directory.exists() {
+        fs::remove_dir_all(&cores_directory)?;
+    }
     for core in &inputs.ip_cores {
-        let Some(xci) = &core.xci else {
-            continue;
-        };
-        let destination = source_directory
-            .join("ip")
-            .join(&core.name)
-            .join(xci.file_name().unwrap_or_default());
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(xci, &destination)?;
-        xci_files.push(destination);
+        xci_files.extend(stage_ip_core(core, &cores_directory)?);
     }
 
     let constraint_set = workspace.constraint_set();
@@ -283,6 +276,86 @@ pub fn stage_sources(
     })
 }
 
+/// Copies an IP core into `<build>/cores/<name>/` and returns the staged `.xci`.
+///
+/// Vivado keeps an IP's output products (synthesis checkpoint, stub, XDC,
+/// MIG `.prj`, ...) next to its `.xci`, so the whole core directory is copied.
+/// This lets `generate_target`/`synth_ip` reuse up-to-date products and lets
+/// `upgrade_ip` modify the copy instead of the user's project files.
+fn stage_ip_core(
+    core: &alchitry_project::IpCoreInfo,
+    cores_directory: &Path,
+) -> Result<Option<PathBuf>, BuildError> {
+    let Some(xci) = &core.xci else {
+        return Ok(None);
+    };
+    let core_name = sanitized_core_name(&core.name);
+    let destination_directory = cores_directory.join(&core_name);
+    fs::create_dir_all(&destination_directory)?;
+    let xci_name = xci.file_name().unwrap_or_default();
+    let source_directory = xci.parent().filter(|parent| {
+        // Only copy whole directories laid out the way Vivado creates them
+        // (`<dir>/<module>/<module>.xci`); never copy e.g. the project root.
+        parent.file_name() == xci.file_stem() || parent.file_name() == Some(core.name.as_ref())
+    });
+    if let Some(source_directory) = source_directory {
+        copy_directory(source_directory, &destination_directory)?;
+    } else {
+        for file in core.files.iter().chain(std::iter::once(xci)) {
+            if file.is_file()
+                && let Some(name) = file.file_name()
+            {
+                fs::copy(file, destination_directory.join(name))?;
+            }
+        }
+    }
+    let staged = destination_directory.join(xci_name);
+    if !staged.is_file() {
+        fs::copy(xci, &staged)?;
+    }
+    Ok(Some(staged))
+}
+
+fn sanitized_core_name(name: &str) -> String {
+    let name = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if name.is_empty() {
+        "ip_core".to_owned()
+    } else {
+        name
+    }
+}
+
+fn copy_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".Xil" | "managed_ip_project" | "ip_user_files")
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let target = destination.join(&name);
+        if entry.file_type()?.is_dir() {
+            copy_directory(&path, &target)?;
+        } else if path.is_file() {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
 fn unsupported_clock_primitive(name: &str) -> bool {
     matches!(
         name,
@@ -353,6 +426,95 @@ mod tests {
         assert!(prepared.constraint_directory.join("alchitry.xdc").is_file());
         assert!(prepared.script.is_file());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn prepare_stages_whole_ip_core_directories_and_reads_them_in_the_vivado_script() {
+        use alchitry_library::ComponentLibrary;
+
+        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("build-ip-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let core_directory = project_root.join("cores").join("clk_wiz_0");
+        std::fs::create_dir_all(core_directory.join("doc")).unwrap();
+        std::fs::create_dir_all(project_root.join("cores").join("managed_ip_project")).unwrap();
+        std::fs::write(
+            core_directory.join("clk_wiz_0.xci"),
+            r#"{"vlnv":"xilinx.com:ip:clk_wiz:6.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(core_directory.join("clk_wiz_0.dcp"), "checkpoint").unwrap();
+        std::fs::write(core_directory.join("clk_wiz_0.xdc"), "# ip constraints\n").unwrap();
+        std::fs::write(core_directory.join("doc").join("notes.txt"), "doc").unwrap();
+        std::fs::write(
+            core_directory.join("clk_wiz_0_stub.v"),
+            "module clk_wiz_0(input clk_in, output clk_out); endmodule\n",
+        )
+        .unwrap();
+        let mut workspace = Workspace::new();
+        workspace.load_project(
+            project_root.join("project.alp"),
+            r#"{"project":{"type":"V1.3","projectName":"IP Build","board":"Alchitry Au","top":"top","sourceFiles":[{"file":{"type":"StringFile","path":"top.luc","content":"module top (input clk, output led) {\n    clk_wiz_0 wiz (.clk_in(clk))\n    always {\n        led = wiz.clk_out\n    }\n}\n"}}],"ipCores":[{"name":"clk_wiz_0","stub":{"type":"DiskFile","path":"cores/clk_wiz_0/clk_wiz_0_stub.v"},"files":[{"type":"DiskFile","path":"cores/clk_wiz_0/clk_wiz_0.xci"}]}]}}"#,
+            &ComponentLibrary::default(),
+        );
+        let build_directory = project_root.join("build");
+        let stale = build_directory.join("cores").join("removed_core");
+        std::fs::create_dir_all(&stale).unwrap();
+
+        let prepared = prepare(&mut workspace, &build_directory).unwrap();
+
+        let staged_core = build_directory.join("cores").join("clk_wiz_0");
+        let staged_xci = staged_core.join("clk_wiz_0.xci");
+        assert!(staged_xci.is_file());
+        assert!(staged_core.join("clk_wiz_0.dcp").is_file());
+        assert!(staged_core.join("clk_wiz_0.xdc").is_file());
+        assert!(staged_core.join("doc").join("notes.txt").is_file());
+        assert!(!stale.exists(), "stale staged cores must be removed");
+        // The black-box stub must not be synthesized alongside the real IP.
+        let source_names = std::fs::read_dir(&prepared.source_directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            source_names.iter().all(|name| !name.contains("stub")),
+            "{source_names:?}"
+        );
+        let script = std::fs::read_to_string(&prepared.script).unwrap();
+        assert!(
+            script.contains(&format!("read_ip {{{}}}", staged_xci.display())),
+            "{script}"
+        );
+        assert!(script.contains("synth_ip $ip_cores"));
+        assert!(
+            script.find("synth_ip").unwrap() < script.find("synth_design").unwrap(),
+            "{script}"
+        );
+        std::fs::remove_dir_all(project_root).unwrap();
+    }
+
+    #[test]
+    fn prepare_uses_an_absolute_build_directory() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+        workspace.set_board(Some(Board::Au));
+        let relative = PathBuf::from("..")
+            .join("..")
+            .join("target")
+            .join(format!("build-relative-test-{}", std::process::id()));
+
+        let prepared = prepare(&mut workspace, &relative).unwrap();
+
+        assert!(prepared.directory.is_absolute());
+        assert!(prepared.script.is_absolute());
+        std::fs::remove_dir_all(prepared.directory).unwrap();
     }
 
     #[test]

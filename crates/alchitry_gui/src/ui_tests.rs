@@ -597,7 +597,7 @@ fn project_creation_validation_and_theme_actions_are_visible(cx: &mut TestAppCon
     })
     .unwrap();
     cx.update(|cx| {
-        assert_eq!(cx.theme().background, gpui_kit::rgb(0xcccccc).into());
+        assert_eq!(cx.theme().background, gpui_kit::rgb(0xffffff).into());
     });
 }
 
@@ -972,7 +972,7 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
         .unwrap();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        let output_snapshot = window.find_by_label("Output");
+        let output_snapshot = window.find_by_label("Build Log");
         assert!(output_snapshot.visible());
 
         // Focus output and verify read-only rejects typed edits.
@@ -980,7 +980,9 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
         let before = output_editor.read(cx).value().to_string();
-        assert!(before.starts_with("Build complete\nline 00:"));
+        // The build log shows only job output, not the status line.
+        assert!(before.starts_with("line 00:"));
+        assert!(!before.contains("Build complete"));
         window.input("should-not-edit", cx);
         window.render_frame(cx);
         assert_eq!(output_editor.read(cx).value().as_ref(), before);
@@ -1925,10 +1927,17 @@ fn diagnostics_highlight_editor_and_project_tree(cx: &mut TestAppContext) {
             .panel
             .clone();
         let editor = panel.read(cx).editor.clone();
-        let diagnostics = editor.read(cx).diagnostics().expect("editor diagnostics");
         assert!(
-            !diagnostics.is_empty(),
-            "expected editor diagnostics to be populated for broken Lucid file"
+            editor
+                .read(cx)
+                .diagnostics()
+                .is_some_and(|set| set.is_empty()),
+            "expected editor DiagnosticSet to remain empty so tokens are not underlined"
+        );
+        let text_decorations = panel.read(cx).diagnostic_text_decorations.get_ranges(cx);
+        assert!(
+            !text_decorations.is_empty(),
+            "expected diagnostic text color decorations for broken Lucid file"
         );
         assert!(
             shell
@@ -2095,6 +2104,875 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
             undone.contains("\nx=clk\n"),
             "expected undo after format to revert buffer, got:\n{undone}"
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hover_delay_and_diagnostic_priority_prevent_tooltip_collisions(cx: &mut TestAppContext) {
+    use gpui_kit::base::text::TextViewDefaults;
+    use lsp_types::HoverContents;
+
+    cx.executor().allow_parking();
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig my_sig[8] = 8b0 // clean sig\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        my_sig = 8b0\n        led = my_sig\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+    fs::write(&top_path, top_text).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    // Wait past deferred theme font resolution and verify tooltip syntax highlighter remains installed.
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            TextViewDefaults::global(cx).has_code_block_highlighter(),
+            "code block highlighter must survive deferred Theme::change font resolution"
+        );
+    });
+
+    let (panel, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            let editor = panel.read(cx).editor.clone();
+            (panel, editor)
+        })
+        .unwrap();
+
+    let (decl_sig_point, my_sig_point, err_sig_point, warn_sig_point) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = editor.read(cx);
+            assert!(
+                state.diagnostics().is_some_and(|set| set.is_empty()),
+                "DiagnosticSet must stay empty so errors/warnings do not underline tokens"
+            );
+            let decl_sig_offset = top_text.find("my_sig[8]").unwrap() + 2;
+            let my_sig_offset = top_text.find("my_sig\n").unwrap() + 2;
+            let err_sig_offset = top_text.rfind("err_sig =").unwrap() + 2;
+            let warn_sig_offset = top_text.find("warn_sig[4]").unwrap() + 2;
+            let decorated = panel.read(cx).diagnostic_text_decorations.get_ranges(cx);
+            assert!(
+                decorated
+                    .iter()
+                    .any(|range| range.contains(&err_sig_offset)),
+                "expected error token to be colored via text decorations: {decorated:?}"
+            );
+            assert!(
+                decorated
+                    .iter()
+                    .any(|range| range.contains(&warn_sig_offset)),
+                "expected warning token to be colored via text decorations: {decorated:?}"
+            );
+            (
+                state
+                    .range_to_bounds(&(decl_sig_offset..decl_sig_offset + 1))
+                    .unwrap()
+                    .center(),
+                state
+                    .range_to_bounds(&(my_sig_offset..my_sig_offset + 1))
+                    .unwrap()
+                    .center(),
+                state
+                    .range_to_bounds(&(err_sig_offset..err_sig_offset + 1))
+                    .unwrap()
+                    .center(),
+                state
+                    .range_to_bounds(&(warn_sig_offset..warn_sig_offset + 1))
+                    .unwrap()
+                    .center(),
+            )
+        })
+        .unwrap();
+
+    let advance_hover = |cx: &mut TestAppContext, millis: u64, include_base_delay: bool| {
+        if include_base_delay && millis > 160 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(160));
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(millis - 160));
+            cx.run_until_parked();
+        } else {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(millis));
+            cx.run_until_parked();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+    };
+
+    // Hovering a clean signal's declaration site must not open a tooltip.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(decl_sig_point, None, cx);
+    })
+    .unwrap();
+    advance_hover(cx, 800, true);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            panel.read(cx).symbol_hover().is_none(),
+            "signal declaration site must not show a hover tooltip"
+        );
+        assert!(editor.read(cx).diagnostic_popover().is_none());
+    })
+    .unwrap();
+
+    // Hovering over a clean signal's usage site must wait past 300ms and show cleaned declaration.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(my_sig_point, None, cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            panel.read(cx).symbol_hover().is_none(),
+            "hover tooltip appeared too quickly after 300ms"
+        );
+    })
+    .unwrap();
+
+    advance_hover(cx, 450, false);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let state = editor.read(cx);
+        let popover = panel
+            .read(cx)
+            .symbol_hover()
+            .expect("expected signal hover tooltip after full delay");
+        match &popover.hover.contents {
+            HoverContents::Markup(markup) => {
+                assert_eq!(markup.value, "```lucid\nsig my_sig[8]\n```");
+            }
+            other => panic!("expected markdown hover, got {other:?}"),
+        }
+        assert!(state.diagnostic_popover().is_none());
+        assert!(
+            state.hover_popover().is_none(),
+            "the fixed-width toolkit hover popover must stay closed"
+        );
+        // The tooltip must be no wider than its short declaration content.
+        let tooltip = window.find("symbol-hover-popover").bounds();
+        assert!(
+            tooltip.size.width > px(40.) && tooltip.size.width < px(300.),
+            "tooltip should fit its content, got {tooltip:?}"
+        );
+        assert!(
+            tooltip.bottom() <= my_sig_point.y,
+            "tooltip should open above the hovered symbol: {tooltip:?}"
+        );
+        assert_eq!(
+            cx.theme().popover.a,
+            1.0,
+            "tooltip background must be opaque"
+        );
+    })
+    .unwrap();
+
+    // Moving onto an error must NOT pop up immediately; it waits past 300ms, then opens opaque tooltip.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(err_sig_point, None, cx);
+        assert!(
+            editor.read(cx).diagnostic_popover().is_none(),
+            "instant transparent diagnostic_popover must not be used"
+        );
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            panel.read(cx).symbol_hover().is_none(),
+            "error tooltip should wait longer before popping up"
+        );
+    })
+    .unwrap();
+
+    advance_hover(cx, 500, false);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let popover = panel
+            .read(cx)
+            .symbol_hover()
+            .expect("expected error tooltip after hover delay");
+        match &popover.hover.contents {
+            HoverContents::Markup(markup) => {
+                assert!(
+                    markup.value.starts_with("**Error:** "),
+                    "expected error tooltip, got {}",
+                    markup.value
+                );
+            }
+            other => panic!("expected markdown diagnostic hover, got {other:?}"),
+        }
+        assert!(editor.read(cx).diagnostic_popover().is_none());
+    })
+    .unwrap();
+
+    // Moving onto a warning must also wait before showing an opaque warning tooltip.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(warn_sig_point, None, cx);
+        assert!(editor.read(cx).diagnostic_popover().is_none());
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            panel.read(cx).symbol_hover().is_none(),
+            "warning tooltip should wait longer before popping up"
+        );
+    })
+    .unwrap();
+
+    advance_hover(cx, 500, false);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let popover = panel
+            .read(cx)
+            .symbol_hover()
+            .expect("expected warning tooltip after hover delay");
+        match &popover.hover.contents {
+            HoverContents::Markup(markup) => {
+                assert!(
+                    markup.value.starts_with("**Warning:** "),
+                    "expected warning tooltip, got {}",
+                    markup.value
+                );
+            }
+            other => panic!("expected markdown diagnostic hover, got {other:?}"),
+        }
+        assert!(editor.read(cx).diagnostic_popover().is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ip_core_stubs_appear_under_ip_cores_and_editor_has_gutter_margin(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new();
+    let project_dir = directory.0.join("ip_project");
+    fs::create_dir_all(project_dir.join("source")).unwrap();
+    fs::create_dir_all(project_dir.join("constraint")).unwrap();
+    fs::create_dir_all(project_dir.join("ip")).unwrap();
+    fs::write(
+        project_dir.join("source/alchitry_top.luc"),
+        "module alchitry_top (input clk, output led) {\n    clk_wiz_0 wiz (.clk_in1(clk), .clk_out1(led))\n}\n",
+    )
+    .unwrap();
+    fs::write(project_dir.join("constraint/pins.acf"), "pin clk C11;\n").unwrap();
+    fs::write(
+        project_dir.join("ip/clk_wiz_0.luc"),
+        "module clk_wiz_0 (input clk_in1, output clk_out1) {\n    always {\n        clk_out1 = clk_in1\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(project_dir.join("ip/clk_wiz_0.xci"), "<ipxact:component/>").unwrap();
+    let alp_path = project_dir.join("ip_project.alp");
+    fs::write(
+        &alp_path,
+        r#"{
+  "project": {
+    "type": "V1.3",
+    "projectName": "IP Tree Project",
+    "board": "Alchitry Au",
+    "sourceFiles": [
+      { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true }
+    ],
+    "constraintFiles": [
+      { "file": { "type": "DiskFile", "path": "constraint/pins.acf" } }
+    ],
+    "ipCores": [
+      {
+        "name": "clk_wiz_0",
+        "stub": { "type": "DiskFile", "path": "ip/clk_wiz_0.luc" },
+        "files": [ { "path": "ip/clk_wiz_0.xci" } ]
+      }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let session_check = ProjectSession::open(&alp_path).unwrap();
+    assert!(
+        session_check
+            .file_groups()
+            .into_iter()
+            .find(|group| group.name == "Sources")
+            .is_some_and(|sources| {
+                sources
+                    .files
+                    .iter()
+                    .all(|file| !file.path.ends_with("clk_wiz_0.luc"))
+            }),
+        "IP core stub must not appear in Sources group"
+    );
+
+    let (window_handle, shell) = workspace(cx);
+    let (stub_id, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, alp_path, window, cx);
+            });
+            window.render_frame(cx);
+
+            let stub_id = shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .info
+                .ip_cores[0]
+                .stub
+                .expect("ip core stub id");
+
+            let constraints_top = window
+                .find("project-folder-group:Constraints")
+                .bounds()
+                .top();
+            let ip_group_top = window.find("project-folder-group:IpCores").bounds().top();
+            let ip_entry_top = window.find("project-ip-core-ip:0:clk_wiz_0").bounds().top();
+            let stub_el_id = format!("project-file-{}", stub_id.0);
+            let stub_top = window.find(stub_el_id.clone()).bounds().top();
+            assert!(
+                ip_group_top > constraints_top && ip_entry_top > ip_group_top && stub_top > ip_entry_top,
+                "expected stub row under IP Cores entry: constraints={constraints_top:?}, ip_group={ip_group_top:?}, ip_entry={ip_entry_top:?}, stub={stub_top:?}"
+            );
+
+            // Collapsing the IP core entry hides its stub file; expanding shows it again.
+            window.click("project-ip-core-ip:0:clk_wiz_0", cx);
+            assert!(window.try_find(stub_el_id.clone()).is_none());
+            window.click("project-ip-core-ip:0:clk_wiz_0", cx);
+            assert!(window.try_find(stub_el_id.clone()).is_some());
+
+            // Clicking the stub opens it in the editor.
+            window.click(stub_el_id, cx);
+            let active = *shell.read(cx).shared.active_file.borrow();
+            assert_eq!(active, Some(stub_id));
+
+            let editor = shell.read(cx).editor_panels[0].panel.read(cx).editor.clone();
+            (stub_id, editor)
+        })
+        .unwrap();
+
+    // Verify code editor gutter gap adds extra left margin compared to default GutterStyle (6px).
+    let actual_offset = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = editor.read(cx);
+            let char_bounds = state.range_to_bounds(&(0..1)).unwrap();
+            char_bounds.left() - state.input_bounds().left()
+        })
+        .unwrap();
+
+    struct DefaultGutterProbe(Entity<gpui_kit::component::input::EditorState>);
+    impl gpui_kit::Render for DefaultGutterProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{ParentElement as _, Styled as _};
+            gpui_kit::div()
+                .size_full()
+                .font_family("JetBrains Mono")
+                .text_size(px(13.))
+                .child(gpui_kit::component::input::Editor::new(&self.0).size_full())
+        }
+    }
+
+    let mut default_state = None;
+    let probe_window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = gpui_kit::component::input::EditorState::new(window, cx)
+                .line_number(true)
+                .folding(true)
+                .indent_guides(false)
+                .default_value("module x() {}\n");
+            state.create_gutter_decorations_collection(Vec::new(), cx);
+            state
+        });
+        default_state = Some(state.clone());
+        let view = cx.new(|_| DefaultGutterProbe(state));
+        Root::new(view, window, cx)
+    });
+    let default_state = default_state.unwrap();
+    let default_offset = cx
+        .update_window(probe_window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = default_state.read(cx);
+            let char_bounds = state.range_to_bounds(&(0..1)).unwrap();
+            char_bounds.left() - state.input_bounds().left()
+        })
+        .unwrap();
+
+    let delta = actual_offset - default_offset;
+    assert!(
+        (delta - px(5.)).abs() <= px(0.5),
+        "expected ~5px extra gutter margin (11px vs 6px default), got delta={delta:?} (actual={actual_offset:?}, default={default_offset:?}, stub={stub_id:?})"
+    );
+}
+
+#[gpui_kit::test]
+fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path, window, cx);
+        });
+        window.render_frame(cx);
+
+        let theme = cx.theme();
+        let expected_dark_bg: gpui_kit::Hsla = gpui_kit::rgb(0x282828).into();
+        let expected_dark_sash: gpui_kit::Hsla = gpui_kit::rgb(0x0a0a0a).into();
+        let expected_dark_accent: gpui_kit::Hsla = gpui_kit::rgb(0xb98416).into();
+        assert_eq!(theme.background, expected_dark_bg);
+        assert_eq!(theme.colors.list, expected_dark_bg);
+        assert_eq!(theme.title_bar, expected_dark_bg);
+        assert_eq!(theme.status_bar, expected_dark_bg);
+        assert_eq!(theme.tab_bar, expected_dark_bg);
+        assert_eq!(theme.tab, expected_dark_bg);
+        assert_eq!(theme.tab_active, expected_dark_bg);
+        assert_eq!(
+            theme.highlight_theme.style.editor_background,
+            Some(expected_dark_bg)
+        );
+        assert_eq!(theme.border, expected_dark_sash);
+        assert_eq!(theme.title_bar_border, expected_dark_sash);
+        assert_eq!(theme.status_bar_border, expected_dark_sash);
+        assert_eq!(theme.drag_border, expected_dark_accent);
+        assert_eq!(theme.drop_target, expected_dark_accent.alpha(0.25));
+
+        // Verify angle-bracket fill highlight in dark mode.
+        let panel = shell.read(cx).editor_panels[0].panel.clone();
+        let editor = panel.read(cx).editor.clone();
+        editor.update(cx, |state, cx| {
+            state.set_value(
+                "module top () {\n    struct s { a }\n    sig x<s>\n}\n",
+                window,
+                cx,
+            );
+            state.set_cursor_position(gpui_kit::component::input::Position::new(2, 9), window, cx);
+        });
+        window.render_frame(cx);
+        panel.update(cx, |panel, cx| {
+            panel.update_bracket_highlights(cx);
+        });
+
+        // Switch to light theme and confirm unified white panels, 0xcccccc sash, and accent drop target.
+        crate::language::theme::LabsTheme::light().apply(cx);
+        window.render_frame(cx);
+
+        let theme = cx.theme();
+        let expected_light_bg: gpui_kit::Hsla = gpui_kit::rgb(0xffffff).into();
+        let expected_light_sash: gpui_kit::Hsla = gpui_kit::rgb(0xcccccc).into();
+        let expected_light_accent: gpui_kit::Hsla = gpui_kit::rgb(0xfaac1f).into();
+        assert_eq!(theme.background, expected_light_bg);
+        assert_eq!(theme.colors.list, expected_light_bg);
+        assert_eq!(theme.title_bar, expected_light_bg);
+        assert_eq!(theme.status_bar, expected_light_bg);
+        assert_eq!(theme.tab_bar, expected_light_bg);
+        assert_eq!(theme.tab, expected_light_bg);
+        assert_eq!(theme.tab_active, expected_light_bg);
+        assert_eq!(
+            theme.highlight_theme.style.editor_background,
+            Some(expected_light_bg)
+        );
+        assert_eq!(theme.border, expected_light_sash);
+        assert_eq!(theme.title_bar_border, expected_light_sash);
+        assert_eq!(theme.status_bar_border, expected_light_sash);
+        assert_eq!(theme.drag_border, expected_light_accent);
+        assert_eq!(theme.drop_target, expected_light_accent.alpha(0.28));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn parameter_constraints_struct_member_tooltips_definitions_and_stripped_components(
+    cx: &mut TestAppContext,
+) {
+    use lsp_types::HoverContents;
+    use text_size::TextSize;
+
+    cx.executor().allow_parking();
+    let directory = TestDirectory::new();
+    let source_dir = directory.0.join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    let globals_path = source_dir.join("globals.luc");
+    let top_path = source_dir.join("alchitry_top.luc");
+    fs::write(
+        &globals_path,
+        "global Types {\n    struct packet {\n        valid,\n        data[8]\n    }\n}\n",
+    )
+    .unwrap();
+    let top_source = "module alchitry_top #(\n    DIV = 4 : DIV > 1\n)(\n    input clk,\n    input pkt<Types.packet>,\n    output led[8]\n) {\n    reset_conditioner reset_cond (.clk(clk))\n    always {\n        if (pkt.valid) {\n            led = pkt.data + DIV\n        } else {\n            led = 0\n        }\n    }\n}\n";
+    fs::write(&top_path, top_source).unwrap();
+    let alp_path = directory.0.join("StructProj.alp");
+    fs::write(
+        &alp_path,
+        serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "board": "Alchitry Au",
+                "projectName": "StructProj",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/globals.luc" }, "top": false },
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+                    { "file": { "type": "Component", "path": "Conditioning/reset_conditioner.luc" }, "top": false }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, globals_file, component_file, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, alp_path, window, cx);
+            });
+            window.render_frame(cx);
+            let docs = shell.read(cx).shared.documents.borrow();
+            let top = docs
+                .iter()
+                .find(|d| d.path.ends_with("alchitry_top.luc"))
+                .unwrap()
+                .id;
+            let globals = docs
+                .iter()
+                .find(|d| d.path.ends_with("globals.luc"))
+                .unwrap()
+                .id;
+            let comp = docs
+                .iter()
+                .find(|d| d.path.ends_with("reset_conditioner.luc"))
+                .unwrap()
+                .id;
+            let editor = shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .editor
+                .clone();
+            (top, globals, comp, editor)
+        })
+        .unwrap();
+
+    // Built-in component header must be stripped, and parameter/struct member hovers must match.
+    cx.update(|cx| {
+        let shared = &shell.read(cx).shared;
+        let docs = shared.documents.borrow();
+        let comp_doc = docs.get(component_file).unwrap();
+        assert!(!comp_doc.text.contains("\"name\""));
+        assert!(!comp_doc.text.contains("**/"));
+        assert!(comp_doc.text.starts_with("/****"));
+        assert!(comp_doc.text.contains("module reset_conditioner"));
+
+        let session_ref = shared.session.borrow();
+        let session = session_ref.as_ref().unwrap();
+
+        let div_offset = top_source.find("+ DIV").unwrap() + 2;
+        let div_hover = session
+            .analysis
+            .hover(top_file, TextSize::from(div_offset as u32), 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap()
+            .expect("parameter hover");
+        match language::format_hover(top_source, div_hover).contents {
+            HoverContents::Markup(markup) => {
+                assert_eq!(markup.value, "```lucid\n#DIV = 4 : DIV > 1\n```");
+            }
+            other => panic!("expected markdown hover, got {other:?}"),
+        }
+
+        let data_offset = top_source.find("pkt.data").unwrap() + 4;
+        let data_hover = session
+            .analysis
+            .hover(top_file, TextSize::from(data_offset as u32), 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap()
+            .expect("struct member hover");
+        match language::format_hover(top_source, data_hover).contents {
+            HoverContents::Markup(markup) => {
+                assert!(markup.value.contains("struct Types.packet"));
+                assert!(markup.value.contains("data[8]"));
+                assert!(markup.value.contains("Width: 8 bits"));
+            }
+            other => panic!("expected markdown hover, got {other:?}"),
+        }
+    });
+
+    // Ctrl+click on `pkt.data` inside the rendered editor opens `globals.luc` at the struct declaration.
+    let (editor_id, local_offset) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let data_offset = top_source.find("pkt.data").unwrap() + 5;
+            let state = editor.read(cx);
+            let point = state
+                .range_to_bounds(&(data_offset..data_offset + 1))
+                .unwrap()
+                .center();
+            let editor_id = gpui_kit::ElementId::from(("input", editor.entity_id()));
+            let origin = window.find(editor_id.clone()).bounds().origin;
+            (editor_id, point - origin)
+        })
+        .unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let modifiers = gpui_kit::Modifiers::secondary_key(cx);
+        window.click_with_options(
+            editor_id,
+            gpui_kit::test::ClickOptions::new()
+                .with_offset(local_offset)
+                .with_modifiers(modifiers),
+            cx,
+        );
+    })
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(globals_file)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        led = 8b0\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+    fs::write(&top_path, top_text).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.job_output.borrow_mut() = vec!["old build line".to_owned()];
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+
+        // The lower tab is renamed and contains only job output.
+        assert!(window.find_by_label("Build Log").visible());
+        let log = shell.read(cx).output_panel.read(cx).editor.clone();
+        assert_eq!(log.read(cx).value().as_ref(), "old build line");
+
+        // A new build clears the previous log before streaming its own lines.
+        shell.update(cx, |shell, cx| {
+            shell.shared.job_output.borrow_mut().clear();
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        assert_eq!(log.read(cx).value().as_ref(), "");
+        shell.update(cx, |shell, cx| {
+            shell
+                .shared
+                .job_output
+                .borrow_mut()
+                .push("ERROR: new build failed".to_owned());
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        assert_eq!(log.read(cx).value().as_ref(), "ERROR: new build failed");
+
+        // The project summary lists live analysis problems, errors first.
+        let summary = shell.read(cx).summary_panel.clone();
+        let problems = summary.read(cx).problems();
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.severity == alchitry_diagnostics::Severity::Error),
+            "expected an error problem: {problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.severity == alchitry_diagnostics::Severity::Warning),
+            "expected a warning problem: {problems:?}"
+        );
+        assert_eq!(problems[0].severity, alchitry_diagnostics::Severity::Error);
+        assert!(
+            problems[0].location.starts_with("source/alchitry_top.luc:"),
+            "expected project-relative location, got {}",
+            problems[0].location
+        );
+        for problem in &problems {
+            assert!(
+                !log.read(cx).value().contains(&problem.message),
+                "analysis problems must not appear in the build log"
+            );
+        }
+
+        let summary_id = PanelId::from(summary.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(summary_id, window, cx);
+            });
+        });
+        window.render_frame(cx);
+        let count = window.find("summary-problem-count");
+        assert!(count.visible());
+        assert!(
+            count
+                .label()
+                .is_some_and(|label| label.starts_with("Problems: ")),
+            "unexpected problem count label: {:?}",
+            count.label()
+        );
+
+        // Clicking a problem opens its file with the caret at the problem.
+        window.click(("summary-problem", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let summary = shell.read(cx).summary_panel.clone();
+        let first = summary.read(cx).problems()[0].clone();
+        let panel = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == first.file)
+            .map(|entry| entry.panel.clone())
+            .expect("problem file should be open");
+        let cursor = panel.read(cx).editor.read(cx).cursor();
+        assert_eq!(cursor, first.offset);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn line_wrap_toggles_for_editor_and_build_log_and_persists(cx: &mut TestAppContext) {
+    use crate::{
+        settings::LineWrapTarget,
+        workspace::{ToggleBuildLogLineWrap, ToggleEditorLineWrap},
+    };
+
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let long_comment = "x".repeat(400);
+    let top_text = format!(
+        "// {long_comment}\nmodule alchitry_top (input clk, output led[8]) {{\n    always {{\n        led = 8b0\n    }}\n}}\n"
+    );
+    fs::write(&top_path, &top_text).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    // Whether the end of the first line is laid out on a lower row than its start.
+    let wraps = |editor: &Entity<gpui_kit::component::input::EditorState>,
+                 end: usize,
+                 cx: &mut gpui_kit::App| {
+        let state = editor.read(cx);
+        let start = state.range_to_bounds(&(0..1)).unwrap();
+        let last = state.range_to_bounds(&(end - 1..end));
+        last.is_none_or(|last| last.top() > start.top() + px(1.))
+    };
+
+    let state = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                *shell.shared.job_output.borrow_mut() = vec![format!("INFO: {long_comment}")];
+                shell.output_panel.update(cx, |_, cx| cx.notify());
+            });
+            window.render_frame(cx);
+            let editor = shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .editor
+                .clone();
+            let log = shell.read(cx).output_panel.read(cx).editor.clone();
+            let editor_line_end = top_text.find('\n').unwrap();
+            let log_line_end = log.read(cx).value().len();
+
+            // Defaults: source code does not wrap, the build log does.
+            assert!(
+                !shell
+                    .read(cx)
+                    .settings_store
+                    .line_wrap(LineWrapTarget::Editor)
+            );
+            assert!(
+                shell
+                    .read(cx)
+                    .settings_store
+                    .line_wrap(LineWrapTarget::BuildLog)
+            );
+            assert!(!wraps(&editor, editor_line_end, cx));
+            assert!(wraps(&log, log_line_end, cx));
+
+            // Toggling from the editor wraps its lines and stores the preference.
+            window.focus(&editor.focus_handle(cx), cx);
+            window.dispatch_action(Box::new(ToggleEditorLineWrap), cx);
+            (editor, log, editor_line_end, log_line_end)
+        })
+        .unwrap();
+    let (editor, log, editor_line_end, log_line_end) = state;
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .settings_store
+                .line_wrap(LineWrapTarget::Editor)
+        );
+        assert!(shell.read(cx).shared.editor_line_wrap.get());
+        assert!(wraps(&editor, editor_line_end, cx));
+
+        // Toggling from the build log turns its wrapping off independently.
+        window.focus(&log.focus_handle(cx), cx);
+        window.dispatch_action(Box::new(ToggleBuildLogLineWrap), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            !shell
+                .read(cx)
+                .settings_store
+                .line_wrap(LineWrapTarget::BuildLog)
+        );
+        assert!(!wraps(&log, log_line_end, cx));
+        assert!(wraps(&editor, editor_line_end, cx));
+    })
+    .unwrap();
+
+    // Reopened editors honor the persisted preference.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let old = shell.read(cx).editor_panels[0].panel.clone();
+        let file = old.read(cx).file;
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(old.entity_id(), window, cx);
+        });
+        window.render_frame(cx);
+        let panel = shell
+            .update(cx, |shell, cx| shell.open_file(file, window, cx))
+            .expect("file reopens");
+        assert_ne!(panel.entity_id(), old.entity_id());
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let editor = panel.read(cx).editor.clone();
+        assert!(wraps(&editor, top_text.find('\n').unwrap(), cx));
     })
     .unwrap();
 }

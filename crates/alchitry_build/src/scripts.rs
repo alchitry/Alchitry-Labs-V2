@@ -2,6 +2,18 @@ use std::{fs, path::Path};
 
 use alchitry_boards::Board;
 
+/// Upgrades locked IP (e.g. created with another Vivado version), regenerates
+/// any missing/stale output products and synthesizes each core out-of-context
+/// so its checkpoint is linked into the design by `synth_design`.
+const IP_CORE_FLOW: &str = "\
+foreach ip [get_ips -quiet] { if {[get_property IS_LOCKED $ip]} { upgrade_ip $ip } }
+set ip_cores [get_ips -quiet]
+if {[llength $ip_cores] > 0} {
+    generate_target all $ip_cores
+    synth_ip $ip_cores
+}
+";
+
 pub(super) fn vivado_script(
     board: Board,
     top: &str,
@@ -10,15 +22,12 @@ pub(super) fn vivado_script(
     xci_files: &[std::path::PathBuf],
 ) -> String {
     let project_directory = source_directory.parent().unwrap_or(source_directory);
+    // Non-project (in-memory) flow: IP cores must be generated and synthesized
+    // out-of-context with `synth_ip` before `synth_design` can link them.
     let mut script = format!(
-        "create_project -force alchitry {} -part {}\nset_property target_language Verilog [current_project]\n",
-        tcl(project_directory),
+        "create_project -in_memory -part {}\nset_property target_language Verilog [current_project]\n",
         board.fpga_part()
     );
-    script.push_str(&format!(
-        "set_property include_dirs [list {}] [current_fileset]\n",
-        tcl(source_directory)
-    ));
     let globals = source_directory.join("lucid_globals.sv");
     script.push_str(&format!(
         "if {{[file exists {}]}} {{ read_verilog -sv {} }}\n",
@@ -34,8 +43,11 @@ pub(super) fn vivado_script(
         "foreach source $source_files {{ if {{$source ne {}}} {{ read_verilog -sv $source }} }}\n",
         tcl(&globals)
     ));
-    for xci in xci_files {
-        script.push_str(&format!("read_ip {}\n", tcl(xci)));
+    if !xci_files.is_empty() {
+        for xci in xci_files {
+            script.push_str(&format!("read_ip {}\n", tcl(xci)));
+        }
+        script.push_str(IP_CORE_FLOW);
     }
     let xdc = constraint_directory.join("alchitry.xdc");
     script.push_str(&format!(
@@ -49,9 +61,10 @@ pub(super) fn vivado_script(
         }
     }
     script.push_str(&format!(
-        "synth_design -top {} -part {}\nopt_design\nplace_design\nroute_design\nreport_timing_summary -file {} -max_paths 10\nset_property BITSTREAM.CONFIG.SPI_BUSWIDTH {} [current_design]\nwrite_bitstream -bin_file -force {}\n",
+        "synth_design -top {} -part {} -include_dirs [list {}]\nopt_design\nplace_design\nroute_design\nreport_timing_summary -file {} -max_paths 10\nset_property BITSTREAM.CONFIG.SPI_BUSWIDTH {} [current_design]\nwrite_bitstream -bin_file -force {}\n",
         tcl_text(top),
         board.fpga_part(),
+        tcl(source_directory),
         tcl(&project_directory.join("timing_summary_routed.rpt")),
         board.spi_bus_width(),
         tcl(&project_directory.join("alchitry.bit"))
@@ -233,7 +246,7 @@ mod tests {
     #[test]
     fn vendor_scripts_include_the_selected_part_top_sources_and_constraints() {
         let sources = vec![PathBuf::from("/build/source/M_top.sv")];
-        let xci = vec![PathBuf::from("/build/source/ip/clk.xci")];
+        let xci = vec![PathBuf::from("/build/cores/clk/clk.xci")];
         let vivado = vivado_script(
             Board::Au,
             "M_top",
@@ -244,8 +257,9 @@ mod tests {
         assert!(vivado.contains("xc7a35tftg256-1"));
         assert!(vivado.contains("M_top"));
         assert!(vivado.contains("glob -nocomplain -directory {/build/source} *.v"));
-        assert!(vivado.contains("read_ip {/build/source/ip/clk.xci}"));
+        assert!(vivado.contains("read_ip {/build/cores/clk/clk.xci}"));
         assert!(vivado.contains("alchitry.xdc"));
+        assert!(vivado.contains("-include_dirs [list {/build/source}]"));
 
         let prj = icecube_project(Board::Cu, "M_top", &sources, Path::new("/build/constraint"));
         assert!(prj.contains("iCE40HX8K"));
@@ -261,6 +275,56 @@ mod tests {
         );
         assert!(tcl.contains("sbt_backend_synpl.tcl"));
         assert!(tcl.contains("run_sbt_backend_auto"));
+    }
+
+    #[test]
+    fn vivado_script_generates_and_synthesizes_ip_cores_before_synth_design() {
+        let xci = vec![
+            PathBuf::from("/build/cores/clk_wiz_0/clk_wiz_0.xci"),
+            PathBuf::from("/build/cores/mig_7series_0/mig_7series_0.xci"),
+        ];
+        let vivado = vivado_script(
+            Board::AuV2T35,
+            "alchitry_top",
+            Path::new("/build/source"),
+            Path::new("/build/constraint"),
+            &xci,
+        );
+        let position = |needle: &str| {
+            vivado
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in:\n{vivado}"))
+        };
+
+        // An on-disk project would require launch_runs for IP; the in-memory
+        // (non-project) flow lets synth_design link synth_ip checkpoints.
+        assert!(vivado.starts_with("create_project -in_memory -part "));
+        assert!(!vivado.contains("create_project -force"));
+        let clk = position("read_ip {/build/cores/clk_wiz_0/clk_wiz_0.xci}");
+        let mig = position("read_ip {/build/cores/mig_7series_0/mig_7series_0.xci}");
+        let upgrade = position("upgrade_ip $ip");
+        let generate = position("generate_target all $ip_cores");
+        let synth_ip = position("synth_ip $ip_cores");
+        let synth = position("synth_design -top {alchitry_top}");
+        assert!(clk < upgrade && mig < upgrade);
+        assert!(upgrade < generate && generate < synth_ip && synth_ip < synth);
+        assert!(vivado.contains("IS_LOCKED"));
+        assert!(vivado.contains("write_bitstream -bin_file -force {/build/alchitry.bit}"));
+    }
+
+    #[test]
+    fn vivado_script_without_ip_cores_skips_the_ip_flow() {
+        let vivado = vivado_script(
+            Board::Au,
+            "alchitry_top",
+            Path::new("/build/source"),
+            Path::new("/build/constraint"),
+            &[],
+        );
+        assert!(!vivado.contains("read_ip"));
+        assert!(!vivado.contains("synth_ip"));
+        assert!(!vivado.contains("generate_target"));
+        assert!(vivado.contains("synth_design -top {alchitry_top}"));
     }
 
     #[test]

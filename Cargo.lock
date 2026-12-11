@@ -223,19 +223,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alchitry-interface"
-version = "0.1.0"
-dependencies = [
- "alchitry_boards",
- "base64 0.22.1",
- "libloading",
- "rand 0.9.5",
- "rusb",
- "serialport",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "alchitry_boards"
 version = "0.1.0"
 
@@ -315,6 +302,19 @@ dependencies = [
  "serde_json",
  "text-size",
  "url",
+]
+
+[[package]]
+name = "alchitry_interface"
+version = "0.1.0"
+dependencies = [
+ "alchitry_boards",
+ "base64 0.22.1",
+ "libloading",
+ "rand 0.9.5",
+ "rusb",
+ "serialport",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

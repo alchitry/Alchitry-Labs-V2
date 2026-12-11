@@ -16,6 +16,8 @@ pub enum SymbolKey {
     SvLocal(FileId, TextRange),
     Global(String, String),
     GlobalEnumVariant(String, String, String),
+    LocalStructMember(FileId, TextRange),
+    GlobalStructMember(String, String, String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +49,16 @@ pub(super) fn collect(workspace: &mut Workspace) -> Vec<SymbolOccurrence> {
             }
             LucidSymbolKey::GlobalEnumVariant(namespace, enum_name, variant) => {
                 SymbolKey::GlobalEnumVariant(namespace.clone(), enum_name.clone(), variant.clone())
+            }
+            LucidSymbolKey::LocalStructMember(file, range) => {
+                SymbolKey::LocalStructMember(*file, *range)
+            }
+            LucidSymbolKey::GlobalStructMember(namespace, struct_name, member) => {
+                SymbolKey::GlobalStructMember(
+                    namespace.clone(),
+                    struct_name.clone(),
+                    member.clone(),
+                )
             }
         };
         occurrences.push(SymbolOccurrence {

@@ -41,6 +41,10 @@ impl Scope {
     pub fn globals(&self) -> &GlobalScope {
         &self.globals
     }
+
+    pub fn local_structs(&self) -> &[StructType] {
+        &self.local_structs
+    }
 }
 
 impl EvalScope for Scope {

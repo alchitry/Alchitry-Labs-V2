@@ -1,7 +1,7 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    base::TestSupportExt,
+    base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState, TestSupportExt},
     component::{
         ActiveTheme, Selectable,
         dock::{
@@ -91,11 +91,11 @@ impl DockAreaRenderer for AlchitryDockRenderer {
 
     fn render_split_handle(
         &self,
-        handle: &gpui_kit::base::ResizeHandleContext,
+        handle: &ResizeHandleContext,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        self.inner.render_split_handle(handle, window, cx)
+        Some(render_sash_handle(handle, window, cx))
     }
 
     fn closed_dock_extent(&self, placement: DockPlacement) -> Pixels {
@@ -234,6 +234,7 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                                     .border_l_2()
                                     .border_r_0()
                                     .border_color(cx.theme().drag_border)
+                                    .bg(cx.theme().drop_target)
                             })
                             .on_drop({
                                 let group = group.clone();
@@ -246,6 +247,7 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                                     .border_l_2()
                                     .border_r_0()
                                     .border_color(cx.theme().drag_border)
+                                    .bg(cx.theme().drop_target)
                             })
                             .on_drop({
                                 let group = group.clone();
@@ -317,4 +319,49 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
     ) -> Option<AnyElement> {
         self.inner.render_empty(group, window, cx)
     }
+}
+
+pub(crate) fn sash_handle_appearance() -> ResizeHandleRenderer {
+    Rc::new(|handle, window, cx| Some(render_sash_handle(handle, window, cx)))
+}
+
+fn render_sash_handle(
+    handle: &ResizeHandleContext,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let axis = handle.axis();
+    let (pill_len, pill_alpha) = match handle.state() {
+        ResizeHandleState::Idle => (px(0.), 0.0),
+        ResizeHandleState::Hovered => (px(20.), 0.35),
+        ResizeHandleState::Pressed => (px(28.), 0.6),
+        ResizeHandleState::Dragging => (px(44.), 0.9),
+    };
+    let sash_color = cx.theme().border;
+    div()
+        .flex_none()
+        .flex()
+        .bg(sash_color)
+        .map(|sash| match axis {
+            Axis::Horizontal => sash.w(px(3.)).ml(px(-1.)).h_full().items_center(),
+            Axis::Vertical => sash
+                .h(px(3.))
+                .mt(px(-1.))
+                .w_full()
+                .items_center()
+                .justify_center(),
+        })
+        .when(pill_len > px(0.), |sash| {
+            let pill = div()
+                .flex_none()
+                .rounded(cx.theme().radius_full())
+                .bg(cx.theme().muted_foreground)
+                .opacity(pill_alpha)
+                .map(|pill| match axis {
+                    Axis::Horizontal => pill.w(px(3.)).h(pill_len),
+                    Axis::Vertical => pill.h(px(3.)).w(pill_len),
+                });
+            sash.child(pill)
+        })
+        .into_any_element()
 }

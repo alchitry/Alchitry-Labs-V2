@@ -1,5 +1,5 @@
 [package]
-name = "alchitry-interface"
+name = "alchitry_interface"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

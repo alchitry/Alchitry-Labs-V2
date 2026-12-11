@@ -679,8 +679,11 @@ fn is_component_file(path: &Path) -> bool {
 }
 
 fn component_from_bytes(path: &str, bytes: &[u8], origin: ComponentOrigin) -> Option<Component> {
-    let text = std::str::from_utf8(bytes).ok()?.to_owned();
-    let metadata = parse_metadata(&text);
+    let raw_text = std::str::from_utf8(bytes).ok()?;
+    let (metadata, text) = match split_component_header(raw_text) {
+        Some((header, stripped)) => (parse_metadata_header(header), stripped.to_owned()),
+        None => (Metadata::default(), raw_text.to_owned()),
+    };
     let file_name = Path::new(path)
         .file_stem()
         .and_then(|name| name.to_str())
@@ -699,14 +702,27 @@ fn component_from_bytes(path: &str, bytes: &[u8], origin: ComponentOrigin) -> Op
     })
 }
 
-fn parse_metadata(text: &str) -> Metadata {
-    let Some(header) = text.strip_prefix("/**") else {
-        return Metadata::default();
-    };
-    let Some((json, _)) = header.split_once("**/") else {
-        return Metadata::default();
-    };
-    let json = format!("{{{}}}", json.trim());
+fn split_component_header(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let after_open = trimmed.strip_prefix("/**")?;
+    if after_open.starts_with('*') {
+        return None;
+    }
+    let (header, rest) = after_open.split_once("**/")?;
+    if header.contains("*/") {
+        return None;
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .unwrap_or(rest);
+    let rest = rest.trim_start_matches(['\r', '\n']);
+    Some((header, rest))
+}
+
+fn parse_metadata_header(header: &str) -> Metadata {
+    let json = format!("{{{}}}", header.trim());
     serde_json::from_str(&json).unwrap_or_default()
 }
 

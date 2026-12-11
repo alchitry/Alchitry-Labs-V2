@@ -1,4 +1,4 @@
-use crate::language;
+use crate::{language, settings::LineWrapTarget};
 use alchitry_project::NewFileKind;
 use gpui_kit::*;
 
@@ -23,7 +23,9 @@ actions!(
         OpenSettings,
         FormatDocument,
         DarkTheme,
-        LightTheme
+        LightTheme,
+        ToggleEditorLineWrap,
+        ToggleBuildLogLineWrap
     ]
 );
 
@@ -46,6 +48,26 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_dark_theme))
             .on_action(cx.listener(Self::on_light_theme))
+            .on_action(cx.listener(Self::on_toggle_editor_line_wrap))
+            .on_action(cx.listener(Self::on_toggle_build_log_line_wrap))
+    }
+
+    fn on_toggle_editor_line_wrap(
+        &mut self,
+        _: &ToggleEditorLineWrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_line_wrap(LineWrapTarget::Editor, window, cx);
+    }
+
+    fn on_toggle_build_log_line_wrap(
+        &mut self,
+        _: &ToggleBuildLogLineWrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_line_wrap(LineWrapTarget::BuildLog, window, cx);
     }
 
     fn on_open_project(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {

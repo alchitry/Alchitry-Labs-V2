@@ -143,6 +143,7 @@ struct FileNodeData {
     name: String,
     read_only: bool,
     renamable: bool,
+    deletable: bool,
 }
 
 enum TreeNode {
@@ -155,7 +156,9 @@ enum TreeNode {
     },
     File(FileNodeData),
     IpCore {
+        key: String,
         name: String,
+        stub: Option<FileNodeData>,
     },
 }
 
@@ -256,20 +259,40 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
     let mut sources = FolderBuilder::default();
     let mut constraints = FolderBuilder::default();
     let mut tests = FolderBuilder::default();
+    let mut ip_stubs: HashMap<FileId, FileNodeData> = HashMap::new();
 
     for file in &session.info.files {
+        if file.role == FileRole::IpStub {
+            let name = file
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.path.display().to_string());
+            ip_stubs.insert(
+                file.id,
+                FileNodeData {
+                    id: file.id,
+                    name,
+                    read_only: true,
+                    renamable: false,
+                    deletable: false,
+                },
+            );
+            continue;
+        }
         let category = match file.role {
             FileRole::Test => CategoryKind::Testbenches,
             _ if file.language == Language::Acf => CategoryKind::Constraints,
             _ => CategoryKind::Sources,
         };
         let (folders, name, renamable) = file_tree_segments(file, project_root, category);
-        let read_only = matches!(file.role, FileRole::Library | FileRole::IpStub);
+        let read_only = file.role == FileRole::Library;
         let node = FileNodeData {
             id: file.id,
             name,
             read_only,
             renamable,
+            deletable: true,
         };
         let target = match category {
             CategoryKind::Sources => &mut sources,
@@ -308,20 +331,17 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
     ];
 
     if !session.info.ip_cores.is_empty() {
-        let mut ip_children: Vec<TreeNode> = session
-            .info
-            .ip_cores
-            .iter()
-            .map(|core| TreeNode::IpCore {
+        let mut cores: Vec<(usize, &alchitry_project::IpCoreInfo)> =
+            session.info.ip_cores.iter().enumerate().collect();
+        cores.sort_by(|left, right| left.1.name.cmp(&right.1.name));
+        let ip_children = cores
+            .into_iter()
+            .map(|(index, core)| TreeNode::IpCore {
+                key: format!("ip:{index}:{}", core.name),
                 name: core.name.clone(),
+                stub: core.stub.and_then(|id| ip_stubs.get(&id).cloned()),
             })
             .collect();
-        ip_children.sort_by(|left, right| {
-            let (TreeNode::IpCore { name: a }, TreeNode::IpCore { name: b }) = (left, right) else {
-                return std::cmp::Ordering::Equal;
-            };
-            a.cmp(b)
-        });
         root_children.push(TreeNode::Folder {
             key: "group:IpCores".to_owned(),
             name: "IP Cores".to_owned(),
@@ -356,7 +376,9 @@ fn node_severity(node: &TreeNode, file_severities: &HashMap<FileId, Severity>) -
             }
             worst
         }
-        TreeNode::IpCore { .. } => None,
+        TreeNode::IpCore { stub, .. } => stub
+            .as_ref()
+            .and_then(|file| file_severities.get(&file.id).copied()),
     }
 }
 
@@ -501,6 +523,7 @@ impl ProjectPanel {
                 let target_cell = self.context_target_file.clone();
                 let action_context = self.focus_handle.clone();
                 let renamable = file.renamable;
+                let deletable = file.deletable;
                 let read_only = file.read_only;
 
                 let row = div()
@@ -533,12 +556,20 @@ impl ProjectPanel {
                         } else {
                             "Delete…"
                         };
-                        menu.action_context(action_context.clone())
-                            .menu("Open", Box::new(OpenContextFile))
-                            .separator()
-                            .menu_with_enable("Rename…", Box::new(RenameContextFile), renamable)
-                            .menu(delete_label, Box::new(DeleteContextFile))
-                            .separator()
+                        let mut menu = menu
+                            .action_context(action_context.clone())
+                            .menu("Open", Box::new(OpenContextFile));
+                        if renamable || deletable {
+                            menu = menu.separator().menu_with_enable(
+                                "Rename…",
+                                Box::new(RenameContextFile),
+                                renamable,
+                            );
+                            if deletable {
+                                menu = menu.menu(delete_label, Box::new(DeleteContextFile));
+                            }
+                        }
+                        menu.separator()
                             .menu("New Lucid File…", Box::new(NewLucidFile))
                             .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
                             .menu("New ACF File…", Box::new(NewAcfFile))
@@ -547,19 +578,74 @@ impl ProjectPanel {
 
                 vec![row.into_any_element()]
             }
-            TreeNode::IpCore { name } => {
-                let row = div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .w_full()
-                    .pl(indent + px(22.))
-                    .pr_2()
-                    .py_1()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(Icon::new(IconName::Cpu).xsmall())
-                    .child(div().truncate().child(name.clone()));
-                vec![row.into_any_element()]
+            TreeNode::IpCore { key, name, stub } => {
+                let severity = node_severity(node, file_severities);
+                let text_color = severity_color(severity, cx.theme().muted_foreground, cx);
+                if let Some(stub_file) = stub {
+                    let collapsed = self.collapsed_folders.contains(key);
+                    let chevron = if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    };
+                    let toggle_key = key.clone();
+                    let action_context = self.focus_handle.clone();
+                    let row = div()
+                        .id(format!("project-ip-core-{key}"))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .w_full()
+                        .pl(indent + px(6.))
+                        .pr_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().muted.alpha(0.5)))
+                        .text_color(text_color)
+                        .child(
+                            Icon::new(chevron)
+                                .xsmall()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(Icon::new(IconName::Cpu).xsmall().text_color(text_color))
+                        .child(div().truncate().child(name.clone()))
+                        .test_support()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_folder(&toggle_key, cx);
+                        }))
+                        .context_menu(move |menu, _, _| {
+                            build_new_file_menu(menu, None, action_context.clone())
+                        });
+                    let mut elements = vec![row.into_any_element()];
+                    if !collapsed {
+                        elements.extend(self.render_tree_node(
+                            &TreeNode::File(stub_file.clone()),
+                            depth + 1,
+                            file_severities,
+                            active_file,
+                            cx,
+                        ));
+                    }
+                    elements
+                } else {
+                    let row = div()
+                        .id(format!("project-ip-core-{key}"))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .w_full()
+                        .pl(indent + px(22.))
+                        .pr_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(text_color)
+                        .child(Icon::new(IconName::Cpu).xsmall().text_color(text_color))
+                        .child(div().truncate().child(name.clone()))
+                        .test_support();
+                    vec![row.into_any_element()]
+                }
             }
         }
     }

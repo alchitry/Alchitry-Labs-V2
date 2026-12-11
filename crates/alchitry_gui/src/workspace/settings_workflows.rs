@@ -13,8 +13,8 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::settings::{
-    ToolSettings, clean_input_path, icecube_license_status, icecube_status, tclsh_status,
-    vivado_status,
+    LineWrapTarget, ToolSettings, clean_input_path, icecube_license_status, icecube_status,
+    tclsh_status, vivado_status,
 };
 
 use super::shell::WorkspaceShell;
@@ -77,7 +77,7 @@ impl WorkspaceShell {
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
             tclsh_path: clean_input_path(&self.tclsh_path_input.read(cx).value()),
-            last_project: self.settings_store.settings().last_project.clone(),
+            ..self.settings_store.settings().clone()
         };
         match self.settings_store.update(updated) {
             Ok(()) => {
@@ -90,6 +90,35 @@ impl WorkspaceShell {
                 self.settings_error = Some(error);
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_line_wrap(
+        &mut self,
+        target: LineWrapTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wrap = !self.settings_store.line_wrap(target);
+        if let Err(error) = self.settings_store.set_line_wrap(target, wrap) {
+            *self.shared.status.borrow_mut() = format!("Could not save line wrap setting: {error}");
+        }
+        match target {
+            LineWrapTarget::Editor => {
+                self.shared.editor_line_wrap.set(wrap);
+                self.prune_closed_editor_panels(cx);
+                for entry in &self.editor_panels {
+                    let editor = entry.panel.read(cx).editor.clone();
+                    editor.update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+                }
+            }
+            LineWrapTarget::BuildLog => {
+                self.shared.build_log_line_wrap.set(wrap);
+                let editor = self.output_panel.read(cx).editor.clone();
+                editor.update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+            }
+        }
+        self.notify_panels(cx);
         cx.notify();
     }
 

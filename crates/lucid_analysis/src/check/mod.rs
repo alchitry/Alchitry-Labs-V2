@@ -22,7 +22,7 @@ use crate::index::project_index;
 use crate::scope::Scope;
 use crate::signature::{module_interface, module_signature};
 use crate::syntax::parse_file;
-use crate::value::{Constness, ExprInfo, Value, Width};
+use crate::value::{Constness, ExprInfo, StructType, Value, Width};
 
 const INVALID_DIMENSIONS: &str = "L0201";
 const INVALID_CONSTANT: &str = "L0202";
@@ -72,6 +72,7 @@ pub struct ModuleTypes {
     pub params: Vec<(String, ExprInfo)>,
     pub declarations: Vec<DeclarationType>,
     pub expressions: Vec<ExpressionType>,
+    pub structs: Vec<StructType>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -456,6 +457,7 @@ impl<'db> CheckContext<'db> {
             params,
             declarations,
             expressions,
+            structs: self.scope.local_structs().to_vec(),
         }
     }
 

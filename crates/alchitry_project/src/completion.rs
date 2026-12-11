@@ -125,6 +125,12 @@ impl Workspace {
                     SymbolKey::GlobalEnumVariant(namespace, _, _) => {
                         (CompletionKind::EnumMember, namespace.as_str())
                     }
+                    SymbolKey::LocalStructMember(_, _) => {
+                        (CompletionKind::StructMember, "Struct member")
+                    }
+                    SymbolKey::GlobalStructMember(namespace, _, _) => {
+                        (CompletionKind::StructMember, namespace.as_str())
+                    }
                     SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => {
                         (CompletionKind::Signal, "Local symbol")
                     }
@@ -154,8 +160,11 @@ pub(crate) fn symbol_key_name(key: &SymbolKey) -> Option<String> {
         | SymbolKey::Port(_, name)
         | SymbolKey::Param(_, name)
         | SymbolKey::Global(_, name)
-        | SymbolKey::GlobalEnumVariant(_, _, name) => Some(name.clone()),
-        SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => None,
+        | SymbolKey::GlobalEnumVariant(_, _, name)
+        | SymbolKey::GlobalStructMember(_, _, name) => Some(name.clone()),
+        SymbolKey::LucidLocal(_, _)
+        | SymbolKey::SvLocal(_, _)
+        | SymbolKey::LocalStructMember(_, _) => None,
     }
 }
 

@@ -63,20 +63,49 @@ pub fn to_lsp_hover(index: &LineIndex, hover: &WorkspaceHover) -> lsp_types::Hov
             Language::Python => "python",
             Language::NativeConstraint(_) | Language::Alp => "text",
         };
+        let mut value = format!("```{fence}\n{}\n```", declaration.line);
+        if let Some(detail) = &declaration.detail {
+            value.push_str("\n\n");
+            value.push_str(&escape_markdown(detail));
+        }
         lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
             kind: lsp_types::MarkupKind::Markdown,
-            value: format!("```{fence}\n{}\n```", declaration.line),
+            value,
         })
     } else {
         lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
-            kind: lsp_types::MarkupKind::PlainText,
-            value: hover.text.clone(),
+            kind: lsp_types::MarkupKind::Markdown,
+            value: format_hover_markdown(&hover.text),
         })
     };
     lsp_types::Hover {
         contents,
         range: Some(to_lsp_range(index, hover.range)),
     }
+}
+
+fn format_hover_markdown(text: &str) -> String {
+    for (prefix, label) in [
+        ("error: ", "Error"),
+        ("warning: ", "Warning"),
+        ("info: ", "Info"),
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return format!("**{label}:** {}", escape_markdown(rest));
+        }
+    }
+    escape_markdown(text)
+}
+
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '>') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn to_lsp_diagnostic(index: &LineIndex, diagnostic: &Diagnostic) -> lsp_types::Diagnostic {
@@ -306,6 +335,7 @@ mod tests {
             declaration: Some(HoverDeclaration {
                 line: "sig count".to_owned(),
                 language: Language::Lucid,
+                detail: None,
             }),
         };
         let lsp_hover = to_lsp_hover(&index, &hover);

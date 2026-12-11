@@ -1,13 +1,17 @@
-use alchitry_diagnostics::FileId;
+use alchitry_diagnostics::{FileId, Severity};
+use lucid_analysis::value::{StructType, Width};
+use lucid_analysis::{ModuleRef, global_scope, module_types, project_index};
+use lucid_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, ast};
 use text_size::{TextRange, TextSize};
 
 use crate::completion::symbol_key_name;
-use crate::{Language, SymbolKey, Workspace};
+use crate::{Language, SymbolKey, SymbolOccurrence, Workspace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoverDeclaration {
     pub line: String,
     pub language: Language,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,11 +24,19 @@ pub struct WorkspaceHover {
 impl Workspace {
     pub fn hover(&mut self, file: FileId, offset: TextSize) -> Option<WorkspaceHover> {
         let diagnostics = self.diagnostics();
-        if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| {
-            diagnostic.file == file
-                && (diagnostic.range.contains(offset)
-                    || (diagnostic.range.is_empty() && diagnostic.range.start() == offset))
-        }) {
+        let matching_diagnostic = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.file == file
+                    && (diagnostic.range.contains(offset)
+                        || (diagnostic.range.is_empty() && diagnostic.range.start() == offset))
+            })
+            .max_by_key(|diagnostic| match diagnostic.severity {
+                Severity::Info => 1u8,
+                Severity::Warning => 2,
+                Severity::Error => 3,
+            });
+        if let Some(diagnostic) = matching_diagnostic {
             return Some(WorkspaceHover {
                 range: diagnostic.range,
                 text: format!("{}: {}", diagnostic.severity.as_str(), diagnostic.message),
@@ -36,6 +48,9 @@ impl Workspace {
             .iter()
             .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))?
             .clone();
+        if occurrence.decl {
+            return None;
+        }
         let name = symbol_key_name(&occurrence.key).or_else(|| {
             self.file(occurrence.file).and_then(|file| {
                 file.text
@@ -53,24 +68,615 @@ impl Workspace {
             SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => "local symbol",
             SymbolKey::Global(_, _) => "global symbol",
             SymbolKey::GlobalEnumVariant(_, _, _) => "enum variant",
+            SymbolKey::LocalStructMember(_, _) | SymbolKey::GlobalStructMember(_, _, _) => {
+                "struct member"
+            }
         };
-        let declaration = occurrences
+        let decl_occurrence = occurrences
             .iter()
             .find(|candidate| candidate.key == occurrence.key && candidate.decl)
-            .and_then(|decl| {
-                let decl_file = self.file(decl.file)?;
-                let line = line_containing_offset(&decl_file.text, decl.range.start())?;
-                Some(HoverDeclaration {
-                    line,
-                    language: decl_file.language,
-                })
-            });
+            .cloned();
+        let declaration = decl_occurrence.and_then(|decl| {
+            if matches!(
+                occurrence.key,
+                SymbolKey::LocalStructMember(_, _) | SymbolKey::GlobalStructMember(_, _, _)
+            ) {
+                return self.struct_member_hover(&decl);
+            }
+            let decl_file = self.file(decl.file)?;
+            let line = match decl_file.language {
+                Language::Lucid => clean_lucid_declaration(&decl_file.text, decl.range)
+                    .or_else(|| line_containing_offset(&decl_file.text, decl.range.start())),
+                Language::SystemVerilog | Language::SystemVerilogHeader => {
+                    clean_sv_declaration(&decl_file.text, decl.range)
+                        .or_else(|| line_containing_offset(&decl_file.text, decl.range.start()))
+                }
+                _ => line_containing_offset(&decl_file.text, decl.range.start()),
+            }?;
+            Some(HoverDeclaration {
+                line,
+                language: decl_file.language,
+                detail: None,
+            })
+        });
         Some(WorkspaceHover {
             range: occurrence.range,
             text: format!("{kind} {name}"),
             declaration,
         })
     }
+
+    fn struct_member_hover(&mut self, decl: &SymbolOccurrence) -> Option<HoverDeclaration> {
+        let decl_file = self.file(decl.file)?;
+        let decl_language = decl_file.language;
+        let parsed = lucid_syntax::parse(&decl_file.text);
+        let root = parsed.syntax_node();
+        let token = root
+            .token_at_offset(decl.range.start())
+            .max_by_key(|token| token.text_range().start() == decl.range.start())?;
+
+        let mut member_ast = None;
+        let mut struct_dec = None;
+        let mut module_ast = None;
+        let mut global_ast = None;
+        for ancestor in token.parent_ancestors() {
+            if member_ast.is_none() {
+                member_ast = ast::StructMember::cast(ancestor.clone());
+            }
+            if struct_dec.is_none() {
+                struct_dec = ast::StructDec::cast(ancestor.clone());
+            }
+            if module_ast.is_none() {
+                module_ast = ast::Module::cast(ancestor.clone());
+            }
+            if global_ast.is_none() {
+                global_ast = ast::Global::cast(ancestor);
+            }
+        }
+        let member_ast = member_ast?;
+        let struct_dec = struct_dec?;
+        let member_name = member_ast.name()?.text();
+        let struct_name = struct_dec.name()?.text();
+        let global_name = global_ast
+            .as_ref()
+            .and_then(|global| global.name())
+            .map(|name| name.text());
+        let qualified_struct = match &global_name {
+            Some(namespace) => format!("{namespace}.{struct_name}"),
+            None => struct_name.clone(),
+        };
+
+        let signed_prefix = if member_ast.is_signed() {
+            "signed "
+        } else {
+            ""
+        };
+        let ast_width = member_ast
+            .width()
+            .map(|width| format_lucid_width(&width))
+            .unwrap_or_default();
+        let member_decl = format!("{signed_prefix}{member_name}{ast_width}");
+        let line = format!("struct {qualified_struct} {{\n    {member_decl}\n}}");
+
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+        let index = project_index(&self.db, self.project);
+        let mut known_structs = Vec::new();
+        if let Some((_, first_global)) = index.globals.first() {
+            known_structs.extend(
+                global_scope(&self.db, self.project, *first_global)
+                    .structs
+                    .iter()
+                    .cloned(),
+            );
+        }
+        if let Some(module_name) = module_ast
+            .as_ref()
+            .and_then(|module| module.name())
+            .map(|name| name.text())
+            && let Some((_, ModuleRef::Lucid(module_id))) =
+                index.modules.iter().find(|(name, _)| *name == module_name)
+        {
+            known_structs.extend(
+                module_types(&self.db, self.project, *module_id)
+                    .structs
+                    .iter()
+                    .cloned(),
+            );
+        }
+
+        let resolved_member = known_structs
+            .iter()
+            .find(|struct_type| struct_type.name == qualified_struct)
+            .and_then(|struct_type| {
+                struct_type
+                    .members
+                    .iter()
+                    .find(|member| member.name == member_name)
+                    .cloned()
+            });
+
+        let width_desc = match resolved_member {
+            Some(member) => format_member_width(
+                &member.width,
+                member.signed,
+                member_ast.width().as_ref(),
+                &known_structs,
+            ),
+            None => format_ast_member_width(member_ast.is_signed(), member_ast.width().as_ref()),
+        };
+
+        Some(HoverDeclaration {
+            line,
+            language: decl_language,
+            detail: None,
+        })
+    }
+}
+
+fn format_member_width(
+    width: &Width,
+    signed: bool,
+    ast_width: Option<&ast::SignalWidth>,
+    structs: &[StructType],
+) -> String {
+    let signed_prefix = if signed { "signed " } else { "" };
+    match width {
+        Width::Bits(1) => format!("{signed_prefix}1 bit"),
+        Width::Bits(bits) => format!("{signed_prefix}{bits} bits"),
+        Width::Array(_, _) => {
+            let formatted = format_width_shape(width, structs);
+            match total_width_bits(width, structs) {
+                Some(bits) => format!("{signed_prefix}{formatted} ({bits} bits)"),
+                None => format!("{signed_prefix}{formatted}"),
+            }
+        }
+        Width::Struct(id) => {
+            let name = structs
+                .iter()
+                .find(|struct_type| struct_type.id == *id)
+                .map(|struct_type| format!("<{}>", struct_type.name))
+                .or_else(|| {
+                    ast_width.and_then(|w| w.struct_type()).map(|st| {
+                        let parts = st.names().map(|n| n.text()).collect::<Vec<_>>();
+                        format!("<{}>", parts.join("."))
+                    })
+                })
+                .unwrap_or_else(|| "<struct>".to_owned());
+            match total_width_bits(width, structs) {
+                Some(bits) => format!("{signed_prefix}{name} ({bits} bits)"),
+                None => format!("{signed_prefix}{name}"),
+            }
+        }
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => {
+            format_ast_member_width(signed, ast_width)
+        }
+    }
+}
+
+fn format_ast_member_width(signed: bool, ast_width: Option<&ast::SignalWidth>) -> String {
+    let signed_prefix = if signed { "signed " } else { "" };
+    match ast_width {
+        None => format!("{signed_prefix}1 bit"),
+        Some(width) => {
+            let formatted = format_lucid_width(width);
+            if formatted.is_empty() {
+                format!("{signed_prefix}1 bit")
+            } else {
+                format!("{signed_prefix}{formatted}")
+            }
+        }
+    }
+}
+
+fn format_width_shape(width: &Width, structs: &[StructType]) -> String {
+    let mut dims = Vec::new();
+    let mut current = width;
+    loop {
+        match current {
+            Width::Array(size, inner) => {
+                dims.push(format!("[{size}]"));
+                current = inner;
+            }
+            Width::UnknownArray(inner) => {
+                dims.push("[?]".to_owned());
+                current = inner;
+            }
+            Width::Bits(bits) => {
+                if *bits > 1 || dims.is_empty() {
+                    dims.push(format!("[{bits}]"));
+                }
+                break;
+            }
+            Width::Struct(id) => {
+                if let Some(struct_type) = structs.iter().find(|s| s.id == *id) {
+                    dims.push(format!("<{}>", struct_type.name));
+                }
+                break;
+            }
+            Width::UnknownBits | Width::Unknown => break,
+        }
+    }
+    dims.join("")
+}
+
+fn total_width_bits(width: &Width, structs: &[StructType]) -> Option<u64> {
+    let mut visited = Vec::new();
+    total_width_bits_inner(width, structs, &mut visited)
+}
+
+fn total_width_bits_inner(
+    width: &Width,
+    structs: &[StructType],
+    visited: &mut Vec<u32>,
+) -> Option<u64> {
+    match width {
+        Width::Bits(bits) => Some(u64::from(*bits)),
+        Width::Array(size, element) => {
+            total_width_bits_inner(element, structs, visited)?.checked_mul(u64::from(*size))
+        }
+        Width::Struct(id) => {
+            if visited.contains(id) {
+                return None;
+            }
+            visited.push(*id);
+            let struct_type = structs.iter().find(|s| s.id == *id)?;
+            let mut sum = 0u64;
+            for member in &struct_type.members {
+                sum = sum.checked_add(total_width_bits_inner(&member.width, structs, visited)?)?;
+            }
+            visited.pop();
+            Some(sum)
+        }
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+    }
+}
+
+fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> {
+    let parsed = lucid_syntax::parse(text);
+    let root = parsed.syntax_node();
+    let token = root
+        .token_at_offset(decl_range.start())
+        .max_by_key(|token| token.text_range().start() == decl_range.start())?;
+    for ancestor in token.parent_ancestors() {
+        if let Some(port) = ast::PortDec::cast(ancestor.clone()) {
+            let signed = if port.is_signed() { "signed " } else { "" };
+            let dir = port
+                .direction()
+                .and_then(|direction| direction.token())
+                .map(|tok| tok.text().to_owned())?;
+            let name = port.name()?.text();
+            let width = port
+                .width()
+                .map(|width| format_lucid_width(&width))
+                .unwrap_or_default();
+            return Some(format!("{signed}{dir} {name}{width}"));
+        }
+        if let Some(param) = ast::ParamDec::cast(ancestor.clone()) {
+            let name = param.name()?.text();
+            let default = param
+                .default()
+                .map(|default| format!(" {}", clean_lucid_node(default.syntax())))
+                .unwrap_or_default();
+            let constraint = param
+                .constraint()
+                .map(|constraint| format!(" : {}", clean_lucid_node(constraint.syntax())))
+                .unwrap_or_default();
+            return Some(format!("#{name}{default}{constraint}"));
+        }
+        if let Some(sig) = ast::SigDec::cast(ancestor.clone()) {
+            let signed = if sig.is_signed() { "signed " } else { "" };
+            let name = sig.name()?.text();
+            let width = sig
+                .width()
+                .map(|width| format_lucid_width(&width))
+                .unwrap_or_default();
+            return Some(format!("{signed}sig {name}{width}"));
+        }
+        if let Some(dff) = ast::DffDec::cast(ancestor.clone()) {
+            let signed = if dff.is_signed() { "signed " } else { "" };
+            let name = dff.name()?.text();
+            let width = dff
+                .width()
+                .map(|width| format_lucid_width(&width))
+                .unwrap_or_default();
+            return Some(format!("{signed}dff {name}{width}"));
+        }
+        if let Some(const_dec) = ast::ConstDec::cast(ancestor.clone()) {
+            let name = const_dec.name()?.text();
+            let value = const_dec
+                .value()
+                .map(|expr| format!(" = {}", clean_lucid_node(expr.syntax())))
+                .unwrap_or_default();
+            return Some(format!("const {name}{value}"));
+        }
+        if let Some(inst) = ast::ModuleInst::cast(ancestor.clone()) {
+            let module_name = inst.module_name()?.text();
+            let name = inst.name()?.text();
+            let arrays = inst
+                .array_sizes()
+                .map(|array| clean_lucid_node(array.syntax()))
+                .collect::<Vec<_>>()
+                .join("");
+            return Some(format!("{module_name} {name}{arrays}"));
+        }
+        if let Some(enum_dec) = ast::EnumDec::cast(ancestor.clone()) {
+            let name = enum_dec.name()?.text();
+            let variants = enum_dec
+                .variants()
+                .map(|variant| variant.text())
+                .filter(|variant| !variant.is_empty())
+                .collect::<Vec<_>>();
+            return if variants.is_empty() {
+                Some(format!("enum {name}"))
+            } else {
+                Some(format!("enum {name} {{ {} }}", variants.join(", ")))
+            };
+        }
+        if let Some(member) = ast::StructMember::cast(ancestor.clone()) {
+            let signed = if member.is_signed() { "signed " } else { "" };
+            let name = member.name()?.text();
+            let width = member
+                .width()
+                .map(|width| format_lucid_width(&width))
+                .unwrap_or_default();
+            return Some(format!("{signed}{name}{width}"));
+        }
+        if let Some(struct_dec) = ast::StructDec::cast(ancestor.clone()) {
+            let name = struct_dec.name()?.text();
+            let members = struct_dec
+                .members()
+                .filter_map(|member| {
+                    let signed = if member.is_signed() { "signed " } else { "" };
+                    let member_name = member.name()?.text();
+                    let width = member
+                        .width()
+                        .map(|width| format_lucid_width(&width))
+                        .unwrap_or_default();
+                    Some(format!("{signed}{member_name}{width}"))
+                })
+                .collect::<Vec<_>>();
+            return if members.is_empty() {
+                Some(format!("struct {name}"))
+            } else {
+                Some(format!("struct {name} {{ {} }}", members.join(", ")))
+            };
+        }
+        if let Some(module) = ast::Module::cast(ancestor.clone()) {
+            let name = module.name()?.text();
+            let params = module
+                .param_list()
+                .map(|list| {
+                    let items = list
+                        .params()
+                        .filter_map(|param| {
+                            let param_name = param.name()?.text();
+                            let default = param
+                                .default()
+                                .map(|default| format!(" {}", clean_lucid_node(default.syntax())))
+                                .unwrap_or_default();
+                            Some(format!("{param_name}{default}"))
+                        })
+                        .collect::<Vec<_>>();
+                    if items.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" #({})", items.join(", "))
+                    }
+                })
+                .unwrap_or_default();
+            let ports = module
+                .port_list()
+                .map(|list| {
+                    let items = list
+                        .ports()
+                        .filter_map(|port| {
+                            let signed = if port.is_signed() { "signed " } else { "" };
+                            let dir = port
+                                .direction()
+                                .and_then(|direction| direction.token())
+                                .map(|tok| tok.text().to_owned())?;
+                            let port_name = port.name()?.text();
+                            let width = port
+                                .width()
+                                .map(|width| format_lucid_width(&width))
+                                .unwrap_or_default();
+                            Some(format!("{signed}{dir} {port_name}{width}"))
+                        })
+                        .collect::<Vec<_>>();
+                    if items.is_empty() {
+                        " ()".to_owned()
+                    } else {
+                        format!(" ({})", items.join(", "))
+                    }
+                })
+                .unwrap_or_default();
+            return Some(format!("module {name}{params}{ports}"));
+        }
+        if let Some(repeat) = ast::RepeatStat::cast(ancestor) {
+            let exprs = repeat
+                .expressions()
+                .map(|expr| clean_lucid_node(expr.syntax()))
+                .filter(|expr| !expr.is_empty())
+                .collect::<Vec<_>>();
+            return Some(format!("repeat ({})", exprs.join(", ")));
+        }
+    }
+    None
+}
+
+fn format_lucid_width(width: &ast::SignalWidth) -> String {
+    let mut out = String::new();
+    for array in width.array_sizes() {
+        out.push_str(&clean_lucid_node(array.syntax()));
+    }
+    if let Some(struct_type) = width.struct_type() {
+        let names = struct_type
+            .names()
+            .map(|name| name.text())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            out.push('<');
+            out.push_str(&names.join("."));
+            out.push('>');
+        }
+    }
+    out
+}
+
+fn clean_lucid_node(node: &SyntaxNode) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    let mut prev_kind: Option<SyntaxKind> = None;
+
+    for element in node.descendants_with_tokens() {
+        let SyntaxElement::Token(token) = element else {
+            continue;
+        };
+        let kind = token.kind();
+        if matches!(
+            kind,
+            SyntaxKind::WHITESPACE
+                | SyntaxKind::NEWLINE
+                | SyntaxKind::COMMENT
+                | SyntaxKind::BLOCK_COMMENT
+        ) {
+            if prev_kind.is_some() {
+                pending_space = true;
+            }
+            continue;
+        }
+        let no_space_before = matches!(
+            kind,
+            SyntaxKind::R_PAREN
+                | SyntaxKind::R_BRACKET
+                | SyntaxKind::COMMA
+                | SyntaxKind::SEMICOLON
+                | SyntaxKind::DOT
+        );
+        let no_space_after = prev_kind.is_some_and(|prev| {
+            matches!(
+                prev,
+                SyntaxKind::L_PAREN
+                    | SyntaxKind::HASH_PAREN
+                    | SyntaxKind::L_BRACKET
+                    | SyntaxKind::DOT
+                    | SyntaxKind::HASH
+                    | SyntaxKind::C_OPEN
+                    | SyntaxKind::X_OPEN
+            )
+        });
+        if pending_space && !no_space_before && !no_space_after && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(token.text());
+        pending_space = false;
+        prev_kind = Some(kind);
+    }
+
+    out
+}
+
+fn clean_sv_declaration(text: &str, decl_range: TextRange) -> Option<String> {
+    let offset = (u32::from(decl_range.start()) as usize).min(text.len());
+    let mut start = offset;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let bytes = text.as_bytes();
+
+    while start > 0 {
+        let prev = bytes[start - 1];
+        match prev {
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            b']' => bracket_depth += 1,
+            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 {
+                    break;
+                }
+                brace_depth -= 1;
+            }
+            b';' | b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+
+    let mut end = (u32::from(decl_range.end()) as usize).min(text.len());
+    paren_depth = 0;
+    bracket_depth = 0;
+    brace_depth = 0;
+    while end < bytes.len() {
+        let ch = bytes[end];
+        match ch {
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    break;
+                }
+                brace_depth -= 1;
+            }
+            b';' | b',' | b'\n' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                break;
+            }
+            _ => {}
+        }
+        end += 1;
+    }
+
+    let slice = text.get(start..end)?;
+    let stripped = strip_c_comments(slice);
+    let cleaned = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn strip_c_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let bytes = text.as_bytes();
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"//") {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            index += 2;
+            while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("index is on a UTF-8 boundary");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 fn line_containing_offset(text: &str, offset: TextSize) -> Option<String> {

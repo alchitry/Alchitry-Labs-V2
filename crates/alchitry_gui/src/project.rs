@@ -115,6 +115,9 @@ impl ProjectSession {
         let mut constraints = Vec::new();
         let mut tests = Vec::new();
         for file in &self.info.files {
+            if file.role == FileRole::IpStub {
+                continue;
+            }
             let entry = project_file_entry(file, root);
             match file.role {
                 FileRole::Test => tests.push(entry),

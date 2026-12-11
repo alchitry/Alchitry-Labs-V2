@@ -1,20 +1,104 @@
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, path::Path, rc::Rc};
 
+use alchitry_diagnostics::{Diagnostic, FileId, Severity};
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
-        input::{Editor, EditorState, RopeExt, TextDecoration, TextDecorationCollection},
+        input::{
+            Editor, EditorState, RopeExt, TextDecoration, TextDecorationCollection,
+            default_context_menu,
+        },
     },
     *,
 };
 
-use super::{SharedWorkspace, SmoothScrollEditor, SmoothScrollState, editor::minimal_text_edit};
+use super::{
+    SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
+    actions::ToggleBuildLogLineWrap, editor::minimal_text_edit,
+};
 
 pub(crate) struct ProjectSummaryPanel {
     pub(super) focus_handle: FocusHandle,
     pub(super) shared: SharedWorkspace,
+    pub(super) shell: WeakEntity<WorkspaceShell>,
+    pub(super) scroll_handle: ScrollHandle,
+}
+
+/// One live analysis problem as listed in the project summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SummaryProblem {
+    pub(crate) file: FileId,
+    pub(crate) offset: usize,
+    pub(crate) severity: Severity,
+    pub(crate) message: String,
+    pub(crate) location: String,
+}
+
+fn severity_rank(severity: Severity) -> u8 {
+    match severity {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        Severity::Info => 2,
+    }
+}
+
+impl ProjectSummaryPanel {
+    pub(crate) fn problems(&self) -> Vec<SummaryProblem> {
+        let session = self.shared.session.borrow();
+        let Some(session) = session.as_ref() else {
+            return Vec::new();
+        };
+        let root = session.info.path.parent().map(Path::to_path_buf);
+        let documents = self.shared.documents.borrow();
+        let mut diagnostics: Vec<Diagnostic> = session.analysis.diagnostics();
+        diagnostics.sort_by_key(|diagnostic| {
+            let path = documents
+                .get(diagnostic.file)
+                .map(|document| document.path.clone());
+            (
+                severity_rank(diagnostic.severity),
+                path,
+                diagnostic.range.start(),
+            )
+        });
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| {
+                let offset = u32::from(diagnostic.range.start()) as usize;
+                let location = match documents.get(diagnostic.file) {
+                    Some(document) => {
+                        let path = root
+                            .as_deref()
+                            .and_then(|root| document.path.strip_prefix(root).ok())
+                            .unwrap_or(&document.path);
+                        let (line, column) = line_column(&document.text, offset);
+                        format!("{}:{line}:{column}", path.display())
+                    }
+                    None => "Unknown file".to_owned(),
+                };
+                SummaryProblem {
+                    file: diagnostic.file,
+                    offset,
+                    severity: diagnostic.severity,
+                    message: diagnostic.message,
+                    location,
+                }
+            })
+            .collect()
+    }
+}
+
+fn line_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    (line, before[line_start..].chars().count() + 1)
 }
 
 impl EventEmitter<PanelEvent> for ProjectSummaryPanel {}
@@ -50,40 +134,141 @@ impl Panel for ProjectSummaryPanel {
 }
 
 impl Render for ProjectSummaryPanel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let session = self.shared.session.borrow();
-        let Some(session) = session.as_ref() else {
-            return div()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = {
+            let session = self.shared.session.borrow();
+            let Some(session) = session.as_ref() else {
+                return div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .child("Open or create a project to see its summary.")
+                    .into_any_element();
+            };
+            let board = session
+                .info
+                .board
+                .map(|board| board.name())
+                .unwrap_or("Unknown");
+            div()
                 .flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .child("Open or create a project to see its summary.");
+                .flex_wrap()
+                .items_baseline()
+                .gap_x_4()
+                .gap_y_1()
+                .child(
+                    div()
+                        .text_base()
+                        .font_semibold()
+                        .child(session.info.name.clone()),
+                )
+                .child(format!("Board: {board}"))
+                .child(format!(
+                    "Top module: {}",
+                    session.info.top.as_deref().unwrap_or("Not selected")
+                ))
+                .child(format!("{} project files", session.info.files.len()))
         };
-        let board = session
-            .info
-            .board
-            .map(|board| board.name())
-            .unwrap_or("Unknown");
+        let problems = self.problems();
+        let errors = problems
+            .iter()
+            .filter(|problem| problem.severity == Severity::Error)
+            .count();
+        let warnings = problems
+            .iter()
+            .filter(|problem| problem.severity == Severity::Warning)
+            .count();
+        let plural = |count: usize, word: &str| {
+            format!("{count} {word}{}", if count == 1 { "" } else { "s" })
+        };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let hover_bg = theme.muted;
+        let rows = problems.into_iter().enumerate().map(|(index, problem)| {
+            let (label, color) = match problem.severity {
+                Severity::Error => ("Error", theme.danger),
+                Severity::Warning => ("Warning", theme.warning),
+                Severity::Info => ("Info", theme.info),
+            };
+            let shell = self.shell.clone();
+            let shared = self.shared.clone();
+            let file = problem.file;
+            let offset = problem.offset;
+            div()
+                .id(("summary-problem", index))
+                .test_support()
+                .aria_label(format!("{label}: {}", problem.message))
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(move |row| row.bg(hover_bg))
+                .child(div().flex_none().w(px(56.)).text_color(color).child(label))
+                .child(div().flex_1().min_w_0().child(problem.message))
+                .child(div().flex_none().text_color(muted).child(problem.location))
+                .on_click(move |_, window, cx| {
+                    let shell = shell.clone();
+                    let shared = shared.clone();
+                    // Navigate after this panel's listener has released it.
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            *shared.active_file.borrow_mut() = Some(file);
+                            if let Some(panel) = shell.open_file(file, window, cx) {
+                                let editor = panel.read(cx).editor.clone();
+                                editor.update(cx, |state, cx| {
+                                    let offset = offset.min(state.text().len());
+                                    state.set_selected_range(offset..offset, cx);
+                                });
+                            }
+                        });
+                    });
+                })
+        });
         div()
+            .id("project-summary")
+            .test_support()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_6()
+            .size_full()
+            .min_h_0()
+            .text_sm()
+            .child(div().flex_none().px_3().pt_2().pb_1().child(header))
             .child(
                 div()
-                    .text_xl()
+                    .id("summary-problem-count")
+                    .test_support()
+                    .flex_none()
+                    .px_3()
+                    .pb_1()
                     .font_semibold()
-                    .child(session.info.name.clone()),
+                    .aria_label(format!(
+                        "Problems: {}, {}",
+                        plural(errors, "error"),
+                        plural(warnings, "warning")
+                    ))
+                    .child(format!(
+                        "Problems · {} · {}",
+                        plural(errors, "error"),
+                        plural(warnings, "warning")
+                    )),
             )
-            .child(format!("Board: {board}"))
-            .child(format!(
-                "Top module: {}",
-                session.info.top.as_deref().unwrap_or("Not selected")
-            ))
-            .child(format!("{} project files", session.info.files.len()))
-            .child(format!("{} live diagnostics", session.diagnostic_count))
+            .child(
+                div()
+                    .id("summary-problems")
+                    .flex_1()
+                    .min_h_0()
+                    .px_1()
+                    .pb_2()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .children(rows),
+            )
+            .into_any_element()
     }
 }
 
@@ -108,6 +293,7 @@ impl OutputPanel {
                 .line_number(false)
                 .folding(false)
                 .indent_guides(false)
+                .soft_wrap(shared.build_log_line_wrap.get())
                 .active_line_only_when_focused(true)
                 .scroll_beyond_last_line(Some(0))
         });
@@ -124,34 +310,27 @@ impl OutputPanel {
         }
     }
 
+    /// The build log only shows the output of the most recent job; live analysis
+    /// diagnostics belong to the project summary.
     fn build_output_content(&self, cx: &App) -> (String, String, Vec<TextDecoration>) {
-        let mut header_text = self.shared.status.borrow().clone();
+        let header_text = String::new();
         let mut decorations = Vec::new();
-        if let Some(session) = self.shared.session.borrow().as_ref() {
-            for diagnostic in session.analysis.diagnostics() {
-                header_text.push('\n');
-                let start = header_text.len();
-                let line = format!("{}: {}", diagnostic.severity.as_str(), diagnostic.message);
-                header_text.push_str(&line);
-                let end = header_text.len();
-                let color = match diagnostic.severity {
-                    alchitry_diagnostics::Severity::Error => cx.theme().danger,
-                    alchitry_diagnostics::Severity::Warning => cx.theme().warning,
-                    alchitry_diagnostics::Severity::Info => cx.theme().info,
-                };
+        let mut job_text = String::new();
+        for (index, line) in self.shared.job_output.borrow().iter().enumerate() {
+            if index > 0 {
+                job_text.push('\n');
+            }
+            let start = job_text.len();
+            job_text.push_str(line);
+            if let Some(color) = log_line_color(line, cx) {
                 decorations.push(TextDecoration::new(
-                    start..end,
+                    start..job_text.len(),
                     HighlightStyle {
                         color: Some(color),
                         ..Default::default()
                     },
                 ));
             }
-        }
-        let mut job_text = String::new();
-        for line in self.shared.job_output.borrow().iter() {
-            job_text.push('\n');
-            job_text.push_str(line);
         }
         (header_text, job_text, decorations)
     }
@@ -163,9 +342,14 @@ impl OutputPanel {
         }
         let full_text = format!("{header_text}{job_text}");
         if self.last_header_text.is_empty() && self.last_job_text.is_empty() {
+            // An empty log is at its bottom, so a fresh build keeps tailing.
             self.editor.update(cx, |state, cx| {
                 state.set_value(full_text.clone(), window, cx);
+                let end = state.text().len();
+                state.set_selected_range(end..end, cx);
+                state.set_scroll_y_f64(-1_000_000_000.0, cx);
             });
+            self.smooth_scroll.borrow_mut().reset();
         } else {
             let old_header_len = self.last_header_text.len();
             let job_edit =
@@ -290,7 +474,7 @@ impl BasePanel for OutputPanel {
 
 impl Panel for OutputPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Output"
+        "Build Log"
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -305,6 +489,8 @@ impl Panel for OutputPanel {
 impl Render for OutputPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.synchronize_output(window, cx);
+        let menu_editor = self.editor.downgrade();
+        let line_wrap = self.shared.build_log_line_wrap.clone();
         div()
             .id("output-region")
             .size_full()
@@ -316,10 +502,36 @@ impl Render for OutputPanel {
                 &self.editor,
                 &self.smooth_scroll,
                 Editor::new(&self.editor)
-                    .aria_label("Output")
+                    .aria_label("Build Log")
                     .size_full()
-                    .readonly(true),
+                    .readonly(true)
+                    .context_menu(move |menu, _, cx| {
+                        let menu = match menu_editor.upgrade() {
+                            Some(editor) => default_context_menu(
+                                menu,
+                                editor.read(cx).context_menu_capabilities(),
+                            )
+                            .separator(),
+                            None => menu,
+                        };
+                        menu.menu_with_check(
+                            "Wrap Lines",
+                            line_wrap.get(),
+                            Box::new(ToggleBuildLogLineWrap),
+                        )
+                    }),
             ))
+    }
+}
+
+fn log_line_color(line: &str, cx: &App) -> Option<Hsla> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("ERROR") || trimmed.starts_with("Job failed") {
+        Some(cx.theme().danger)
+    } else if trimmed.starts_with("CRITICAL WARNING") || trimmed.starts_with("WARNING") {
+        Some(cx.theme().warning)
+    } else {
+        None
     }
 }
 

@@ -1,7 +1,7 @@
 #[path = "theme.rs"]
 pub(super) mod theme;
 
-use std::{ops::Range as ByteRange, path::Path, rc::Rc};
+use std::{ops::Range as ByteRange, path::Path, rc::Rc, time::Duration};
 
 use alchitry_diagnostics::FileId;
 use alchitry_project::{
@@ -21,6 +21,9 @@ use text_size::TextSize;
 use url::Url;
 
 use super::workspace::{SharedWorkspace, WorkspaceShell};
+
+const HOVER_DELAY: Duration = Duration::from_millis(500);
+const DIAGNOSTIC_HOVER_DELAY: Duration = Duration::from_millis(650);
 
 #[derive(Clone)]
 pub(super) struct WorkspaceLanguageProvider {
@@ -441,6 +444,21 @@ impl WorkspaceLanguageProvider {
     fn is_current(&self) -> bool {
         self.shared.generation.get() == self.generation
     }
+
+    fn has_diagnostic_at(&self, offset: usize) -> bool {
+        self.shared.diagnostics.borrow().iter().any(|diagnostic| {
+            if diagnostic.file != self.file {
+                return false;
+            }
+            let start = u32::from(diagnostic.range.start()) as usize;
+            let end = u32::from(diagnostic.range.end()) as usize;
+            if end > start {
+                offset >= start && offset < end
+            } else {
+                offset == start
+            }
+        })
+    }
 }
 
 impl CompletionProvider for WorkspaceLanguageProvider {
@@ -503,34 +521,52 @@ impl HoverProvider for WorkspaceLanguageProvider {
         if !self.is_current() {
             return Task::ready(Ok(None));
         }
+        let provider = self.clone();
         let text = text.to_string();
-        let revision = self
-            .shared
-            .documents
-            .borrow()
-            .get(self.file)
-            .map(|document| document.revision)
-            .unwrap_or_default();
-        let receiver: async_channel::Receiver<Result<Option<WorkspaceHover>, String>> = self
-            .shared
-            .session
-            .borrow()
-            .as_ref()
-            .filter(|_| self.is_current())
-            .map(|session| {
-                session.analysis.hover(
-                    self.file,
-                    TextSize::from(offset.min(u32::MAX as usize) as u32),
-                    revision,
-                )
-            })
-            .unwrap_or_else(closed_receiver);
-        cx.background_executor().spawn(async move {
+        let delay = if self.has_diagnostic_at(offset) {
+            DIAGNOSTIC_HOVER_DELAY
+        } else {
+            HOVER_DELAY
+        };
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(delay).await;
+            let receiver = cx.update(|_| {
+                if !provider.is_current() {
+                    return None;
+                }
+                let revision = provider
+                    .shared
+                    .documents
+                    .borrow()
+                    .get(provider.file)
+                    .map(|document| document.revision)
+                    .unwrap_or_default();
+                provider
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .filter(|_| provider.is_current())
+                    .map(|session| {
+                        session.analysis.hover(
+                            provider.file,
+                            TextSize::from(offset.min(u32::MAX as usize) as u32),
+                            revision,
+                        )
+                    })
+            });
+            let Some(receiver) = receiver else {
+                return Ok(None);
+            };
             let hover = match receiver.recv().await {
                 Ok(Ok(hover)) => hover,
                 Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
                 Err(_) => return Ok(None),
             };
+            let still_current = cx.update(|_| provider.is_current());
+            if !still_current {
+                return Ok(None);
+            }
             Ok(hover.map(|hover| format_hover(&text, hover)))
         })
     }
@@ -677,6 +713,7 @@ enum BracketKind {
     Paren,
     Bracket,
     Brace,
+    Angle,
 }
 
 #[derive(Clone)]
@@ -689,52 +726,82 @@ struct BracketToken {
 fn collect_brackets(language: &str, text: &str) -> Vec<BracketToken> {
     match language {
         "lucid" => {
-            use lucid_syntax::SyntaxKind as Kind;
-            let mut offset = 0;
+            use lucid_syntax::{SyntaxElement, SyntaxKind as Kind};
+            let parsed = lucid_syntax::parse(text);
+            let root = parsed.syntax_node();
             let mut out = Vec::new();
-            for token in lucid_syntax::lex(text) {
-                let len = u32::from(token.len) as usize;
-                let start = offset;
-                offset += len;
-                match token.kind {
-                    Kind::L_PAREN => out.push(BracketToken {
-                        range: start..offset,
-                        kind: BracketKind::Paren,
-                        open: true,
-                    }),
-                    Kind::HASH_PAREN if len >= 1 => out.push(BracketToken {
-                        range: (offset - 1)..offset,
-                        kind: BracketKind::Paren,
-                        open: true,
-                    }),
-                    Kind::R_PAREN => out.push(BracketToken {
-                        range: start..offset,
-                        kind: BracketKind::Paren,
-                        open: false,
-                    }),
-                    Kind::L_BRACKET => out.push(BracketToken {
-                        range: start..offset,
-                        kind: BracketKind::Bracket,
-                        open: true,
-                    }),
-                    Kind::R_BRACKET => out.push(BracketToken {
-                        range: start..offset,
-                        kind: BracketKind::Bracket,
-                        open: false,
-                    }),
-                    Kind::L_BRACE => out.push(BracketToken {
-                        range: start..offset,
-                        kind: BracketKind::Brace,
-                        open: true,
-                    }),
-                    Kind::R_BRACE => out.push(BracketToken {
-                        range: start..offset,
-                        kind: BracketKind::Brace,
-                        open: false,
-                    }),
-                    _ => {}
+            for element in root.descendants_with_tokens() {
+                match element {
+                    SyntaxElement::Token(token) => {
+                        let range = token.text_range();
+                        let start = usize::from(range.start());
+                        let end = usize::from(range.end());
+                        match token.kind() {
+                            Kind::L_PAREN => out.push(BracketToken {
+                                range: start..end,
+                                kind: BracketKind::Paren,
+                                open: true,
+                            }),
+                            Kind::HASH_PAREN if end > start => out.push(BracketToken {
+                                range: (end - 1)..end,
+                                kind: BracketKind::Paren,
+                                open: true,
+                            }),
+                            Kind::R_PAREN => out.push(BracketToken {
+                                range: start..end,
+                                kind: BracketKind::Paren,
+                                open: false,
+                            }),
+                            Kind::L_BRACKET => out.push(BracketToken {
+                                range: start..end,
+                                kind: BracketKind::Bracket,
+                                open: true,
+                            }),
+                            Kind::R_BRACKET => out.push(BracketToken {
+                                range: start..end,
+                                kind: BracketKind::Bracket,
+                                open: false,
+                            }),
+                            Kind::L_BRACE => out.push(BracketToken {
+                                range: start..end,
+                                kind: BracketKind::Brace,
+                                open: true,
+                            }),
+                            Kind::R_BRACE => out.push(BracketToken {
+                                range: start..end,
+                                kind: BracketKind::Brace,
+                                open: false,
+                            }),
+                            _ => {}
+                        }
+                    }
+                    SyntaxElement::Node(node) if node.kind() == Kind::STRUCT_TYPE => {
+                        for child in node.children_with_tokens() {
+                            let SyntaxElement::Token(token) = child else {
+                                continue;
+                            };
+                            let range = token.text_range();
+                            let start = usize::from(range.start());
+                            let end = usize::from(range.end());
+                            match token.kind() {
+                                Kind::LT => out.push(BracketToken {
+                                    range: start..end,
+                                    kind: BracketKind::Angle,
+                                    open: true,
+                                }),
+                                Kind::GT => out.push(BracketToken {
+                                    range: start..end,
+                                    kind: BracketKind::Angle,
+                                    open: false,
+                                }),
+                                _ => {}
+                            }
+                        }
+                    }
+                    SyntaxElement::Node(_) => {}
                 }
             }
+            out.sort_by_key(|token| (token.range.start, token.range.end));
             out
         }
         "acf" => {
@@ -870,10 +937,22 @@ pub(super) fn matching_bracket_pair(
         }
     }
 
-    let target_idx = tokens
+    let left = tokens
+        .iter()
+        .position(|token| token.range.end == cursor)
+        .filter(|&index| pairs[index].is_some());
+    let right = tokens
         .iter()
         .position(|token| token.range.start == cursor)
-        .or_else(|| tokens.iter().position(|token| token.range.end == cursor))?;
+        .filter(|&index| pairs[index].is_some());
+    // Prefer the innermost pair: the right bracket only wins when both neighbours open a
+    // group, e.g. `(|())`; otherwise the left one does, e.g. `(()|)` and `()|()`.
+    let target_idx = match (left, right) {
+        (Some(left), Some(right)) if tokens[left].open && tokens[right].open => right,
+        (Some(left), _) => left,
+        (None, Some(right)) => right,
+        (None, None) => return None,
+    };
     let partner_idx = pairs[target_idx]?;
     let (first, second) = if target_idx < partner_idx {
         (
@@ -1289,6 +1368,57 @@ mod tests {
 
         let string_paren = lucid.rfind('(').unwrap();
         assert_eq!(matching_bracket_pair("lucid", lucid, string_paren), None);
+    }
+
+    #[test]
+    fn matching_bracket_pair_prefers_inner_then_left_bracket() {
+        // (|()) prefers the inner opening bracket on the right.
+        assert_eq!(
+            matching_bracket_pair("lucid", "(())", 1),
+            Some((1..2, 2..3))
+        );
+        // (()|) prefers the inner closing bracket on the left.
+        assert_eq!(
+            matching_bracket_pair("lucid", "(())", 3),
+            Some((1..2, 2..3))
+        );
+        // ()|() prefers the left pair.
+        assert_eq!(
+            matching_bracket_pair("lucid", "()()", 2),
+            Some((0..1, 1..2))
+        );
+        // (|) and the outer edges still match.
+        assert_eq!(matching_bracket_pair("lucid", "()", 1), Some((0..1, 1..2)));
+        assert_eq!(
+            matching_bracket_pair("lucid", "(())", 0),
+            Some((0..1, 3..4))
+        );
+        assert_eq!(
+            matching_bracket_pair("lucid", "(())", 4),
+            Some((0..1, 3..4))
+        );
+        // An unmatched neighbour falls back to the matched one.
+        assert_eq!(matching_bracket_pair("lucid", "]()", 1), Some((1..2, 2..3)));
+    }
+
+    #[test]
+    fn matching_bracket_pair_handles_angle_brackets_on_struct_types_and_ignores_comparisons() {
+        let lucid = "module top () {\n    sig s<Types.packet>\n    always {\n        if (1 < 2 && 3 > 1) {\n            s = <Types.packet>(.valid(1))\n        }\n    }\n}\n";
+        let open_angle = lucid.find('<').unwrap();
+        let close_angle = lucid.find('>').unwrap();
+        assert_eq!(
+            matching_bracket_pair("lucid", lucid, open_angle),
+            Some((open_angle..open_angle + 1, close_angle..close_angle + 1))
+        );
+        assert_eq!(
+            matching_bracket_pair("lucid", lucid, close_angle + 1),
+            Some((open_angle..open_angle + 1, close_angle..close_angle + 1))
+        );
+
+        let cmp_lt = lucid.find("1 < 2").unwrap() + 2;
+        assert_eq!(matching_bracket_pair("lucid", lucid, cmp_lt), None);
+        let cmp_gt = lucid.find("3 > 1").unwrap() + 2;
+        assert_eq!(matching_bracket_pair("lucid", lucid, cmp_gt), None);
     }
 
     #[test]

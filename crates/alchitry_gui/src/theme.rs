@@ -1,10 +1,10 @@
 //! Alchitry Labs V2 palettes and embedded assets.
 //!
 //! Colors and resources are based on Alchitry-Labs-V2; see assets/README.md.
-use std::{borrow::Cow, cell::Cell};
+use std::{borrow::Cow, cell::Cell, sync::Arc};
 
 use gpui_kit::{
-    App, AssetSource, FontWeight, HighlightStyle, SharedString,
+    App, AssetSource, FontWeight, Global, HighlightStyle, Hsla, SharedString,
     component::{Theme, ThemeMode},
     rgb,
 };
@@ -89,6 +89,7 @@ pub(crate) struct LabsTheme {
     pub foreground: u32,
     pub surface: u32,
     pub surface_variant: u32,
+    pub sash: u32,
     pub muted_foreground: u32,
     pub accent: u32,
     pub selection: u32,
@@ -99,10 +100,11 @@ impl LabsTheme {
     pub(crate) fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            background: 0x424242,
+            background: 0x282828,
             foreground: 0xffffff,
             surface: 0x282828,
             surface_variant: 0x333333,
+            sash: 0x0a0a0a,
             muted_foreground: 0xa1a1a1,
             accent: 0xb98416,
             selection: 0x6c5600,
@@ -113,10 +115,11 @@ impl LabsTheme {
     pub(crate) fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            background: 0xcccccc,
+            background: 0xffffff,
             foreground: 0x000000,
             surface: 0xffffff,
             surface_variant: 0xf3f3f3,
+            sash: 0xcccccc,
             muted_foreground: 0x101010,
             accent: 0xfaac1f,
             selection: 0xffd68f,
@@ -129,24 +132,40 @@ impl LabsTheme {
         SYNTAX.with(|palette| palette.set(self.syntax));
         Theme::change(self.mode, None, cx);
         Theme::update(cx, |theme| {
+            let accent: Hsla = rgb(self.accent).into();
+            let background: Hsla = rgb(self.background).into();
+            let foreground: Hsla = rgb(self.foreground).into();
+            let sash: Hsla = rgb(self.sash).into();
             let colors = &mut theme.colors;
-            colors.background = rgb(self.background).into();
-            colors.foreground = rgb(self.foreground).into();
+            colors.background = background;
+            colors.foreground = foreground;
             colors.list = rgb(self.surface).into();
-            colors.popover = rgb(self.surface).into();
-            colors.popover_foreground = rgb(self.foreground).into();
-            colors.sidebar = rgb(self.surface_variant).into();
-            colors.sidebar_foreground = rgb(self.foreground).into();
-            colors.tab = rgb(self.surface_variant).into();
-            colors.tab_bar = rgb(self.background).into();
-            colors.tab_active = rgb(self.surface).into();
-            colors.tab_active_foreground = rgb(self.foreground).into();
-            colors.title_bar = rgb(self.background).into();
-            colors.status_bar = rgb(self.background).into();
+            colors.popover = rgb(self.surface_variant).into();
+            colors.popover_foreground = foreground;
+            colors.sidebar = background;
+            colors.sidebar_foreground = foreground;
+            colors.sidebar_border = sash;
+            colors.tab = background;
+            colors.tab_bar = background;
+            colors.tab_active = background;
+            colors.tab_foreground = if self.mode.is_dark() {
+                rgb(0xa1a1a1).into()
+            } else {
+                rgb(0x555555).into()
+            };
+            colors.tab_active_foreground = foreground;
+            colors.title_bar = background;
+            colors.title_bar_border = sash;
+            colors.status_bar = background;
+            colors.status_bar_border = sash;
+            colors.border = sash;
+            colors.window_border = sash;
             colors.muted = rgb(self.surface_variant).into();
             colors.muted_foreground = rgb(self.muted_foreground).into();
-            colors.primary = rgb(self.accent).into();
-            colors.ring = rgb(self.accent).into();
+            colors.primary = accent;
+            colors.ring = accent;
+            colors.drag_border = accent;
+            colors.drop_target = accent.alpha(if self.mode.is_dark() { 0.25 } else { 0.28 });
             colors.selection = rgb(self.selection).into();
             colors.progress_bar = rgb(0xe19a1a).into();
             colors.success = rgb(0x1bc91b).into();
@@ -155,16 +174,49 @@ impl LabsTheme {
             colors.red = colors.danger;
             colors.yellow = colors.warning;
             colors.info = rgb(0x29a2cc).into();
+
+            let mut highlight_theme = (*theme.highlight_theme).clone();
+            highlight_theme.appearance = self.mode;
+            highlight_theme.style.editor_background = Some(background);
+            highlight_theme.style.editor_gutter_background = Some(background);
+            highlight_theme.style.editor_foreground = Some(foreground);
+            highlight_theme.style.editor_active_line = Some(if self.mode.is_dark() {
+                rgb(0xffffff).alpha(0.04).into()
+            } else {
+                rgb(0x000000).alpha(0.04).into()
+            });
+            highlight_theme.style.editor_line_number = Some(rgb(self.muted_foreground).into());
+            highlight_theme.style.editor_active_line_number = Some(foreground);
+            theme.highlight_theme = Arc::new(highlight_theme);
         });
-        gpui_kit::base::text::TextViewDefaults::global(cx)
-            .with_code_block_highlighter(|block| {
-                let Some(language) = block.lang() else {
-                    return Vec::new();
-                };
-                super::highlight_code_block(language.as_ref(), block.code().as_ref())
+        install_code_block_highlighter(cx);
+        if !cx.has_global::<TextViewHighlighterObserver>() {
+            cx.set_global(TextViewHighlighterObserver);
+            cx.observe_global::<gpui_kit::base::Theme>(|cx| {
+                install_code_block_highlighter(cx);
             })
-            .install(cx);
+            .detach();
+        }
+        cx.defer(|cx| {
+            install_code_block_highlighter(cx);
+            cx.refresh_windows();
+        });
     }
+}
+
+struct TextViewHighlighterObserver;
+
+impl Global for TextViewHighlighterObserver {}
+
+fn install_code_block_highlighter(cx: &mut App) {
+    gpui_kit::base::text::TextViewDefaults::global(cx)
+        .with_code_block_highlighter(|block| {
+            let Some(language) = block.lang() else {
+                return Vec::new();
+            };
+            super::highlight_code_block(language.as_ref(), block.code().as_ref())
+        })
+        .install(cx);
 }
 
 const ASSETS: &[(&str, &[u8])] = &[
