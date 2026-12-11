@@ -18,9 +18,3 @@ pub(crate) struct SharedWorkspace {
     pub(crate) editor_line_wrap: Rc<Cell<bool>>,
     pub(crate) build_log_line_wrap: Rc<Cell<bool>>,
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SplitOrientation {
-    Horizontal,
-    Vertical,
-}

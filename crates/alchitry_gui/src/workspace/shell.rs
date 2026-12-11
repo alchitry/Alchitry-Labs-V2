@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -29,8 +30,8 @@ use gpui_kit::{
 };
 
 use super::{
-    AlchitryDockRenderer, DocumentChanged, EditorTabPanel, EmptyEditorPanel, OutputPanel,
-    ProjectPanel, ProjectSummaryPanel, SharedWorkspace, SplitOrientation,
+    AlchitryDockRenderer, DocumentChanged, EditorTabPanel, EmptyEditorPanel, FrameRateTracker,
+    OutputPanel, ProjectPanel, ProjectSummaryPanel, SharedWorkspace,
     actions::{register_keybindings, register_menus},
     sash_handle_appearance,
 };
@@ -78,6 +79,10 @@ pub(crate) struct WorkspaceShell {
     pub(crate) pending_dialog: Option<u64>,
     pub(crate) next_dialog_id: u64,
     pub(crate) project_revision: u64,
+    frame_rate: FrameRateTracker,
+    displayed_fps: u32,
+    ignore_next_fps_frame: bool,
+    project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
 }
 
 impl WorkspaceShell {
@@ -206,7 +211,31 @@ impl WorkspaceShell {
             pending_dialog: None,
             next_dialog_id: 0,
             project_revision: 0,
+            frame_rate: FrameRateTracker::default(),
+            displayed_fps: 0,
+            ignore_next_fps_frame: false,
+            project_panel_cache_key: None,
         };
+        let weak_shell = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let updated = weak_shell.update(cx, |shell, cx| {
+                    let fps = shell.frame_rate.fps(Instant::now());
+                    if fps != shell.displayed_fps {
+                        shell.displayed_fps = fps;
+                        shell.ignore_next_fps_frame = true;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         #[cfg(not(test))]
         if let Some(last_project) = shell.settings_store.settings().last_project.clone() {
             shell.open_project_path(last_project, window, cx);
@@ -478,12 +507,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(super) fn split_editor(
-        &mut self,
-        orientation: SplitOrientation,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn split_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active_panel) = self.active_editor_panel(window, cx) else {
             return;
         };
@@ -513,10 +537,6 @@ impl WorkspaceShell {
                 this.notify_panels(cx);
             },
         );
-        let placement = match orientation {
-            SplitOrientation::Horizontal => Placement::Right,
-            SplitOrientation::Vertical => Placement::Bottom,
-        };
         let panel_id = PanelId::from(panel.entity_id());
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(
@@ -530,7 +550,7 @@ impl WorkspaceShell {
                 panel_id,
                 InsertTarget::Split {
                     node: source_node,
-                    placement,
+                    placement: Placement::Right,
                     size: None,
                 },
                 window,
@@ -544,83 +564,6 @@ impl WorkspaceShell {
         *self.shared.active_file.borrow_mut() = Some(file);
         panel.read(cx).editor.focus_handle(cx).focus(window, cx);
         cx.notify();
-    }
-
-    pub(super) fn close_editor_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prune_closed_editor_panels(cx);
-        let active_file = *self.shared.active_file.borrow();
-        if let Some(active) = active_file {
-            let matching = self
-                .editor_panels
-                .iter()
-                .filter(|entry| entry.panel.read(cx).file == active)
-                .map(|entry| entry.panel.clone())
-                .collect::<Vec<_>>();
-            if matching.len() > 1 {
-                let duplicate = matching
-                    .iter()
-                    .rev()
-                    .find(|panel| {
-                        !panel
-                            .read(cx)
-                            .editor
-                            .focus_handle(cx)
-                            .contains_focused(window, cx)
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| matching.last().unwrap().clone());
-                self.dock_area.update(cx, |area, cx| {
-                    area.remove_panel(duplicate, window, cx);
-                });
-                self.reconcile_dock_layout(window, cx);
-                return;
-            }
-        }
-        let mut editor_groups = Vec::new();
-        for entry in &self.editor_panels {
-            if let Some(node) = self
-                .dock_area
-                .read(cx)
-                .layout(DockPlacement::Center)
-                .and_then(|tree| tree.find_panel_node(PanelId::from(entry.panel.entity_id())))
-                && !editor_groups.contains(&node)
-            {
-                editor_groups.push(node);
-            }
-        }
-        if editor_groups.len() > 1 {
-            let target_group = editor_groups[0];
-            let source_group = editor_groups[1];
-            let panels_to_move = self
-                .editor_panels
-                .iter()
-                .filter(|entry| {
-                    self.dock_area
-                        .read(cx)
-                        .layout(DockPlacement::Center)
-                        .and_then(|tree| {
-                            tree.find_panel_node(PanelId::from(entry.panel.entity_id()))
-                        })
-                        == Some(source_group)
-                })
-                .map(|entry| PanelId::from(entry.panel.entity_id()))
-                .collect::<Vec<_>>();
-            self.dock_area.update(cx, |area, cx| {
-                for panel_id in panels_to_move {
-                    area.move_panel(
-                        panel_id,
-                        InsertTarget::Tabs {
-                            node: target_group,
-                            ix: None,
-                            activate: false,
-                        },
-                        window,
-                        cx,
-                    );
-                }
-            });
-            self.reconcile_dock_layout(window, cx);
-        }
     }
 
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -750,6 +693,35 @@ impl WorkspaceShell {
 
 impl Render for WorkspaceShell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.ignore_next_fps_frame {
+            self.ignore_next_fps_frame = false;
+        } else {
+            self.frame_rate.record_frame(Instant::now());
+        }
+        let cache_key = (
+            *self.shared.active_file.borrow(),
+            self.shared.generation.get(),
+            self.project_revision,
+            self.shared.diagnostics.borrow().len(),
+        );
+        let project_panel_changed = self.project_panel_cache_key != Some(cache_key);
+        self.project_panel_cache_key = Some(cache_key);
+        let project_panel = if project_panel_changed {
+            self.project_panel.clone().into_any_element()
+        } else {
+            self.project_panel
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        };
+        let dock_area = self
+            .dock_area
+            .clone()
+            .cached(StyleRefinement::default().size_full());
+        let output_dock_area = self
+            .output_dock_area
+            .clone()
+            .cached(StyleRefinement::default().size_full());
         let body = self.render_active_dialog(cx).unwrap_or_else(|| {
             div()
                 .flex_1()
@@ -769,16 +741,16 @@ impl Render for WorkspaceShell {
                                         resizable_panel()
                                             .size(px(260.))
                                             .fixed()
-                                            .child(self.project_panel.clone()),
+                                            .child(project_panel),
                                     )
-                                    .child(resizable_panel().child(self.dock_area.clone())),
+                                    .child(resizable_panel().child(dock_area)),
                             ),
                         )
                         .child(
                             resizable_panel()
                                 .size(px(220.))
                                 .fixed()
-                                .child(self.output_dock_area.clone()),
+                                .child(output_dock_area),
                         ),
                 )
                 .into_any_element()
@@ -808,7 +780,17 @@ impl Render for WorkspaceShell {
                 .bg(cx.theme().status_bar)
                 .text_xs()
                 .test_support()
-                .child(self.shared.status.borrow().clone()),
+                .child(self.shared.status.borrow().clone())
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("fps-indicator")
+                        .test_support()
+                        .flex_none()
+                        .text_color(cx.theme().muted_foreground)
+                        .aria_label(format!("{} FPS", self.displayed_fps))
+                        .child(format!("{} FPS", self.displayed_fps)),
+                ),
         )
     }
 }

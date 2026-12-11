@@ -279,9 +279,16 @@ pub(crate) struct OutputPanel {
     decorations: TextDecorationCollection,
     last_header_text: String,
     last_job_text: String,
+    #[cfg(test)]
+    render_count: std::cell::Cell<usize>,
 }
 
 impl OutputPanel {
+    #[cfg(test)]
+    pub(crate) fn render_count(&self) -> usize {
+        self.render_count.get()
+    }
+
     pub(crate) fn new(
         shared: SharedWorkspace,
         window: &mut Window,
@@ -307,6 +314,8 @@ impl OutputPanel {
             decorations,
             last_header_text: String::new(),
             last_job_text: String::new(),
+            #[cfg(test)]
+            render_count: std::cell::Cell::new(0),
         }
     }
 
@@ -488,6 +497,8 @@ impl Panel for OutputPanel {
 
 impl Render for OutputPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
         self.synchronize_output(window, cx);
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.build_log_line_wrap.clone();

@@ -501,6 +501,124 @@ fn rejects_language_keywords_and_formats_both_file_types() {
 }
 
 #[test]
+fn hover_includes_directions_for_non_ansi_systemverilog_ports() {
+    let text = "module decoy (clk);\n    output clk;\nendmodule\nmodule child (clk, data, valid, first, second);\n    input clk;\n    input [7:0] data;\n    output reg valid;\n    input wire [3:0] first, second;\n    always @(posedge clk) valid <= first[0] ^ second[0] ^ data[0];\nendmodule\n";
+    let mut workspace = Workspace::new();
+    let file = workspace
+        .upsert_file("child.sv", text, FileRole::Source)
+        .unwrap();
+
+    for (usage, expected) in [
+        ("posedge clk", "input clk"),
+        ("data[0]", "input [7:0] data"),
+        ("valid <=", "output reg valid"),
+        ("first[0]", "input wire [3:0] first, second"),
+        ("second[0]", "input wire [3:0] first, second"),
+    ] {
+        let hover = workspace
+            .hover(
+                file,
+                at(text, usage) + TextSize::from(if usage.starts_with("posedge") { 8 } else { 1 }),
+            )
+            .unwrap_or_else(|| panic!("expected a hover on {usage}"));
+        assert_eq!(hover.declaration.unwrap().line, expected, "at {usage}");
+    }
+
+    let ansi = "module ansi (input logic [3:0] ready);\n    assign ready = 4'b0;\nendmodule\n";
+    let ansi_file = workspace
+        .upsert_file("ansi.sv", ansi, FileRole::Source)
+        .unwrap();
+    let hover = workspace
+        .hover(ansi_file, at(ansi, "ready =") + TextSize::from(1))
+        .expect("ANSI port hover");
+    assert_eq!(hover.declaration.unwrap().line, "input logic [3:0] ready");
+}
+
+#[test]
+fn hover_describes_lucid_and_systemverilog_builtin_functions() {
+    let lucid = "module top () {\n    const WIDTH = $clog2(16)\n    sig resized[8]\n    always {\n        resized = $resize(WIDTH, 8)\n    }\n}\n";
+    let sv = "// $display\nmodule child;\n    localparam WIDTH = $clog2(16);\n    initial $display(\"width=$clog2\", WIDTH);\n    initial $mystery(WIDTH);\nendmodule\n";
+    let mut workspace = Workspace::new();
+    let lucid_file = add_lucid(&mut workspace, "top.luc", lucid);
+    let sv_file = workspace
+        .upsert_file("child.sv", sv, FileRole::Source)
+        .unwrap();
+
+    for (needle, signature, description, arguments) in [
+        (
+            "$clog2",
+            "$clog2(expr)",
+            "Calculates ceiling log base 2",
+            "expr",
+        ),
+        (
+            "$resize",
+            "$resize(expr, size)",
+            "Resizes a value",
+            "expr — a value; size — a constant width.",
+        ),
+    ] {
+        let hover = workspace
+            .hover(lucid_file, at(lucid, needle) + TextSize::from(2))
+            .unwrap_or_else(|| panic!("expected a Lucid hover for {needle}"));
+        assert_eq!(hover.text, format!("function {needle}"));
+        let declaration = hover.declaration.expect("function signature");
+        assert_eq!(declaration.line, signature);
+        assert_eq!(declaration.language, Language::Lucid);
+        let detail = declaration
+            .detail
+            .expect("function description and arguments");
+        assert!(detail.contains(description), "{detail}");
+        assert!(
+            detail.contains(&format!("Arguments: {arguments}")),
+            "{detail}"
+        );
+    }
+
+    for (needle, signature) in [
+        ("$clog2", "$clog2(expr)"),
+        ("$display", "$display(format, args...)"),
+    ] {
+        let offset = if needle == "$display" {
+            at(sv, "initial $display") + TextSize::from(10)
+        } else {
+            at(sv, needle) + TextSize::from(2)
+        };
+        let hover = workspace
+            .hover(sv_file, offset)
+            .unwrap_or_else(|| panic!("expected a SystemVerilog hover for {needle}"));
+        let declaration = hover.declaration.expect("SystemVerilog function signature");
+        assert_eq!(declaration.line, signature);
+        assert_eq!(declaration.language, Language::SystemVerilog);
+        assert!(declaration.detail.unwrap().contains("Arguments:"));
+    }
+
+    assert!(
+        workspace
+            .hover(sv_file, at(sv, "width=$clog2") + TextSize::from(8))
+            .is_none(),
+        "function-like text in a string must not produce a hover"
+    );
+    assert!(
+        workspace
+            .hover(sv_file, at(sv, "// $display") + TextSize::from(3))
+            .is_none(),
+        "function-like text in a comment must not produce a hover"
+    );
+    assert!(
+        workspace
+            .hover(sv_file, at(sv, "$mystery") + TextSize::from(2))
+            .is_none_or(|hover| !hover.text.starts_with("function "))
+    );
+
+    assert!(
+        workspace
+            .hover(lucid_file, at(lucid, "module top") + TextSize::from(1))
+            .is_none()
+    );
+}
+
+#[test]
 fn hover_skips_declaration_sites_and_formats_clean_declarations() {
     let child = "module child #(\n    DIV = 4 : DIV > 1 // divider\n)(\n    input clk, // clock\n    output out[2]\n) {\n    always { out = {clk, clk} }\n}\n";
     let top = "module top (\n    input clk, // 100MHz\n    output led[8]\n) {\n    const LIMIT = 16 // max\n    sig ready[8] = 8b0 // ready signal\n    dff counter[24] (\n        .clk(clk),\n        #INIT(0)\n    ) // counter\n    child u (.clk(clk))\n    always {\n        ready = LIMIT\n        counter.d = counter.q + ready + u.out\n        led = counter.q[7:0]\n    }\n}\n";

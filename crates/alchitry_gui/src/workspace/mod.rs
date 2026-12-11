@@ -2,6 +2,7 @@ mod actions;
 mod dialogs;
 mod dock_skin;
 mod editor;
+mod frame_rate;
 mod job_workflows;
 mod panels;
 mod project_panel;
@@ -14,11 +15,14 @@ mod symbol_hover;
 mod toolbar;
 
 #[cfg(test)]
-pub(crate) use actions::{ToggleBuildLogLineWrap, ToggleEditorLineWrap, register_keybindings};
+pub(crate) use actions::{
+    SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, register_keybindings,
+};
 pub(crate) use dock_skin::{AlchitryDockRenderer, sash_handle_appearance};
 pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel};
+pub(crate) use frame_rate::FrameRateTracker;
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;
-pub(crate) use shared::{SharedWorkspace, SplitOrientation};
+pub(crate) use shared::SharedWorkspace;
 pub(crate) use shell::{WorkspaceShell, run};
 pub(crate) use smooth_scroll::{SmoothScrollArea, SmoothScrollEditor, SmoothScrollState};

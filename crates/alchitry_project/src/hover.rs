@@ -43,6 +43,23 @@ impl Workspace {
                 declaration: None,
             });
         }
+        let file_data = self.file(file)?;
+        if let Some((name, range)) = function_token(&file_data.text, file_data.language, offset)
+            && let Some(info) = function_info(file_data.language, &name)
+        {
+            return Some(WorkspaceHover {
+                range,
+                text: format!("function {name}"),
+                declaration: Some(HoverDeclaration {
+                    line: info.signature.to_owned(),
+                    language: file_data.language,
+                    detail: Some(format!(
+                        "{}\n\nArguments: {}",
+                        info.description, info.arguments
+                    )),
+                }),
+            });
+        }
         let occurrences = self.symbol_occurrences();
         let occurrence = occurrences
             .iter()
@@ -84,7 +101,7 @@ impl Workspace {
                 return self.struct_member_hover(&decl);
             }
             let decl_file = self.file(decl.file)?;
-            let line = match decl_file.language {
+            let mut line = match decl_file.language {
                 Language::Lucid => clean_lucid_declaration(&decl_file.text, decl.range)
                     .or_else(|| line_containing_offset(&decl_file.text, decl.range.start())),
                 Language::SystemVerilog | Language::SystemVerilogHeader => {
@@ -93,6 +110,22 @@ impl Workspace {
                 }
                 _ => line_containing_offset(&decl_file.text, decl.range.start()),
             }?;
+            if let SymbolKey::Port(module, port) = &occurrence.key
+                && matches!(
+                    decl_file.language,
+                    Language::SystemVerilog | Language::SystemVerilogHeader
+                )
+                && !has_sv_port_direction(&line)
+                && let Some(direction) = sv_port_direction_declaration(
+                    &self.cached_sv_analysis.modules,
+                    decl.file,
+                    &decl_file.text,
+                    module,
+                    port,
+                )
+            {
+                line = direction;
+            }
             Some(HoverDeclaration {
                 line,
                 language: decl_file.language,
@@ -213,6 +246,394 @@ impl Workspace {
             detail: None,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+struct FunctionInfo {
+    name: &'static str,
+    signature: &'static str,
+    description: &'static str,
+    arguments: &'static str,
+}
+
+const LUCID_FUNCTIONS: &[FunctionInfo] = &[
+    FunctionInfo {
+        name: "$width",
+        signature: "$width(expr)",
+        description: "Returns the width of an array or bit value.",
+        arguments: "expr — an array.",
+    },
+    FunctionInfo {
+        name: "$signed",
+        signature: "$signed(expr)",
+        description: "Interprets the value as signed without changing its bits.",
+        arguments: "expr — a value.",
+    },
+    FunctionInfo {
+        name: "$unsigned",
+        signature: "$unsigned(expr)",
+        description: "Interprets the value as unsigned without changing its bits.",
+        arguments: "expr — a value.",
+    },
+    FunctionInfo {
+        name: "$clog2",
+        signature: "$clog2(expr)",
+        description: "Calculates ceiling log base 2 of expr.",
+        arguments: "expr — a constant value.",
+    },
+    FunctionInfo {
+        name: "$cdiv",
+        signature: "$cdiv(numer, denom)",
+        description: "Calculates the ceiling of numer divided by denom.",
+        arguments: "numer and denom — constant values.",
+    },
+    FunctionInfo {
+        name: "$pow",
+        signature: "$pow(expr, expo)",
+        description: "Calculates expr raised to the power expo.",
+        arguments: "expr and expo — constant values.",
+    },
+    FunctionInfo {
+        name: "$reverse",
+        signature: "$reverse(expr)",
+        description: "Reverses the indices of the outermost dimension.",
+        arguments: "expr — a constant array.",
+    },
+    FunctionInfo {
+        name: "$flatten",
+        signature: "$flatten(expr)",
+        description: "Returns a one-dimensional array containing all bits in expr.",
+        arguments: "expr — an array or struct.",
+    },
+    FunctionInfo {
+        name: "$build",
+        signature: "$build(expr, dims...)",
+        description: "Converts a one-dimensional array to a multidimensional array.",
+        arguments: "expr — a value; dims — one or more constant dimensions.",
+    },
+    FunctionInfo {
+        name: "$resize",
+        signature: "$resize(expr, size)",
+        description: "Resizes a value; signed values are sign-extended when widened.",
+        arguments: "expr — a value; size — a constant width.",
+    },
+    FunctionInfo {
+        name: "$fixed_point",
+        signature: "$fixed_point(real, width, fractional)",
+        description: "Converts a real value to its nearest fixed-point representation.",
+        arguments: "real — a real number; width and fractional — constant values.",
+    },
+    FunctionInfo {
+        name: "$c_fixed_point",
+        signature: "$c_fixed_point(real, width, fractional)",
+        description: "Returns the smallest fixed-point representation greater than real.",
+        arguments: "real — a real number; width and fractional — constant values.",
+    },
+    FunctionInfo {
+        name: "$f_fixed_point",
+        signature: "$f_fixed_point(real, width, fractional)",
+        description: "Returns the largest fixed-point representation less than real.",
+        arguments: "real — a real number; width and fractional — constant values.",
+    },
+    FunctionInfo {
+        name: "$is_sim",
+        signature: "$is_sim()",
+        description: "Returns 1 during interactive simulation and 0 otherwise.",
+        arguments: "none.",
+    },
+    FunctionInfo {
+        name: "$tick",
+        signature: "$tick()",
+        description: "Propagates signal changes and captures the simulation state.",
+        arguments: "none; simulation only.",
+    },
+    FunctionInfo {
+        name: "$silent_tick",
+        signature: "$silent_tick()",
+        description: "Propagates signal changes without capturing the state.",
+        arguments: "none; simulation only.",
+    },
+    FunctionInfo {
+        name: "$assert",
+        signature: "$assert(expr)",
+        description: "Checks that expr is non-zero and halts simulation if it is false.",
+        arguments: "expr — an expression; simulation only.",
+    },
+    FunctionInfo {
+        name: "$print",
+        signature: "$print(expr) or $print(format, exprs...)",
+        description: "Prints an expression or a formatted string to simulation output.",
+        arguments: "expr — any expression; or format — a string with format flags, followed by values.",
+    },
+];
+
+const SYSTEMVERILOG_FUNCTIONS: &[FunctionInfo] = &[
+    FunctionInfo {
+        name: "$clog2",
+        signature: "$clog2(expr)",
+        description: "Returns the ceiling of the base-2 logarithm of expr.",
+        arguments: "expr — an integer expression.",
+    },
+    FunctionInfo {
+        name: "$bits",
+        signature: "$bits(expr)",
+        description: "Returns the number of bits required to store expr.",
+        arguments: "expr — a type or expression.",
+    },
+    FunctionInfo {
+        name: "$size",
+        signature: "$size(array, dimension)",
+        description: "Returns the number of elements in an array dimension.",
+        arguments: "array — an array; dimension — the dimension to query (default 1).",
+    },
+    FunctionInfo {
+        name: "$signed",
+        signature: "$signed(expr)",
+        description: "Returns expr interpreted as a signed value.",
+        arguments: "expr — a packed value.",
+    },
+    FunctionInfo {
+        name: "$unsigned",
+        signature: "$unsigned(expr)",
+        description: "Returns expr interpreted as an unsigned value.",
+        arguments: "expr — a packed value.",
+    },
+    FunctionInfo {
+        name: "$isunknown",
+        signature: "$isunknown(expr)",
+        description: "Returns true if any bit of expr is X or Z.",
+        arguments: "expr — a packed expression.",
+    },
+    FunctionInfo {
+        name: "$countones",
+        signature: "$countones(expr)",
+        description: "Returns the number of bits set to 1 in expr.",
+        arguments: "expr — a packed expression.",
+    },
+    FunctionInfo {
+        name: "$onehot",
+        signature: "$onehot(expr)",
+        description: "Returns true if exactly one bit of expr is set to 1.",
+        arguments: "expr — a packed expression.",
+    },
+    FunctionInfo {
+        name: "$onehot0",
+        signature: "$onehot0(expr)",
+        description: "Returns true if at most one bit of expr is set to 1.",
+        arguments: "expr — a packed expression.",
+    },
+    FunctionInfo {
+        name: "$left",
+        signature: "$left(array, dimension)",
+        description: "Returns the left bound of an array dimension.",
+        arguments: "array — an array; dimension — the dimension to query (default 1).",
+    },
+    FunctionInfo {
+        name: "$right",
+        signature: "$right(array, dimension)",
+        description: "Returns the right bound of an array dimension.",
+        arguments: "array — an array; dimension — the dimension to query (default 1).",
+    },
+    FunctionInfo {
+        name: "$high",
+        signature: "$high(array, dimension)",
+        description: "Returns the highest index of an array dimension.",
+        arguments: "array — an array; dimension — the dimension to query (default 1).",
+    },
+    FunctionInfo {
+        name: "$low",
+        signature: "$low(array, dimension)",
+        description: "Returns the lowest index of an array dimension.",
+        arguments: "array — an array; dimension — the dimension to query (default 1).",
+    },
+    FunctionInfo {
+        name: "$dimensions",
+        signature: "$dimensions(array)",
+        description: "Returns the number of dimensions in an array.",
+        arguments: "array — an array.",
+    },
+    FunctionInfo {
+        name: "$unpacked_dimensions",
+        signature: "$unpacked_dimensions(array)",
+        description: "Returns the number of unpacked dimensions in an array.",
+        arguments: "array — an array.",
+    },
+    FunctionInfo {
+        name: "$typename",
+        signature: "$typename(expr)",
+        description: "Returns a string describing the type of expr.",
+        arguments: "expr — a type or expression.",
+    },
+    FunctionInfo {
+        name: "$display",
+        signature: "$display(format, args...)",
+        description: "Writes formatted text to the simulator output and appends a newline.",
+        arguments: "format — a format string; args — values substituted into the format.",
+    },
+    FunctionInfo {
+        name: "$write",
+        signature: "$write(format, args...)",
+        description: "Writes formatted text to the simulator output without a newline.",
+        arguments: "format — a format string; args — values substituted into the format.",
+    },
+    FunctionInfo {
+        name: "$strobe",
+        signature: "$strobe(format, args...)",
+        description: "Schedules formatted output for the end of the current time step.",
+        arguments: "format — a format string; args — values substituted into the format.",
+    },
+    FunctionInfo {
+        name: "$monitor",
+        signature: "$monitor(format, args...)",
+        description: "Prints formatted output whenever one of its arguments changes.",
+        arguments: "format — a format string; args — values to monitor.",
+    },
+    FunctionInfo {
+        name: "$finish",
+        signature: "$finish([level])",
+        description: "Terminates the simulation.",
+        arguments: "level — optional amount of simulator information to print.",
+    },
+    FunctionInfo {
+        name: "$stop",
+        signature: "$stop([level])",
+        description: "Suspends the simulation and enters the interactive mode.",
+        arguments: "level — optional amount of simulator information to print.",
+    },
+    FunctionInfo {
+        name: "$time",
+        signature: "$time",
+        description: "Returns the current simulation time as an integer.",
+        arguments: "none.",
+    },
+    FunctionInfo {
+        name: "$realtime",
+        signature: "$realtime",
+        description: "Returns the current simulation time as a real value.",
+        arguments: "none.",
+    },
+];
+
+fn function_info(language: Language, name: &str) -> Option<FunctionInfo> {
+    let functions = match language {
+        Language::Lucid => LUCID_FUNCTIONS,
+        Language::SystemVerilog | Language::SystemVerilogHeader => SYSTEMVERILOG_FUNCTIONS,
+        _ => return None,
+    };
+    functions
+        .iter()
+        .find(|function| function.name == name)
+        .copied()
+}
+
+fn function_token(text: &str, language: Language, offset: TextSize) -> Option<(String, TextRange)> {
+    match language {
+        Language::Lucid => {
+            let root = lucid_syntax::parse(text).syntax_node();
+            let token = root
+                .token_at_offset(offset)
+                .max_by_key(|token| token.text_range().start() == offset)?;
+            (token.kind() == SyntaxKind::FUNCTION_ID)
+                .then(|| (token.text().to_owned(), token.text_range()))
+        }
+        Language::SystemVerilog | Language::SystemVerilogHeader => sv_function_token(text, offset),
+        _ => None,
+    }
+}
+
+fn sv_function_token(text: &str, offset: TextSize) -> Option<(String, TextRange)> {
+    let bytes = text.as_bytes();
+    let cursor = usize::from(offset).min(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"//") {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index..].starts_with(b"/*") {
+            index += 2;
+            while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[index] == b'"' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                } else if bytes[index] == b'"' {
+                    index += 1;
+                    break;
+                } else {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[index] == b'$'
+            && bytes
+                .get(index + 1)
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        {
+            let start = index;
+            index += 2;
+            while bytes
+                .get(index)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+            {
+                index += 1;
+            }
+            if (start..=index).contains(&cursor) {
+                let range =
+                    TextRange::new(TextSize::from(start as u32), TextSize::from(index as u32));
+                return Some((text.get(start..index)?.to_owned(), range));
+            }
+            continue;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn has_sv_port_direction(declaration: &str) -> bool {
+    matches!(
+        declaration.split_whitespace().next(),
+        Some("input" | "output" | "inout" | "ref")
+    )
+}
+
+fn sv_port_direction_declaration(
+    modules: &[sv_adapter::SvModule],
+    file: FileId,
+    text: &str,
+    module_name: &str,
+    port_name: &str,
+) -> Option<String> {
+    let module = modules
+        .iter()
+        .find(|module| module.file == file && module.name == module_name)?;
+    let start = usize::from(module.name_range.end());
+    let remainder = strip_c_comments(text.get(start..)?);
+    let header_end = remainder.find(';')?;
+    let body = &remainder[header_end + 1..];
+    let end = body.find("endmodule")?;
+
+    body[..end]
+        .split(';')
+        .map(str::trim)
+        .find(|statement| {
+            has_sv_port_direction(statement)
+                && statement
+                    .split(|character: char| {
+                        !character.is_ascii_alphanumeric() && !matches!(character, '_' | '$')
+                    })
+                    .any(|identifier| identifier == port_name)
+        })
+        .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn format_member_width(

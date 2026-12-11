@@ -199,7 +199,7 @@ fn completion_and_hover_use_shared_workspace_results() {
     let (client, server) = Connection::memory();
     let server_thread = thread::spawn(move || alchitry_lsp::run(server));
     let uri: Uri = "file:///tmp/alchitry-lsp-completion.luc".parse().unwrap();
-    let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+    let text = "module top () {\n    const WIDTH = $clog2(16)\n    sig ready\n    always { ready = ready + 1 }\n}\n";
 
     send_request(
         &client,
@@ -241,7 +241,7 @@ fn completion_and_hover_use_shared_workspace_results() {
         "textDocument/completion",
         json!({
             "textDocument": { "uri": uri },
-            "position": { "line": 2, "character": 7 }
+            "position": { "line": 3, "character": 7 }
         }),
     );
     send_request(
@@ -250,7 +250,7 @@ fn completion_and_hover_use_shared_workspace_results() {
         "textDocument/hover",
         json!({
             "textDocument": { "uri": uri },
-            "position": { "line": 2, "character": 13 }
+            "position": { "line": 3, "character": 13 }
         }),
     );
 
@@ -272,8 +272,27 @@ fn completion_and_hover_use_shared_workspace_results() {
         "```lucid\nsig ready\n```"
     );
 
-    send_request(&client, 4, "shutdown", Value::Null);
-    assert!(response(&client, 4).error.is_none());
+    send_request(
+        &client,
+        4,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 1, "character": 20 }
+        }),
+    );
+    let function_hover = response(&client, 4);
+    assert!(function_hover.error.is_none(), "{function_hover:#?}");
+    let value = function_hover.result.unwrap()["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(value.contains("$clog2(expr)"), "{value}");
+    assert!(value.contains("Calculates ceiling log base 2"), "{value}");
+    assert!(value.contains("Arguments: expr"), "{value}");
+
+    send_request(&client, 5, "shutdown", Value::Null);
+    assert!(response(&client, 5).error.is_none());
     send_notification(&client, "exit", Value::Null);
     assert!(server_thread.join().unwrap().is_ok());
 }

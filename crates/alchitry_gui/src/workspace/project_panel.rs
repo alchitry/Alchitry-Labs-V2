@@ -37,6 +37,8 @@ pub(crate) struct ProjectPanel {
     smooth_scroll: Rc<RefCell<SmoothScrollState>>,
     collapsed_folders: HashSet<String>,
     context_target_file: Rc<Cell<Option<FileId>>>,
+    #[cfg(test)]
+    render_count: Cell<usize>,
 }
 
 impl ProjectPanel {
@@ -53,6 +55,8 @@ impl ProjectPanel {
             smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
             collapsed_folders: HashSet::new(),
             context_target_file: Rc::new(Cell::new(None)),
+            #[cfg(test)]
+            render_count: Cell::new(0),
         }
     }
 
@@ -71,6 +75,11 @@ impl ProjectPanel {
     #[cfg(test)]
     pub(crate) fn is_folder_collapsed(&self, key: &str) -> bool {
         self.collapsed_folders.contains(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_count(&self) -> usize {
+        self.render_count.get()
     }
 }
 
@@ -543,6 +552,11 @@ impl ProjectPanel {
                     .child(Icon::new(IconName::File).xsmall().text_color(text_color))
                     .child(div().truncate().child(label))
                     .test_support()
+                    .aria_label(if is_active {
+                        "Active project file"
+                    } else {
+                        "Project file"
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         *this.shared.active_file.borrow_mut() = Some(id);
                         let _ = this.shell.update(cx, |shell, cx| {
@@ -653,6 +667,8 @@ impl ProjectPanel {
 
 impl Render for ProjectPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
         let mut file_severities: HashMap<FileId, Severity> = HashMap::new();
         for diagnostic in self.shared.diagnostics.borrow().iter() {
             if !matches!(diagnostic.severity, Severity::Error | Severity::Warning) {

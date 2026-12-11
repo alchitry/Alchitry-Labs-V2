@@ -486,7 +486,7 @@ mod tests {
         );
         let script = std::fs::read_to_string(&prepared.script).unwrap();
         assert!(
-            script.contains(&format!("read_ip {{{}}}", staged_xci.display())),
+            script.contains(&format!("read_ip [list {{{}}}]", staged_xci.display())),
             "{script}"
         );
         assert!(script.contains("synth_ip $ip_cores"));

@@ -26,7 +26,7 @@ use gpui_kit::{
 
 use super::{
     SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
-    actions::ToggleEditorLineWrap,
+    actions::{SplitEditorRight, ToggleEditorLineWrap},
     symbol_hover::{PanelHoverProvider, SymbolHover},
 };
 
@@ -48,6 +48,8 @@ pub(crate) struct EditorTabPanel {
     tab_group: Option<WeakEntity<TabGroup>>,
     _subscription: Subscription,
     _cursor_observer: Subscription,
+    #[cfg(test)]
+    render_count: std::cell::Cell<usize>,
 }
 
 impl EventEmitter<PanelEvent> for EditorTabPanel {}
@@ -144,6 +146,11 @@ impl Panel for EditorTabPanel {
 }
 
 impl EditorTabPanel {
+    #[cfg(test)]
+    pub(crate) fn render_count(&self) -> usize {
+        self.render_count.get()
+    }
+
     pub(crate) fn create(
         shared: SharedWorkspace,
         file: FileId,
@@ -238,6 +245,8 @@ impl EditorTabPanel {
             tab_group: None,
             _subscription: subscription,
             _cursor_observer: cursor_observer,
+            #[cfg(test)]
+            render_count: std::cell::Cell::new(0),
         };
         let initial_diagnostics = panel.shared.diagnostics.borrow().clone();
         panel.apply_diagnostics(&initial_diagnostics, cx);
@@ -528,6 +537,8 @@ impl LineDecorationProvider for DiagnosticLineProvider {
 
 impl Render for EditorTabPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
         self.synchronize_view(window, cx);
         self.update_bracket_highlights(cx);
         let read_only = self
@@ -562,11 +573,13 @@ impl Render for EditorTabPanel {
                             .separator(),
                             None => menu,
                         };
-                        menu.menu_with_check(
-                            "Wrap Lines",
-                            line_wrap.get(),
-                            Box::new(ToggleEditorLineWrap),
-                        )
+                        menu.menu("Split Right", Box::new(SplitEditorRight))
+                            .separator()
+                            .menu_with_check(
+                                "Wrap Lines",
+                                line_wrap.get(),
+                                Box::new(ToggleEditorLineWrap),
+                            )
                     }),
             ))
             .children(symbol_hover)

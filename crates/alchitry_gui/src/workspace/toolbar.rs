@@ -9,7 +9,6 @@ use gpui_kit::{
 };
 
 use super::{
-    SplitOrientation,
     actions::{
         DarkTheme, FormatDocument, LightTheme, NewAcfFile, NewLucidFile, NewProject,
         NewPythonTestbench, NewSystemVerilogFile, OpenProject, OpenSettings, SaveFiles,
@@ -55,7 +54,12 @@ impl WorkspaceShell {
                                     .menu("Light Theme", Box::new(LightTheme))
                             }),
                     )
-                    .child(svg().path("alchitry/icons/alchitry_icon.svg").size(px(20.)))
+                    .child(
+                        svg()
+                            .path("alchitry/icons/alchitry_icon.svg")
+                            .size(px(20.))
+                            .flex_shrink_0(),
+                    )
                     .child(div().text_sm().font_semibold().child("Alchitry Labs"))
                     .child(div().flex_1())
                     .child(
@@ -94,33 +98,6 @@ impl WorkspaceShell {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
-                    )
-                    .child(
-                        Button::new("split-horizontal")
-                            .ghost()
-                            .small()
-                            .label("Split ↔")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.split_editor(SplitOrientation::Horizontal, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("split-vertical")
-                            .ghost()
-                            .small()
-                            .label("Split ↕")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.split_editor(SplitOrientation::Vertical, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("close-split")
-                            .ghost()
-                            .small()
-                            .label("× Split")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_editor_split(window, cx)
-                            })),
                     )
                     .child(
                         Button::new("open-project")

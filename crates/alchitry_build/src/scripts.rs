@@ -32,7 +32,7 @@ pub(super) fn vivado_script(
     script.push_str(&format!(
         "if {{[file exists {}]}} {{ read_verilog -sv {} }}\n",
         tcl(&globals),
-        tcl(&globals)
+        tcl_list(&globals)
     ));
     script.push_str(&format!(
         "set source_files [concat [glob -nocomplain -directory {} *.v] [glob -nocomplain -directory {} *.sv]]\n",
@@ -40,12 +40,12 @@ pub(super) fn vivado_script(
         tcl(source_directory)
     ));
     script.push_str(&format!(
-        "foreach source $source_files {{ if {{$source ne {}}} {{ read_verilog -sv $source }} }}\n",
+        "foreach source $source_files {{ if {{$source ne {}}} {{ read_verilog -sv [list $source] }} }}\n",
         tcl(&globals)
     ));
     if !xci_files.is_empty() {
         for xci in xci_files {
-            script.push_str(&format!("read_ip {}\n", tcl(xci)));
+            script.push_str(&format!("read_ip {}\n", tcl_list(xci)));
         }
         script.push_str(IP_CORE_FLOW);
     }
@@ -53,11 +53,11 @@ pub(super) fn vivado_script(
     script.push_str(&format!(
         "if {{[file exists {}]}} {{ read_xdc {} }}\n",
         tcl(&xdc),
-        tcl(&xdc)
+        tcl_list(&xdc)
     ));
     for constraint in constraint_files(constraint_directory, &["xdc", "sdc"]) {
         if constraint != xdc {
-            script.push_str(&format!("read_xdc {}\n", tcl(&constraint)));
+            script.push_str(&format!("read_xdc {}\n", tcl_list(&constraint)));
         }
     }
     script.push_str(&format!(
@@ -211,6 +211,10 @@ fn tcl(path: &Path) -> String {
     tcl_text(&path.display().to_string())
 }
 
+fn tcl_list(path: &Path) -> String {
+    format!("[list {}]", tcl(path))
+}
+
 fn tcl_text(value: &str) -> String {
     format!("{{{}}}", value.replace('\\', "\\\\").replace('}', "\\}"))
 }
@@ -257,7 +261,7 @@ mod tests {
         assert!(vivado.contains("xc7a35tftg256-1"));
         assert!(vivado.contains("M_top"));
         assert!(vivado.contains("glob -nocomplain -directory {/build/source} *.v"));
-        assert!(vivado.contains("read_ip {/build/cores/clk/clk.xci}"));
+        assert!(vivado.contains("read_ip [list {/build/cores/clk/clk.xci}]"));
         assert!(vivado.contains("alchitry.xdc"));
         assert!(vivado.contains("-include_dirs [list {/build/source}]"));
 
@@ -300,8 +304,8 @@ mod tests {
         // (non-project) flow lets synth_design link synth_ip checkpoints.
         assert!(vivado.starts_with("create_project -in_memory -part "));
         assert!(!vivado.contains("create_project -force"));
-        let clk = position("read_ip {/build/cores/clk_wiz_0/clk_wiz_0.xci}");
-        let mig = position("read_ip {/build/cores/mig_7series_0/mig_7series_0.xci}");
+        let clk = position("read_ip [list {/build/cores/clk_wiz_0/clk_wiz_0.xci}]");
+        let mig = position("read_ip [list {/build/cores/mig_7series_0/mig_7series_0.xci}]");
         let upgrade = position("upgrade_ip $ip");
         let generate = position("generate_target all $ip_cores");
         let synth_ip = position("synth_ip $ip_cores");
@@ -325,6 +329,36 @@ mod tests {
         assert!(!vivado.contains("synth_ip"));
         assert!(!vivado.contains("generate_target"));
         assert!(vivado.contains("synth_design -top {alchitry_top}"));
+    }
+
+    #[test]
+    fn vivado_script_quotes_paths_with_spaces_as_single_tcl_list_items() {
+        let source_directory = Path::new("/tmp/space test/My Project/source");
+        let constraint_directory = Path::new("/tmp/space test/My Project/constraints");
+        let xci = vec![PathBuf::from(
+            "/tmp/space test/My Project/cores/clock wizard/clock wizard.xci",
+        )];
+        let vivado = vivado_script(
+            Board::Au,
+            "alchitry_top",
+            source_directory,
+            constraint_directory,
+            &xci,
+        );
+
+        assert!(vivado.contains("read_verilog -sv [list $source]"));
+        assert!(vivado.contains(
+            "read_ip [list {/tmp/space test/My Project/cores/clock wizard/clock wizard.xci}]"
+        ));
+        assert!(
+            vivado
+                .contains("read_xdc [list {/tmp/space test/My Project/constraints/alchitry.xdc}]")
+        );
+        assert!(vivado.contains("-include_dirs [list {/tmp/space test/My Project/source}]"));
+        assert!(vivado.contains("-file {/tmp/space test/My Project/timing_summary_routed.rpt}"));
+        assert!(vivado.contains(
+            "write_bitstream -bin_file -force {/tmp/space test/My Project/alchitry.bit}"
+        ));
     }
 
     #[test]
@@ -366,7 +400,7 @@ mod tests {
         let icecube_prj = icecube_project(Board::Cu, "M_top", &[], &constraint_directory);
         let icecube_tcl = icecube_script(Board::Cu, "M_top", &directory, &constraint_directory);
 
-        assert!(vivado.contains("read_xdc {/"));
+        assert!(vivado.contains("read_xdc [list {/"));
         assert!(vivado.contains("user.xdc"));
         assert!(icecube_prj.contains("constraint/user.sdc"));
         assert!(icecube_tcl.contains("constraint/user.pcf"));

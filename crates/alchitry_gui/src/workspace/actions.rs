@@ -22,6 +22,7 @@ actions!(
         CancelJob,
         OpenSettings,
         FormatDocument,
+        SplitEditorRight,
         DarkTheme,
         LightTheme,
         ToggleEditorLineWrap,
@@ -46,6 +47,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_cancel_job))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_format_document))
+            .on_action(cx.listener(Self::on_split_editor_right))
             .on_action(cx.listener(Self::on_dark_theme))
             .on_action(cx.listener(Self::on_light_theme))
             .on_action(cx.listener(Self::on_toggle_editor_line_wrap))
@@ -145,6 +147,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.format_active_editor(window, cx);
+    }
+
+    pub(crate) fn on_split_editor_right(
+        &mut self,
+        _: &SplitEditorRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_editor(window, cx);
     }
 
     fn on_dark_theme(&mut self, _: &DarkTheme, _: &mut Window, cx: &mut Context<Self>) {

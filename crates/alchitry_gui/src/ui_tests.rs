@@ -16,7 +16,11 @@ use gpui_kit::{
     test::{TestEventExt, TestQueryExt, TestWindowExt},
 };
 
-use crate::{language, project::ProjectSession, workspace::WorkspaceShell};
+use crate::{
+    language,
+    project::ProjectSession,
+    workspace::{SplitEditorRight, WorkspaceShell},
+};
 use alchitry_library::list_templates;
 use alchitry_project::{Language, NewFileKind, create_project_file};
 use lsp_types::{Position, Range, ShowDocumentParams};
@@ -150,12 +154,21 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
             assert!(output_bounds.origin.y > project_bounds.origin.y);
             assert!(output_bounds.size.width > project_bounds.size.width);
             assert!(window.try_find_by_label("Editor").is_none());
+            assert!(window.try_find("split-horizontal").is_none());
+            assert!(window.try_find("split-vertical").is_none());
+            assert!(window.try_find("close-split").is_none());
+            assert!(window.try_find_by_label("Split ↔").is_none());
+            assert!(window.try_find_by_label("Split ↕").is_none());
 
             window.click(format!("project-file-{}", file.0), cx);
             assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file));
             assert!(window.find(format!("editor-tab-{}", file.0)).visible());
 
-            window.click("split-horizontal", cx);
+            window.render_frame(cx);
+            shell.update(cx, |shell, cx| {
+                shell.on_split_editor_right(&SplitEditorRight, window, cx);
+            });
+            window.render_frame(cx);
             let matching_panels = shell
                 .read(cx)
                 .editor_panels
@@ -242,7 +255,18 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 .unwrap()
                 .dirty
         );
-        window.click("close-split", cx);
+        let duplicate_id = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .filter(|entry| entry.panel.read(cx).file == file)
+            .last()
+            .unwrap()
+            .panel
+            .entity_id();
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(duplicate_id, window, cx)
+        });
         assert_eq!(
             shell
                 .read(cx)
@@ -252,7 +276,10 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 .count(),
             1
         );
-        window.click("split-vertical", cx);
+        shell.update(cx, |shell, cx| {
+            shell.on_split_editor_right(&SplitEditorRight, window, cx);
+        });
+        window.render_frame(cx);
         let matching_panels = shell
             .read(cx)
             .editor_panels
@@ -261,6 +288,26 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
             .map(|entry| PanelId::from(entry.panel.entity_id()))
             .collect::<Vec<_>>();
         assert_eq!(matching_panels.len(), 2);
+        let dock_area = shell.read(cx).dock_area.clone();
+        let target_node = dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .find_panel_node(matching_panels[0])
+            .unwrap();
+        dock_area.update(cx, |area, cx| {
+            area.move_panel(
+                matching_panels[1],
+                InsertTarget::Split {
+                    node: target_node,
+                    placement: gpui_kit::base::Placement::Bottom,
+                    size: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
         assert!(has_split_axis(
             shell
                 .read(cx)
@@ -272,7 +319,18 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
             Axis::Vertical,
             &matching_panels
         ));
-        window.click("close-split", cx);
+        let duplicate_id = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .filter(|entry| entry.panel.read(cx).file == file)
+            .last()
+            .unwrap()
+            .panel
+            .entity_id();
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(duplicate_id, window, cx)
+        });
         assert_eq!(
             shell
                 .read(cx)
@@ -282,6 +340,129 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 .count(),
             1
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn fps_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
+    let (window_handle, _) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let status_bar = window.find("workspace-status-bar").bounds();
+        let fps = window.find("fps-indicator");
+        assert!(fps.visible());
+        assert!(fps.label().unwrap().ends_with(" FPS"));
+        let right_gap = status_bar.right() - fps.bounds().right();
+        assert!(
+            right_gap >= px(0.) && right_gap <= px(16.),
+            "right gap: {right_gap:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn cached_panels_skip_shell_only_updates_and_refresh_on_panel_changes(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let (first_file, second_file) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx)
+            });
+            let files = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .filter(|document| document.language == Language::Lucid)
+                .map(|document| document.id)
+                .take(2)
+                .collect::<Vec<_>>();
+            assert_eq!(files.len(), 2);
+            shell.update(cx, |shell, cx| {
+                shell.open_file(files[0], window, cx);
+            });
+            (files[0], files[1])
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.draw(cx).clear(cx);
+        let (project_renders, output_renders, editor_renders) = {
+            let shell = shell.read(cx);
+            (
+                shell.project_panel.read(cx).render_count(),
+                shell.output_panel.read(cx).render_count(),
+                shell.editor_panels[0].panel.read(cx).render_count(),
+            )
+        };
+        assert!(project_renders > 0);
+        assert!(output_renders > 0);
+        assert!(editor_renders > 0);
+
+        shell.update(cx, |shell, cx| {
+            *shell.shared.status.borrow_mut() = "Status-only update".to_owned();
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        assert_eq!(
+            shell.read(cx).project_panel.read(cx).render_count(),
+            project_renders
+        );
+        assert_eq!(
+            shell.read(cx).output_panel.read(cx).render_count(),
+            output_renders
+        );
+        assert_eq!(
+            shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .render_count(),
+            editor_renders
+        );
+
+        shell.update(cx, |shell, cx| {
+            *shell.shared.active_file.borrow_mut() = Some(second_file);
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        assert!(shell.read(cx).project_panel.read(cx).render_count() > project_renders);
+        assert_eq!(
+            window
+                .find(format!("project-file-{}", second_file.0))
+                .label(),
+            Some("Active project file")
+        );
+        assert_eq!(
+            window
+                .find(format!("project-file-{}", first_file.0))
+                .label(),
+            Some("Project file")
+        );
+
+        let (project_before_notify, output_before_notify, editor_before_notify) = {
+            let shell = shell.read(cx);
+            (
+                shell.project_panel.read(cx).render_count(),
+                shell.output_panel.read(cx).render_count(),
+                shell.editor_panels[0].panel.read(cx).render_count(),
+            )
+        };
+        shell.update(cx, |shell, cx| {
+            shell.project_panel.update(cx, |_, cx| cx.notify());
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+            shell.editor_panels[0].panel.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        });
+        window.draw(cx).clear(cx);
+        let shell = shell.read(cx);
+        assert!(shell.project_panel.read(cx).render_count() > project_before_notify);
+        assert!(shell.output_panel.read(cx).render_count() > output_before_notify);
+        assert!(shell.editor_panels[0].panel.read(cx).render_count() > editor_before_notify);
     })
     .unwrap();
 }
