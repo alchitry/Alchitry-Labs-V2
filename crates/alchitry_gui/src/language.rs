@@ -762,7 +762,7 @@ fn collect_brackets(language: &str, text: &str) -> Vec<BracketToken> {
                                 kind: BracketKind::Bracket,
                                 open: false,
                             }),
-                            Kind::L_BRACE => out.push(BracketToken {
+                            Kind::L_BRACE | Kind::C_OPEN | Kind::X_OPEN => out.push(BracketToken {
                                 range: start..end,
                                 kind: BracketKind::Brace,
                                 open: true,
@@ -996,7 +996,9 @@ fn lucid_fold_ranges(text: &str) -> Vec<FoldRange> {
         let start = offset;
         offset += len;
         match token.kind {
-            Kind::L_BRACE => stack.push(line_for_offset(&starts, start)),
+            Kind::L_BRACE | Kind::C_OPEN | Kind::X_OPEN => {
+                stack.push(line_for_offset(&starts, start))
+            }
             Kind::R_BRACE => {
                 if let Some(start_line) = stack.pop() {
                     let end_line = line_for_offset(&starts, start);
@@ -1325,6 +1327,32 @@ mod tests {
         assert_eq!(kind_for(")"), Some("operator"));
         assert_eq!(kind_for("{"), Some("operator"));
         assert_eq!(kind_for("}"), Some("operator"));
+    }
+
+    #[test]
+    fn lucid_bracket_matching_and_folding_cover_c_and_x_openers() {
+        let text = "module top () {\n    always {\n        a = c{1,\n        2}\n    }\n}\n";
+        let open = text.find("c{").unwrap();
+        let close = text.find('}').unwrap();
+        assert_eq!(
+            matching_bracket_pair("lucid", text, open + 2),
+            Some((open..open + 2, close..close + 1))
+        );
+        assert_eq!(
+            matching_bracket_pair("lucid", text, close),
+            Some((open..open + 2, close..close + 1))
+        );
+
+        let dup = "module top () {\n    always {\n        b = x{\n            1,\n            2\n        }\n    }\n}\n";
+        let dup_open = dup.find("x{").unwrap();
+        let dup_close = dup.find('}').unwrap();
+        assert_eq!(
+            matching_bracket_pair("lucid", dup, dup_open + 2),
+            Some((dup_open..dup_open + 2, dup_close..dup_close + 1))
+        );
+
+        let folds = lucid_fold_ranges(dup);
+        assert!(folds.contains(&FoldRange::new(2, 5)));
     }
 
     #[test]
