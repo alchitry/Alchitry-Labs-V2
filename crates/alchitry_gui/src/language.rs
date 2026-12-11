@@ -1017,6 +1017,20 @@ fn lucid_fold_ranges(text: &str) -> Vec<FoldRange> {
             _ => {}
         }
     }
+    // Fold parenthesized sections spanning multiple lines: the port declaration
+    // list of each module and the port connection list of each instantiation
+    // (e.g. `mig_wrapper mig ( .ddr3_dq(...) ... )`).
+    let parsed = lucid_syntax::parse(text);
+    for node in parsed.syntax_node().descendants() {
+        if node.kind() == Kind::PORT_LIST || node.kind() == Kind::INST_CONS {
+            let range = node.text_range();
+            let start_line = line_for_offset(&starts, usize::from(range.start()));
+            let end_line = line_for_offset(&starts, usize::from(range.end()).saturating_sub(1));
+            if end_line > start_line {
+                folds.push(FoldRange::new(start_line, end_line));
+            }
+        }
+    }
     folds.sort_by_key(|fold| fold.start_line);
     folds.dedup_by_key(|fold| fold.start_line);
     folds
@@ -1353,6 +1367,57 @@ mod tests {
 
         let folds = lucid_fold_ranges(dup);
         assert!(folds.contains(&FoldRange::new(2, 5)));
+    }
+
+    #[test]
+    fn lucid_fold_ranges_cover_module_port_declaration_section() {
+        let text = "module top (\n    input clk,\n    output led\n) {\n    always {\n        led = clk\n    }\n}\n";
+        let folds = lucid_fold_ranges(text);
+        // The port list folds from the `module top (` line down to the `)` line.
+        assert!(folds.contains(&FoldRange::new(0, 3)));
+        // The module body still folds as before.
+        assert!(folds.contains(&FoldRange::new(4, 6)));
+
+        // A port list after a parameter list folds from its own `(` line, and a
+        // single-line port list is not a fold candidate at all.
+        let with_params = "module top #(\n    W = 8\n) (\n    input clk,\n    output led\n) {\n    led = clk\n}\n";
+        let param_folds = lucid_fold_ranges(with_params);
+        assert!(param_folds.contains(&FoldRange::new(2, 5)));
+        assert!(!param_folds.iter().any(|fold| fold.start_line == 0));
+
+        let single = "module top (input clk) {\n    led = clk\n}\n";
+        assert_eq!(
+            lucid_fold_ranges(single),
+            vec![FoldRange::new(0, 2)],
+            "only the module body folds when the port list is on one line"
+        );
+    }
+
+    #[test]
+    fn lucid_fold_ranges_cover_module_instantiation_port_connections() {
+        let text = concat!(
+            "module top (input clk) {\n",
+            "    mig_wrapper mig (\n",
+            "        .ddr3_dq(ddr3_dq),\n",
+            "        .sys_rst(!clk_wiz.locked), // reset when clk_wiz isn't locked\n",
+            "        .clk_ref(clk_wiz.clk_200)\n",
+            "    )\n",
+            "    led = clk\n",
+            "}\n",
+        );
+        let folds = lucid_fold_ranges(text);
+        // The port connection list folds from the `mig (` line down to `)`.
+        assert!(folds.contains(&FoldRange::new(1, 5)));
+        // The module body still folds as before.
+        assert!(folds.contains(&FoldRange::new(0, 7)));
+
+        // Single-line port connections are not a fold candidate.
+        let single = "module top (input clk) {\n    wrapper mig (.clk(clk))\n    led = clk\n}\n";
+        assert_eq!(
+            lucid_fold_ranges(single),
+            vec![FoldRange::new(0, 3)],
+            "only the module body folds when the connection list is on one line"
+        );
     }
 
     #[test]
