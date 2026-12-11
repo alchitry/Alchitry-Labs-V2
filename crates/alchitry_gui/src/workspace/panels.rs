@@ -10,6 +10,7 @@ use gpui_kit::{
             Editor, EditorState, RopeExt, TextDecoration, TextDecorationCollection,
             default_context_menu,
         },
+        scroll::ScrollableElement,
     },
     *,
 };
@@ -271,12 +272,15 @@ impl Render for ProjectSummaryPanel {
             .child(
                 div()
                     .id("summary-problems")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .px_1()
                     .pb_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
+                    // Show a scrollbar whenever the diagnostic list overflows.
+                    .vertical_scrollbar(&self.scroll_handle)
                     .children(rows),
             )
             .into_any_element()

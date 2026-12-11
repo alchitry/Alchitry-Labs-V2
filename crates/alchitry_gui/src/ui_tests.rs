@@ -367,6 +367,46 @@ fn fps_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn status_bar_keeps_long_multiline_status_within_its_bounds(cx: &mut TestAppContext) {
+    let (window_handle, shell) = workspace(cx);
+    let baseline_height = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find("workspace-status-bar").bounds().size.height
+        })
+        .unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        // Simulate a build that finished with a long, multi-line message.
+        let long = concat!(
+            "Build complete · alchitry_core\n",
+            "warning: unused signal `err_sig` declared in alchitry_top.luc at line 3\n",
+            "warning: width mismatch driving `led[8]` from a 4-bit expression\n",
+            "info: mapped 214 LUTs and 98 registers on the target device",
+        );
+        shell.update(cx, |shell, _| {
+            *shell.shared.status.borrow_mut() = long.to_owned();
+        });
+        window.render_frame(cx);
+        let status_bar = window.find("workspace-status-bar").bounds();
+        assert!(
+            (status_bar.size.height - baseline_height).abs() <= px(0.5),
+            "status bar grew with the long status: baseline={baseline_height:?}, now={status_bar:?}"
+        );
+        let message = window.find("status-bar-message").bounds();
+        assert!(
+            message.top() >= status_bar.top() && message.bottom() <= status_bar.bottom(),
+            "status text escaped the status bar: message={message:?}, bar={status_bar:?}"
+        );
+        let fps = window.find("fps-indicator").bounds();
+        assert!(
+            fps.top() >= status_bar.top() && fps.bottom() <= status_bar.bottom(),
+            "fps indicator escaped the status bar: fps={fps:?}, bar={status_bar:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) {
     let (window_handle, _) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -3478,6 +3518,70 @@ fn project_summary_severity_label_column_scales_with_font_size(cx: &mut TestAppC
             index += 1;
         }
         assert!(checked > 0, "expected summary problem rows to render");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_diagnostic_list_overflows_and_scrolls(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let mut top_text = String::from("module alchitry_top (input clk, output led[8]) {\n");
+    // Every unused signal produces one warning, so the diagnostic list
+    // comfortably overflows the summary panel.
+    for index in 0..40 {
+        top_text.push_str(&format!("    sig unused_{index}\n"));
+    }
+    top_text.push_str("    always {\n        led = 8b0\n    }\n}\n");
+    fs::write(&top_path, top_text).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(summary_id, window, cx);
+            });
+        });
+        window.render_frame(cx);
+
+        // With 40 warnings the rows extend past the visible list area, which
+        // is exactly when the list must show its scrollbar.
+        let list = window.find("summary-problems").bounds();
+        let mut last_row = None;
+        let mut index = 0usize;
+        while let Some(row) = window.try_find(("summary-problem", index)) {
+            last_row = Some(row.bounds());
+            index += 1;
+        }
+        assert!(index >= 40, "expected one row per warning, got {index}");
+        let last_row = last_row.unwrap();
+        assert!(
+            last_row.top() > list.bottom(),
+            "expected the diagnostic list to overflow: last row={last_row:?}, list={list:?}"
+        );
+
+        // Scrolling the list with the mouse wheel brings later rows into view.
+        let first_row = window
+            .try_find(("summary-problem", 0usize))
+            .expect("first problem row should render")
+            .bounds();
+        window.scroll(
+            "summary-problems",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-400.))),
+            cx,
+        );
+        window.render_frame(cx);
+        let scrolled_first = window
+            .try_find(("summary-problem", 0usize))
+            .expect("first problem row should still render")
+            .bounds();
+        assert!(
+            scrolled_first.top() < first_row.top() - px(100.),
+            "expected the diagnostic list to scroll: before={first_row:?}, after={scrolled_first:?}"
+        );
     })
     .unwrap();
 }

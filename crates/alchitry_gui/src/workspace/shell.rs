@@ -793,8 +793,19 @@ impl Render for WorkspaceShell {
                 .bg(cx.theme().status_bar)
                 .text_xs()
                 .test_support()
-                .child(self.shared.status.borrow().clone())
-                .child(div().flex_1())
+                // The status message (e.g. a build summary) can be long or even
+                // multi-line; collapse it onto one line and clip it to the bar so
+                // it can never wrap or paint out of the fixed-height status bar.
+                .child(
+                    div()
+                        .id("status-bar-message")
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(self.shared.status.borrow().replace(['\n', '\r'], " ")),
+                )
                 .child(
                     div()
                         .id("fps-indicator")
