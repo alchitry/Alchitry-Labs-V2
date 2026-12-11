@@ -551,10 +551,12 @@ impl Render for EditorTabPanel {
         let symbol_hover = self.render_symbol_hover(window, cx);
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.editor_line_wrap.clone();
+        let mono_font_family = cx.theme().mono_font_family.clone();
+        let mono_font_size = cx.theme().mono_font_size;
         div()
             .size_full()
-            .font_family("JetBrains Mono")
-            .text_size(px(13.))
+            .font_family(mono_font_family)
+            .text_size(mono_font_size)
             .child(SmoothScrollEditor::new(
                 ("smooth-scroll-editor", entity_id),
                 &self.editor,
@@ -563,6 +565,8 @@ impl Render for EditorTabPanel {
                     .gutter_style(GutterStyle::default().with_gap(px(11.)))
                     .aria_label("Source editor")
                     .size_full()
+                    .bordered(false)
+                    .rounded_none()
                     .readonly(read_only)
                     .context_menu(move |menu, _, cx| {
                         let menu = match menu_editor.upgrade() {

@@ -16,11 +16,13 @@ use super::{
     },
     shell::WorkspaceShell,
 };
+use crate::svg_image::svg_image;
 
 impl WorkspaceShell {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new()
             .h_12()
+            .border_b_0()
             .on_close_window(cx.listener(|this, _, window, cx| {
                 if this.request_close(window, cx) {
                     window.remove_window();
@@ -41,9 +43,11 @@ impl WorkspaceShell {
                             .flex_shrink_0()
                             .test_support()
                             .child(
-                                img("alchitry/icons/alchitry_icon.svg")
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
+                                svg_image(
+                                    include_bytes!("../../assets/icons/alchitry_icon.svg")
+                                        .as_slice(),
+                                )
+                                .size_full(),
                             ),
                     )
                     .child(

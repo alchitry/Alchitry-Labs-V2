@@ -186,6 +186,7 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
         }
 
         TabBar::new("tab-bar")
+            .underline()
             .track_scroll(&self.scroll_handle)
             .children(visible.into_iter().map(|ix| {
                 let panel = &group.panels()[ix];

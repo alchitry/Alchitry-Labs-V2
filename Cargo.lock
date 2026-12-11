@@ -302,6 +302,7 @@ dependencies = [
  "serde_json",
  "text-size",
  "url",
+ "usvg",
 ]
 
 [[package]]

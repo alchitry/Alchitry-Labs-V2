@@ -6,8 +6,13 @@ use std::{borrow::Cow, cell::Cell, sync::Arc};
 use gpui_kit::{
     App, AssetSource, FontWeight, Global, HighlightStyle, Hsla, SharedString,
     component::{Theme, ThemeMode},
-    rgb,
+    px, rgb,
 };
+
+const APP_FONT_FAMILY: &str = "Ubuntu";
+const APP_FONT_SIZE: f32 = 24.;
+const EDITOR_FONT_FAMILY: &str = "Ubuntu Mono";
+const EDITOR_FONT_SIZE: f32 = 20.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SyntaxPalette {
@@ -90,6 +95,7 @@ pub(crate) struct LabsTheme {
     pub surface: u32,
     pub surface_variant: u32,
     pub sash: u32,
+    pub title_bar: u32,
     pub muted_foreground: u32,
     pub accent: u32,
     pub selection: u32,
@@ -104,7 +110,8 @@ impl LabsTheme {
             foreground: 0xffffff,
             surface: 0x282828,
             surface_variant: 0x333333,
-            sash: 0x0a0a0a,
+            sash: 0x424242,
+            title_bar: 0x1f1f1f,
             muted_foreground: 0xa1a1a1,
             accent: 0xb98416,
             selection: 0x6c5600,
@@ -120,6 +127,7 @@ impl LabsTheme {
             surface: 0xffffff,
             surface_variant: 0xf3f3f3,
             sash: 0xcccccc,
+            title_bar: 0xf0f0f0,
             muted_foreground: 0x101010,
             accent: 0xfaac1f,
             selection: 0xffd68f,
@@ -132,6 +140,10 @@ impl LabsTheme {
         SYNTAX.with(|palette| palette.set(self.syntax));
         Theme::change(self.mode, None, cx);
         Theme::update(cx, |theme| {
+            theme.font_family = SharedString::from(APP_FONT_FAMILY);
+            theme.font_size = px(APP_FONT_SIZE);
+            theme.mono_font_family = SharedString::from(EDITOR_FONT_FAMILY);
+            theme.mono_font_size = px(EDITOR_FONT_SIZE);
             let accent: Hsla = rgb(self.accent).into();
             let background: Hsla = rgb(self.background).into();
             let foreground: Hsla = rgb(self.foreground).into();
@@ -142,6 +154,7 @@ impl LabsTheme {
             colors.list = rgb(self.surface).into();
             colors.popover = rgb(self.surface_variant).into();
             colors.popover_foreground = foreground;
+            colors.input = sash;
             colors.sidebar = background;
             colors.sidebar_foreground = foreground;
             colors.sidebar_border = sash;
@@ -154,12 +167,15 @@ impl LabsTheme {
                 rgb(0x555555).into()
             };
             colors.tab_active_foreground = foreground;
-            colors.title_bar = background;
+            colors.title_bar = rgb(self.title_bar).into();
             colors.title_bar_border = sash;
-            colors.status_bar = background;
+            colors.status_bar = rgb(self.title_bar).into();
             colors.status_bar_border = sash;
             colors.border = sash;
-            colors.window_border = sash;
+            colors.list_active_border = sash;
+            colors.table_active_border = sash;
+            colors.table_row_border = sash;
+            colors.window_border = gpui_kit::transparent_black();
             colors.muted = rgb(self.surface_variant).into();
             colors.muted_foreground = rgb(self.muted_foreground).into();
             colors.primary = accent;

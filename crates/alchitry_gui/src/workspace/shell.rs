@@ -692,7 +692,7 @@ impl WorkspaceShell {
 }
 
 impl Render for WorkspaceShell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.ignore_next_fps_frame {
             self.ignore_next_fps_frame = false;
         } else {
@@ -756,13 +756,31 @@ impl Render for WorkspaceShell {
                 .into_any_element()
         });
 
+        let (top, right, bottom, left) = match window.window_decorations() {
+            Decorations::Client { tiling } => (
+                if tiling.top { px(0.) } else { px(-1.) },
+                if tiling.right { px(0.) } else { px(-1.) },
+                if tiling.bottom { px(0.) } else { px(-1.) },
+                if tiling.left { px(0.) } else { px(-1.) },
+            ),
+            _ => (px(0.), px(0.), px(0.), px(0.)),
+        };
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
         self.bind_actions(
             div()
+                .absolute()
+                .top(top)
+                .right(right)
+                .bottom(bottom)
+                .left(left)
                 .flex()
                 .flex_col()
-                .size_full()
                 .bg(cx.theme().background)
-                .text_color(cx.theme().foreground),
+                .text_color(cx.theme().foreground)
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .rounded_bl(radii.bottom_left)
+                .rounded_br(radii.bottom_right),
             cx,
         )
         .child(self.render_titlebar(cx))
@@ -773,7 +791,7 @@ impl Render for WorkspaceShell {
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .h(px(26.))
+                .h(rems(1.625))
                 .px_3()
                 .border_t_1()
                 .border_color(cx.theme().status_bar_border)

@@ -4,6 +4,7 @@ mod jobs;
 mod language;
 mod project;
 mod settings;
+pub mod svg_image;
 mod workspace;
 
 fn main() {

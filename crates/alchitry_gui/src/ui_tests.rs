@@ -19,6 +19,7 @@ use gpui_kit::{
 use crate::{
     language,
     project::ProjectSession,
+    svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
     workspace::{SplitEditorRight, WorkspaceShell},
 };
 use alchitry_library::list_templates;
@@ -353,9 +354,12 @@ fn fps_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
         let fps = window.find("fps-indicator");
         assert!(fps.visible());
         assert!(fps.label().unwrap().ends_with(" FPS"));
+        assert!(status_bar.size.height > px(26.));
+        assert!(fps.bounds().top() >= status_bar.top());
+        assert!(fps.bounds().bottom() <= status_bar.bottom());
         let right_gap = status_bar.right() - fps.bounds().right();
         assert!(
-            right_gap >= px(0.) && right_gap <= px(16.),
+            right_gap >= px(0.) && right_gap <= px(24.),
             "right gap: {right_gap:?}"
         );
     })
@@ -377,6 +381,16 @@ fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) 
         );
         assert_eq!(logo.size.width, logo.size.height);
         assert!(logo.top() >= title_bar.top() && logo.bottom() <= title_bar.bottom());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let logo = window.find("alchitry-logo").bounds();
+        let source =
+            SvgSource::from(include_bytes!("../assets/icons/alchitry_icon.svg").as_slice());
+        let raster_size = device_size_for_test(logo.size, window.scale_factor());
+        assert!(raster_cache_contains(&source, raster_size));
     })
     .unwrap();
 }
@@ -1086,6 +1100,11 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
             });
         });
         window.render_frame(cx);
+        window.scroll(
+            "workspace-form-scroll",
+            gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -50.0)),
+            cx,
+        );
         window.click("save-settings", cx);
         assert!(shell.read(cx).show_settings);
         assert!(shell.read(cx).settings_error.is_some());
@@ -1738,8 +1757,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_region = window.find("output-region").bounds();
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         assert!(
-            (status_bounds.size.height - px(26.)).abs() <= px(0.5),
-            "expected 26px status bar, got {status_bounds:?}"
+            (status_bounds.size.height - px(39.)).abs() <= px(0.5),
+            "expected 39px status bar, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
@@ -1790,8 +1809,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         let output_region = window.find("output-region").bounds();
         assert!(
-            (status_bounds.size.height - px(26.)).abs() <= px(0.5),
-            "expected 26px status bar after resize, got {status_bounds:?}"
+            (status_bounds.size.height - px(39.)).abs() <= px(0.5),
+            "expected 39px status bar after resize, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
@@ -2680,13 +2699,13 @@ fn ip_core_stubs_appear_under_ip_cores_and_editor_has_gutter_margin(cx: &mut Tes
         fn render(
             &mut self,
             _: &mut gpui_kit::Window,
-            _: &mut Context<Self>,
+            cx: &mut Context<Self>,
         ) -> impl gpui_kit::IntoElement {
             use gpui_kit::{ParentElement as _, Styled as _};
             gpui_kit::div()
                 .size_full()
-                .font_family("JetBrains Mono")
-                .text_size(px(13.))
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(cx.theme().mono_font_size)
                 .child(gpui_kit::component::input::Editor::new(&self.0).size_full())
         }
     }
@@ -2735,12 +2754,18 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
 
         let theme = cx.theme();
         let expected_dark_bg: gpui_kit::Hsla = gpui_kit::rgb(0x282828).into();
-        let expected_dark_sash: gpui_kit::Hsla = gpui_kit::rgb(0x0a0a0a).into();
+        let expected_dark_sash: gpui_kit::Hsla = gpui_kit::rgb(0x424242).into();
+        let expected_dark_title_bar: gpui_kit::Hsla = gpui_kit::rgb(0x1f1f1f).into();
         let expected_dark_accent: gpui_kit::Hsla = gpui_kit::rgb(0xb98416).into();
         assert_eq!(theme.background, expected_dark_bg);
+        assert_eq!(theme.font_family, "Ubuntu");
+        assert_eq!(theme.font_size, px(24.));
+        assert_eq!(theme.mono_font_family, "Ubuntu Mono");
+        assert_eq!(theme.mono_font_size, px(20.));
         assert_eq!(theme.colors.list, expected_dark_bg);
-        assert_eq!(theme.title_bar, expected_dark_bg);
-        assert_eq!(theme.status_bar, expected_dark_bg);
+        assert_eq!(theme.title_bar, expected_dark_title_bar);
+        assert_ne!(theme.title_bar, theme.background);
+        assert_eq!(theme.status_bar, expected_dark_title_bar);
         assert_eq!(theme.tab_bar, expected_dark_bg);
         assert_eq!(theme.tab, expected_dark_bg);
         assert_eq!(theme.tab_active, expected_dark_bg);
@@ -2749,8 +2774,17 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
             Some(expected_dark_bg)
         );
         assert_eq!(theme.border, expected_dark_sash);
+        assert_eq!(theme.colors.input, expected_dark_sash);
+        assert_eq!(theme.colors.list_active_border, expected_dark_sash);
+        assert_eq!(theme.colors.table_active_border, expected_dark_sash);
+        assert_eq!(theme.colors.table_row_border, expected_dark_sash);
         assert_eq!(theme.title_bar_border, expected_dark_sash);
         assert_eq!(theme.status_bar_border, expected_dark_sash);
+        assert_eq!(theme.window_border.a, 0.);
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).resizable.handle,
+            Some(expected_dark_sash)
+        );
         assert_eq!(theme.drag_border, expected_dark_accent);
         assert_eq!(theme.drop_target, expected_dark_accent.alpha(0.25));
 
@@ -2777,11 +2811,17 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
         let theme = cx.theme();
         let expected_light_bg: gpui_kit::Hsla = gpui_kit::rgb(0xffffff).into();
         let expected_light_sash: gpui_kit::Hsla = gpui_kit::rgb(0xcccccc).into();
+        let expected_light_title_bar: gpui_kit::Hsla = gpui_kit::rgb(0xf0f0f0).into();
         let expected_light_accent: gpui_kit::Hsla = gpui_kit::rgb(0xfaac1f).into();
         assert_eq!(theme.background, expected_light_bg);
+        assert_eq!(theme.font_family, "Ubuntu");
+        assert_eq!(theme.font_size, px(24.));
+        assert_eq!(theme.mono_font_family, "Ubuntu Mono");
+        assert_eq!(theme.mono_font_size, px(20.));
         assert_eq!(theme.colors.list, expected_light_bg);
-        assert_eq!(theme.title_bar, expected_light_bg);
-        assert_eq!(theme.status_bar, expected_light_bg);
+        assert_eq!(theme.title_bar, expected_light_title_bar);
+        assert_ne!(theme.title_bar, theme.background);
+        assert_eq!(theme.status_bar, expected_light_title_bar);
         assert_eq!(theme.tab_bar, expected_light_bg);
         assert_eq!(theme.tab, expected_light_bg);
         assert_eq!(theme.tab_active, expected_light_bg);
@@ -2790,8 +2830,17 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
             Some(expected_light_bg)
         );
         assert_eq!(theme.border, expected_light_sash);
+        assert_eq!(theme.colors.input, expected_light_sash);
+        assert_eq!(theme.colors.list_active_border, expected_light_sash);
+        assert_eq!(theme.colors.table_active_border, expected_light_sash);
+        assert_eq!(theme.colors.table_row_border, expected_light_sash);
         assert_eq!(theme.title_bar_border, expected_light_sash);
         assert_eq!(theme.status_bar_border, expected_light_sash);
+        assert_eq!(theme.window_border.a, 0.);
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).resizable.handle,
+            Some(expected_light_sash)
+        );
         assert_eq!(theme.drag_border, expected_light_accent);
         assert_eq!(theme.drop_target, expected_light_accent.alpha(0.28));
     })

@@ -502,11 +502,13 @@ impl Render for OutputPanel {
         self.synchronize_output(window, cx);
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.build_log_line_wrap.clone();
+        let font_family = cx.theme().font_family.clone();
+        let font_size = cx.theme().font_size;
         div()
             .id("output-region")
             .size_full()
-            .font_family("JetBrains Mono")
-            .text_size(px(13.))
+            .font_family(font_family)
+            .text_size(font_size)
             .test_support()
             .child(SmoothScrollEditor::new(
                 "smooth-scroll-output",
@@ -515,6 +517,8 @@ impl Render for OutputPanel {
                 Editor::new(&self.editor)
                     .aria_label("Build Log")
                     .size_full()
+                    .bordered(false)
+                    .rounded_none()
                     .readonly(true)
                     .context_menu(move |menu, _, cx| {
                         let menu = match menu_editor.upgrade() {

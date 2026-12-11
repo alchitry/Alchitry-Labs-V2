@@ -27,6 +27,7 @@ lsp-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 text-size.workspace = true
+usvg = "0.49"
 url.workspace = true
 
 [dev-dependencies]
