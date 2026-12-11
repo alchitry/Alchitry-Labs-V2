@@ -178,7 +178,7 @@ impl EditorTabPanel {
                 .language(language)
                 .line_number(true)
                 .folding(true)
-                .indent_guides(false)
+                .indent_guides(true)
                 .soft_wrap(shared.editor_line_wrap.get())
                 .tab_size(TabSize {
                     tab_size: 4,
