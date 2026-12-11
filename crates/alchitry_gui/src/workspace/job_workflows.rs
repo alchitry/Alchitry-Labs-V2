@@ -1,4 +1,4 @@
-use crate::jobs::{JobEvent, JobHandle};
+use crate::jobs::{JobEvent, JobHandle, LoadTarget};
 use gpui_kit::{Context, Window, component::dock::PanelId};
 
 use super::shell::WorkspaceShell;
@@ -68,6 +68,50 @@ impl WorkspaceShell {
                 };
                 shell.focus_output_panel(window, cx);
                 shell.launch_job(JobHandle::simulation(project), "Running simulations", cx);
+            },
+        );
+    }
+
+    pub(super) fn start_load(
+        &mut self,
+        target: LoadTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
+            cx.notify();
+            return;
+        }
+        let operation = match target {
+            LoadTarget::Ram => "load to RAM",
+            LoadTarget::Flash => "load to flash",
+            LoadTarget::Erase => "erase flash",
+        };
+        self.with_unsaved_confirmation(
+            operation.to_owned(),
+            false,
+            window,
+            cx,
+            move |shell, window, cx| {
+                let Some(project) = shell
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .map(|session| session.info.path.clone())
+                else {
+                    *shell.shared.status.borrow_mut() = "Open a project before loading.".to_owned();
+                    cx.notify();
+                    return;
+                };
+                shell.focus_output_panel(window, cx);
+                let title = match target {
+                    LoadTarget::Ram => "Loading project to RAM",
+                    LoadTarget::Flash => "Loading project to flash",
+                    LoadTarget::Erase => "Erasing board flash",
+                };
+                shell.launch_job(JobHandle::load(project, target), title, cx);
             },
         );
     }

@@ -84,8 +84,6 @@ impl WorkspaceShell {
             self.render_new_file_form(cx).into_any_element()
         } else if self.show_create_project {
             self.render_create_form(cx).into_any_element()
-        } else if self.show_settings {
-            self.render_settings_form(cx).into_any_element()
         } else {
             return None;
         };

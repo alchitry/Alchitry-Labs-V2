@@ -26,6 +26,7 @@ use gpui_kit::{
         input::InputState,
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     },
+    prelude::FluentBuilder,
     *,
 };
 
@@ -66,15 +67,12 @@ pub(crate) struct WorkspaceShell {
     pub(crate) rename_target_file: Option<FileId>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) rename_error: Option<String>,
-    pub(crate) show_settings: bool,
-    pub(crate) settings_error: Option<String>,
     pub(crate) settings_store: SettingsStore,
-    pub(crate) vivado_path_input: Entity<InputState>,
-    pub(crate) icecube_path_input: Entity<InputState>,
-    pub(crate) icecube_license_input: Entity<InputState>,
-    pub(crate) tclsh_path_input: Entity<InputState>,
+    pub(crate) settings_window: Option<AnyWindowHandle>,
+    pub(crate) settings_window_pending: bool,
     pub(crate) template_error: Option<String>,
     pub(crate) _dock_subscription: Subscription,
+    _keystroke_interceptor: Subscription,
     pub(crate) active_job: Option<JobControl>,
     pub(crate) pending_dialog: Option<u64>,
     pub(crate) next_dialog_id: u64,
@@ -115,6 +113,24 @@ impl WorkspaceShell {
             )),
         };
         let shell_weak = cx.entity().downgrade();
+        let shell_for_keystrokes = shell_weak.clone();
+        let main_window_handle = window.window_handle();
+        let keystroke_interceptor = cx.intercept_keystrokes(move |_, event_window, cx| {
+            if event_window.window_handle().window_id() != main_window_handle.window_id() {
+                return;
+            }
+            let (blocked, settings_window) = shell_for_keystrokes
+                .update(cx, |shell, _| {
+                    (shell.settings_modal_blocked(), shell.settings_window)
+                })
+                .unwrap_or_default();
+            if blocked {
+                cx.stop_propagation();
+                if let Some(settings_window) = settings_window {
+                    let _ = settings_window.update(cx, |_, window, _| window.activate_window());
+                }
+            }
+        });
         let project_panel =
             cx.new(|cx| ProjectPanel::new(cx.focus_handle(), shared.clone(), shell_weak.clone()));
         let empty_editor_panel = cx.new(|cx| EmptyEditorPanel {
@@ -189,24 +205,12 @@ impl WorkspaceShell {
             rename_target_file: None,
             rename_input: cx.new(|cx| InputState::new(window, cx).placeholder("New file name")),
             rename_error: None,
-            show_settings: false,
-            settings_error: None,
             settings_store,
-            vivado_path_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Auto-detect or PATH (e.g. /opt/Xilinx/2025.2/Vivado)")
-            }),
-            icecube_path_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Auto-detect (e.g. /opt/lattice/iCEcube2.2020.12)")
-            }),
-            icecube_license_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Path to license.dat (or LM_LICENSE_FILE)")
-            }),
-            tclsh_path_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("tclsh (default from PATH)")),
+            settings_window: None,
+            settings_window_pending: false,
             template_error,
             _dock_subscription: dock_subscription,
+            _keystroke_interceptor: keystroke_interceptor,
             active_job: None,
             pending_dialog: None,
             next_dialog_id: 0,
@@ -241,6 +245,10 @@ impl WorkspaceShell {
             shell.open_project_path(last_project, window, cx);
         }
         shell
+    }
+
+    fn settings_modal_blocked(&self) -> bool {
+        self.settings_window.is_some() || self.settings_window_pending
     }
 
     pub(super) fn notify_panels(&self, cx: &mut Context<Self>) {
@@ -761,6 +769,7 @@ impl Render for WorkspaceShell {
             _ => (px(0.), px(0.), px(0.), px(0.)),
         };
         let radii = gpui_kit::component::window_corner_radii(window, cx);
+        let settings_modal_blocked = self.settings_modal_blocked();
         self.bind_actions(
             div()
                 .absolute()
@@ -816,6 +825,29 @@ impl Render for WorkspaceShell {
                         .child(format!("{} FPS", self.displayed_fps)),
                 ),
         )
+        .when(settings_modal_blocked, |this| {
+            this.child(
+                div()
+                    .id("settings-modal-blocker")
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .left_0()
+                    .occlude()
+                    .test_support()
+                    .bg(cx.theme().background.alpha(0.35))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(settings_window) = this.settings_window {
+                                let _ = settings_window
+                                    .update(cx, |_, window, _| window.activate_window());
+                            }
+                        }),
+                    ),
+            )
+        })
     }
 }
 

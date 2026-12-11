@@ -7,6 +7,7 @@ mod job_workflows;
 mod panels;
 mod project_panel;
 mod project_workflows;
+mod settings_window;
 mod settings_workflows;
 mod shared;
 mod shell;

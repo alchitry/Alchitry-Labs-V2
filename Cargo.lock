@@ -288,6 +288,7 @@ dependencies = [
  "alchitry_boards",
  "alchitry_build",
  "alchitry_diagnostics",
+ "alchitry_interface",
  "alchitry_library",
  "alchitry_project",
  "alchitry_sim",

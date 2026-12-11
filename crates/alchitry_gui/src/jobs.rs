@@ -7,7 +7,11 @@ use std::{
     thread,
 };
 
-use alchitry_build::{BuildConfig, build};
+use alchitry_boards::FpgaFamily;
+use alchitry_build::{BuildConfig, board_bin_path, build};
+use alchitry_interface::{
+    LogListener, ProgressBarHandle, UsbUtil, erase, load_file, set_log_listener,
+};
 use alchitry_project::Language;
 use alchitry_sim::{
     PyDriverEvent, RunSummary, SimOptions, SimulationEvent, SimulationRequest, Trace,
@@ -45,7 +49,15 @@ pub(super) enum JobEvent {
 
 enum JobKind {
     Build(BuildConfig),
+    Load(LoadTarget),
     Simulation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoadTarget {
+    Ram,
+    Flash,
+    Erase,
 }
 
 impl JobHandle {
@@ -55,6 +67,10 @@ impl JobHandle {
 
     pub fn simulation(project: PathBuf) -> Self {
         Self::start(project, JobKind::Simulation)
+    }
+
+    pub fn load(project: PathBuf, target: LoadTarget) -> Self {
+        Self::start(project, JobKind::Load(target))
     }
 
     fn start(project: PathBuf, kind: JobKind) -> Self {
@@ -76,6 +92,9 @@ impl JobHandle {
                     JobKind::Build(config) => {
                         run_build(&project, &config, &worker_control.cancelled, &sender)
                     }
+                    JobKind::Load(target) => {
+                        run_load(&project, target, &worker_control.cancelled, &sender)
+                    }
                     JobKind::Simulation => {
                         run_simulation(&project, &worker_control.cancelled, &sender)
                     }
@@ -83,6 +102,187 @@ impl JobHandle {
             })
             .expect("start project job worker");
         Self { control, events }
+    }
+}
+
+fn run_load(
+    project: &Path,
+    target: LoadTarget,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) {
+    let result = (|| {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Load was cancelled.".to_owned());
+        }
+        let (_, info) = load_saved_workspace(project)?;
+        let board = info
+            .board
+            .ok_or_else(|| "A board must be selected before loading.".to_owned())?;
+        let bin_path = if target == LoadTarget::Erase {
+            None
+        } else {
+            let build_dir = info
+                .path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("build");
+            let bin_path = board_bin_path(build_dir, board);
+            if !bin_path.is_file() {
+                return Err(format!(
+                    "Bitstream not found at {}. Build the project first.",
+                    bin_path.display()
+                ));
+            }
+            Some(bin_path)
+        };
+        if target == LoadTarget::Ram && board.family() == FpgaFamily::Ice40 {
+            return Err(format!(
+                "Loading {board} to RAM is not supported; load it to flash instead."
+            ));
+        }
+        let attached_boards = UsbUtil::try_detect_attached_boards()
+            .map_err(|error| format!("Could not detect attached boards: {error}"))?;
+        if !attached_boards
+            .get(&Some(board))
+            .is_some_and(|count| *count > 0)
+        {
+            return Err(format!("No {board} found."));
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Load was cancelled.".to_owned());
+        }
+
+        set_log_listener(Some(Arc::new(JobLogListener {
+            events: events.clone(),
+        })));
+        let listener_guard = JobLogListenerGuard;
+        let loaded = match target {
+            LoadTarget::Ram => load_file(
+                board,
+                0,
+                bin_path
+                    .as_deref()
+                    .ok_or_else(|| "Missing bitstream path.".to_owned())?,
+                false,
+            ),
+            LoadTarget::Flash => load_file(
+                board,
+                0,
+                bin_path
+                    .as_deref()
+                    .ok_or_else(|| "Missing bitstream path.".to_owned())?,
+                true,
+            ),
+            LoadTarget::Erase => erase(board, 0),
+        }
+        .map_err(|error| error.to_string())?;
+        drop(listener_guard);
+        if !loaded {
+            return Err(format!("No {board} found."));
+        }
+        Ok(match target {
+            LoadTarget::Ram => format!("Loaded {board} to RAM."),
+            LoadTarget::Flash => format!("Loaded {board} to flash."),
+            LoadTarget::Erase => format!("Erased flash on {board}."),
+        })
+    })();
+    finish_job(result, cancelled, events);
+}
+
+struct JobLogListener {
+    events: async_channel::Sender<JobEvent>,
+}
+
+impl JobLogListener {
+    fn output(&self, message: impl Into<String>) {
+        let _ = self.events.send_blocking(JobEvent::Output(message.into()));
+    }
+}
+
+impl LogListener for JobLogListener {
+    fn on_message(&self, message: &str) {
+        self.output(message);
+    }
+
+    fn on_error(&self, message: &str) {
+        self.output(format!("ERROR: {message}"));
+    }
+
+    fn on_success(&self, message: &str) {
+        self.output(message);
+    }
+
+    fn start_progress(&self, task_name: &str, total: u64) -> Box<dyn ProgressBarHandle> {
+        Box::new(JobProgressBar {
+            events: self.events.clone(),
+            task_name: task_name.to_owned(),
+            total: total.max(1),
+            current: 0,
+            last_reported: 0,
+            finished: false,
+        })
+    }
+}
+
+struct JobProgressBar {
+    events: async_channel::Sender<JobEvent>,
+    task_name: String,
+    total: u64,
+    current: u64,
+    last_reported: u64,
+    finished: bool,
+}
+
+impl JobProgressBar {
+    fn report_progress(&mut self) {
+        let percent = ((self.current.min(self.total) as u128 * 100) / self.total as u128) as u64;
+        let rounded_percent = (percent / 10) * 10;
+        while self.last_reported < rounded_percent {
+            self.last_reported += 10;
+            let _ = self.events.send_blocking(JobEvent::Output(format!(
+                "{}: {}%",
+                self.task_name, self.last_reported
+            )));
+        }
+    }
+}
+
+impl ProgressBarHandle for JobProgressBar {
+    fn step(&mut self) {
+        self.step_by(1);
+    }
+
+    fn step_by(&mut self, n: u64) {
+        self.current = self.current.saturating_add(n);
+        self.report_progress();
+    }
+
+    fn step_to(&mut self, pos: u64) {
+        self.current = pos;
+        self.report_progress();
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.current = self.total;
+            self.report_progress();
+            self.finished = true;
+        }
+    }
+}
+
+impl Drop for JobProgressBar {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+struct JobLogListenerGuard;
+
+impl Drop for JobLogListenerGuard {
+    fn drop(&mut self) {
+        set_log_listener(None);
     }
 }
 
@@ -226,11 +426,59 @@ fn format_summary(summary: &RunSummary) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::atomic::Ordering};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
+    use alchitry_boards::Board;
     use alchitry_build::BuildConfig;
+    use alchitry_library::{create_project, list_templates};
 
-    use super::{JobEvent, JobHandle};
+    use super::{JobEvent, JobHandle, LoadTarget};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-gui-load-job-test-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn create_cu_project(root: &Path) -> PathBuf {
+        let template = list_templates()
+            .unwrap()
+            .into_iter()
+            .find(|template| template.compatible_boards.contains(&Board::Cu))
+            .expect("a project template compatible with the Cu board");
+        create_project(&template.id, "LoadJobTest", Board::Cu, root.join("project")).unwrap()
+    }
+
+    fn terminal_event(job: JobHandle) -> JobEvent {
+        while let Ok(event) = job.events.recv_blocking() {
+            if matches!(
+                event,
+                JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
+            ) {
+                return event;
+            }
+        }
+        panic!("job ended without a terminal event");
+    }
 
     #[test]
     fn build_job_reports_missing_project_and_cancel_control_is_shared() {
@@ -257,6 +505,62 @@ mod tests {
             job.events.recv_blocking(),
             Ok(JobEvent::Failed(_))
         ));
+    }
+
+    #[test]
+    fn load_job_reports_missing_project_as_failed() {
+        let temp = TestDirectory::new();
+        let job = JobHandle::load(temp.0.join("missing.alp"), LoadTarget::Flash);
+        assert!(matches!(terminal_event(job), JobEvent::Failed(_)));
+    }
+
+    #[test]
+    fn load_job_without_bitstream_suggests_building_first() {
+        let temp = TestDirectory::new();
+        let project = create_cu_project(&temp.0);
+        let job = JobHandle::load(project, LoadTarget::Flash);
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected a failed load job");
+        };
+        assert!(
+            error.contains("Build the project first"),
+            "error was: {error}"
+        );
+    }
+
+    #[test]
+    fn cu_ram_load_is_rejected_with_flash_guidance_before_hardware_access() {
+        let temp = TestDirectory::new();
+        let project = create_cu_project(&temp.0);
+        let bin_path =
+            alchitry_build::board_bin_path(project.parent().unwrap().join("build"), Board::Cu);
+        fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+        fs::write(&bin_path, b"dummy bitstream").unwrap();
+
+        let job = JobHandle::load(project, LoadTarget::Ram);
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected a failed load job");
+        };
+        assert!(error.contains("flash"), "error was: {error}");
+    }
+
+    #[test]
+    fn load_job_reports_project_without_board() {
+        let temp = TestDirectory::new();
+        let project = create_cu_project(&temp.0);
+        let mut contents: serde_json::Value =
+            serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+        contents["project"].as_object_mut().unwrap().remove("board");
+        fs::write(&project, serde_json::to_vec_pretty(&contents).unwrap()).unwrap();
+
+        let job = JobHandle::load(project, LoadTarget::Erase);
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected a failed load job");
+        };
+        assert!(
+            error.contains("board must be selected"),
+            "error was: {error}"
+        );
     }
 
     #[test]

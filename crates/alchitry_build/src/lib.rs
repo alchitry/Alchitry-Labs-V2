@@ -18,6 +18,7 @@ use alchitry_diagnostics::Severity;
 use alchitry_project::Workspace;
 use lucid_sv::Translation;
 
+pub use runner::board_bin_path;
 pub use stage::stage_sources;
 pub use timing::{ClockTiming, TimingSummary, parse_icecube_timing, parse_vivado_timing};
 pub use tools::{

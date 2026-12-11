@@ -84,7 +84,6 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
-        self.show_settings = false;
         self.selected_template = 0;
         self.selected_board = 0;
         self.destination_parent = None;
@@ -280,7 +279,6 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
-        self.show_settings = false;
         self.new_file_kind = Some(kind);
         self.new_file_error = None;
         let default_name = match kind {
@@ -373,7 +371,6 @@ impl WorkspaceShell {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_owned();
-        self.show_settings = false;
         self.show_create_project = false;
         self.new_file_kind = None;
         self.rename_target_file = Some(file);

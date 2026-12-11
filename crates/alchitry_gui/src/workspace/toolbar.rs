@@ -9,9 +9,9 @@ use gpui_kit::{
 
 use super::{
     actions::{
-        DarkTheme, FormatDocument, LightTheme, NewAcfFile, NewLucidFile, NewProject,
-        NewPythonTestbench, NewSystemVerilogFile, OpenProject, OpenSettings, SaveFiles,
-        SaveProjectCopy,
+        DarkTheme, EraseFlash, FormatDocument, LightTheme, LoadToFlash, LoadToRam, NewAcfFile,
+        NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile, OpenProject,
+        OpenSettings, SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -67,6 +67,10 @@ impl WorkspaceShell {
                                     .separator()
                                     .menu("Format Document", Box::new(FormatDocument))
                                     .separator()
+                                    .menu("Load to RAM", Box::new(LoadToRam))
+                                    .menu("Load to Flash", Box::new(LoadToFlash))
+                                    .menu("Erase Flash", Box::new(EraseFlash))
+                                    .separator()
                                     .menu("Settings…", Box::new(OpenSettings))
                                     .menu("Dark Theme", Box::new(DarkTheme))
                                     .menu("Light Theme", Box::new(LightTheme))
@@ -91,6 +95,18 @@ impl WorkspaceShell {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.start_build(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("load-project")
+                            .ghost()
+                            .small()
+                            .icon(Icon::default().path("alchitry/icons/build.svg"))
+                            .label("Load")
+                            .dropdown_menu(|menu, _, _| {
+                                menu.menu("Load to RAM", Box::new(LoadToRam))
+                                    .menu("Load to Flash", Box::new(LoadToFlash))
+                                    .menu("Erase Flash", Box::new(EraseFlash))
+                            }),
                     )
                     .child(
                         Button::new("run-simulation")

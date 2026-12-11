@@ -15,6 +15,7 @@ acf_syntax = { path = "../acf_syntax" }
 alchitry_boards = { path = "../alchitry_boards" }
 alchitry_build = { path = "../alchitry_build" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+alchitry_interface = { path = "../alchitry_interface" }
 alchitry_library = { path = "../alchitry_library" }
 alchitry_project = { path = "../alchitry_project", features = ["lsp"] }
 alchitry_sim = { path = "../alchitry_sim" }

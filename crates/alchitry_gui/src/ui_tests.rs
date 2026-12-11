@@ -1196,107 +1196,133 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
 
     let settings_file = directory.0.join("gui_settings.json");
     let (_proj_dir, project_path) = project();
-    let (window_handle, shell) = workspace(cx);
+    let (main_window, shell) = workspace(cx);
 
-    cx.update_window(window_handle.into(), |_, window, cx| {
+    cx.update_window(main_window.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.settings_store = SettingsStore::load_from(settings_file.clone());
-            open_project_for_ui_test(shell, project_path, window, cx);
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
         });
         window.render_frame(cx);
         window.click("open-settings", cx);
-        assert!(shell.read(cx).show_settings);
-        assert!(window.try_find("settings-form").is_some());
-
-        // Invalid path should surface a validation error and keep settings open.
-        shell.update(cx, |shell, cx| {
-            shell.vivado_path_input.update(cx, |input, cx| {
-                input.set_value(
-                    directory
-                        .0
-                        .join("missing-vivado")
-                        .to_string_lossy()
-                        .into_owned(),
-                    window,
-                    cx,
-                );
-            });
-        });
-        window.render_frame(cx);
-        let form_bounds = window.find("settings-form").bounds();
-        window.dispatch_event(
-            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
-                position: gpui_kit::point(form_bounds.center().x, form_bounds.top() + px(100.)),
-                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -50.0)),
-                modifiers: window.modifiers(),
-                ..Default::default()
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-        window.click("save-settings", cx);
-        assert!(shell.read(cx).show_settings);
-        assert!(shell.read(cx).settings_error.is_some());
-
-        // Valid paths should save, persist to disk, and close the form.
-        shell.update(cx, |shell, cx| {
-            shell.vivado_path_input.update(cx, |input, cx| {
-                input.set_value(vivado_dir.to_string_lossy().into_owned(), window, cx);
-            });
-            shell.icecube_path_input.update(cx, |input, cx| {
-                input.set_value(icecube_dir.to_string_lossy().into_owned(), window, cx);
-            });
-            shell.icecube_license_input.update(cx, |input, cx| {
-                input.set_value(license.to_string_lossy().into_owned(), window, cx);
-            });
-        });
-        window.render_frame(cx);
-        window.click("save-settings", cx);
-        assert!(!shell.read(cx).show_settings);
-        assert!(shell.read(cx).settings_error.is_none());
-
-        let reloaded = SettingsStore::load_from(settings_file.clone());
-        let config = reloaded.settings().to_build_config();
-        assert_eq!(config.vivado_path.as_deref(), Some(vivado_dir.as_path()));
-        assert_eq!(config.icecube_path.as_deref(), Some(icecube_dir.as_path()));
-        assert_eq!(config.icecube_license.as_deref(), Some(license.as_path()));
-
-        // Reopening Settings populates fields, and Clear empties them.
-        window.click("open-settings", cx);
-        assert_eq!(
-            shell.read(cx).vivado_path_input.read(cx).value().as_str(),
-            vivado_dir.to_string_lossy().as_ref()
-        );
-        window.click("settings-vivado-clear", cx);
-        assert_eq!(
-            shell.read(cx).vivado_path_input.read(cx).value().as_str(),
-            ""
-        );
-        let form_bounds = window.find("settings-form").bounds();
-        window.dispatch_event(
-            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
-                position: gpui_kit::point(form_bounds.center().x, form_bounds.top() + px(100.)),
-                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -50.0)),
-                modifiers: window.modifiers(),
-                ..Default::default()
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-        window.click("cancel-settings", cx);
-        assert!(!shell.read(cx).show_settings);
-        // Cancelling did not overwrite the saved Vivado path.
-        assert_eq!(
-            shell
-                .read(cx)
-                .settings_store
-                .settings()
-                .vivado_path
-                .as_deref(),
-            Some(vivado_dir.as_path())
-        );
     })
     .unwrap();
+
+    cx.run_until_parked();
+    let settings_window = cx
+        .update(|cx| shell.read(cx).settings_window)
+        .expect("settings dialog should open");
+    assert_ne!(settings_window.window_id(), main_window.window_id());
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-modal-blocker").is_some());
+    })
+    .unwrap();
+    let main_bounds = cx
+        .update_window(main_window.into(), |_, window, _| window.bounds())
+        .unwrap();
+    let dialog_bounds = cx
+        .update_window(settings_window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-form").is_some());
+            window.bounds()
+        })
+        .unwrap();
+    assert_eq!(dialog_bounds.center(), main_bounds.center());
+
+    // Category selection swaps the right-hand settings section.
+    cx.update_window(settings_window, |_, window, cx| {
+        window.click("settings-section-line-wrap", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-editor-line-wrap").is_some());
+        window.click("settings-editor-line-wrap", cx);
+        window.click("settings-section-vivado", cx);
+        window.render_frame(cx);
+
+        // Invalid paths show a validation error and leave the dialog open.
+        window.click("settings-vivado-input", cx);
+        window.input(
+            directory
+                .0
+                .join("missing-vivado")
+                .to_string_lossy()
+                .as_ref(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-form").is_some());
+
+        // Correct the Vivado path and configure iCEcube2 and its license.
+        window.click("settings-vivado-clear", cx);
+        window.click("settings-vivado-input", cx);
+        window.input(vivado_dir.to_string_lossy().as_ref(), cx);
+        window.click("settings-section-icecube", cx);
+        window.click("settings-icecube-input", cx);
+        window.input(icecube_dir.to_string_lossy().as_ref(), cx);
+        window.click("settings-icecube-license-input", cx);
+        window.input(license.to_string_lossy().as_ref(), cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| shell.read(cx).settings_window), None);
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-modal-blocker").is_none());
+    })
+    .unwrap();
+    assert!(
+        cx.update(|cx| settings_window.update(cx, |_, _, _| ()))
+            .is_err()
+    );
+    let reloaded = SettingsStore::load_from(settings_file.clone());
+    let config = reloaded.settings().to_build_config();
+    assert_eq!(config.vivado_path.as_deref(), Some(vivado_dir.as_path()));
+    assert_eq!(config.icecube_path.as_deref(), Some(icecube_dir.as_path()));
+    assert_eq!(config.icecube_license.as_deref(), Some(license.as_path()));
+    assert!(reloaded.settings().editor_line_wrap);
+
+    // Reopening repopulates saved fields; Clear remains local until Save.
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.click("open-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let reopened_window = cx
+        .update(|cx| shell.read(cx).settings_window)
+        .expect("settings dialog should reopen");
+    cx.update_window(reopened_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-vivado-input", cx);
+        let mod_key = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&format!("{mod_key}-c"), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(vivado_dir.to_string_lossy().into_owned())
+        );
+        window.click("settings-vivado-clear", cx);
+        window.click("cancel-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).settings_window), None);
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-modal-blocker").is_none());
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| { shell.read(cx).settings_store.settings().vivado_path.clone() }),
+        Some(vivado_dir.clone())
+    );
 }
 
 #[gpui_kit::test]

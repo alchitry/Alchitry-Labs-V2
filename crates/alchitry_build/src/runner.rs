@@ -12,6 +12,12 @@ use crate::{
     process, tools,
 };
 
+pub fn board_bin_path(build_dir: impl AsRef<Path>, board: Board) -> PathBuf {
+    build_dir
+        .as_ref()
+        .join(format!("{}.bin", sanitized_board_name(board)))
+}
+
 pub(crate) fn run_prepared(
     prepared: PreparedBuild,
     config: &BuildConfig,
@@ -67,9 +73,7 @@ pub(crate) fn run_prepared(
                 parse_icecube_timing(&text)
             }
         });
-    let board_bin_destination = prepared
-        .directory
-        .join(format!("{}.bin", sanitized_board_name(prepared.board)));
+    let board_bin_destination = board_bin_path(&prepared.directory, prepared.board);
     let bitstream = find_bitstream(&prepared, &board_bin_destination)
         .map(|bitstream| {
             if bitstream
@@ -199,10 +203,20 @@ fn find_file_path(directory: &Path, predicate: impl Fn(&Path) -> bool) -> Option
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use alchitry_boards::Board;
 
-    use super::{find_bitstream, find_timing_report};
+    use super::{board_bin_path, find_bitstream, find_timing_report};
     use crate::PreparedBuild;
+
+    #[test]
+    fn board_bin_path_matches_the_build_output_name() {
+        assert_eq!(
+            board_bin_path(Path::new("/project/build"), Board::Cu),
+            PathBuf::from("/project/build/alchitry_cu.bin")
+        );
+    }
 
     #[test]
     fn finds_timing_reports_and_prefers_fresh_icecube_bitmap_over_board_copy() {

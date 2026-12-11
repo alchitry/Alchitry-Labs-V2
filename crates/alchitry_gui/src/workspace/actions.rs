@@ -1,4 +1,4 @@
-use crate::{language, settings::LineWrapTarget};
+use crate::{jobs::LoadTarget, language, settings::LineWrapTarget};
 use alchitry_project::NewFileKind;
 use gpui_kit::*;
 
@@ -18,6 +18,9 @@ actions!(
         NewAcfFile,
         NewPythonTestbench,
         BuildProject,
+        LoadToRam,
+        LoadToFlash,
+        EraseFlash,
         RunSimulation,
         CancelJob,
         OpenSettings,
@@ -43,6 +46,9 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_new_acf_file))
             .on_action(cx.listener(Self::on_new_python_testbench))
             .on_action(cx.listener(Self::on_build_project))
+            .on_action(cx.listener(Self::on_load_to_ram))
+            .on_action(cx.listener(Self::on_load_to_flash))
+            .on_action(cx.listener(Self::on_erase_flash))
             .on_action(cx.listener(Self::on_run_simulation))
             .on_action(cx.listener(Self::on_cancel_job))
             .on_action(cx.listener(Self::on_open_settings))
@@ -121,6 +127,18 @@ impl WorkspaceShell {
 
     fn on_build_project(&mut self, _: &BuildProject, window: &mut Window, cx: &mut Context<Self>) {
         self.start_build(window, cx);
+    }
+
+    fn on_load_to_ram(&mut self, _: &LoadToRam, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_load(LoadTarget::Ram, window, cx);
+    }
+
+    fn on_load_to_flash(&mut self, _: &LoadToFlash, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_load(LoadTarget::Flash, window, cx);
+    }
+
+    fn on_erase_flash(&mut self, _: &EraseFlash, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_load(LoadTarget::Erase, window, cx);
     }
 
     fn on_run_simulation(
