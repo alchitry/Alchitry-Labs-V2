@@ -204,18 +204,14 @@ pub(crate) fn register_keybindings(cx: &mut App) {
     ];
     if cx.platform_info().is_mac() {
         bindings.push(KeyBinding::new(
-            "cmd-shift-f",
+            "cmd-alt-l",
             FormatDocument,
             Some(WORKSPACE_CONTEXT),
         ));
-        bindings.push(KeyBinding::new(
-            "cmd-shift-f",
-            FormatDocument,
-            Some("Input"),
-        ));
+        bindings.push(KeyBinding::new("cmd-alt-l", FormatDocument, Some("Input")));
     } else {
         bindings.push(KeyBinding::new(
-            "ctrl-shift-f",
+            "ctrl-alt-l",
             FormatDocument,
             Some(WORKSPACE_CONTEXT),
         ));

@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 const APP_FONT_FAMILY: &str = "Ubuntu";
-const APP_FONT_SIZE: f32 = 24.;
+const APP_FONT_SIZE: f32 = 18.;
 const EDITOR_FONT_FAMILY: &str = "Ubuntu Mono";
 const EDITOR_FONT_SIZE: f32 = 20.;
 
@@ -50,7 +50,6 @@ impl Default for SyntaxPalette {
         }
     }
 }
-
 impl SyntaxPalette {
     pub(crate) fn style(&self, kind: &str) -> HighlightStyle {
         let color = match kind {

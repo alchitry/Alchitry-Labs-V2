@@ -746,12 +746,7 @@ impl Render for WorkspaceShell {
                                     .child(resizable_panel().child(dock_area)),
                             ),
                         )
-                        .child(
-                            resizable_panel()
-                                .size(px(220.))
-                                .fixed()
-                                .child(output_dock_area),
-                        ),
+                        .child(resizable_panel().size(px(220.)).child(output_dock_area)),
                 )
                 .into_any_element()
         });

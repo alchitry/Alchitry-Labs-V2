@@ -25,4 +25,6 @@ pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;
 pub(crate) use shared::SharedWorkspace;
 pub(crate) use shell::{WorkspaceShell, run};
+#[cfg(test)]
+pub(crate) use smooth_scroll::band_side_strips;
 pub(crate) use smooth_scroll::{SmoothScrollArea, SmoothScrollEditor, SmoothScrollState};

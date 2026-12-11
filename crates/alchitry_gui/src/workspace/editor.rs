@@ -1,4 +1,8 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 
 use crate::language::{
     WorkspaceLanguageProvider, highlighter_factory, matching_bracket_pair, show_document_handler,
@@ -26,7 +30,7 @@ use gpui_kit::{
 
 use super::{
     SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
-    actions::{SplitEditorRight, ToggleEditorLineWrap},
+    actions::{FormatDocument, SplitEditorRight, ToggleEditorLineWrap},
     symbol_hover::{PanelHoverProvider, SymbolHover},
 };
 
@@ -38,7 +42,11 @@ pub(crate) struct EditorTabPanel {
     smooth_scroll: Rc<RefCell<SmoothScrollState>>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
+    overview_marks: Vec<OverviewRulerDecoration>,
+    can_scroll: Rc<Cell<bool>>,
+    overview_shown: bool,
     line_decorations: LineDecorationCollection,
+    line_severities: Rc<RefCell<BTreeMap<usize, Severity>>>,
     pub(crate) diagnostic_text_decorations: TextDecorationCollection,
     bracket_decorations: RangeDecorationCollection,
     last_bracket_state: Option<(usize, u64, bool)>,
@@ -151,6 +159,11 @@ impl EditorTabPanel {
         self.render_count.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn overview_marks_shown(&self) -> bool {
+        self.overview_shown
+    }
+
     pub(crate) fn create(
         shared: SharedWorkspace,
         file: FileId,
@@ -192,6 +205,8 @@ impl EditorTabPanel {
             inner: provider.clone(),
             panel: cx.weak_entity(),
         });
+        let line_severities = Rc::new(RefCell::new(BTreeMap::new()));
+        let can_scroll = Rc::new(Cell::new(false));
         let (
             gutter_decorations,
             overview_decorations,
@@ -210,7 +225,7 @@ impl EditorTabPanel {
                 state.create_overview_ruler_decorations_collection(Vec::new(), cx),
                 state.create_line_decorations_collection(
                     Rc::new(DiagnosticLineProvider {
-                        line_severities: BTreeMap::new(),
+                        line_severities: line_severities.clone(),
                     }),
                     cx,
                 ),
@@ -235,7 +250,11 @@ impl EditorTabPanel {
             smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
             gutter_decorations,
             overview_decorations,
+            overview_marks: Vec::new(),
+            can_scroll,
+            overview_shown: false,
             line_decorations,
+            line_severities,
             diagnostic_text_decorations,
             bracket_decorations,
             last_bracket_state: None,
@@ -393,12 +412,29 @@ impl EditorTabPanel {
 
         self.diagnostic_text_decorations.set(text_decorations, cx);
         self.gutter_decorations.set(gutter_marks, cx);
-        self.overview_decorations.set(overview_marks, cx);
+        self.overview_marks = overview_marks;
+        self.sync_overview_ruler(cx);
+        *self.line_severities.borrow_mut() = line_severities.clone();
         if line_severities.is_empty() {
             self.line_decorations.clear(cx);
         } else {
-            self.line_decorations
-                .set_provider(Rc::new(DiagnosticLineProvider { line_severities }), cx);
+            self.line_decorations.set_provider(
+                Rc::new(DiagnosticLineProvider {
+                    line_severities: self.line_severities.clone(),
+                }),
+                cx,
+            );
+        }
+    }
+
+    fn sync_overview_ruler(&mut self, cx: &mut App) {
+        if self.can_scroll.get() && !self.overview_marks.is_empty() {
+            self.overview_decorations
+                .set(self.overview_marks.clone(), cx);
+            self.overview_shown = true;
+        } else {
+            self.overview_decorations.clear(cx);
+            self.overview_shown = false;
         }
     }
 
@@ -462,6 +498,26 @@ impl EditorTabPanel {
         let expected_generation = self.shared.generation.get();
         let file = self.file;
         let editor = self.editor.clone();
+        let (old_text, old_selection, old_cursor, old_scroll_y, old_line, line_height) = {
+            let state = editor.read(cx);
+            let old_text = state.value().to_string();
+            let old_cursor = state.cursor();
+            (
+                old_text.clone(),
+                state.selected_range(),
+                old_cursor,
+                state.scroll_y_f64(),
+                old_text[..old_cursor]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count(),
+                f64::from(f32::from(
+                    state.line_height().unwrap_or_else(|| window.line_height()),
+                )),
+            )
+        };
+        let selection_reversed =
+            old_selection.start != old_selection.end && old_cursor == old_selection.start;
         let shared = self.shared.clone();
         let shell = self.shell.clone();
         let panel = cx.entity().downgrade();
@@ -484,8 +540,32 @@ impl EditorTabPanel {
                         Ok(formatted) => {
                             let current = editor.read(cx).value().to_string();
                             if current != formatted {
+                                let mapped_cursor =
+                                    map_offset_across_format(&old_text, &formatted, old_cursor);
+                                let mapped_start = map_offset_across_format(
+                                    &old_text,
+                                    &formatted,
+                                    old_selection.start,
+                                );
+                                let mapped_end = map_offset_across_format(
+                                    &old_text,
+                                    &formatted,
+                                    old_selection.end,
+                                );
+                                let mapped_selection = if selection_reversed {
+                                    mapped_end..mapped_start
+                                } else {
+                                    mapped_start..mapped_end
+                                };
                                 editor.update(cx, |state, cx| {
                                     state.replace_all(formatted.clone(), window, cx);
+                                    state.set_selected_range(mapped_selection, cx);
+                                    let new_line =
+                                        state.text().offset_to_position(mapped_cursor).line as f64;
+                                    state.set_scroll_y_f64(
+                                        old_scroll_y - (new_line - old_line as f64) * line_height,
+                                        cx,
+                                    );
                                 });
                                 let _ = panel.update(cx, |panel, cx| {
                                     panel.update_document(formatted, cx);
@@ -513,7 +593,7 @@ fn severity_rank(severity: Severity) -> u8 {
 }
 
 struct DiagnosticLineProvider {
-    line_severities: BTreeMap<usize, Severity>,
+    line_severities: Rc<RefCell<BTreeMap<usize, Severity>>>,
 }
 
 impl LineDecorationProvider for DiagnosticLineProvider {
@@ -522,16 +602,26 @@ impl LineDecorationProvider for DiagnosticLineProvider {
         let warning_bg = cx.theme().warning.alpha(0.08);
         let info_bg = cx.theme().info.alpha(0.06);
         self.line_severities
+            .borrow()
             .range(rows)
             .map(|(&row, &severity)| {
-                let color = match severity {
-                    Severity::Error => error_bg,
-                    Severity::Warning => warning_bg,
-                    Severity::Info => info_bg,
-                };
+                let color = severity_band_color(severity, error_bg, warning_bg, info_bg);
                 LineDecoration::new(row).with_background(color)
             })
             .collect()
+    }
+}
+
+fn severity_band_color(
+    severity: Severity,
+    error: gpui_kit::Hsla,
+    warning: gpui_kit::Hsla,
+    info: gpui_kit::Hsla,
+) -> gpui_kit::Hsla {
+    match severity {
+        Severity::Error => error,
+        Severity::Warning => warning,
+        Severity::Info => info,
     }
 }
 
@@ -553,39 +643,98 @@ impl Render for EditorTabPanel {
         let line_wrap = self.shared.editor_line_wrap.clone();
         let mono_font_family = cx.theme().mono_font_family.clone();
         let mono_font_size = cx.theme().mono_font_size;
+        let editor_background = cx
+            .theme()
+            .highlight_theme
+            .style
+            .editor_background
+            .unwrap_or(cx.theme().background);
+        let line_severities = self.line_severities.clone();
+        let can_scroll = self.can_scroll.clone();
+        let panel = cx.weak_entity();
+        let editor_for_bands = self.editor.clone();
         div()
+            .id(("smooth-scroll-editor", entity_id))
+            .test_support()
             .size_full()
+            .bg(editor_background)
             .font_family(mono_font_family)
             .text_size(mono_font_size)
-            .child(SmoothScrollEditor::new(
-                ("smooth-scroll-editor", entity_id),
-                &self.editor,
-                &self.smooth_scroll,
-                Editor::new(&self.editor)
-                    .gutter_style(GutterStyle::default().with_gap(px(11.)))
-                    .aria_label("Source editor")
-                    .size_full()
-                    .bordered(false)
-                    .rounded_none()
-                    .readonly(read_only)
-                    .context_menu(move |menu, _, cx| {
-                        let menu = match menu_editor.upgrade() {
-                            Some(editor) => default_context_menu(
-                                menu,
-                                editor.read(cx).context_menu_capabilities(),
+            .child(
+                SmoothScrollEditor::new(
+                    ("smooth-scroll-inner", entity_id),
+                    &self.editor,
+                    &self.smooth_scroll,
+                    Editor::new(&self.editor)
+                        .gutter_style(GutterStyle::default().with_gap(px(11.)))
+                        .aria_label("Source editor")
+                        .size_full()
+                        .bordered(false)
+                        .rounded_none()
+                        .appearance(false)
+                        .readonly(read_only)
+                        .context_menu(move |menu, _, cx| {
+                            let menu = match menu_editor.upgrade() {
+                                Some(editor) => default_context_menu(
+                                    menu,
+                                    editor.read(cx).context_menu_capabilities(),
+                                )
+                                .separator(),
+                                None => menu,
+                            };
+                            let menu = if read_only {
+                                menu
+                            } else {
+                                menu.menu("Format Code", Box::new(FormatDocument))
+                            };
+                            menu.menu("Split", Box::new(SplitEditorRight))
+                                .separator()
+                                .menu_with_check(
+                                    "Wrap Lines",
+                                    line_wrap.get(),
+                                    Box::new(ToggleEditorLineWrap),
+                                )
+                        }),
+                )
+                .on_scrollability(Rc::new(move |scrollable, window, cx| {
+                    if can_scroll.replace(scrollable) == scrollable {
+                        return;
+                    }
+                    let panel = panel.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = panel.update(cx, |panel, cx| panel.sync_overview_ruler(cx));
+                    });
+                }))
+                .line_bands(Rc::new(move |cx| {
+                    let theme = cx.theme();
+                    let diagnostic_colors = (
+                        theme.danger.alpha(0.08),
+                        theme.warning.alpha(0.08),
+                        theme.info.alpha(0.06),
+                    );
+                    let mut bands = line_severities
+                        .borrow()
+                        .iter()
+                        .map(|(&row, &severity)| {
+                            (
+                                row,
+                                severity_band_color(
+                                    severity,
+                                    diagnostic_colors.0,
+                                    diagnostic_colors.1,
+                                    diagnostic_colors.2,
+                                ),
                             )
-                            .separator(),
-                            None => menu,
-                        };
-                        menu.menu("Split", Box::new(SplitEditorRight))
-                            .separator()
-                            .menu_with_check(
-                                "Wrap Lines",
-                                line_wrap.get(),
-                                Box::new(ToggleEditorLineWrap),
-                            )
-                    }),
-            ))
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(color) = theme.highlight_theme.style.editor_active_line {
+                        let state = editor_for_bands.read(cx);
+                        let row = state.text().offset_to_position(state.cursor()).line as usize;
+                        bands.push((row, color));
+                    }
+                    bands
+                })),
+            )
             .children(symbol_hover)
     }
 }
@@ -684,6 +833,61 @@ pub(super) fn minimal_text_edit(
     Some((prefix..current_end, updated[prefix..updated_end].to_owned()))
 }
 
+fn map_offset_across_format(old: &str, new: &str, offset: usize) -> usize {
+    let offset = floor_char_boundary(old, offset.min(old.len()));
+    let old_non_whitespace = old.chars().filter(|character| !character.is_whitespace());
+    let new_non_whitespace = new.chars().filter(|character| !character.is_whitespace());
+    if !old_non_whitespace.eq(new_non_whitespace) {
+        return map_offset_through_minimal_edit(old, new, offset);
+    }
+
+    let non_whitespace_before = old[..offset]
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .count();
+    let line_start = old[..offset].rfind('\n').map_or(0, |newline| newline + 1);
+    let line_end = old[offset..]
+        .find('\n')
+        .map_or(old.len(), |newline| offset + newline);
+    if old[line_start..offset]
+        .chars()
+        .any(|character| !character.is_whitespace())
+        && old[offset..line_end].chars().all(char::is_whitespace)
+    {
+        return new
+            .char_indices()
+            .filter(|(_, character)| !character.is_whitespace())
+            .nth(non_whitespace_before.saturating_sub(1))
+            .map_or(new.len(), |(start, character)| start + character.len_utf8());
+    }
+
+    new.char_indices()
+        .filter(|(_, character)| !character.is_whitespace())
+        .nth(non_whitespace_before)
+        .map_or(new.len(), |(start, _)| start)
+}
+
+fn map_offset_through_minimal_edit(old: &str, new: &str, offset: usize) -> usize {
+    let Some((changed, replacement)) = minimal_text_edit(old, new) else {
+        return offset.min(new.len());
+    };
+    let mapped = if offset <= changed.start {
+        offset
+    } else if offset >= changed.end {
+        offset - (changed.end - changed.start) + replacement.len()
+    } else {
+        changed.start + (offset - changed.start).min(replacement.len())
+    };
+    floor_char_boundary(new, mapped.min(new.len()))
+}
+
+fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
 fn editor_language(language: Language) -> &'static str {
     match language {
         Language::Lucid => "lucid",
@@ -697,7 +901,66 @@ fn editor_language(language: Language) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::minimal_text_edit;
+    use super::{map_offset_across_format, minimal_text_edit};
+
+    #[test]
+    fn formatted_offsets_follow_identifiers_across_indentation() {
+        let old = "module top {\nsig value = 1;\n}";
+        let new = "module top {\n    sig value = 1;\n}";
+        let old_offset = old.find("value").unwrap() + 2;
+        let new_offset = map_offset_across_format(old, new, old_offset);
+
+        assert_eq!(&new[new_offset..new_offset + 1], "l");
+        assert_eq!(new_offset, new.find("value").unwrap() + 2);
+    }
+
+    #[test]
+    fn formatted_offsets_in_leading_whitespace_move_before_the_token() {
+        let old = "module top {\n  sig value = 1;\n}";
+        let new = "module top {\n    sig value = 1;\n}";
+        let mapped = map_offset_across_format(old, new, old.find("sig").unwrap() - 1);
+
+        assert_eq!(mapped, new.find("sig").unwrap());
+    }
+
+    #[test]
+    fn formatted_offsets_in_trailing_whitespace_stay_after_the_line_token() {
+        let old = "sig value   \nnext";
+        let new = "sig value\nnext";
+        let mapped = map_offset_across_format(old, new, old.find("   ").unwrap() + 2);
+
+        assert_eq!(mapped, new.find('\n').unwrap());
+    }
+
+    #[test]
+    fn formatted_offsets_preserve_selection_and_unicode_boundaries() {
+        let old = "😀\n    signal_name";
+        let new = "😀\nsignal_name";
+        let selection = old.find("signal").unwrap() + 2..old.find("signal").unwrap() + 8;
+        let mapped = map_offset_across_format(old, new, selection.start)
+            ..map_offset_across_format(old, new, selection.end);
+
+        assert!(new.is_char_boundary(mapped.start));
+        assert!(new.is_char_boundary(mapped.end));
+        assert_eq!(&new[mapped], "gnal_n");
+    }
+
+    #[test]
+    fn formatted_offsets_at_end_of_text_remain_at_the_end() {
+        let old = "😀\n  ";
+        let new = "😀\n";
+
+        assert_eq!(map_offset_across_format(old, new, old.len()), new.len());
+    }
+
+    #[test]
+    fn formatted_offset_falls_back_to_minimal_edit_for_changed_tokens() {
+        let old = "sig value = 1;";
+        let new = "sig other = 1;";
+        let mapped = map_offset_across_format(old, new, old.find(" =").unwrap());
+
+        assert_eq!(&new[mapped..mapped + 2], " =");
+    }
 
     #[test]
     fn minimal_editor_sync_edits_preserve_unicode_boundaries() {

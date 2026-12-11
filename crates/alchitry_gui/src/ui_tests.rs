@@ -1045,6 +1045,89 @@ fn editor_and_summary_tabs_hide_zoom_and_close_menus(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn dock_tabs_scale_with_theme_font_size(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    let (font_size, title, close, tab) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx)
+            });
+            window.render_frame(cx);
+
+            let font_size = cx.theme().font_size;
+            let panel = &shell.read(cx).editor_panels[0].panel;
+            let file = panel.read(cx).file;
+            let title = window.find(format!("editor-tab-{}", file.0)).bounds();
+            let close = window
+                .find(("close-tab", panel.entity_id().as_u64()))
+                .bounds();
+            let tab = window
+                .find_all(("dock-tab", 0_usize))
+                .into_iter()
+                .find(|candidate| {
+                    title.left() >= candidate.bounds().left()
+                        && title.right() <= candidate.bounds().right()
+                        && title.top() >= candidate.bounds().top()
+                        && title.bottom() <= candidate.bounds().bottom()
+                })
+                .expect("editor title should be contained by its dock tab")
+                .bounds();
+            (font_size, title, close, tab)
+        })
+        .unwrap();
+
+    assert!(
+        (tab.size.height - font_size * 2.25).abs() <= px(0.5),
+        "tab height {:?} did not scale with font size {:?}",
+        tab.size.height,
+        font_size
+    );
+    for content in [title, close] {
+        assert!(
+            content.left() >= tab.left() && content.right() <= tab.right(),
+            "content {content:?} escaped tab {tab:?} horizontally"
+        );
+        assert!(
+            content.top() >= tab.top() && content.bottom() <= tab.bottom(),
+            "content {content:?} escaped tab {tab:?} vertically"
+        );
+    }
+    assert!(
+        (title.center().y - tab.center().y).abs() <= px(1.),
+        "tab title {title:?} is not vertically centred in tab {tab:?}"
+    );
+
+    cx.update(|cx| {
+        gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(16.));
+    });
+    let tab = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let file = shell.read(cx).editor_panels[0].panel.read(cx).file;
+            let title = window.find(format!("editor-tab-{}", file.0)).bounds();
+            window
+                .find_all(("dock-tab", 0_usize))
+                .into_iter()
+                .find(|candidate| {
+                    title.left() >= candidate.bounds().left()
+                        && title.right() <= candidate.bounds().right()
+                        && title.top() >= candidate.bounds().top()
+                        && title.bottom() <= candidate.bounds().bottom()
+                })
+                .expect("editor title should be contained by its dock tab")
+                .bounds()
+        })
+        .unwrap();
+    assert!(
+        (tab.size.height - px(36.)).abs() <= px(0.5),
+        "expected 36px tab at a 16px theme font, got {:?}",
+        tab.size.height
+    );
+}
+
+#[gpui_kit::test]
 fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAppContext) {
     use crate::settings::SettingsStore;
 
@@ -1100,11 +1183,17 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
             });
         });
         window.render_frame(cx);
-        window.scroll(
-            "workspace-form-scroll",
-            gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -50.0)),
+        let form_bounds = window.find("settings-form").bounds();
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: gpui_kit::point(form_bounds.center().x, form_bounds.top() + px(100.)),
+                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -50.0)),
+                modifiers: window.modifiers(),
+                ..Default::default()
+            }),
             cx,
         );
+        window.render_frame(cx);
         window.click("save-settings", cx);
         assert!(shell.read(cx).show_settings);
         assert!(shell.read(cx).settings_error.is_some());
@@ -1143,6 +1232,17 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
             shell.read(cx).vivado_path_input.read(cx).value().as_str(),
             ""
         );
+        let form_bounds = window.find("settings-form").bounds();
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: gpui_kit::point(form_bounds.center().x, form_bounds.top() + px(100.)),
+                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -50.0)),
+                modifiers: window.modifiers(),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
         window.click("cancel-settings", cx);
         assert!(!shell.read(cx).show_settings);
         // Cancelling did not overwrite the saved Vivado path.
@@ -2173,6 +2273,132 @@ fn diagnostics_highlight_editor_and_project_tree(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn editor_line_bands_extend_to_the_right_edge(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        "module alchitry_top () {\n    always {\n        unknown_sig = 1\n    }\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+
+        let panel = shell.read(cx).editor_panels[0].panel.clone();
+        let editor = panel.read(cx).editor.clone();
+        let outer = window
+            .find(("smooth-scroll-editor", panel.entity_id().as_u64()))
+            .bounds();
+        let state = editor.read(cx);
+        let first_row = state
+            .row_bounds(0)
+            .expect("first editor row should be visible");
+        let diagnostic_row = state
+            .row_bounds(2)
+            .expect("diagnostic editor row should be visible");
+
+        let first_strips = crate::workspace::band_side_strips(outer, first_row);
+        assert!(
+            first_strips
+                .iter()
+                .all(|bounds| bounds.top() >= first_row.top())
+        );
+        assert!(
+            first_strips
+                .iter()
+                .any(|bounds| bounds.right() == outer.right())
+        );
+
+        let diagnostic_strips = crate::workspace::band_side_strips(outer, diagnostic_row);
+        assert!(
+            diagnostic_strips
+                .iter()
+                .any(|bounds| bounds.right() == outer.right())
+        );
+        assert!(
+            !diagnostic_strips
+                .iter()
+                .any(|bounds| bounds.top() == outer.top())
+        );
+
+        assert!(cx.theme().highlight_theme.style.editor_background.is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn overview_ruler_markers_only_show_when_editor_can_scroll(cx: &mut TestAppContext) {
+    use alchitry_diagnostics::{Diagnostic, Origin, Severity};
+    use text_size::{TextRange, TextSize};
+
+    let (directory, project_path) = project();
+    let source_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(&source_path, "module alchitry_top () {}\n").unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    let (panel, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            let file = panel.read(cx).file;
+            let diagnostic = Diagnostic {
+                severity: Severity::Error,
+                code: "TEST",
+                message: "test diagnostic".to_owned(),
+                file,
+                range: TextRange::new(TextSize::from(0), TextSize::from(1)),
+                labels: Vec::new(),
+                notes: Vec::new(),
+                origin: Origin::LucidSyntax,
+            };
+            panel.update(cx, |panel, cx| panel.apply_diagnostics(&[diagnostic], cx));
+            (panel.clone(), panel.read(cx).editor.clone())
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!panel.read(cx).overview_marks_shown());
+
+        let long_source = (0..200)
+            .map(|line| format!("// line {line}\n"))
+            .collect::<String>();
+        editor.update(cx, |state, cx| state.set_value(long_source, window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(panel.read(cx).overview_marks_shown());
+
+        editor.update(cx, |state, cx| {
+            state.set_value("module alchitry_top () {}\n", window, cx)
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!panel.read(cx).overview_marks_shown());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppContext) {
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
@@ -2278,10 +2504,14 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        #[cfg(target_os = "macos")]
-        window.press("cmd-shift-f", cx);
-        #[cfg(not(target_os = "macos"))]
-        window.press("ctrl-shift-f", cx);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-l"
+            } else {
+                "ctrl-alt-l"
+            },
+            cx,
+        );
     })
     .unwrap();
     for _ in 0..30 {
@@ -2322,6 +2552,112 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
         assert!(
             undone.contains("\nx=clk\n"),
             "expected undo after format to revert buffer, got:\n{undone}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn formatting_preserves_caret_and_scroll_position(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let source_path = directory.0.join("project/source/alchitry_top.luc");
+    let mut source = String::from("module alchitry_top (input clk) {\nalways {\nsig target = 0\n");
+    for line in 0..80 {
+        source.push_str(&format!("// before {line}\n"));
+    }
+    source.push_str("target=clk\n");
+    for line in 0..80 {
+        source.push_str(&format!("// after {line}\n"));
+    }
+    source.push_str("}\n}\n");
+    fs::write(&source_path, &source).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (panel, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            let editor = panel.read(cx).editor.clone();
+            (panel, editor)
+        })
+        .unwrap();
+
+    let target_offset = source.find("target=clk").unwrap() + 3;
+    let (scroll_before, caret_y_before) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let (line_height, viewport_height) = {
+                let state = editor.read(cx);
+                (
+                    f64::from(f32::from(
+                        state.line_height().unwrap_or_else(|| window.line_height()),
+                    )),
+                    f64::from(f32::from(state.input_bounds().size.height)),
+                )
+            };
+            let target_line = source[..target_offset]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count() as f64;
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(target_offset..target_offset, cx);
+                state.set_scroll_y_f64(
+                    (viewport_height * 0.5 - target_line * line_height).min(0.0),
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let bounds = editor
+                .read(cx)
+                .range_to_bounds(&(target_offset..target_offset + 1))
+                .expect("caret target should be visible before formatting");
+            (editor.read(cx).scroll_y_f64(), bounds.top())
+        })
+        .unwrap();
+    assert!(scroll_before < -100.0);
+
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.format_document(window, cx));
+    })
+    .unwrap();
+
+    for _ in 0..50 {
+        cx.run_until_parked();
+        let formatted = cx
+            .update_window(window_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                editor.read(cx).value().contains("        target = clk")
+            })
+            .unwrap();
+        if formatted {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let text = editor.read(cx).value().to_string();
+        let formatted_target = text
+            .find("target = clk")
+            .expect("expected the target statement to be formatted");
+        assert_eq!(editor.read(cx).cursor(), formatted_target + 3);
+        assert!(
+            (editor.read(cx).scroll_y_f64() - scroll_before).abs() < 2.0,
+            "expected scroll position {scroll_before}, got {}",
+            editor.read(cx).scroll_y_f64()
+        );
+        let caret_bounds = editor
+            .read(cx)
+            .range_to_bounds(&(formatted_target + 3..formatted_target + 4))
+            .expect("caret target should remain visible after formatting");
+        assert!(
+            (caret_bounds.top() - caret_y_before).abs() < px(2.0),
+            "expected caret to stay at y={caret_y_before:?}, got {:?}",
+            caret_bounds.top()
         );
     })
     .unwrap();

@@ -23,7 +23,7 @@ use url::Url;
 use super::workspace::{SharedWorkspace, WorkspaceShell};
 
 const HOVER_DELAY: Duration = Duration::from_millis(500);
-const DIAGNOSTIC_HOVER_DELAY: Duration = Duration::from_millis(650);
+const DIAGNOSTIC_HOVER_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone)]
 pub(super) struct WorkspaceLanguageProvider {

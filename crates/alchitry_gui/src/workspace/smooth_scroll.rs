@@ -1,9 +1,10 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui_kit::{
-    AnyElement, App, Context, DispatchPhase, Element, ElementId, Entity, EntityId, GlobalElementId,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, ScrollDelta, ScrollEvent,
-    ScrollHandle, WeakEntity, Window, component::input::EditorState, point, px,
+    AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EntityId,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
+    ScrollDelta, ScrollEvent, ScrollHandle, WeakEntity, Window, component::input::EditorState,
+    fill, point, px, size,
 };
 
 const SMOOTH_SCROLL_TAU_SECS: f64 = 0.048;
@@ -11,6 +12,8 @@ const INITIAL_STEP_SECS: f64 = 1.0 / 60.0;
 const MAX_FRAME_DT_SECS: f64 = 0.05;
 const SETTLE_EPSILON_PX: f64 = 0.25;
 const EXTERNAL_SCROLL_EPSILON_PX: f64 = 0.75;
+pub(crate) type LineBands = Rc<dyn Fn(&App) -> Vec<(usize, Hsla)>>;
+pub(crate) type ScrollabilityChanged = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 #[derive(Default)]
 pub(crate) struct SmoothScrollState {
@@ -300,6 +303,8 @@ pub(crate) struct SmoothScrollEditor {
     id: ElementId,
     editor: Entity<EditorState>,
     smooth: Rc<RefCell<SmoothScrollState>>,
+    line_bands: Option<LineBands>,
+    on_scrollability: Option<ScrollabilityChanged>,
     child: AnyElement,
 }
 
@@ -314,9 +319,60 @@ impl SmoothScrollEditor {
             id: id.into(),
             editor: editor.clone(),
             smooth: smooth.clone(),
+            line_bands: None,
+            on_scrollability: None,
             child: child.into_any_element(),
         }
     }
+
+    pub(crate) fn line_bands(mut self, line_bands: LineBands) -> Self {
+        self.line_bands = Some(line_bands);
+        self
+    }
+
+    pub(crate) fn on_scrollability(mut self, callback: ScrollabilityChanged) -> Self {
+        self.on_scrollability = Some(callback);
+        self
+    }
+}
+
+pub(crate) fn can_scroll_vertically(content_height: f64, viewport_height: f64) -> bool {
+    viewport_height > 0.0 && content_height > viewport_height + 0.5
+}
+
+pub(crate) fn band_side_strips(
+    outer: Bounds<gpui_kit::Pixels>,
+    row_bounds: Bounds<gpui_kit::Pixels>,
+) -> Vec<Bounds<gpui_kit::Pixels>> {
+    let visible_top = row_bounds.top().max(outer.top());
+    let visible_bottom = row_bounds.bottom().min(outer.bottom());
+    if visible_bottom <= visible_top
+        || row_bounds.right() <= outer.left()
+        || row_bounds.left() >= outer.right()
+    {
+        return Vec::new();
+    }
+
+    let mut strips = Vec::with_capacity(2);
+    let left = outer.left();
+    let right = outer.right();
+    let row_left = row_bounds.left().clamp(left, right);
+    let row_right = row_bounds.right().clamp(left, right);
+    let height = visible_bottom - visible_top;
+
+    if row_left > left {
+        strips.push(Bounds::new(
+            point(left, visible_top),
+            size(row_left - left, height),
+        ));
+    }
+    if row_right < right {
+        strips.push(Bounds::new(
+            point(row_right, visible_top),
+            size(right - row_right, height),
+        ));
+    }
+    strips
 }
 
 impl Element for SmoothScrollEditor {
@@ -353,6 +409,17 @@ impl Element for SmoothScrollEditor {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
         self.smooth.borrow_mut().clear_pending_prepaint();
+        if let Some(on_scrollability) = &self.on_scrollability {
+            let editor = self.editor.read(cx);
+            let input_bounds = editor.input_bounds();
+            let content_height = editor.content_height_f64();
+            let viewport_height = f64::from(f32::from(input_bounds.size.height));
+            on_scrollability(
+                can_scroll_vertically(content_height, viewport_height),
+                window,
+                cx,
+            );
+        }
         hitbox
     }
 
@@ -360,7 +427,7 @@ impl Element for SmoothScrollEditor {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: gpui_kit::Bounds<gpui_kit::Pixels>,
+        bounds: Bounds<gpui_kit::Pixels>,
         _: &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
         window: &mut Window,
@@ -401,7 +468,7 @@ impl Element for SmoothScrollEditor {
             }
             let viewport_height = f64::from(f32::from(input_bounds.size.height));
             let min_y = -(content_height - viewport_height).max(0.0);
-            let overflows_v = content_height > viewport_height + 0.5;
+            let overflows_v = can_scroll_vertically(content_height, viewport_height);
             if delta.y.abs() >= delta.x.abs() && !overflows_v {
                 return;
             }
@@ -426,6 +493,17 @@ impl Element for SmoothScrollEditor {
                 ensure_next_frame(smooth.clone(), editor.downgrade(), window);
             }
         });
+
+        if let Some(line_bands) = &self.line_bands {
+            let editor = self.editor.read(cx);
+            for (row, color) in line_bands(cx) {
+                if let Some(row_bounds) = editor.row_bounds(row) {
+                    for extension in band_side_strips(bounds, row_bounds) {
+                        window.paint_quad(fill(extension, color));
+                    }
+                }
+            }
+        }
 
         self.child.paint(window, cx);
     }
@@ -632,7 +710,44 @@ impl Element for SmoothScrollArea {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::SmoothScrollState;
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::{SmoothScrollState, band_side_strips, can_scroll_vertically};
+
+    #[test]
+    fn vertical_scrollability_requires_real_content_overflow_and_a_viewport() {
+        assert!(!can_scroll_vertically(100.0, 100.0));
+        assert!(!can_scroll_vertically(100.5, 100.0));
+        assert!(can_scroll_vertically(100.51, 100.0));
+        assert!(!can_scroll_vertically(100.0, 0.0));
+        assert!(!can_scroll_vertically(100.0, -1.0));
+    }
+
+    #[test]
+    fn line_band_side_strips_fill_editor_edges_without_top_extension() {
+        let outer = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(200.)));
+        let row = Bounds::new(point(px(40.), px(28.)), size(px(200.), px(18.)));
+
+        let strips = band_side_strips(outer, row);
+        assert_eq!(strips.len(), 2);
+        assert!(strips.iter().any(|bounds| {
+            bounds.left() == outer.left() && bounds.right() == px(40.) && bounds.top() == px(28.)
+        }));
+        assert!(strips.iter().any(|bounds| {
+            bounds.left() == px(240.) && bounds.right() == outer.right() && bounds.top() == px(28.)
+        }));
+        assert!(strips.iter().all(|bounds| bounds.top() >= row.top()));
+    }
+
+    #[test]
+    fn line_band_side_strips_skip_zero_width_and_out_of_bounds_rows() {
+        let outer = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(200.)));
+        let zero_width = Bounds::new(point(px(10.), px(48.)), size(px(0.), px(18.)));
+        let out_of_bounds = Bounds::new(point(px(40.), px(240.)), size(px(200.), px(18.)));
+
+        assert!(band_side_strips(outer, zero_width).is_empty());
+        assert!(band_side_strips(outer, out_of_bounds).is_empty());
+    }
 
     #[test]
     fn wheel_delta_converges_smoothly_and_clamps_to_bounds() {

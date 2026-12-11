@@ -1,5 +1,4 @@
 use gpui_kit::{
-    base::StyledExt,
     component::{
         Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
@@ -73,7 +72,7 @@ impl WorkspaceShell {
                                     .menu("Light Theme", Box::new(LightTheme))
                             }),
                     )
-                    .child(div().text_sm().font_semibold().child("Alchitry Labs"))
+                    .child(div().text_sm().child("Alchitry Labs"))
                     .child(div().flex_1())
                     .child(
                         Button::new("save-files")

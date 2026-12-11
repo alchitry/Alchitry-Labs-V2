@@ -1,22 +1,24 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState, TestSupportExt},
+    base::{
+        InteractiveElementExt, ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState,
+        TestSupportExt,
+    },
     component::{
-        ActiveTheme, Selectable,
+        ActiveTheme,
         dock::{
             AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockPlacement,
             DockSkin, DragPanel, DropIndicator, NodeId, PanelHandle, PanelState, TabGroupContext,
             TabGroupRenderer,
         },
-        tab::{Tab, TabBar},
+        scroll::ScrollableMask,
     },
     prelude::FluentBuilder,
     *,
 };
 
 const TAB_SELECTOR: &str = "dock-tab";
-const DRAG_PREVIEW_SIZE: Size<Pixels> = size(px(96.), px(30.));
 
 struct DragTabPreview {
     panel: Arc<dyn BasePanelView>,
@@ -185,111 +187,188 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
             self.scroll_handle.scroll_to_item(visible_ix);
         }
 
-        TabBar::new("tab-bar")
-            .underline()
-            .track_scroll(&self.scroll_handle)
-            .children(visible.into_iter().map(|ix| {
-                let panel = &group.panels()[ix];
-                let handle = PanelHandle::of(panel);
-                let drag = group
-                    .is_draggable()
-                    .then(|| group.drag_panel(ix, cx))
-                    .flatten();
-                let title = match handle.and_then(|handle| handle.tab_name(cx)) {
-                    Some(tab_name) => tab_name.into_any_element(),
-                    None => match handle {
-                        Some(handle) => handle.title(window, cx),
-                        None => SharedString::from(panel.panel_name(cx)).into_any_element(),
-                    },
-                };
-
-                Tab::new()
-                    .debug_selector(move || format!("{TAB_SELECTOR}-{ix}"))
-                    .child(title)
-                    .selected(!collapsed && Some(ix) == displayed_ix)
-                    .on_click({
-                        let group = group.clone();
-                        let last_active_ix = self.last_active_ix.clone();
-                        move |_, window, cx| {
-                            last_active_ix.set(Some(ix));
-                            group.select_tab(ix, window, cx);
-                        }
-                    })
-                    .when(!collapsed, |this| {
-                        this.when_some(drag, |this, drag| {
-                            this.on_drag(drag, {
-                                let panel = panel.clone();
-                                move |drag, offset, _, cx| {
-                                    cx.stop_propagation();
-                                    drag.set_drag_offset(offset);
-                                    drag.set_preview_size(DRAG_PREVIEW_SIZE);
-                                    cx.new(|_| DragTabPreview {
-                                        panel: panel.clone(),
-                                    })
-                                }
-                            })
-                        })
-                        .when(droppable, |this| {
-                            this.drag_over::<DragPanel>(|this, _, _, cx| {
-                                this.rounded_l(px(0.))
-                                    .border_l_2()
-                                    .border_r_0()
-                                    .border_color(cx.theme().drag_border)
-                                    .bg(cx.theme().drop_target)
-                            })
-                            .on_drop({
-                                let group = group.clone();
-                                move |drag: &DragPanel, window, cx| {
-                                    group.drop_panel(drag.clone(), Some(ix), true, window, cx);
-                                }
-                            })
-                            .drag_over::<AnyDrag>(|this, _, _, cx| {
-                                this.rounded_l(px(0.))
-                                    .border_l_2()
-                                    .border_r_0()
-                                    .border_color(cx.theme().drag_border)
-                                    .bg(cx.theme().drop_target)
-                            })
-                            .on_drop({
-                                let group = group.clone();
-                                move |item: &AnyDrag, window, cx| {
-                                    group.drop_item(item.clone(), None, window, cx);
-                                }
-                            })
-                        })
-                    })
-            }))
-            .last_empty_space(
+        let theme = cx.theme();
+        let primary = theme.primary;
+        let transparent = theme.transparent;
+        let border = theme.border;
+        let tab_bar = theme.tab_bar;
+        let tab_foreground = theme.tab_foreground;
+        let tab_active_foreground = theme.tab_active_foreground;
+        let drag_preview_size = size(window.rem_size() * 6., window.rem_size() * 1.875);
+        let tabs = div()
+            .flex()
+            .flex_row()
+            .id("tabs")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_hidden()
+            .child(
                 div()
-                    .id("tab-bar-empty-space")
+                    .flex()
+                    .flex_row()
+                    .id("tabs-inner")
+                    .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .flex_grow_1()
-                    .min_w_16()
-                    .test_support()
-                    .when(droppable, |this| {
-                        this.drag_over::<DragPanel>(|this, _, _, cx| {
-                            this.bg(cx.theme().drop_target)
-                        })
-                        .on_drop({
-                            let group = group.clone();
-                            let node = group.node();
-                            move |drag: &DragPanel, window, cx| {
-                                let ix = (drag.source() == node).then(|| tabs_count - 1);
-                                group.drop_panel(drag.clone(), ix, false, window, cx);
-                            }
-                        })
-                        .drag_over::<AnyDrag>(|this, _, _, cx| this.bg(cx.theme().drop_target))
-                        .on_drop({
-                            let group = group.clone();
-                            move |item: &AnyDrag, window, cx| {
-                                group.drop_item(item.clone(), None, window, cx);
-                            }
-                        })
-                    }),
+                    .items_center()
+                    .overflow_x_scroll()
+                    .lock_scroll_axis()
+                    .track_scroll(&self.scroll_handle)
+                    .children(visible.into_iter().map(|ix| {
+                        let panel = &group.panels()[ix];
+                        let handle = PanelHandle::of(panel);
+                        let drag = group
+                            .is_draggable()
+                            .then(|| group.drag_panel(ix, cx))
+                            .flatten();
+                        let title = match handle.and_then(|handle| handle.tab_name(cx)) {
+                            Some(tab_name) => tab_name.into_any_element(),
+                            None => match handle {
+                                Some(handle) => handle.title(window, cx),
+                                None => SharedString::from(panel.panel_name(cx)).into_any_element(),
+                            },
+                        };
+                        let selected = !collapsed && Some(ix) == displayed_ix;
+
+                        div()
+                            .id((TAB_SELECTOR, ix))
+                            .test_support()
+                            .debug_selector(move || format!("{TAB_SELECTOR}-{ix}"))
+                            .flex()
+                            .flex_row()
+                            .h_full()
+                            .flex_shrink_0()
+                            .px(rems(0.75))
+                            .text_sm()
+                            .whitespace_nowrap()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if selected {
+                                tab_active_foreground
+                            } else {
+                                tab_foreground
+                            })
+                            // Top padding balances the underline so the label stays
+                            // centred in the full tab height.
+                            .pt(px(2.))
+                            .border_b_2()
+                            .border_color(if selected { primary } else { transparent })
+                            .hover(|this| this.text_color(tab_active_foreground))
+                            .child(title)
+                            .on_click({
+                                let group = group.clone();
+                                let last_active_ix = self.last_active_ix.clone();
+                                move |_, window, cx| {
+                                    last_active_ix.set(Some(ix));
+                                    group.select_tab(ix, window, cx);
+                                }
+                            })
+                            .when(!collapsed, |this| {
+                                this.when_some(drag, |this, drag| {
+                                    this.on_drag(drag, {
+                                        let panel = panel.clone();
+                                        move |drag, offset, _, cx| {
+                                            cx.stop_propagation();
+                                            drag.set_drag_offset(offset);
+                                            drag.set_preview_size(drag_preview_size);
+                                            cx.new(|_| DragTabPreview {
+                                                panel: panel.clone(),
+                                            })
+                                        }
+                                    })
+                                })
+                                .when(droppable, |this| {
+                                    this.drag_over::<DragPanel>(|this, _, _, cx| {
+                                        this.rounded_l(px(0.))
+                                            .border_l_2()
+                                            .border_r_0()
+                                            .border_color(cx.theme().drag_border)
+                                            .bg(cx.theme().drop_target)
+                                    })
+                                    .on_drop({
+                                        let group = group.clone();
+                                        move |drag: &DragPanel, window, cx| {
+                                            group.drop_panel(
+                                                drag.clone(),
+                                                Some(ix),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })
+                                    .drag_over::<AnyDrag>(|this, _, _, cx| {
+                                        this.rounded_l(px(0.))
+                                            .border_l_2()
+                                            .border_r_0()
+                                            .border_color(cx.theme().drag_border)
+                                            .bg(cx.theme().drop_target)
+                                    })
+                                    .on_drop({
+                                        let group = group.clone();
+                                        move |item: &AnyDrag, window, cx| {
+                                            group.drop_item(item.clone(), None, window, cx);
+                                        }
+                                    })
+                                })
+                            })
+                    }))
+                    .child(
+                        div()
+                            .id("tab-bar-empty-space")
+                            .h_full()
+                            .flex_grow_1()
+                            .flex_shrink_0()
+                            .min_w(rems(1.))
+                            .test_support()
+                            .when(droppable, |this| {
+                                this.drag_over::<DragPanel>(|this, _, _, cx| {
+                                    this.bg(cx.theme().drop_target)
+                                })
+                                .on_drop({
+                                    let group = group.clone();
+                                    let node = group.node();
+                                    move |drag: &DragPanel, window, cx| {
+                                        let ix = (drag.source() == node).then(|| tabs_count - 1);
+                                        group.drop_panel(drag.clone(), ix, false, window, cx);
+                                    }
+                                })
+                                .drag_over::<AnyDrag>(|this, _, _, cx| {
+                                    this.bg(cx.theme().drop_target)
+                                })
+                                .on_drop({
+                                    let group = group.clone();
+                                    move |item: &AnyDrag, window, cx| {
+                                        group.drop_item(item.clone(), None, window, cx);
+                                    }
+                                })
+                            }),
+                    ),
             )
-            // Keep `suffix` present so TabBar still renders `last_empty_space`
-            // as a drop target, without drawing an empty bordered toolbar box.
-            .when(!collapsed, |this| this.suffix(Empty))
+            .child(ScrollableMask::vertical_wheel(&self.scroll_handle));
+
+        div()
+            .flex()
+            .flex_row()
+            .id("tab-bar")
+            .relative()
+            .items_center()
+            .w_full()
+            .h(rems(2.25))
+            .bg(tab_bar)
+            .text_color(tab_foreground)
+            .child(
+                div()
+                    .id("tab-bar-border")
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w_full()
+                    .border_b_1()
+                    .border_color(border),
+            )
+            .child(tabs)
             .into_any_element()
     }
 
