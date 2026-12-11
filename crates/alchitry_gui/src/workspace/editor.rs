@@ -54,6 +54,10 @@ pub(crate) struct EditorTabPanel {
     synced_revision: u64,
     shell: WeakEntity<WorkspaceShell>,
     tab_group: Option<WeakEntity<TabGroup>>,
+    /// Set by the dock tab renderer when the cursor enters or leaves the
+    /// whole tab, so the close button fades in and out with the tab's hover
+    /// highlight rather than only with the title text.
+    pub(crate) title_hovered: Rc<Cell<bool>>,
     _subscription: Subscription,
     _cursor_observer: Subscription,
     #[cfg(test)]
@@ -118,6 +122,14 @@ impl Panel for EditorTabPanel {
             })
             .unwrap_or_else(|| "Untitled".to_owned());
         let entity_id = cx.entity_id();
+        let hovered = self.title_hovered.clone();
+        // The close button stays faded out unless its tab is active or hovered.
+        let active = self
+            .shared
+            .active_file
+            .borrow()
+            .is_some_and(|active| active == self.file);
+        let close_opacity = if active || hovered.get() { 1.0 } else { 0.0 };
         div()
             .id(format!("editor-tab-{}", self.file.0))
             .flex()
@@ -126,21 +138,32 @@ impl Panel for EditorTabPanel {
             .test_support()
             .child(label)
             .child(
-                Button::new(("close-tab", entity_id.as_u64()))
-                    .icon(IconName::Close)
-                    .xsmall()
-                    .ghost()
-                    .tab_stop(false)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        let shell = this.shell.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = shell.update(cx, |shell, cx| {
-                                shell.close_editor_panel(entity_id, window, cx);
+                div().with_spring(
+                    ("tab-close-fade", entity_id.as_u64()),
+                    // Twice as fast as a 300/36 spring (stiffness scales with
+                    // frequency squared) and still slightly overdamped so the
+                    // fade never overshoots its target opacity in either
+                    // direction.
+                    SpringAnimation::new(SpringConfig::new(1200., 72., 1.)).to(close_opacity),
+                    move |close_button, opacity| close_button.opacity(opacity),
+                )
+                .child(
+                    Button::new(("close-tab", entity_id.as_u64()))
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .tab_stop(false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let shell = this.shell.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.close_editor_panel(entity_id, window, cx);
+                                });
                             });
-                        });
-                    })),
+                        })),
+                ),
             )
     }
 
@@ -262,6 +285,7 @@ impl EditorTabPanel {
             synced_revision: initial_revision,
             shell,
             tab_group: None,
+            title_hovered: Rc::new(Cell::new(false)),
             _subscription: subscription,
             _cursor_observer: cursor_observer,
             #[cfg(test)]

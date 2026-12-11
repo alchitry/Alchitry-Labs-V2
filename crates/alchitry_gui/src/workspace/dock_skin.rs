@@ -18,6 +18,8 @@ use gpui_kit::{
     *,
 };
 
+use super::editor::EditorTabPanel;
+
 const TAB_SELECTOR: &str = "dock-tab";
 
 struct DragTabPreview {
@@ -194,6 +196,9 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
         let tab_bar = theme.tab_bar;
         let tab_foreground = theme.tab_foreground;
         let tab_active_foreground = theme.tab_active_foreground;
+        // A faint black overlay darkens the tab slightly under the cursor in
+        // both the light and dark themes.
+        let tab_hover_bg = rgb(0x000000).alpha(0.07);
         let drag_preview_size = size(window.rem_size() * 6., window.rem_size() * 1.875);
         let tabs = div()
             .flex()
@@ -254,7 +259,29 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                             .pt(px(2.))
                             .border_b_2()
                             .border_color(if selected { primary } else { transparent })
-                            .hover(|this| this.text_color(tab_active_foreground))
+                            .hover(|this| {
+                                this.bg(tab_hover_bg)
+                                    .text_color(tab_active_foreground)
+                            })
+                            // Track hover on the whole tab so an editor tab
+                            // fades its close button in and out with the tab's
+                            // own highlight instead of only the title text.
+                            .on_hover({
+                                let panel = panel.clone();
+                                move |is_hovered, window, cx| {
+                                    let Some(tab) = PanelHandle::of(&panel).and_then(|handle| {
+                                        handle.view().downcast::<EditorTabPanel>().ok()
+                                    }) else {
+                                        return;
+                                    };
+                                    let changed = tab.update(cx, |tab, _| {
+                                        tab.title_hovered.replace(*is_hovered)
+                                    }) != *is_hovered;
+                                    if changed {
+                                        window.refresh();
+                                    }
+                                }
+                            })
                             .child(title)
                             .on_click({
                                 let group = group.clone();
