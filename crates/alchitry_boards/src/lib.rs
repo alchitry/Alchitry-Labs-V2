@@ -189,10 +189,15 @@ impl Board {
         }
     }
 
+    /// SPI flash bus width used for the configuration bitstream, matching the
+    /// values Alchitry Labs applies per board.
     pub const fn spi_bus_width(self) -> u8 {
-        match self.family() {
-            FpgaFamily::Ice40 => 1,
-            FpgaFamily::Artix7 => 4,
+        match self {
+            Self::Au | Self::AuPlus => 2,
+            Self::AuV2T35 | Self::AuV2T50 | Self::PtV2T100 | Self::PtV2T200 => 4,
+            // Cu boards aren't supported by the Vivado build path; this value
+            // is never used for them.
+            Self::Cu | Self::CuV2 => 1,
         }
     }
 

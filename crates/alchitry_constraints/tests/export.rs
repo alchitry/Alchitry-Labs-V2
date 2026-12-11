@@ -42,7 +42,7 @@ fn clean_template_acf_exports_have_a_stable_format_neutral_snapshot() {
     };
     let rendered = format!(
         "XDC:\n{}\nPCF:\n{}\nSDC:\n{}",
-        to_xdc(&constraints),
+        to_xdc(&constraints, Board::Au.spi_bus_width()),
         to_pcf(&constraints, &top),
         to_sdc(&constraints)
     );

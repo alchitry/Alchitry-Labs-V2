@@ -49,7 +49,7 @@ pub(crate) fn prepare(
     if board.family() == FpgaFamily::Artix7 {
         fs::write(
             constraint_directory.join("alchitry.xdc"),
-            to_xdc(&constraint_set),
+            to_xdc(&constraint_set, board.spi_bus_width()),
         )?;
     } else {
         fs::write(
@@ -423,7 +423,20 @@ mod tests {
         assert_eq!(prepared.sv_top, "top");
         assert!(prepared.source_directory.join("top.sv").is_file());
         assert!(prepared.source_directory.join("name_map.json").is_file());
-        assert!(prepared.constraint_directory.join("alchitry.xdc").is_file());
+        let xdc_path = prepared.constraint_directory.join("alchitry.xdc");
+        assert!(xdc_path.is_file());
+        // The Vivado build relies on the bitstream and configuration
+        // properties Alchitry Labs applied, so they must be in the XDC.
+        let xdc = std::fs::read_to_string(xdc_path).unwrap();
+        assert!(
+            xdc.contains("set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]"),
+            "{xdc}"
+        );
+        // The SPI bus width follows the selected board (the Au uses 2).
+        assert!(
+            xdc.contains("set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 2 [current_design]"),
+            "{xdc}"
+        );
         assert!(prepared.script.is_file());
         std::fs::remove_dir_all(directory).unwrap();
     }

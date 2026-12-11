@@ -21,8 +21,13 @@ fn boards_select_their_vendor_flow_and_configuration_parts() {
     assert_eq!(Board::Cu.ice_device(), Some("iCE40HX8K"));
     assert_eq!(Board::Cu.ice_package(), Some("CB132"));
     assert_eq!(Board::Au.ice_device(), None);
-    assert_eq!(Board::Cu.spi_bus_width(), 1);
+    // SPI bus widths match the values Alchitry Labs applies per board.
+    assert_eq!(Board::Au.spi_bus_width(), 2);
+    assert_eq!(Board::AuPlus.spi_bus_width(), 2);
+    assert_eq!(Board::AuV2T35.spi_bus_width(), 4);
+    assert_eq!(Board::AuV2T50.spi_bus_width(), 4);
     assert_eq!(Board::PtV2T100.spi_bus_width(), 4);
+    assert_eq!(Board::PtV2T200.spi_bus_width(), 4);
 }
 
 #[test]

@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::{ConstraintSet, PinConstraint, PinPull, PortType, Selector, TopPorts};
 
-pub fn to_xdc(set: &ConstraintSet) -> String {
+pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
     let mut output = String::new();
     let mut clocks = Vec::new();
     for pin in &set.pins {
@@ -90,6 +90,35 @@ pub fn to_xdc(set: &ConstraintSet) -> String {
             .join(" ");
         writeln!(output, "set_clock_groups -asynchronous {groups}").unwrap();
     }
+    // Bitstream and configuration properties applied by Alchitry Labs so the
+    // generated bitstream stays compact and configures the boards correctly.
+    writeln!(
+        output,
+        "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]"
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "set_property BITSTREAM.CONFIG.CONFIGRATE 66 [current_design]"
+    )
+    .unwrap();
+    writeln!(output, "set_property CONFIG_VOLTAGE 3.3 [current_design]").unwrap();
+    writeln!(output, "set_property CFGBVS VCCO [current_design]").unwrap();
+    writeln!(
+        output,
+        "set_property BITSTREAM.CONFIG.SPI_32BIT_ADDR NO [current_design]"
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "set_property BITSTREAM.CONFIG.SPI_BUSWIDTH {spi_bus_width} [current_design]"
+    )
+    .unwrap();
+    writeln!(
+        output,
+        "set_property BITSTREAM.CONFIG.SPI_FALL_EDGE YES [current_design]"
+    )
+    .unwrap();
     append_native(&mut output, set);
     output
 }
@@ -279,7 +308,7 @@ mod tests {
     #[test]
     fn xdc_and_sdc_export_timing_and_native_constraints() {
         let constraints = set();
-        let xdc = to_xdc(&constraints);
+        let xdc = to_xdc(&constraints, 4);
         assert!(xdc.contains("set_property PACKAGE_PIN {M1} [get_ports {data[2]}]"));
         assert!(xdc.contains("set_property IOSTANDARD {LVCMOS33}"));
         assert!(xdc.contains("set_property PULLUP TRUE"));
@@ -289,6 +318,47 @@ mod tests {
         let sdc = to_sdc(&constraints);
         assert!(sdc.contains("create_clock -name {clk_data} -period 10.000"));
         assert!(sdc.contains("set_property PACKAGE_PIN N1"));
+    }
+
+    #[test]
+    fn xdc_export_includes_bitstream_and_configuration_properties() {
+        let xdc = to_xdc(&ConstraintSet::default(), 4);
+        // The properties Alchitry Labs applied to its Vivado builds must be
+        // present so the generated bitstream stays compact and fast.
+        assert!(
+            xdc.contains("set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property BITSTREAM.CONFIG.CONFIGRATE 66 [current_design]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property CONFIG_VOLTAGE 3.3 [current_design]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property CFGBVS VCCO [current_design]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property BITSTREAM.CONFIG.SPI_32BIT_ADDR NO [current_design]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 4 [current_design]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property BITSTREAM.CONFIG.SPI_FALL_EDGE YES [current_design]"),
+            "{xdc}"
+        );
+
+        // The SPI bus width follows the board it was exported for.
+        assert!(
+            to_xdc(&ConstraintSet::default(), 1)
+                .contains("set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 1 [current_design]")
+        );
     }
 
     #[test]
