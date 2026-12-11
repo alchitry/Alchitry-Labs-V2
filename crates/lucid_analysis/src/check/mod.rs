@@ -582,12 +582,17 @@ impl<'db> CheckContext<'db> {
         }
     }
 
-    pub(crate) fn resolve_width(&self, width: Option<ast::SignalWidth>) -> Width {
+    pub(crate) fn resolve_width(&mut self, width: Option<ast::SignalWidth>) -> Width {
         let Some(width) = width else {
             return Width::Bits(1);
         };
         let struct_path = width.struct_type();
         let dimensions: Vec<_> = width.array_sizes().collect();
+        for size in &dimensions {
+            if let Some(expression) = size.expr() {
+                self.record_reads(&expression);
+            }
+        }
         let is_struct = struct_path.is_some();
         let mut result = if let Some(struct_path) = &struct_path {
             let path: Vec<_> = struct_path.names().map(|name| name.text()).collect();

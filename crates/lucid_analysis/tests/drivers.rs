@@ -49,6 +49,17 @@ fn usage_checks_report_unread_inputs_unused_constants_and_undriven_outputs() {
 }
 
 #[test]
+fn constants_used_only_in_signal_and_dff_widths_are_not_reported_unused() {
+    let output = check(
+        "module width_constants (input clk) {\n    const SIG_WIDTH = 8\n    const DFF_WIDTH = 4\n    const ARRAY_SIZE = 2\n    const ELEMENT_WIDTH = 3\n    sig data[SIG_WIDTH]\n    .clk(clk) {\n        dff address[DFF_WIDTH]\n        dff memory[ARRAY_SIZE][ELEMENT_WIDTH]\n    }\n}\n",
+    );
+    assert!(
+        output.iter().all(|diagnostic| diagnostic.code != "L0508"),
+        "{output:#?}"
+    );
+}
+
+#[test]
 fn dff_and_instance_ports_are_included_in_usage_analysis() {
     let output = check(
         "module child (input data, output result) {}\nmodule top () {\n    sig d\n    sig q\n    dff reg[1] (.d(d), .q(q))\n    child u (.data(d))\n}\n",
