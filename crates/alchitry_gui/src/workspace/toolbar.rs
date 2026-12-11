@@ -20,6 +20,7 @@ use super::{
 impl WorkspaceShell {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new()
+            .h_12()
             .on_close_window(cx.listener(|this, _, window, cx| {
                 if this.request_close(window, cx) {
                     window.remove_window();
@@ -31,10 +32,19 @@ impl WorkspaceShell {
                     .items_center()
                     .gap_1()
                     .flex_1()
+                    .h_full()
                     .child(
-                        img("alchitry/icons/alchitry_icon.svg")
-                            .size(px(20.))
-                            .flex_shrink_0(),
+                        div()
+                            .id("alchitry-logo")
+                            .h_full()
+                            .aspect_square()
+                            .flex_shrink_0()
+                            .test_support()
+                            .child(
+                                img("alchitry/icons/alchitry_icon.svg")
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
                     )
                     .child(
                         Button::new("application-menu")

@@ -363,6 +363,25 @@ fn fps_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) {
+    let (window_handle, _) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let title_bar = window.find("title-bar").bounds();
+        let logo = window.find("alchitry-logo").bounds();
+        assert!(logo.size.height > px(0.));
+        assert!(logo.size.height <= title_bar.size.height);
+        assert!(
+            title_bar.size.height - logo.size.height <= px(2.),
+            "logo {logo:?} should fill title bar {title_bar:?}"
+        );
+        assert_eq!(logo.size.width, logo.size.height);
+        assert!(logo.top() >= title_bar.top() && logo.bottom() <= title_bar.bottom());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn cached_panels_skip_shell_only_updates_and_refresh_on_panel_changes(cx: &mut TestAppContext) {
     let (_directory, path) = project();
     let (window_handle, shell) = workspace(cx);
