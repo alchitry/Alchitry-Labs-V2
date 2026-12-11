@@ -81,7 +81,14 @@ pub struct AlwaysFlow {
     pub start: u32,
     pub end: u32,
     pub latches: Vec<SignalAccess>,
+    pub partial_driving: Vec<PartialDrive>,
     pub read_before_write: Vec<SignalAccess>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct PartialDrive {
+    pub access: SignalAccess,
+    pub mask: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -113,6 +120,7 @@ pub struct InstanceFact {
     pub module_name: String,
     pub instance_name: String,
     pub params: Vec<(String, ExprInfo)>,
+    pub instance_params: Vec<Vec<(String, ExprInfo)>>,
     pub array_sizes: Vec<u32>,
     pub start: u32,
     pub end: u32,

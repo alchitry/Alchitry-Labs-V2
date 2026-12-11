@@ -106,37 +106,50 @@ fn elaborate_node<'db>(
             let Some(child_module) = index.module(&instance.module_name) else {
                 continue;
             };
-            let child_path = format!("{path}.{}", instance.instance_name);
-            let child_env = ParamEnv::new(db, instance.params.clone());
             let child_module_name = module_name(db, child_module);
-            if stack.contains(&child_module_name) {
-                let start = TextSize::from(instance.start);
-                let end = TextSize::from(instance.end);
-                Diagnostics(Diagnostic {
-                    severity: Severity::Error,
-                    code: crate::codes::INSTANTIATION_LOOP,
-                    message: format!(
-                        "Instantiation loop detected for module '{child_module_name}'"
-                    ),
-                    file: module_id.file(db).id(db),
-                    range: TextRange::new(start, end),
-                    labels: Vec::new(),
-                    notes: vec![format!("in instance `{child_path}`")],
-                    origin: Origin::LucidSemantic,
-                })
-                .accumulate(db);
-                children.push(InstanceNode {
-                    path: child_path,
-                    module: child_module,
-                    env: child_env,
-                    children: Vec::new(),
-                });
-                continue;
+            let instance_envs = if instance.instance_params.is_empty() {
+                vec![instance.params.clone()]
+            } else {
+                instance.instance_params.clone()
+            };
+            let indexed_instance_paths = instance_envs.len() > 1;
+            for (index, values) in instance_envs.into_iter().enumerate() {
+                let suffix = if indexed_instance_paths {
+                    format!("[{index}]")
+                } else {
+                    String::new()
+                };
+                let child_path = format!("{path}.{}{suffix}", instance.instance_name);
+                let child_env = ParamEnv::new(db, values);
+                if stack.contains(&child_module_name) {
+                    let start = TextSize::from(instance.start);
+                    let end = TextSize::from(instance.end);
+                    Diagnostics(Diagnostic {
+                        severity: Severity::Error,
+                        code: crate::codes::INSTANTIATION_LOOP,
+                        message: format!(
+                            "Instantiation loop detected for module '{child_module_name}'"
+                        ),
+                        file: module_id.file(db).id(db),
+                        range: TextRange::new(start, end),
+                        labels: Vec::new(),
+                        notes: vec![format!("in instance `{child_path}`")],
+                        origin: Origin::LucidSemantic,
+                    })
+                    .accumulate(db);
+                    children.push(InstanceNode {
+                        path: child_path,
+                        module: child_module,
+                        env: child_env,
+                        children: Vec::new(),
+                    });
+                    continue;
+                }
+                stack.push(child_module_name.clone());
+                let child = elaborate_node(db, project, child_module, child_env, child_path, stack);
+                stack.pop();
+                children.push(child);
             }
-            stack.push(child_module_name);
-            let child = elaborate_node(db, project, child_module, child_env, child_path, stack);
-            stack.pop();
-            children.push(child);
         }
     }
     InstanceNode {

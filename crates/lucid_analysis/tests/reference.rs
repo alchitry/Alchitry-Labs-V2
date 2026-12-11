@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use alchitry_diagnostics::FileId;
+use alchitry_diagnostics::{FileId, Severity};
 use lucid_analysis::{
     AnalysisDatabase, Project, Scope, SourceFile,
     eval::{EvalDiagnostic, Evaluator},
     project_diagnostics,
-    value::{Bit, BitList, Constness, ExprInfo, Value, Width},
+    value::{Bit, BitList, Constness, ExprInfo, StructMember, StructType, Value, Width},
 };
 use lucid_syntax::{ast, parse};
 use num_bigint::BigInt;
@@ -35,9 +35,13 @@ fn expression(source: &str) -> ast::Expr {
 }
 
 fn evaluate(source: &str) -> (ExprInfo, Vec<EvalDiagnostic>) {
+    evaluate_in_scope(source, &Scope::default())
+}
+
+fn evaluate_in_scope(source: &str, scope: &Scope) -> (ExprInfo, Vec<EvalDiagnostic>) {
     let expression = expression(source);
     let mut diagnostics = Vec::new();
-    let value = Evaluator::new(&Scope::default(), &mut diagnostics).evaluate(&expression);
+    let value = Evaluator::new(scope, &mut diagnostics).evaluate(&expression);
     (value, diagnostics)
 }
 
@@ -183,11 +187,29 @@ fn evaluator_builtins_and_fixed_point_examples_match_reference() {
     assert!(!bits(&positive_cdiv).signed);
     assert_eq!(integer(&positive_cdiv), BigInt::from(4));
 
-    let (negative_cdiv, diagnostics) = evaluate("$cdiv(-8d7, 8d2)");
+    let (signed_positive_cdiv, diagnostics) = evaluate("$cdiv($signed(8d7), $signed(8d2))");
+    assert!(diagnostics.is_empty());
+    assert_eq!(signed_positive_cdiv.width(), Width::Bits(4));
+    assert!(bits(&signed_positive_cdiv).signed);
+    assert_eq!(integer(&signed_positive_cdiv), BigInt::from(4));
+
+    let (negative_cdiv, diagnostics) = evaluate("$cdiv($signed(-8d7), $signed(8d2))");
     assert!(diagnostics.is_empty());
     assert_eq!(negative_cdiv.width(), Width::Bits(3));
     assert!(bits(&negative_cdiv).signed);
     assert_eq!(integer(&negative_cdiv), BigInt::from(-3));
+
+    let (negative_denominator_cdiv, diagnostics) = evaluate("$cdiv($signed(-8d7), $signed(-8d2))");
+    assert!(diagnostics.is_empty());
+    assert_eq!(negative_denominator_cdiv.width(), Width::Bits(4));
+    assert!(bits(&negative_denominator_cdiv).signed);
+    assert_eq!(integer(&negative_denominator_cdiv), BigInt::from(4));
+
+    let (mixed_cdiv, diagnostics) = evaluate("$cdiv($signed(-8d7), 8d2)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(mixed_cdiv.width(), Width::Bits(7));
+    assert!(!bits(&mixed_cdiv).signed);
+    assert_eq!(integer(&mixed_cdiv), BigInt::from(125));
 
     let (resized, diagnostics) = evaluate("$resize($signed(4b1000), 8)");
     assert!(diagnostics.is_empty());
@@ -209,10 +231,46 @@ fn evaluator_builtins_and_fixed_point_examples_match_reference() {
 }
 
 #[test]
-fn width_builtin_reports_total_bits_for_multidimensional_arrays() {
+fn width_dimension_argument_warns_with_a_refactoring_suggestion() {
+    let (value, diagnostics) = evaluate("$width({8b0, 8b1}, 1)");
+    assert_eq!(integer(&value), BigInt::from(8));
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].severity, Severity::Warning);
+    assert_eq!(diagnostics[0].code, "L0206");
+    assert!(
+        diagnostics[0].message.contains("$width({8b0, 8b1}[0])"),
+        "{}",
+        diagnostics[0].message
+    );
+}
+
+#[test]
+fn width_single_argument_returns_outer_array_size() {
     let (value, diagnostics) = evaluate("$width({4b0, 4b0})");
     assert!(diagnostics.is_empty());
-    assert_eq!(integer(&value), BigInt::from(8));
+    assert_eq!(integer(&value), BigInt::from(2));
+
+    let (value, diagnostics) = evaluate("$width(4b0)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&value), BigInt::from(4));
+
+    let mut scope = Scope::default();
+    scope.add_struct(StructType {
+        id: 1,
+        name: "color".to_owned(),
+        members: vec![StructMember {
+            name: "field".to_owned(),
+            width: Width::Bits(8),
+            signed: false,
+        }],
+    });
+    let (value, diagnostics) = evaluate_in_scope("$width(<color>(.field(8d1)))", &scope);
+    assert!(value.is_poisoned());
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "L0204")
+    );
 }
 
 #[test]
@@ -252,9 +310,12 @@ fn parameter_constraints_later_references_and_outer_array_compatibility_are_chec
     assert!(contains_code(&incompatible, "L0201"), "{incompatible:#?}");
 
     let bit_width_mismatch = analyze(
-        "module child #(PARAM = {8d1, 8d2, 8d3}) (output o) {}\nmodule top (output o) {\n    child c (#PARAM({4d1, 4d2}), .o(o))\n}\n",
+        "module child #(PARAM = {8d1, 8d2, 8d3}) (output o) {\n    always { o = 0; }\n}\nmodule top (output o) {\n    child c (#PARAM({4d1, 4d2}), .o(o))\n}\n",
     );
-    assert!(!contains_code(&bit_width_mismatch, "L0201"));
+    assert!(
+        contains_code(&bit_width_mismatch, "L0201"),
+        "{bit_width_mismatch:#?}"
+    );
 
     let instance_array_compatible = analyze(
         "module child #(PARAM = 8d0) (output o[8]) {\n    always {\n        o = PARAM\n    }\n}\nmodule top (output o[4][8]) {\n    child c[4] (#PARAM({8d1, 8d2, 8d3, 8d4}), .o(o))\n}\n",
@@ -275,7 +336,71 @@ fn parameter_constraints_later_references_and_outer_array_compatibility_are_chec
     let missing_required = analyze(
         "module child #(W ~ 8) (output o) {}\nmodule top (output o) {\n    child c (.o(o))\n}\n",
     );
-    assert!(!contains_code(&missing_required, "L0402"));
+    assert!(
+        contains_code(&missing_required, "L0402"),
+        "{missing_required:#?}"
+    );
+
+    let missing_required_without_default =
+        analyze("module child #(W) () {}\nmodule top () {\n    child c ()\n}\n");
+    assert!(
+        contains_code(&missing_required_without_default, "L0402"),
+        "{missing_required_without_default:#?}"
+    );
+
+    let non_simple_required_parameter =
+        analyze("module child #(W) () {}\nmodule top () {\n    child c (#W({8d1, 8d2}))\n}\n");
+    assert!(
+        contains_code(&non_simple_required_parameter, "L0201"),
+        "{non_simple_required_parameter:#?}"
+    );
+
+    let per_instance_parameter_widths = analyze(
+        "module child #(WIDTH = 8d1) (output o[WIDTH]) {\n    always { o = 0; }\n}\nmodule top () {\n    child c[2] (#WIDTH({8d1, 8d2}))\n}\n",
+    );
+    assert!(
+        contains_code(&per_instance_parameter_widths, "L0201"),
+        "{per_instance_parameter_widths:#?}"
+    );
+
+    let shared_connection_block_parameter = analyze(
+        "module child #(P = {8d1, 8d2, 8d3}) (output o[$width(P)]) {\n    always { o = 0; }\n}\nmodule top (output o[2][2]) {\n    #P({8d1, 8d2}) {\n        child c[2] (.o(o))\n    }\n}\n",
+    );
+    assert!(
+        !contains_code(&shared_connection_block_parameter, "L0201"),
+        "{shared_connection_block_parameter:#?}"
+    );
+
+    let missing_instance_dimensions =
+        analyze("module child #(P = 8d0) () {}\nmodule top () {\n    child c[2] (#P(8d1))\n}\n");
+    assert!(
+        contains_code(&missing_instance_dimensions, "L0201"),
+        "{missing_instance_dimensions:#?}"
+    );
+}
+
+#[test]
+fn single_bit_ports_on_instance_arrays_use_the_innermost_instance_dimension_as_bits() {
+    let valid_one_dimensional = analyze(
+        "module child (input i, output o) {\n    always { o = i; }\n}\nmodule top (input i[8], output o[8]) {\n    child c[8] (.i(i), .o(o))\n}\n",
+    );
+    assert!(
+        !contains_code(&valid_one_dimensional, "L0201"),
+        "{valid_one_dimensional:#?}"
+    );
+
+    let valid_two_dimensional = analyze(
+        "module child (input i, output o) {\n    always { o = i; }\n}\nmodule top (input i[4][8], output o[4][8]) {\n    child c[4][8] (.i(i), .o(o))\n}\n",
+    );
+    assert!(
+        !contains_code(&valid_two_dimensional, "L0201"),
+        "{valid_two_dimensional:#?}"
+    );
+
+    let invalid_size = analyze(
+        "module child (input i, output o) {\n    always { o = i; }\n}\nmodule top (input i[4], output o[8]) {\n    child c[8] (.i(i), .o(o))\n}\n",
+    );
+    assert!(contains_code(&invalid_size, "L0201"), "{invalid_size:#?}");
 }
 
 #[test]
@@ -334,11 +459,63 @@ fn driver_read_only_and_latch_rules_match_reference_diagnostics() {
         "{inout_mismatch:#?}"
     );
 
-    let partial_assignment =
-        analyze("module top (output value[8]) {\n    always {\n        value[0] = 1\n    }\n}\n");
+    let partial_assignment = analyze(
+        "module top (output value[16]) {\n    always {\n        value[7:0] = 8d1\n    }\n}\n",
+    );
     assert!(
-        !contains_code(&partial_assignment, "L0513"),
+        contains_code(&partial_assignment, "L0515"),
         "{partial_assignment:#?}"
+    );
+    let partial_mask = partial_assignment
+        .iter()
+        .find(|diagnostic| diagnostic.code == "L0515")
+        .expect("partial-driver diagnostic");
+    assert!(partial_mask.message.contains("0000000011111111"));
+
+    let complete_slices = analyze(
+        "module top (output value[16]) {\n    always {\n        value[7:0] = 8d1\n        value[15:8] = 8d2\n    }\n}\n",
+    );
+    assert!(
+        !contains_code(&complete_slices, "L0515"),
+        "{complete_slices:#?}"
+    );
+    assert!(
+        !contains_code(&complete_slices, "L0513"),
+        "{complete_slices:#?}"
+    );
+
+    let partial_read = analyze(
+        "module top (output result[8]) {\n    sig value[16]\n    always {\n        value[7:0] = 8d1\n        result = value[15:8]\n    }\n}\n",
+    );
+    assert!(contains_code(&partial_read, "L0514"), "{partial_read:#?}");
+
+    let struct_member_flow = analyze(
+        "module top (output o) {\n    struct color { red[8], green[8] }\n    sig colors[2]<color>\n    always {\n        colors[1].red = 8d1\n        o = colors[1].green[0]\n    }\n}\n",
+    );
+    assert!(
+        contains_code(&struct_member_flow, "L0515"),
+        "{struct_member_flow:#?}"
+    );
+    assert!(
+        contains_code(&struct_member_flow, "L0514"),
+        "{struct_member_flow:#?}"
+    );
+
+    let dynamic_index = analyze(
+        "module top (input index[3]) {\n    sig value[8]\n    always { value[index] = 1; }\n}\n",
+    );
+    assert!(contains_code(&dynamic_index, "L0513"), "{dynamic_index:#?}");
+
+    let repeat_coverage = analyze(
+        "module top (output value[4]) {\n    always {\n        repeat(i, 4) {\n            value[i] = 1\n        }\n    }\n}\n",
+    );
+    assert!(
+        !contains_code(&repeat_coverage, "L0515"),
+        "{repeat_coverage:#?}"
+    );
+    assert!(
+        !contains_code(&repeat_coverage, "L0513"),
+        "{repeat_coverage:#?}"
     );
 
     let internal_high_impedance = analyze(
@@ -384,11 +561,38 @@ fn naming_enum_struct_and_struct_literal_rules_are_checked() {
 }
 
 #[test]
-fn flatten_rejects_struct_values_despite_reference_support() {
-    let diagnostics = analyze(
-        "module top () {\n    struct color { red[8], green[8] }\n    const COLOR = <color>(.red(8d1), .green(8d2))\n    const FLAT = $flatten(COLOR)\n}\n",
+fn flatten_uses_systemverilog_packed_struct_member_order() {
+    let mut scope = Scope::default();
+    scope.add_struct(StructType {
+        id: 1,
+        name: "color".to_owned(),
+        members: vec![
+            StructMember {
+                name: "red".to_owned(),
+                width: Width::Bits(8),
+                signed: false,
+            },
+            StructMember {
+                name: "green".to_owned(),
+                width: Width::Bits(8),
+                signed: false,
+            },
+        ],
+    });
+
+    let (flat, diagnostics) =
+        evaluate_in_scope("$flatten(<color>(.red(8d1), .green(8d2)))", &scope);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(flat.width(), Width::Bits(16));
+    assert_eq!(integer(&flat), BigInt::from(0x0102));
+
+    let (flat_array, diagnostics) = evaluate_in_scope(
+        "$flatten({<color>(.red(8d1), .green(8d2)), <color>(.red(8d3), .green(8d4))})",
+        &scope,
     );
-    assert!(contains_code(&diagnostics, "L0204"), "{diagnostics:#?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(flat_array.width(), Width::Bits(32));
+    assert_eq!(integer(&flat_array), BigInt::from(0x01020304u32));
 }
 
 #[test]

@@ -8,7 +8,7 @@ use crate::db::{Direction, ModuleRef, ParamEnv};
 use crate::eval::EvalScope;
 use crate::scope::Scope;
 use crate::signature::{module_interface, module_signature};
-use crate::value::{Constness, ExprInfo, Width};
+use crate::value::{Constness, ExprInfo, Value, Width};
 
 use super::{CheckContext, DUPLICATE_BODY_NAME, INVALID_DIMENSIONS, SignalKind};
 
@@ -37,6 +37,7 @@ struct ConnectionEntry {
 struct ParameterEntry {
     name: String,
     default: Option<ExprInfo>,
+    test_only: bool,
     constraint: Option<String>,
 }
 
@@ -112,6 +113,7 @@ impl CheckContext<'_> {
                         .map(|param| ParameterEntry {
                             name: param.name.clone(),
                             default: param.default.clone(),
+                            test_only: param.test_only,
                             constraint: param.constraint.clone(),
                         })
                         .collect::<Vec<_>>(),
@@ -130,6 +132,7 @@ impl CheckContext<'_> {
                                 .default
                                 .clone()
                                 .map(|value| ExprInfo::new(value, Constness::Constant)),
+                            test_only: false,
                             constraint: None,
                         })
                         .collect(),
@@ -161,6 +164,18 @@ impl CheckContext<'_> {
                 explicit_parameters.insert(parameter.name.clone(), connection.range);
                 self.connection_value(connection)
             } else if let Some(default) = &parameter.default {
+                if parameter.test_only {
+                    self.emit(
+                        instance_range,
+                        Severity::Error,
+                        MISSING_PARAMETER,
+                        format!(
+                            "Missing required parameter '{}' on module '{module_name}'",
+                            parameter.name
+                        ),
+                        Vec::new(),
+                    );
+                }
                 default.clone()
             } else {
                 self.emit(
@@ -175,10 +190,25 @@ impl CheckContext<'_> {
                 );
                 ExprInfo::undefined(Width::Unknown, Constness::Fixed)
             };
-            if let Some(default) = &parameter.default
-                && !value.is_poisoned()
-                && !parameter_width_compatible(&array_sizes, &default.width(), &value.width())
-            {
+            let compatibility_sizes = connected
+                .filter(|connection| connection.inherited)
+                .map_or(array_sizes.as_slice(), |_| &[]);
+            let incompatible = if value.is_poisoned() {
+                false
+            } else if let Some(default) = &parameter.default {
+                !parameter_width_compatible(compatibility_sizes, &default.width(), &value.width())
+            } else if connected.is_some() {
+                let actual_width = value.width();
+                let width = if compatibility_sizes.is_empty() {
+                    Some(&actual_width)
+                } else {
+                    strip_instance_dimensions(&actual_width, compatibility_sizes)
+                };
+                width.is_none_or(|width| !width.is_simple())
+            } else {
+                false
+            };
+            if incompatible {
                 self.emit(
                     connected.map_or(instance_range, |connection| connection.range),
                     Severity::Error,
@@ -190,6 +220,9 @@ impl CheckContext<'_> {
             values.push((parameter.name.clone(), value));
         }
 
+        let instance_params =
+            instance_parameter_envs(&values, &parameters, &param_connections, &array_sizes);
+
         for parameter in &parameters {
             let Some(constraint) = &parameter.constraint else {
                 continue;
@@ -200,35 +233,74 @@ impl CheckContext<'_> {
             let Some(expression) = parse_expression(constraint) else {
                 continue;
             };
-            let mut constraint_scope = Scope::new(self.scope.globals().clone());
-            for (name, value) in &values {
-                constraint_scope.add_param(name.clone(), value.clone());
-            }
-            let mut eval_diagnostics = Vec::new();
-            let result =
-                crate::eval::evaluate(&expression, &constraint_scope, &mut eval_diagnostics);
-            for diagnostic in eval_diagnostics {
-                self.emit_eval_diagnostic(diagnostic);
-            }
-            if !result.is_poisoned()
-                && result.constness.is_known()
-                && result.value.logical_truth() == crate::value::Bit::B0
-            {
-                self.emit(
-                    range,
-                    Severity::Error,
-                    PARAMETER_CONSTRAINT,
-                    format!(
-                        "Parameter '{}' does not satisfy its constraint",
-                        parameter.name
-                    ),
-                    Vec::new(),
-                );
+            for env_values in &instance_params {
+                let mut constraint_scope = Scope::new(self.scope.globals().clone());
+                for (name, value) in env_values {
+                    constraint_scope.add_param(name.clone(), value.clone());
+                }
+                let mut eval_diagnostics = Vec::new();
+                let result =
+                    crate::eval::evaluate(&expression, &constraint_scope, &mut eval_diagnostics);
+                for diagnostic in eval_diagnostics {
+                    self.emit_eval_diagnostic(diagnostic);
+                }
+                if !result.is_poisoned()
+                    && result.constness.is_known()
+                    && result.value.logical_truth() == crate::value::Bit::B0
+                {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        PARAMETER_CONSTRAINT,
+                        format!(
+                            "Parameter '{}' does not satisfy its constraint",
+                            parameter.name
+                        ),
+                        Vec::new(),
+                    );
+                    break;
+                }
             }
         }
-        let env = ParamEnv::new(self.db, values.clone());
-        let interface = external_interface
-            .unwrap_or_else(|| module_interface(self.db, self.project, module_ref, env).clone());
+        let mut interfaces = if let Some(interface) = external_interface {
+            vec![interface]
+        } else {
+            instance_params
+                .iter()
+                .map(|values| {
+                    module_interface(
+                        self.db,
+                        self.project,
+                        module_ref,
+                        ParamEnv::new(self.db, values.clone()),
+                    )
+                    .clone()
+                })
+                .collect()
+        };
+        let interface = interfaces.remove(0);
+        for other in &interfaces {
+            for port in &interface.ports {
+                if other
+                    .ports
+                    .iter()
+                    .find(|other_port| other_port.name == port.name)
+                    .is_some_and(|other_port| other_port.width != port.width)
+                {
+                    self.emit(
+                        instance_range,
+                        Severity::Error,
+                        INVALID_DIMENSIONS,
+                        format!(
+                            "Instance array parameter values produce incompatible widths for port '{}'",
+                            port.name
+                        ),
+                        Vec::new(),
+                    );
+                    break;
+                }
+            }
+        }
 
         for connection in port_connections.values() {
             if !interface
@@ -250,12 +322,7 @@ impl CheckContext<'_> {
         }
 
         for port in &interface.ports {
-            let width = array_sizes
-                .iter()
-                .rev()
-                .fold(port.width.clone(), |width, size| {
-                    Width::Array(*size, Box::new(width))
-                });
+            let width = instance_port_width(&array_sizes, &port.width);
             let connected = port_connections.contains_key(&port.name)
                 || self
                     .wired_instance_ports
@@ -392,38 +459,31 @@ impl CheckContext<'_> {
                     self.record_write(&port_name, connection.range);
                 }
             }
-            let expected = array_sizes
-                .iter()
-                .rev()
-                .fold(port.width.clone(), |width, size| {
-                    Width::Array(*size, Box::new(width))
-                });
-            let assignment_width = if port.direction != Direction::InOut
-                && !array_sizes.is_empty()
-                && port.width.is_simple()
-                && actual.width().is_simple()
-            {
-                let bit_count = expected
-                    .bit_count()
-                    .and_then(|width| u32::try_from(width).ok());
-                bit_count.map(Width::Bits).unwrap_or(Width::UnknownBits)
-            } else {
-                expected.clone()
-            };
-            self.check_width_assignment(
-                &assignment_width,
-                &actual,
-                connection.value.as_ref(),
-                connection.range,
-                "Port connection",
-            );
+            if array_sizes.is_empty() || connection.inherited {
+                self.check_width_assignment(
+                    &port.width,
+                    &actual,
+                    connection.value.as_ref(),
+                    connection.range,
+                    "Port connection",
+                );
+            } else if !instance_array_port_compatible(&array_sizes, &port.width, &actual.width()) {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    INVALID_DIMENSIONS,
+                    format!("Port '{}' has an incompatible width", port.name),
+                    Vec::new(),
+                );
+            }
         }
         self.end_driver_source(previous_driver_source);
 
         self.facts.instances.push(super::InstanceFact {
             module_name,
             instance_name: instance_text,
-            params: values,
+            params: instance_params.first().cloned().unwrap_or(values),
+            instance_params,
             array_sizes,
             start: u32::from(instance_range.start()),
             end: u32::from(instance_range.end()),
@@ -595,7 +655,7 @@ fn parameter_width_compatible(
     default_width: &Width,
     actual_width: &Width,
 ) -> bool {
-    let parameter_width = if array_sizes.is_empty() || actual_width.is_simple() {
+    let parameter_width = if array_sizes.is_empty() {
         actual_width
     } else {
         let Some(width) = strip_instance_dimensions(actual_width, array_sizes) else {
@@ -609,6 +669,123 @@ fn parameter_width_compatible(
         }
         _ => default_width.can_assign(parameter_width),
     }
+}
+
+fn instance_port_width(array_sizes: &[u32], port_width: &Width) -> Width {
+    let mut sizes = array_sizes.to_vec();
+    let width = if port_width == &Width::Bits(1) {
+        sizes
+            .pop()
+            .map(Width::Bits)
+            .unwrap_or_else(|| port_width.clone())
+    } else {
+        port_width.clone()
+    };
+    sizes
+        .iter()
+        .rev()
+        .fold(width, |width, size| Width::Array(*size, Box::new(width)))
+}
+
+fn instance_array_port_compatible(
+    array_sizes: &[u32],
+    port_width: &Width,
+    actual_width: &Width,
+) -> bool {
+    if array_sizes.is_empty() {
+        return port_width.can_assign(actual_width);
+    }
+    if port_width == &Width::Bits(1) {
+        let Some((last_size, prefix)) = array_sizes.split_last() else {
+            return port_width.can_assign(actual_width);
+        };
+        let Some(actual) = strip_instance_dimensions(actual_width, prefix) else {
+            return false;
+        };
+        let residual = match actual {
+            Width::Bits(size) if *size == *last_size => Width::Bits(1),
+            Width::Array(size, element) if *size == *last_size => (**element).clone(),
+            _ => return false,
+        };
+        return port_width.can_assign(&residual);
+    }
+    let Some(actual) = strip_instance_dimensions(actual_width, array_sizes) else {
+        return false;
+    };
+    port_width.can_assign(actual)
+}
+
+fn instance_parameter_envs(
+    values: &[(String, ExprInfo)],
+    parameters: &[ParameterEntry],
+    connections: &HashMap<String, ConnectionEntry>,
+    array_sizes: &[u32],
+) -> Vec<Vec<(String, ExprInfo)>> {
+    if array_sizes.is_empty() {
+        return vec![values.to_vec()];
+    }
+    let split_values: HashMap<_, _> = parameters
+        .iter()
+        .filter_map(|parameter| {
+            let connection = connections.get(&parameter.name)?;
+            if connection.inherited {
+                return None;
+            }
+            let value = values
+                .iter()
+                .find(|(name, _)| name == &parameter.name)?
+                .1
+                .clone();
+            Some((
+                parameter.name.clone(),
+                split_instance_parameter(&value, array_sizes)?,
+            ))
+        })
+        .collect();
+    let Some(instance_count) = split_values.values().next().map(Vec::len) else {
+        return vec![values.to_vec()];
+    };
+    (0..instance_count)
+        .map(|index| {
+            values
+                .iter()
+                .map(|(name, value)| {
+                    let value = split_values
+                        .get(name)
+                        .and_then(|values| values.get(index))
+                        .cloned()
+                        .unwrap_or_else(|| value.clone());
+                    (name.clone(), value)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn split_instance_parameter(value: &ExprInfo, array_sizes: &[u32]) -> Option<Vec<ExprInfo>> {
+    fn split(value: &Value, array_sizes: &[u32]) -> Option<Vec<Value>> {
+        let Some((size, remaining)) = array_sizes.split_first() else {
+            return Some(vec![value.clone()]);
+        };
+        let Value::Array(values) = value else {
+            return None;
+        };
+        if values.len() != *size as usize {
+            return None;
+        }
+        values.iter().try_fold(Vec::new(), |mut all, value| {
+            all.extend(split(value, remaining)?);
+            Some(all)
+        })
+    }
+
+    let constness = value.constness;
+    split(&value.value, array_sizes).map(|values| {
+        values
+            .into_iter()
+            .map(|value| ExprInfo::new(value, constness))
+            .collect()
+    })
 }
 
 fn strip_instance_dimensions<'a>(width: &'a Width, sizes: &[u32]) -> Option<&'a Width> {

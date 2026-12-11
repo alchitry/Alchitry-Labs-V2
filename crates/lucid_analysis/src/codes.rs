@@ -18,6 +18,7 @@ pub const INVALID_CONSTANT: &str = "L0202";
 pub const INVALID_BOUNDS: &str = "L0203";
 pub const INVALID_FUNCTION: &str = "L0204";
 pub const WIDTH_TRUNCATION: &str = "L0205";
+pub const WIDTH_DIMENSION_DEPRECATED: &str = "L0206";
 pub const DECLARATION_NAME_CASE: &str = "L0301";
 pub const DUPLICATE_BODY_NAME: &str = "L0302";
 pub const WRITE_READ_ONLY: &str = "L0303";
@@ -42,6 +43,7 @@ pub const INSTANCE_OUTPUT_UNCONNECTED: &str = "L0511";
 pub const MULTIPLE_DRIVERS: &str = "L0512";
 pub const LATCH_IN_ALWAYS: &str = "L0513";
 pub const READ_BEFORE_WRITE: &str = "L0514";
+pub const PARTIAL_DRIVER: &str = "L0515";
 
 pub fn syntax_error_code(message: &str) -> &'static str {
     if message.contains("not supported; use a Python testbench") {

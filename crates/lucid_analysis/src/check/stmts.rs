@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::eval::{EvalDiagnostic, evaluate};
+use crate::eval::{EvalScope, evaluate};
 use crate::value::{BitList, Constness, ExprInfo, Value, Width};
 use alchitry_diagnostics::Severity;
 use lucid_syntax::ast;
@@ -9,14 +9,33 @@ use num_traits::ToPrimitive;
 
 use super::{
     AlwaysFlow, CheckContext, INVALID_CONSTANT, INVALID_DIMENSIONS, INVALID_STATEMENT,
-    SignalAccess, SignalKind,
+    PartialDrive, SignalAccess, SignalKind,
 };
+
+const MAX_TRACKED_BITS: usize = 1 << 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BitCoverage {
+    #[default]
+    No,
+    Maybe,
+    Yes,
+}
 
 #[derive(Clone, Default)]
 struct FlowState {
-    definitely_written: HashSet<String>,
-    possibly_written: HashSet<String>,
+    coverage: HashMap<String, Vec<BitCoverage>>,
     reads_before_write: Vec<SignalAccess>,
+    loop_values: HashMap<String, BigInt>,
+}
+
+struct SelectedBits {
+    name: String,
+    width: usize,
+    bits: Vec<(usize, usize)>,
+    coarse: bool,
+    certain: bool,
+    covers_full: bool,
 }
 
 impl CheckContext<'_> {
@@ -32,35 +51,56 @@ impl CheckContext<'_> {
             .map(|write| write.name.clone())
             .collect();
         let flow = if let Some(block) = always.block() {
+            let checked_widths = self.check_block(block.clone());
+            let previous_widths = std::mem::replace(&mut self.widths, checked_widths);
             let flow = self.flow_block(&block, FlowState::default(), &initialized);
-            self.check_block(block);
+            self.widths = previous_widths;
             flow
         } else {
             FlowState::default()
         };
-        let latches = flow
-            .possibly_written
-            .difference(&flow.definitely_written)
-            .filter_map(|name| {
-                if !self.facts.signals.iter().any(|signal| {
-                    signal.name == *name
-                        && matches!(signal.kind, SignalKind::Sig | SignalKind::Output)
-                }) {
-                    return None;
-                }
-                self.facts
-                    .writes
+        let mut latches = Vec::new();
+        let mut partial_driving = Vec::new();
+        for (name, coverage) in &flow.coverage {
+            if coverage.iter().all(|bit| *bit == BitCoverage::No) {
+                continue;
+            }
+            if !self.facts.signals.iter().any(|signal| {
+                signal.name == *name && matches!(signal.kind, SignalKind::Sig | SignalKind::Output)
+            }) {
+                continue;
+            }
+            let Some(access) = self
+                .facts
+                .writes
+                .iter()
+                .find(|write| write.source == source && write.name == *name)
+                .cloned()
+            else {
+                continue;
+            };
+            if coverage.contains(&BitCoverage::No) {
+                let mask = coverage
                     .iter()
-                    .find(|write| write.source == source && write.name == *name)
-                    .cloned()
-            })
-            .collect();
+                    .rev()
+                    .map(|bit| match bit {
+                        BitCoverage::No => '0',
+                        BitCoverage::Maybe => 'x',
+                        BitCoverage::Yes => '1',
+                    })
+                    .collect();
+                partial_driving.push(PartialDrive { access, mask });
+            } else if coverage.contains(&BitCoverage::Maybe) {
+                latches.push(access);
+            }
+        }
         let range = always.syntax().text_range();
         self.facts.always.push(AlwaysFlow {
             source,
             start: u32::from(range.start()),
             end: u32::from(range.end()),
             latches,
+            partial_driving,
             read_before_write: flow.reads_before_write,
         });
         self.end_driver_source(previous_source);
@@ -92,10 +132,7 @@ impl CheckContext<'_> {
                 }
                 if let Some(target) = assign.target() {
                     state = self.flow_read_selection_indices(&target, state, initialized);
-                    if let Some(name) = target.names().next().map(|name| name.text()) {
-                        state.definitely_written.insert(name.clone());
-                        state.possibly_written.insert(name);
-                    }
+                    state = self.flow_write_signal(&target, state);
                 }
                 state
             }
@@ -157,7 +194,8 @@ impl CheckContext<'_> {
                     state = self.flow_read_expr(expression, state, initialized);
                 }
                 let base = state.clone();
-                let loop_name = if expressions.len() > 1 {
+                let has_loop_variable = expressions.len() > 1;
+                let loop_name = if has_loop_variable {
                     match &expressions[0] {
                         ast::Expr::Signal(signal) => signal.name().map(|name| name.text()),
                         _ => None,
@@ -165,17 +203,49 @@ impl CheckContext<'_> {
                 } else {
                     None
                 };
-                if let (Some(name), Some(block)) = (loop_name, repeat.block()) {
-                    let body = self.flow_block(&block, base.clone(), initialized);
-                    let _ = name;
-                    if repeat_count_positive(self, &expressions) {
-                        body
+                if let Some(block) = repeat.block() {
+                    let (count_expr, start_expr, step_expr) = if has_loop_variable {
+                        (expressions.get(1), expressions.get(2), expressions.get(3))
                     } else {
+                        (expressions.first(), None, None)
+                    };
+                    let count = count_expr
+                        .and_then(|expression| self.constant_index(expression, &base.loop_values));
+                    let start = start_expr.map_or(Some(0), |expression| {
+                        self.constant_index(expression, &base.loop_values)
+                    });
+                    let step = step_expr.map_or(Some(1), |expression| {
+                        self.constant_index(expression, &base.loop_values)
+                    });
+                    if let (Some(name), Some(count), Some(start), Some(step)) =
+                        (loop_name, count, start, step)
+                        && count > 0
+                        && count <= 1024
+                    {
+                        let mut result = base.clone();
+                        for iteration in 0..count {
+                            let Some(value) = step
+                                .checked_mul(iteration)
+                                .and_then(|offset| start.checked_add(offset))
+                            else {
+                                break;
+                            };
+                            let wrapped = BitList::from_bigint(&BigInt::from(value), 32, false)
+                                .to_bigint(false)
+                                .unwrap_or_default();
+                            result.loop_values.insert(name.clone(), wrapped);
+                            result = self.flow_block(&block, result, initialized);
+                        }
+                        result.loop_values = base.loop_values;
+                        result
+                    } else if !has_loop_variable && count.is_some_and(|count| count > 0) {
+                        self.flow_block(&block, base, initialized)
+                    } else if count.is_some_and(|count| count <= 0) {
+                        base
+                    } else {
+                        let body = self.flow_block(&block, base.clone(), initialized);
                         merge_branches(base, body)
                     }
-                } else if let Some(block) = repeat.block() {
-                    let body = self.flow_block(&block, base.clone(), initialized);
-                    merge_branches(base, body)
                 } else {
                     state
                 }
@@ -191,8 +261,7 @@ impl CheckContext<'_> {
                 if let Some(expression) = signal.init() {
                     state = self.flow_read_expr(&expression, state, initialized);
                     if let Some(name) = signal.name().map(|name| name.text()) {
-                        state.definitely_written.insert(name.clone());
-                        state.possibly_written.insert(name);
+                        state = self.flow_write_name(&name, state);
                     }
                 }
                 state
@@ -211,27 +280,28 @@ impl CheckContext<'_> {
             .descendants()
             .filter_map(ast::Signal::cast)
         {
-            let names: Vec<_> = signal.names().map(|name| name.text()).collect();
-            let Some(name) = names.first() else {
+            let Some(selected) = self.selected_bits(&signal, &state.loop_values) else {
                 continue;
-            };
-            let full_name = names.join(".");
-            let name = if self.widths.contains_key(&full_name) {
-                full_name
-            } else {
-                name.clone()
             };
             if self
                 .facts
                 .signals
                 .iter()
-                .any(|symbol| symbol.name == name && symbol.kind == SignalKind::Sig)
-                && !initialized.contains(&name)
-                && !state.definitely_written.contains(&name)
+                .any(|symbol| symbol.name == selected.name && symbol.kind == SignalKind::Sig)
+                && !initialized.contains(&selected.name)
             {
+                let coverage = state.coverage.get(&selected.name);
+                let all_written = selected.bits.iter().all(|(index, _)| {
+                    coverage
+                        .and_then(|coverage| coverage.get(*index))
+                        .is_some_and(|bit| *bit == BitCoverage::Yes)
+                });
+                if all_written {
+                    continue;
+                }
                 let range = signal.syntax().text_range();
                 state.reads_before_write.push(SignalAccess {
-                    name: name.clone(),
+                    name: selected.name,
                     start: u32::from(range.start()),
                     end: u32::from(range.end()),
                     source: self.current_source,
@@ -239,6 +309,363 @@ impl CheckContext<'_> {
             }
         }
         state
+    }
+
+    fn flow_write_signal(&self, signal: &ast::Signal, mut state: FlowState) -> FlowState {
+        let Some(selected) = self.selected_bits(signal, &state.loop_values) else {
+            return state;
+        };
+        let coverage = state
+            .coverage
+            .entry(selected.name)
+            .or_insert_with(|| vec![BitCoverage::No; selected.width]);
+        if coverage.len() != selected.width {
+            *coverage = vec![BitCoverage::No; selected.width];
+        }
+        if selected.coarse {
+            let status = if selected.covers_full {
+                BitCoverage::Yes
+            } else {
+                BitCoverage::Maybe
+            };
+            if status == BitCoverage::Yes || coverage[0] != BitCoverage::Yes {
+                coverage[0] = status;
+            }
+            return state;
+        }
+        for (index, _) in selected.bits {
+            if let Some(status) = coverage.get_mut(index) {
+                if selected.certain {
+                    *status = BitCoverage::Yes;
+                } else if *status != BitCoverage::Yes {
+                    *status = BitCoverage::Maybe;
+                }
+            }
+        }
+        state
+    }
+
+    fn flow_write_name(&self, name: &str, mut state: FlowState) -> FlowState {
+        let width = self.widths.get(name);
+        let bit_count = width.and_then(|width| width_bit_count(width, &self.scope));
+        let (size, coarse) = match bit_count {
+            Some(size) if size <= MAX_TRACKED_BITS as u64 => (size as usize, false),
+            _ => (1, true),
+        };
+        let coverage = state
+            .coverage
+            .entry(name.to_owned())
+            .or_insert_with(|| vec![BitCoverage::No; size]);
+        if coverage.len() != size {
+            *coverage = vec![BitCoverage::No; size];
+        }
+        if coarse {
+            coverage[0] = BitCoverage::Yes;
+        } else {
+            coverage.fill(BitCoverage::Yes);
+        }
+        state
+    }
+
+    fn selected_bits(
+        &self,
+        signal: &ast::Signal,
+        loop_values: &HashMap<String, BigInt>,
+    ) -> Option<SelectedBits> {
+        let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+        if names.is_empty() {
+            return None;
+        }
+        let registered_path_len = (1..=names.len())
+            .rev()
+            .find(|length| self.widths.contains_key(&names[..*length].join(".")))
+            .unwrap_or(1);
+        let name = names[..registered_path_len].join(".");
+        let mut current_width = self.widths.get(&name)?.clone();
+        let bit_count = width_bit_count(&current_width, &self.scope);
+        let coarse = bit_count.is_none_or(|size| size > MAX_TRACKED_BITS as u64);
+        let width = if coarse { 1 } else { bit_count? as usize };
+        let mut bits = if coarse {
+            vec![(0, 0)]
+        } else {
+            (0..width).map(|index| (index, index)).collect()
+        };
+        let mut certain = !coarse;
+        let mut covers_full = true;
+        let mut name_index = 0;
+        for child in signal.syntax().children() {
+            if let Some(path_name) = ast::Name::cast(child.clone()) {
+                name_index += 1;
+                if name_index > registered_path_len {
+                    covers_full = false;
+                    self.select_struct_member(
+                        &path_name.text(),
+                        &mut current_width,
+                        &mut bits,
+                        coarse,
+                        &mut certain,
+                    );
+                }
+            } else if let Some(selection) = ast::BitSelection::cast(child) {
+                covers_full = false;
+                self.select_bit_ranges(
+                    &selection,
+                    &mut current_width,
+                    &mut bits,
+                    coarse,
+                    &mut certain,
+                    loop_values,
+                );
+            }
+        }
+        Some(SelectedBits {
+            name,
+            width,
+            bits,
+            coarse,
+            certain,
+            covers_full,
+        })
+    }
+
+    fn select_struct_member(
+        &self,
+        name: &str,
+        current_width: &mut Width,
+        bits: &mut Vec<(usize, usize)>,
+        coarse: bool,
+        certain: &mut bool,
+    ) {
+        let Width::Struct(id) = current_width else {
+            *certain = false;
+            return;
+        };
+        let Some(struct_type) = self.scope.struct_type(*id) else {
+            *certain = false;
+            return;
+        };
+        let Some(index) = struct_type
+            .members
+            .iter()
+            .position(|member| member.name == name)
+        else {
+            *certain = false;
+            return;
+        };
+        let member_width = struct_type.members[index].width.clone();
+        if !coarse {
+            let Some(member_size) = width_bit_count(&member_width, &self.scope) else {
+                *certain = false;
+                *current_width = member_width;
+                return;
+            };
+            let Some(offset) = struct_type.members[index + 1..]
+                .iter()
+                .try_fold(0u64, |offset, member| {
+                    offset.checked_add(width_bit_count(&member.width, &self.scope)?)
+                })
+            else {
+                *certain = false;
+                *current_width = member_width;
+                return;
+            };
+            let Some(end) = offset.checked_add(member_size) else {
+                *certain = false;
+                *current_width = member_width;
+                return;
+            };
+            bits.retain(|(_, local)| *local as u64 >= offset && (*local as u64) < end);
+            for (_, local) in bits {
+                *local = (*local as u64 - offset) as usize;
+            }
+        } else {
+            *certain = false;
+        }
+        *current_width = member_width;
+    }
+
+    fn select_bit_ranges(
+        &self,
+        selection: &ast::BitSelection,
+        current_width: &mut Width,
+        bits: &mut Vec<(usize, usize)>,
+        coarse: bool,
+        certain: &mut bool,
+        loop_values: &HashMap<String, BigInt>,
+    ) {
+        for index in selection.array_indices() {
+            let Some(expression) = index.expr() else {
+                *certain = false;
+                continue;
+            };
+            let current_size = match current_width {
+                Width::Bits(size) => Some(*size),
+                Width::Array(size, _) => Some(*size),
+                _ => None,
+            };
+            let element_width = match current_width {
+                Width::Array(_, element) | Width::UnknownArray(element) => (**element).clone(),
+                Width::Bits(_) | Width::UnknownBits => Width::Bits(1),
+                Width::Struct(_) | Width::Unknown => Width::Unknown,
+            };
+            let element_bits = width_bit_count(&element_width, &self.scope).unwrap_or(1) as usize;
+            let raw_index = self.constant_index(&expression, loop_values);
+            let ranges = match (current_size, raw_index) {
+                (Some(size), Some(index)) => normalize_index(index, size as usize)
+                    .map(|index| vec![(index * element_bits, (index + 1) * element_bits)])
+                    .unwrap_or_default(),
+                (Some(size), None) => {
+                    *certain = false;
+                    (0..size as usize)
+                        .map(|index| (index * element_bits, (index + 1) * element_bits))
+                        .collect()
+                }
+                (None, _) => {
+                    *certain = false;
+                    vec![(0, usize::MAX)]
+                }
+            };
+            select_ranges(bits, &ranges);
+            if coarse {
+                *certain = false;
+            }
+            *current_width = element_width;
+        }
+        for selector in selection.const_selectors() {
+            let expressions: Vec<_> = selector.exprs().collect();
+            let size = current_width
+                .array_size()
+                .or_else(|| match current_width {
+                    Width::Bits(size) => Some(*size),
+                    _ => None,
+                })
+                .map(|size| size as usize);
+            match expressions.as_slice() {
+                [index] => {
+                    let value = self.constant_index(index, loop_values);
+                    let ranges = match (value, size) {
+                        (Some(index), Some(size)) => normalize_index(index, size)
+                            .map(|index| vec![(index, index + 1)])
+                            .unwrap_or_default(),
+                        (None, Some(size)) => {
+                            *certain = false;
+                            (0..size).map(|index| (index, index + 1)).collect()
+                        }
+                        (_, None) => {
+                            *certain = false;
+                            vec![(0, usize::MAX)]
+                        }
+                    };
+                    select_ranges(bits, &ranges);
+                    *current_width = Width::Bits(1);
+                }
+                [high, low] => {
+                    let high_value = self.constant_index(high, loop_values);
+                    let low_value = self.constant_index(low, loop_values);
+                    match (high_value, low_value, size) {
+                        (Some(high), Some(low), Some(size)) => {
+                            let Some((high, low)) = normalize_index(high, size)
+                                .zip(normalize_index(low, size))
+                                .filter(|(high, low)| high >= low)
+                            else {
+                                bits.clear();
+                                continue;
+                            };
+                            select_ranges(bits, &[(low, high + 1)]);
+                            *current_width = Width::Bits((high - low + 1) as u32);
+                        }
+                        (Some(_), Some(_), None) => {
+                            *certain = false;
+                        }
+                        _ => {
+                            *certain = false;
+                        }
+                    }
+                }
+                _ => *certain = false,
+            }
+            if coarse {
+                *certain = false;
+            }
+        }
+        for selector in selection.fixed_width_selectors() {
+            let expressions: Vec<_> = selector.exprs().collect();
+            let [start_expr, size_expr] = expressions.as_slice() else {
+                *certain = false;
+                continue;
+            };
+            let Some(size) = self
+                .constant_index(size_expr, loop_values)
+                .and_then(|size| usize::try_from(size).ok())
+            else {
+                *certain = false;
+                continue;
+            };
+            let dimension = current_width
+                .array_size()
+                .or_else(|| match current_width {
+                    Width::Bits(size) => Some(*size),
+                    _ => None,
+                })
+                .map(|size| size as usize);
+            let start = self.constant_index(start_expr, loop_values);
+            let ranges = match (dimension, start) {
+                (Some(dimension), Some(start)) => {
+                    let Some(start) = normalize_index(start, dimension) else {
+                        *certain = false;
+                        continue;
+                    };
+                    let low = if selector
+                        .direction()
+                        .is_some_and(|token| token.kind() == lucid_syntax::SyntaxKind::MINUS)
+                    {
+                        start.checked_sub(size.saturating_sub(1))
+                    } else {
+                        Some(start)
+                    };
+                    low.filter(|low| low.checked_add(size).is_some_and(|end| end <= dimension))
+                        .map(|low| vec![(low, low + size)])
+                        .unwrap_or_default()
+                }
+                (Some(dimension), None) if size <= dimension => {
+                    *certain = false;
+                    (0..=dimension - size)
+                        .map(|low| (low, low + size))
+                        .collect()
+                }
+                _ => {
+                    *certain = false;
+                    vec![(0, usize::MAX)]
+                }
+            };
+            select_ranges(bits, &ranges);
+            *current_width = Width::Bits(size as u32);
+            if coarse {
+                *certain = false;
+            }
+        }
+    }
+
+    fn constant_index(
+        &self,
+        expression: &ast::Expr,
+        loop_values: &HashMap<String, BigInt>,
+    ) -> Option<i64> {
+        let mut scope = self.scope.clone();
+        for (name, value) in loop_values {
+            scope.add_local(
+                vec![name.clone()],
+                ExprInfo::new(
+                    Value::Bits(BitList::from_bigint(value, 32, false)),
+                    Constness::Known,
+                ),
+            );
+        }
+        let mut diagnostics = Vec::new();
+        evaluate(expression, &scope, &mut diagnostics)
+            .value
+            .integer()?
+            .to_i64()
     }
 
     fn flow_read_selection_indices(
@@ -253,7 +680,7 @@ impl CheckContext<'_> {
         state
     }
 
-    pub(crate) fn check_block(&mut self, block: ast::Block) {
+    pub(crate) fn check_block(&mut self, block: ast::Block) -> HashMap<String, Width> {
         let scope = self.scope.clone();
         let widths = self.widths.clone();
         let declarations = self.declarations.clone();
@@ -261,10 +688,12 @@ impl CheckContext<'_> {
         for statement in block.statements() {
             self.check_always_stat(statement);
         }
+        let checked_widths = self.widths.clone();
         self.scope = scope;
         self.widths = widths;
         self.declarations = declarations;
         self.readonly = readonly;
+        checked_widths
     }
 
     fn check_case_block(&mut self, block: ast::CaseBlock) {
@@ -636,23 +1065,52 @@ impl CheckContext<'_> {
 }
 
 fn merge_branches(left: FlowState, right: FlowState) -> FlowState {
-    let definitely_written = left
-        .definitely_written
-        .intersection(&right.definitely_written)
+    let names: HashSet<_> = left
+        .coverage
+        .keys()
+        .chain(right.coverage.keys())
         .cloned()
         .collect();
-    let possibly_written = left
-        .possibly_written
-        .union(&right.possibly_written)
-        .cloned()
+    let coverage = names
+        .into_iter()
+        .map(|name| {
+            let left_bits = left
+                .coverage
+                .get(&name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let right_bits = right
+                .coverage
+                .get(&name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let len = left_bits.len().max(right_bits.len());
+            let merged = (0..len)
+                .map(|index| {
+                    let left = left_bits.get(index).copied().unwrap_or_default();
+                    let right = right_bits.get(index).copied().unwrap_or_default();
+                    if left == right {
+                        left
+                    } else {
+                        BitCoverage::Maybe
+                    }
+                })
+                .collect();
+            (name, merged)
+        })
         .collect();
     let mut reads_before_write = left.reads_before_write;
     reads_before_write.extend(right.reads_before_write);
     deduplicate_accesses(&mut reads_before_write);
+    let loop_values = left
+        .loop_values
+        .into_iter()
+        .filter(|(name, value)| right.loop_values.get(name) == Some(value))
+        .collect();
     FlowState {
-        definitely_written,
-        possibly_written,
+        coverage,
         reads_before_write,
+        loop_values,
     }
 }
 
@@ -666,18 +1124,49 @@ fn deduplicate_accesses(accesses: &mut Vec<SignalAccess>) {
     accesses.dedup();
 }
 
-fn repeat_count_positive(context: &CheckContext<'_>, expressions: &[ast::Expr]) -> bool {
-    if expressions.is_empty() {
-        return false;
+fn select_ranges(bits: &mut Vec<(usize, usize)>, ranges: &[(usize, usize)]) {
+    let mut selected = Vec::new();
+    for (root, local) in bits.iter().copied() {
+        for (start, end) in ranges {
+            if local >= *start && local < *end {
+                selected.push((root, local - start));
+            }
+        }
     }
-    let index = usize::from(expressions.len() > 1);
-    let mut diagnostics: Vec<EvalDiagnostic> = Vec::new();
-    let count = evaluate(&expressions[index], &context.scope, &mut diagnostics);
-    count
-        .constness
-        .is_known()
-        .then(|| count.value.integer())
-        .flatten()
-        .and_then(|value| value.to_i64())
-        .is_some_and(|count| count > 0)
+    *bits = selected;
+}
+
+fn normalize_index(index: i64, size: usize) -> Option<usize> {
+    let index = if index < 0 {
+        i64::try_from(size).ok()?.checked_add(index)?
+    } else {
+        index
+    };
+    usize::try_from(index).ok().filter(|index| *index < size)
+}
+
+fn width_bit_count(width: &Width, scope: &dyn EvalScope) -> Option<u64> {
+    fn count(width: &Width, scope: &dyn EvalScope, visited: &mut Vec<u32>) -> Option<u64> {
+        match width {
+            Width::Bits(width) => Some(u64::from(*width)),
+            Width::Array(size, element) => {
+                count(element, scope, visited)?.checked_mul(u64::from(*size))
+            }
+            Width::Struct(id) => {
+                if visited.contains(id) {
+                    return None;
+                }
+                let structure = scope.struct_type(*id)?;
+                visited.push(*id);
+                let size = structure.members.iter().try_fold(0u64, |total, member| {
+                    total.checked_add(count(&member.width, scope, visited)?)
+                });
+                visited.pop();
+                size
+            }
+            Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+        }
+    }
+
+    count(width, scope, &mut Vec::new())
 }

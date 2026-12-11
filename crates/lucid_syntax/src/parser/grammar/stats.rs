@@ -357,6 +357,9 @@ pub(crate) fn semi(parser: &mut Parser<'_>) {
         parser.eat_nls();
         parser.bump();
     } else if !parser.eat(SyntaxKind::NEWLINE) {
+        if parser.at_skip_nls(SyntaxKind::R_BRACE) {
+            return;
+        }
         parser.recover_balanced(
             "expected newline or ';'",
             TokenSet::new(&[SyntaxKind::NEWLINE, SyntaxKind::SEMICOLON]),

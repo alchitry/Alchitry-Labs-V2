@@ -32,8 +32,9 @@ fn four_state_bits_propagate_unknowns_through_boolean_operators() {
 fn widths_check_dimensions_truncation_and_merge() {
     let target = Width::Array(2, Box::new(Width::Bits(4)));
     let source = Width::Array(2, Box::new(Width::Bits(8)));
-    assert!(target.can_assign(&source));
+    assert!(!target.can_assign(&source));
     assert!(target.will_truncate(&source));
+    assert!(Width::Bits(4).can_assign(&Width::Bits(8)));
     assert_eq!(
         target.merge(&source),
         Some(Width::Array(2, Box::new(Width::Bits(8))))

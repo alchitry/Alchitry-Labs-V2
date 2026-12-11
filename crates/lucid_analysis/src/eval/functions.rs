@@ -226,42 +226,20 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
     fn flatten(
         &mut self,
         args: &[FunctionArg],
-        range: rowan::TextRange,
+        _range: rowan::TextRange,
         constness: Constness,
     ) -> ExprInfo {
         let FunctionArg::Value(value) = &args[0] else {
             return ExprInfo::poison();
         };
-        if !value.width().is_array() {
-            self.emit(
-                range,
-                Severity::Error,
-                "L0204",
-                "$flatten() requires an array value",
-            );
-            return ExprInfo::poison();
-        }
-        let Some(bit_width) = value
-            .width()
-            .bit_count()
+        let Some(bit_width) = flattened_bit_count(&value.width(), self.scope)
             .and_then(|width| u32::try_from(width).ok())
         else {
             return ExprInfo::undefined(Width::UnknownBits, constness);
         };
-        match flatten_value(&value.value) {
+        match flatten_value(&value.value, self.scope) {
             Some(bits) => ExprInfo::new(Value::Bits(BitList::new(bits, false)), constness),
-            None if matches!(value.value, Value::Undefined(_)) => {
-                ExprInfo::undefined(Width::Bits(bit_width), constness)
-            }
-            None => {
-                self.emit(
-                    range,
-                    Severity::Error,
-                    "L0204",
-                    "$flatten() cannot flatten structs",
-                );
-                ExprInfo::poison()
-            }
+            None => ExprInfo::undefined(Width::Bits(bit_width), constness),
         }
     }
 
@@ -396,12 +374,27 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         _range: rowan::TextRange,
         constness: Constness,
     ) -> ExprInfo {
-        let Some(numerator) = self.constant_arg(&args[0], expressions[0].syntax().text_range())
-        else {
+        let signed = matches!(
+            (&args[0], &args[1]),
+            (FunctionArg::Value(numerator), FunctionArg::Value(denominator))
+                if matches!(
+                    (&numerator.value, &denominator.value),
+                    (Value::Bits(numerator), Value::Bits(denominator))
+                        if numerator.signed && denominator.signed
+                )
+        );
+        let Some(numerator) = self.constant_arg_with_signed(
+            &args[0],
+            expressions[0].syntax().text_range(),
+            Some(signed),
+        ) else {
             return ExprInfo::poison();
         };
-        let Some(denominator) = self.constant_arg(&args[1], expressions[1].syntax().text_range())
-        else {
+        let Some(denominator) = self.constant_arg_with_signed(
+            &args[1],
+            expressions[1].syntax().text_range(),
+            Some(signed),
+        ) else {
             return ExprInfo::poison();
         };
         if denominator.is_zero() {
@@ -422,8 +415,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         } else {
             quotient
         };
-        let width = BitList::minimum_bits(&result);
-        let signed = result.sign() == num_bigint::Sign::Minus;
+        let width = BitList::minimum_bits(&result).saturating_add(u32::from(
+            signed && result.sign() != num_bigint::Sign::Minus,
+        ));
         ExprInfo::new(
             Value::Bits(BitList::from_bigint(&result, width, signed)),
             constness,
@@ -492,17 +486,48 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let FunctionArg::Value(value) = &args[0] else {
             return ExprInfo::poison();
         };
+        let dimensions = width_dimensions(&value.width());
+        if args.len() > 1 {
+            let dimension = match &args[1] {
+                FunctionArg::Value(info) => info
+                    .value
+                    .integer()
+                    .and_then(|dimension| dimension.to_usize()),
+                FunctionArg::Real(_) => None,
+            };
+            let selectors = dimension
+                .filter(|dimension| *dimension <= dimensions.len())
+                .map(|dimension| "[0]".repeat(dimension))
+                .unwrap_or_else(|| "[0]…".to_owned());
+            let expression = expressions[0].syntax().text().to_string();
+            self.emit(
+                expressions[1].syntax().text_range(),
+                Severity::Warning,
+                crate::codes::WIDTH_DIMENSION_DEPRECATED,
+                format!(
+                    "The dimensional argument for $width() is deprecated. This will be an error in a future release.\n\nConsider replacing this with \"$width({expression}{selectors})\""
+                ),
+            );
+        }
         if value.width().is_unknown() {
             return ExprInfo::undefined(Width::UnknownBits, constness);
         }
-        let dimensions = width_dimensions(&value.width());
         if args.len() == 1 {
-            let Some(width) = value
-                .width()
-                .bit_count()
-                .and_then(|width| u32::try_from(width).ok())
-            else {
-                return ExprInfo::undefined(Width::UnknownBits, constness);
+            let width = match value.width() {
+                Width::Bits(width) => width,
+                Width::Array(size, _) => size,
+                Width::Struct(_) => {
+                    self.emit(
+                        expressions[0].syntax().text_range(),
+                        Severity::Error,
+                        "L0204",
+                        "$width() does not accept struct values",
+                    );
+                    return ExprInfo::poison();
+                }
+                Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => {
+                    return ExprInfo::undefined(Width::UnknownBits, constness);
+                }
             };
             return int_result(BigInt::from(width), constness);
         }
@@ -643,6 +668,15 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
     }
 
     fn constant_arg(&mut self, arg: &FunctionArg, range: rowan::TextRange) -> Option<BigInt> {
+        self.constant_arg_with_signed(arg, range, None)
+    }
+
+    fn constant_arg_with_signed(
+        &mut self,
+        arg: &FunctionArg,
+        range: rowan::TextRange,
+        signed: Option<bool>,
+    ) -> Option<BigInt> {
         let FunctionArg::Value(info) = arg else {
             self.emit(
                 range,
@@ -664,7 +698,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         if matches!(info.value, Value::Undefined(_)) {
             return None;
         }
-        match info.value.integer() {
+        let value = match signed {
+            Some(signed) => info.value.as_bigint(signed),
+            None => info.value.integer(),
+        };
+        match value {
             Some(value) => Some(value),
             None => {
                 self.emit(
@@ -731,14 +769,56 @@ fn int_result(value: BigInt, constness: Constness) -> ExprInfo {
     )
 }
 
-fn flatten_value(value: &Value) -> Option<Vec<Bit>> {
+fn flattened_bit_count(width: &Width, scope: &dyn super::EvalScope) -> Option<u64> {
+    fn count(width: &Width, scope: &dyn super::EvalScope, visited: &mut Vec<u32>) -> Option<u64> {
+        match width {
+            Width::Bits(width) => Some(u64::from(*width)),
+            Width::Array(size, element) => {
+                count(element, scope, visited)?.checked_mul(u64::from(*size))
+            }
+            Width::Struct(id) => {
+                if visited.contains(id) {
+                    return None;
+                }
+                let struct_type = scope.struct_type(*id)?;
+                visited.push(*id);
+                let total = struct_type.members.iter().try_fold(0u64, |total, member| {
+                    total.checked_add(count(&member.width, scope, visited)?)
+                });
+                visited.pop();
+                total
+            }
+            Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+        }
+    }
+
+    count(width, scope, &mut Vec::new())
+}
+
+fn flatten_value(value: &Value, scope: &dyn super::EvalScope) -> Option<Vec<Bit>> {
     match value {
         Value::Bits(bits) => Some(bits.bits.clone()),
         Value::Array(values) => values.iter().try_fold(Vec::new(), |mut bits, value| {
-            bits.extend(flatten_value(value)?);
+            bits.extend(flatten_value(value, scope)?);
             Some(bits)
         }),
-        Value::Struct(_, _) | Value::Undefined(_) => None,
+        Value::Struct(id, values) => {
+            let struct_type = scope.struct_type(*id)?;
+            struct_type
+                .members
+                .iter()
+                .rev()
+                .try_fold(Vec::new(), |mut bits, member| {
+                    let value = values
+                        .iter()
+                        .find(|(name, _)| name == &member.name)?
+                        .1
+                        .clone();
+                    bits.extend(flatten_value(&value, scope)?);
+                    Some(bits)
+                })
+        }
+        Value::Undefined(_) => None,
     }
 }
 

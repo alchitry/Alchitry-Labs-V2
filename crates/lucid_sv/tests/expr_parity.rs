@@ -70,6 +70,10 @@ fn cases() -> Vec<ExpressionCase> {
         "$clog2(8d17)",
         "$pow(3, 3)",
         "$cdiv(17, 5)",
+        "$cdiv($signed(8d7), $signed(8d2))",
+        "$cdiv($signed(-8d7), $signed(8d2))",
+        "$cdiv($signed(-8d7), $signed(-8d2))",
+        "$cdiv($signed(-8d7), 8d2)",
         "$is_sim()",
     ];
     values

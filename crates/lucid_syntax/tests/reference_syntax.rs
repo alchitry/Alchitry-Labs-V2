@@ -135,14 +135,8 @@ fn unsupported_testbench_test_and_function_forms_are_reported() {
 }
 
 #[test]
-fn a_single_line_assignment_block_requires_a_statement_terminator() {
-    let parsed = parse("module m (output o) { always { o = 0 } }\n");
-    assert!(
-        parsed
-            .errors()
-            .iter()
-            .any(|error| error.message == "expected newline or ';'"),
-        "{}",
-        parsed.debug_tree()
-    );
+fn closing_brace_can_terminate_a_statement() {
+    valid("module m (output o) { always { o = 0 } }\n");
+    valid("module m () { sig a }\n");
+    valid("module m (input a, output o) { always { case (a) { 0: o = 0 } } }\n");
 }

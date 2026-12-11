@@ -172,6 +172,20 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 Vec::new(),
             );
         }
+        for partial in &flow.partial_driving {
+            emit(
+                db,
+                file,
+                range_of_access(&partial.access),
+                Severity::Error,
+                crate::codes::PARTIAL_DRIVER,
+                format!(
+                    "Signal '{}' is only partially driven (mask: {})",
+                    partial.access.name, partial.mask
+                ),
+                Vec::new(),
+            );
+        }
         for read in &flow.read_before_write {
             emit(
                 db,

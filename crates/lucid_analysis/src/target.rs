@@ -91,6 +91,7 @@ pub fn target_interface(
                         .default
                         .clone()
                         .map(|value| ExprInfo::new(value, Constness::Constant)),
+                    test_only: false,
                     has_constraint: false,
                     constraint: None,
                 })

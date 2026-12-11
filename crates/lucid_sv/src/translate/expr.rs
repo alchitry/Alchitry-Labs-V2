@@ -399,7 +399,18 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .next()
                 .and_then(|expression| self.enum_width(&expression))
                 .map(|width| width.to_string())
-                .unwrap_or_else(|| format!("$bits({value})")),
+                .unwrap_or_else(|| {
+                    let is_array = call
+                        .args()
+                        .next()
+                        .and_then(|expression| self.expression_info(&expression))
+                        .is_some_and(|info| info.info.width().is_array());
+                    if is_array {
+                        format!("$size({value})")
+                    } else {
+                        format!("$bits({value})")
+                    }
+                }),
             ("$width", [value, _dimension]) => {
                 let expressions = call.args().collect::<Vec<_>>();
                 let [base, dimension_expr] = expressions.as_slice() else {
@@ -435,7 +446,23 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 }
             }
             ("$cdiv", [numerator, denominator]) => {
-                format!("((({numerator}) + ({denominator}) - 1) / ({denominator}))")
+                let expressions = call.args().collect::<Vec<_>>();
+                let signed = matches!(
+                    expressions.as_slice(),
+                    [numerator, denominator]
+                        if self.expression_signed(numerator)
+                            && self.expression_signed(denominator)
+                );
+                let quotient = format!("(({numerator}) / ({denominator}))");
+                if signed {
+                    format!(
+                        "((((({numerator}) % ({denominator}) != 0) && ((({numerator}) < 0) == (({denominator}) < 0))) ? ({quotient} + 1) : {quotient})"
+                    )
+                } else {
+                    format!(
+                        "((({numerator}) % ({denominator}) != 0) ? ({quotient} + 1) : {quotient})"
+                    )
+                }
             }
             ("$pow", [base, exponent]) => format!("(({base}) ** ({exponent}))"),
             ("$build" | "$flatten", [value, ..]) => value.clone(),

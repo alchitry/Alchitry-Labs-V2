@@ -76,13 +76,14 @@ An example full declaration could look like this.
 )
 ```
 
-If a parameter has a `default_value` provided, then any value assigned to the module during instantiation, must be compatible with the width of `default_value`.
+If a parameter has a default value, then any value assigned to the module during instantiation must be compatible with that default's width. Compatibility is a check only: the assigned parameter value keeps its own width and is not resized to the default.
 
-For a width to be _compatible_ all of its dimensions except the outermost dimension must match.
+- If the default is a simple bit vector, any simple bit vector width is compatible.
+- If the default is an array, its outermost array size may differ, but every remaining array dimension and the leaf bit width must match exactly. For example, `PARAM = {8d1, 8d2, 8d3}` accepts any `[x][8]` value, but not `[x][4]`.
+- If the default is a struct, the assigned value must have the same struct type.
 
-For example, if a parameter was declared as `PARAM = {8d1, 8d2, 8d3}` then any value assigned to `PARAM` must has the width of `[x][8]` where `x` can be anything.
+A parameter without a default is required at instantiation and must be assigned a simple bit vector (not an array or struct). A `~ test_value` is used as a value while checking the module by itself; it is not an instantiation default, so the parameter is still required. Its test value supplies the width used to check the assigned value, using the same compatibility rules above.
 
-If the parameter is a simple number, or `default_value` is omitted, then the width of the parameter is assumed to be a simple (1D) array.
 ### Ports
 
 Ports are how modules connect to the outside world.
@@ -171,7 +172,9 @@ For example, if the module, `module_type`, had an output named `out` that was 1 
 module_type module_instance_name[8]
 ```
 
-If `out` was already an array then `module_instance_name.out` would be a 2-D array of size `[8][n]` where `n` is the size of a single `out`.
+If `out` was already an array then `module_instance_name.out` would be a 2-D array of size `[8][n]` where `n` is the size of a single `out`. A single-bit port is the exception: the innermost instance dimension is represented as a plain bit vector, so `c.out` for `c[8]` has width `[8]`, not `[8][1]`.
+
+For a single-bit port, the innermost instance-array dimension can be connected to a plain bit vector. For example, `child c[8]` with `input i` can connect `.i(sig)` where `sig[8]`; it does not need to be written as `sig[8][1]`. The bit-vector width must equal the innermost instance dimension. This shortcut applies only to the innermost instance dimension and to ports that are exactly one bit wide; other port dimensions remain part of the connection width.
 
 Finally, `port_and_param_connections` are a comma separated list of connections to ports and parameters.
 
@@ -211,7 +214,7 @@ A common use case is to have two nested connection blocks. The outer one for the
 
 This allows you to easily create `dff` with and without resets.
 
-If the `dff` or module instance is an array, the connections in the connection blocks are connected to each individual instance instead of to the concatenated value.
+If the `dff` or module instance is an array, the connections in the connection blocks are connected to each individual instance instead of to the concatenated value. An inline parameter array, by contrast, is split across the instances: its outer dimensions must match the instance-array dimensions exactly, and each instance receives its corresponding element. The remaining value is then checked against the parameter default (including the default-array rule above). A parameter supplied through a connection block is passed unchanged to every instance.
 
 This can be helpful if you have an array modules and want to use the same parameter value for each one.
 
@@ -246,7 +249,7 @@ always {
 
 `always_statements` are defined in the [block statements](#always-test-block-statements) section.
 
-The `always` block can contain any number of these separated by new lines or semicolons.
+The `always` block can contain any number of these separated by new lines or semicolons. The final statement immediately before the closing `}` may omit its terminator, so `always { o = 0 }` is valid.
 
 The statements are evaluated top-down. This means lower statements take precedent over higher ones.
 
@@ -280,6 +283,8 @@ always {
 In the case that `button_pressed` is false, `my_sig` won't have a value.
 
 This could be remedied by adding an `else` clause or by assigning a value before the `if`.
+
+This check is performed per bit, not just per signal. Assigning only a slice of a vector is an error unless the other bits are also assigned on every possible path. The diagnostic mask uses `1` for bits always driven, `x` for bits driven only conditionally, and `0` for bits never driven. Reading a signal slice before all selected bits have been written in the current `always` block is also an error.
 
 ```lucid
 always {
@@ -1214,14 +1219,14 @@ In the table below, the argument type of _Value_ means a 1-D array or bit. In ot
 
 | Function                                  | Argument Type                                                          | Purpose                                                                                                                                                                                                                                                                                                                                                                  |
 |-------------------------------------------|------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `$width(expr)`                            | Array                                                                  | Provides the width of `expr`. For example, `$width({4b0,4b0})` is equal to `2`, and `$width(8b0)` is equal to `8`.                                                                                                                                                                                                                                                       |
+| `$width(expr[, dim])`                     | Array or bit vector                                                    | With one argument, returns the array's outer size or the bit vector's bit count. The optional `dim` argument returns the size of the selected dimension, where `0` is the outermost dimension; this form is deprecated, still works, and emits a warning. Replace `$width(expr, 1)` with `$width(expr[0])` (use one `[0]` selector for each dimension level). For example, `$width({4b0,4b0})` is `2`, and `$width(8b0)` is `8`. |
 | `$signed(expr)`                           | Value                                                                  | Marks the value to be interpreted as signed without changing the underlying bits.                                                                                                                                                                                                                                                                                        |
 | `$unsigned(expr)`                         | Value                                                                  | Marks the value to be interpreted as unsigned without changing the underlying bits.                                                                                                                                                                                                                                                                                      |
 | `$clog2(expr)`                            | Constant value                                                         | Calculates ceiling log base 2 of `expr`.                                                                                                                                                                                                                                                                                                                                 |
-| `$cdiv(numer, denom)`                     | Constant value                                                         | Calculates the ceiling of `numer` / `denom`                                                                                                                                                                                                                                                                                                                              |
+| `$cdiv(numer, denom)`                     | Constant values                                                        | Calculates the ceiling of `numer` / `denom`; `denom` must not be zero. Both operands are interpreted as signed only if both are signed, and the result is signed only in that case (otherwise it is unsigned). The result uses the minimum width needed to represent the value, including a sign bit for a non-negative signed result.                                                                                                                                      |
 | `$pow(expr, expo)`                        | Constant values                                                        | Calculates `expr` to the power of `expo`.                                                                                                                                                                                                                                                                                                                                |
 | `$reverse(expr)`                          | Constant array                                                         | Reverses the indices of the outer most dimension of `expr`.                                                                                                                                                                                                                                                                                                              |
-| `$flatten(expr)`                          | Anything                                                               | Returns a 1-D array of all the bits in `expr`. Arrays are concatenated in order and structs are in the order their elements were declared.                                                                                                                                                                                                                               |
+| `$flatten(expr)`                          | Anything                                                               | Returns a 1-D value containing all the bits in `expr`. Arrays retain their indexed order, with index `0` in the least-significant bits. For structs, members are packed as in SystemVerilog: the first declared member occupies the most-significant bits.                                                                                                                                                                                                 |
 | `$build(expr, dims...)`                   | `expr` is a value and `dims` are constant values                       | Converts a 1-D array into a multi-dimensional array based on the `dims` passed in. Each `dim` corresponds to how many times it should be split. For example, `$build(b111000, 2)` will split it into 2 becoming `{b111, b000}`. More than one `dim` can be supplied to build more dimensions. For example, `$build(b11001001, 2, 2)` becomes `{{b11, b00}, {b10, b01}}`. |
 | `$resize(expr, size)`                     | `expr` is a value and `size` is a constant values                      | Resizes a value either smaller or wider. If `expr` is signed, it will be sign extended.                                                                                                                                                                                                                                                                                  |
 | `$fixed_point(real, width, fractional)`   | `real` is a real number, `width` and `fractional` are  constant values | Calculates the nearest fixed-point representation of `real` using a total width of `width` and `fractional` fractional bits. For example, `$fixed_point(3.14, 8, 4)` produces `8d50`.                                                                                                                                                                                    |

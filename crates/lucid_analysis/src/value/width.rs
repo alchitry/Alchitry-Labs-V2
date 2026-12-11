@@ -59,7 +59,42 @@ impl Width {
     }
 
     pub fn can_assign(&self, source: &Self) -> bool {
-        self.is_compatible_with(source)
+        if self.is_simple() && source.is_simple() {
+            return true;
+        }
+        match (self, source) {
+            (Self::Unknown, _) | (_, Self::Unknown) => true,
+            (Self::Bits(target), Self::Bits(source)) => target == source,
+            (Self::Bits(_), Self::UnknownBits) | (Self::UnknownBits, _) => true,
+            (Self::Array(size, element), Self::Array(source_size, source_element)) => {
+                size == source_size && element.can_assign_nested(source_element)
+            }
+            (Self::Array(_, element), Self::UnknownArray(source_element))
+            | (Self::UnknownArray(element), Self::Array(_, source_element))
+            | (Self::UnknownArray(element), Self::UnknownArray(source_element)) => {
+                element.can_assign_nested(source_element)
+            }
+            (Self::Struct(id), Self::Struct(source_id)) => id == source_id,
+            _ => false,
+        }
+    }
+
+    fn can_assign_nested(&self, source: &Self) -> bool {
+        match (self, source) {
+            (Self::Unknown, _) | (_, Self::Unknown) => true,
+            (Self::Bits(target), Self::Bits(source)) => target == source,
+            (Self::Bits(_), Self::UnknownBits) | (Self::UnknownBits, _) => true,
+            (Self::Array(size, element), Self::Array(source_size, source_element)) => {
+                size == source_size && element.can_assign_nested(source_element)
+            }
+            (Self::Array(_, element), Self::UnknownArray(source_element))
+            | (Self::UnknownArray(element), Self::Array(_, source_element))
+            | (Self::UnknownArray(element), Self::UnknownArray(source_element)) => {
+                element.can_assign_nested(source_element)
+            }
+            (Self::Struct(id), Self::Struct(source_id)) => id == source_id,
+            _ => false,
+        }
     }
 
     pub fn will_truncate(&self, source: &Self) -> bool {

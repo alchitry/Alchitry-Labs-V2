@@ -56,6 +56,7 @@ pub fn module_header(db: &dyn Db, file: crate::db::SourceFile, name: String) -> 
 pub struct ParamSignature {
     pub name: String,
     pub default: Option<ExprInfo>,
+    pub test_only: bool,
     pub has_constraint: bool,
     pub constraint: Option<String>,
 }
@@ -224,6 +225,13 @@ fn build_module_signature(
             params.push(ParamSignature {
                 name: name_text,
                 default,
+                test_only: param.default().is_some_and(|default| {
+                    default
+                        .syntax()
+                        .children_with_tokens()
+                        .filter_map(|element| element.into_token())
+                        .any(|token| token.kind() == lucid_syntax::SyntaxKind::TILDE)
+                }),
                 has_constraint: constraint.is_some(),
                 constraint,
             });

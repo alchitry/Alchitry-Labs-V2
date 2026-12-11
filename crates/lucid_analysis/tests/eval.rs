@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use alchitry_diagnostics::Severity;
 use lucid_analysis::{
     eval::{EvalDiagnostic, EvalScope, Evaluator},
     value::{Bit, BitList, Constness, ExprInfo, StructType, Value, Width},
@@ -225,7 +226,7 @@ fn builtins_evaluate_constant_math_width_and_shape() {
     assert_eq!(element(&joined, 0), Some(BigInt::from(1)));
     assert_eq!(element(&joined, 2), Some(BigInt::from(3)));
 
-    // Labs: the second argument is the total width, and only negative results are signed.
+    // Labs: the second argument is the total width.
     let (fixed, errors) = number("$fixed_point(1.5, 8, 4)");
     assert!(errors.is_empty());
     assert_eq!(fixed.width(), Width::Bits(8));
@@ -242,7 +243,9 @@ fn builtins_evaluate_constant_math_width_and_shape() {
     assert_eq!(truncated.width(), Width::Bits(4));
 
     let (dimension, errors) = number("$width({2b10, 2b01}, 0)");
-    assert!(errors.is_empty());
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].severity, Severity::Warning);
+    assert_eq!(errors[0].code, "L0206");
     assert_eq!(bigint(&dimension), Some(BigInt::from(2)));
 }
 

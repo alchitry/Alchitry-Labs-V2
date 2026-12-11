@@ -243,7 +243,7 @@ impl Workspace {
         Some(HoverDeclaration {
             line,
             language: decl_language,
-            detail: None,
+            detail: Some(format!("Width: {width_desc}")),
         })
     }
 }
@@ -259,9 +259,9 @@ struct FunctionInfo {
 const LUCID_FUNCTIONS: &[FunctionInfo] = &[
     FunctionInfo {
         name: "$width",
-        signature: "$width(expr)",
-        description: "Returns the width of an array or bit value.",
-        arguments: "expr — an array.",
+        signature: "$width(expr[, dim])",
+        description: "Returns the width of an array or bit value. The optional dim argument is deprecated.",
+        arguments: "expr — an array or bit value; dim — a constant dimension index.",
     },
     FunctionInfo {
         name: "$signed",
@@ -284,8 +284,8 @@ const LUCID_FUNCTIONS: &[FunctionInfo] = &[
     FunctionInfo {
         name: "$cdiv",
         signature: "$cdiv(numer, denom)",
-        description: "Calculates the ceiling of numer divided by denom.",
-        arguments: "numer and denom — constant values.",
+        description: "Calculates the ceiling of numer divided by denom. The result is signed only when both arguments are signed.",
+        arguments: "numer and denom — constant values; both operands are interpreted as signed only when both are signed.",
     },
     FunctionInfo {
         name: "$pow",
@@ -302,8 +302,8 @@ const LUCID_FUNCTIONS: &[FunctionInfo] = &[
     FunctionInfo {
         name: "$flatten",
         signature: "$flatten(expr)",
-        description: "Returns a one-dimensional array containing all bits in expr.",
-        arguments: "expr — an array or struct.",
+        description: "Returns a one-dimensional value containing all bits in expr. The first declared struct member occupies the most-significant bits.",
+        arguments: "expr — an array or struct; array index 0 occupies the least-significant bits.",
     },
     FunctionInfo {
         name: "$build",
