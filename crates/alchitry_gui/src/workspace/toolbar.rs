@@ -1,6 +1,6 @@
 use gpui_kit::{
     component::{
-        Icon, IconName, Sizable, TitleBar,
+        ActiveTheme, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         menu::DropdownMenu,
     },
@@ -22,6 +22,7 @@ impl WorkspaceShell {
         TitleBar::new()
             .h_12()
             .border_b_0()
+            .bg(cx.theme().title_bar)
             .on_close_window(cx.listener(|this, _, window, cx| {
                 if this.request_close(window, cx) {
                     window.remove_window();

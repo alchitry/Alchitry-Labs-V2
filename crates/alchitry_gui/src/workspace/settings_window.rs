@@ -571,6 +571,7 @@ impl Render for SettingsWindow {
                 TitleBar::new()
                     .h_12()
                     .border_b_0()
+                    .bg(cx.theme().title_bar)
                     .on_close_window(cx.listener(|_, _, window, _| window.remove_window()))
                     .child(
                         div()
