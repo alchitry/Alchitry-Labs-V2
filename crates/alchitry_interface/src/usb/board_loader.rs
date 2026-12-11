@@ -29,12 +29,7 @@ pub fn create_loader(board: Board, ftdi: Box<dyn Ftdi>) -> Result<Box<dyn BoardL
     }
 }
 
-fn with_loader<F>(
-    board: Board,
-    board_idx: usize,
-    backend: Option<UsbBackend>,
-    f: F,
-) -> Result<bool>
+fn with_loader<F>(board: Board, board_idx: usize, backend: Option<UsbBackend>, f: F) -> Result<bool>
 where
     F: FnOnce(&mut dyn BoardLoader) -> Result<()>,
 {
@@ -58,12 +53,10 @@ pub fn erase(board: Board, board_idx: usize) -> Result<bool> {
     with_loader(board, board_idx, None, |loader| loader.erase_flash())
 }
 
-pub fn erase_with_backend(
-    board: Board,
-    board_idx: usize,
-    backend: UsbBackend,
-) -> Result<bool> {
-    with_loader(board, board_idx, Some(backend), |loader| loader.erase_flash())
+pub fn erase_with_backend(board: Board, board_idx: usize, backend: UsbBackend) -> Result<bool> {
+    with_loader(board, board_idx, Some(backend), |loader| {
+        loader.erase_flash()
+    })
 }
 
 pub fn load_file(board: Board, board_idx: usize, bin_file: &Path, flash: bool) -> Result<bool> {

@@ -268,8 +268,7 @@ type FnGetInterfaceDescriptor =
 type FnGetPipeInformation =
     unsafe extern "system" fn(FtHandle, u8, u8, *mut FtPipeInformation) -> u32;
 type FnGetStringDescriptor = unsafe extern "system" fn(FtHandle, u8, *mut c_void) -> u32;
-type FnGetDescriptor =
-    unsafe extern "system" fn(FtHandle, u8, u8, *mut u8, u32, *mut u32) -> u32;
+type FnGetDescriptor = unsafe extern "system" fn(FtHandle, u8, u8, *mut u8, u32, *mut u32) -> u32;
 type FnControlTransfer =
     unsafe extern "system" fn(FtHandle, FtSetupPacket, *mut u8, u32, *mut u32) -> u32;
 type FnSetNotificationCallback =
@@ -500,8 +499,9 @@ impl OverlappedContext {
                 i32::from(wait),
             )
         };
-        let ft_status = D3xxStatus::from_code(status)
-            .ok_or_else(|| InterfaceError::InvalidArgument(format!("Unknown FT_STATUS code: {status}")))?;
+        let ft_status = D3xxStatus::from_code(status).ok_or_else(|| {
+            InterfaceError::InvalidArgument(format!("Unknown FT_STATUS code: {status}"))
+        })?;
         Ok((bytes_transferred as usize, ft_status))
     }
 
@@ -550,7 +550,9 @@ impl D3xxConnection {
         let status = unsafe { (api.create_device_info_list)(&mut num_devs) };
         check_status(status, "FT_CreateDeviceInfoList")?;
         if num_devs == 0 {
-            return Err(InterfaceError::DeviceNotFound("No D3XX devices found".into()));
+            return Err(InterfaceError::DeviceNotFound(
+                "No D3XX devices found".into(),
+            ));
         }
 
         let mut nodes = vec![FtDeviceListInfoNode::default(); num_devs as usize];
@@ -767,11 +769,7 @@ impl D3xxConnection {
         Ok((transferred, ctx))
     }
 
-    pub fn read_pipe_async_into(
-        &self,
-        fifo_id: u8,
-        ctx: &mut OverlappedContext,
-    ) -> Result<usize> {
+    pub fn read_pipe_async_into(&self, fifo_id: u8, ctx: &mut OverlappedContext) -> Result<usize> {
         let api = api()?;
         let mut bytes_transferred: u32 = 0;
         let len = u32::try_from(ctx.buffer.len())
@@ -792,7 +790,9 @@ impl D3xxConnection {
         #[cfg(not(target_os = "windows"))]
         let _status = {
             let read_async = api.read_pipe_async.ok_or_else(|| {
-                InterfaceError::Unsupported("FT_ReadPipeAsync not available on this platform".into())
+                InterfaceError::Unsupported(
+                    "FT_ReadPipeAsync not available on this platform".into(),
+                )
             })?;
             unsafe {
                 read_async(
@@ -816,11 +816,7 @@ impl D3xxConnection {
         Ok((transferred, ctx))
     }
 
-    pub fn write_pipe_async_from(
-        &self,
-        fifo_id: u8,
-        ctx: &mut OverlappedContext,
-    ) -> Result<usize> {
+    pub fn write_pipe_async_from(&self, fifo_id: u8, ctx: &mut OverlappedContext) -> Result<usize> {
         let api = api()?;
         let mut bytes_transferred: u32 = 0;
         let len = u32::try_from(ctx.buffer.len())
@@ -841,7 +837,9 @@ impl D3xxConnection {
         #[cfg(not(target_os = "windows"))]
         let status = {
             let write_async = api.write_pipe_async.ok_or_else(|| {
-                InterfaceError::Unsupported("FT_WritePipeAsync not available on this platform".into())
+                InterfaceError::Unsupported(
+                    "FT_WritePipeAsync not available on this platform".into(),
+                )
             })?;
             unsafe {
                 write_async(
@@ -934,13 +932,8 @@ impl D3xx {
     pub fn check_channel_config(device_index: usize) -> Result<()> {
         let api = api()?;
         let mut handle: FtHandle = ptr::null_mut();
-        let status = unsafe {
-            (api.create)(
-                device_index as *mut c_void,
-                FT_OPEN_BY_INDEX,
-                &mut handle,
-            )
-        };
+        let status =
+            unsafe { (api.create)(device_index as *mut c_void, FT_OPEN_BY_INDEX, &mut handle) };
         check_status(status, "FT_Create (by index)")?;
 
         struct HandleGuard<'a>(&'a D3xxApi, FtHandle, bool);
@@ -1016,13 +1009,8 @@ impl D3xx {
         }
 
         let mut handle: FtHandle = ptr::null_mut();
-        let status = unsafe {
-            (api.create)(
-                device_index as *mut c_void,
-                FT_OPEN_BY_INDEX,
-                &mut handle,
-            )
-        };
+        let status =
+            unsafe { (api.create)(device_index as *mut c_void, FT_OPEN_BY_INDEX, &mut handle) };
         check_status(status, "FT_Create (by index)")?;
 
         let connection = D3xxConnection {

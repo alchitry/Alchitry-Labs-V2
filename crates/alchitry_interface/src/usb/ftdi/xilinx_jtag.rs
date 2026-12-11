@@ -95,7 +95,8 @@ impl XilinxJtag {
 
         // config/slr
         self.set_ir(Instruction::CfgIn)?;
-        self.jtag.shift_dr(reversed.len() * 8, &reversed, None, |_| {})?;
+        self.jtag
+            .shift_dr(reversed.len() * 8, &reversed, None, |_| {})?;
 
         // config/start
         self.jtag.navigate_to_state(JtagState::RunTestIdle)?;
@@ -153,8 +154,7 @@ impl XilinxJtag {
         self.set_ir(Instruction::User4)?;
         let mut id_code = [0u8; 4];
         let zeros = [0u8; 4];
-        self.jtag
-            .shift_dr(24, &zeros, Some(&mut id_code), |_| {})?;
+        self.jtag.shift_dr(24, &zeros, Some(&mut id_code), |_| {})?;
         let id = u32::from_le_bytes(id_code);
         Log::println(format!("Flash ID: 0x{id:08X}"));
         Ok(id)
@@ -210,10 +210,14 @@ impl BoardLoader for XilinxJtag {
                 "Flashing",
                 bin_data.len().saturating_sub(1) as u64,
                 |bar| -> Result<()> {
-                    self.jtag
-                        .shift_dr(bin_data.len() * 8, bin_data, Some(&mut buffer_full), |offset| {
+                    self.jtag.shift_dr(
+                        bin_data.len() * 8,
+                        bin_data,
+                        Some(&mut buffer_full),
+                        |offset| {
                             bar.step_to(offset as u64);
-                        })
+                        },
+                    )
                 },
             )?;
             Log::println("");

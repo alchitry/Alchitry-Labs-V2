@@ -238,6 +238,7 @@ dependencies = [
  "libc",
  "lucid_analysis",
  "lucid_sv",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

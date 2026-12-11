@@ -2,16 +2,16 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
-use alchitry_interface::{
-    ALL_BOARDS, AlchitryFt, BitMode, Board, BoardHardwareExt, BoardLoader, D2xx, D3xx, Ftdi,
-    Jtag, JtagState, LatticeSpi, LogListener, NoopLogger, PortInterfaceType, ProgressBarHandle,
-    Result, UsbBackend, UsbUtil, create_loader, generate_eeprom, generate_eeprom_for_board,
-    generate_random_serial, has_d2xx, has_libusb, match_d2xx_description, preferred_backend,
-    preferred_backend_for, set_log_listener,
-};
 use alchitry_interface::usb::ftdi::d2xx;
 use alchitry_interface::usb::ftdi::d3xx;
 use alchitry_interface::usb::ftdi::enums::FlashCommand;
+use alchitry_interface::{
+    ALL_BOARDS, AlchitryFt, BitMode, Board, BoardHardwareExt, BoardLoader, D2xx, D3xx, Ftdi, Jtag,
+    JtagState, LatticeSpi, LogListener, NoopLogger, PortInterfaceType, ProgressBarHandle, Result,
+    UsbBackend, UsbUtil, create_loader, generate_eeprom, generate_eeprom_for_board,
+    generate_random_serial, has_d2xx, has_libusb, match_d2xx_description, preferred_backend,
+    preferred_backend_for, set_log_listener,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
@@ -152,11 +152,17 @@ fn preferred_backend_matches_kotlin_logic() {
     assert_eq!(preferred_backend_for(true, true, true), UsbBackend::D2xx);
     assert_eq!(preferred_backend_for(true, true, false), UsbBackend::D2xx);
     assert_eq!(preferred_backend_for(true, false, true), UsbBackend::LibUsb);
-    assert_eq!(preferred_backend_for(true, false, false), UsbBackend::LibUsb);
+    assert_eq!(
+        preferred_backend_for(true, false, false),
+        UsbBackend::LibUsb
+    );
 
     // Linux & macOS prefer LibUsb when available, falling back to D2xx.
     assert_eq!(preferred_backend_for(false, true, true), UsbBackend::LibUsb);
-    assert_eq!(preferred_backend_for(false, false, true), UsbBackend::LibUsb);
+    assert_eq!(
+        preferred_backend_for(false, false, true),
+        UsbBackend::LibUsb
+    );
     assert_eq!(preferred_backend_for(false, true, false), UsbBackend::D2xx);
     assert_eq!(preferred_backend_for(false, false, false), UsbBackend::D2xx);
 
@@ -231,7 +237,10 @@ fn eeprom_generation_matches_ft2232h_format_and_checksum() {
     }
 
     let img = &decoded[..256];
-    assert_eq!(&img[0..8], &[0x08, 0x01, 0x04, 0x03, 0x60, 0x10, 0x07, 0x00]);
+    assert_eq!(
+        &img[0..8],
+        &[0x08, 0x01, 0x04, 0x03, 0x60, 0x10, 0x07, 0x00]
+    );
 
     // Xilinx User Area signature 0x584A0003 byte-swapped into 16-bit words at 0x1A
     assert_eq!(&img[0x1A..0x1E], &[0x00, 0x03, 0x58, 0x4A]);
@@ -308,9 +317,21 @@ fn jtag_and_xilinx_ram_load_work_with_mock_ftdi() {
             // First check expects 0x11 masked with 0x31 -> 0x11 << 2 = 0x44
             // Second check expects 0x31 masked with 0x11 -> 0x31 << 2 = 0xC4
             // Because 0x03 has bits (0x03 & 0x0F), let's inspect the prior 0x3B write:
-            if st.writes.iter().rev().nth(1).is_some_and(|prev| prev == &[0x3B, 0x04, 0x14]) {
+            if st
+                .writes
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x14])
+            {
                 st.read_queue.push_back(0x11 << 2);
-            } else if st.writes.iter().rev().nth(1).is_some_and(|prev| prev == &[0x3B, 0x04, 0x09]) {
+            } else if st
+                .writes
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x09])
+            {
                 st.read_queue.push_back(0x31 << 2);
             } else {
                 st.read_queue.push_back(0x03);

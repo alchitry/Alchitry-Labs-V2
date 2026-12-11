@@ -436,14 +436,17 @@ impl Ftdi for FtdiLibUsb {
 
         let rem = self.usb.read_remaining();
         if data.len() <= rem {
-            data.copy_from_slice(&self.usb.read_buffer[self.usb.read_pos..self.usb.read_pos + data.len()]);
+            data.copy_from_slice(
+                &self.usb.read_buffer[self.usb.read_pos..self.usb.read_pos + data.len()],
+            );
             self.usb.read_pos += data.len();
             return Ok(data.len());
         }
 
         let mut offset = 0;
         if rem != 0 {
-            data[..rem].copy_from_slice(&self.usb.read_buffer[self.usb.read_pos..self.usb.read_len]);
+            data[..rem]
+                .copy_from_slice(&self.usb.read_buffer[self.usb.read_pos..self.usb.read_len]);
             offset += rem;
             self.usb.reset_read_buffer();
         }
@@ -456,10 +459,8 @@ impl Ftdi for FtdiLibUsb {
                 timeout,
             )?;
 
-            let payload_len = strip_ftdi_status_bytes(
-                &mut self.usb.read_buffer[..actual_length],
-                packet_size,
-            );
+            let payload_len =
+                strip_ftdi_status_bytes(&mut self.usb.read_buffer[..actual_length], packet_size);
             if payload_len == 0 {
                 self.usb.reset_read_buffer();
                 return Ok(offset);
@@ -568,12 +569,13 @@ impl SerialDevice for FtdiLibUsb {
         if self.bitbang_enabled {
             baudrate *= 4;
         }
-        let res = convert_baudrate(baudrate, self.chip_type, self.interface_type).ok_or_else(
-            || InterfaceError::LibUsb {
-                message: "Silly baudrate <= 0.".into(),
-                code: -1,
-            },
-        )?;
+        let res =
+            convert_baudrate(baudrate, self.chip_type, self.interface_type).ok_or_else(|| {
+                InterfaceError::LibUsb {
+                    message: "Silly baudrate <= 0.".into(),
+                    code: -1,
+                }
+            })?;
         if res.best_baud <= 0 {
             return Err(InterfaceError::LibUsb {
                 message: "Silly baudrate <= 0.".into(),
@@ -830,19 +832,17 @@ mod tests {
         // packet 1: [s0, s1, 7, 8, 9, 10, 11, 12]
         // packet 2: [s0, s1, 13, 14]
         let mut multi = [
-            0x01, 0x60, 1, 2, 3, 4, 5, 6,
-            0x01, 0x60, 7, 8, 9, 10, 11, 12,
-            0x01, 0x60, 13, 14,
+            0x01, 0x60, 1, 2, 3, 4, 5, 6, 0x01, 0x60, 7, 8, 9, 10, 11, 12, 0x01, 0x60, 13, 14,
         ];
         let len = strip_ftdi_status_bytes(&mut multi, 8);
         assert_eq!(len, 14);
-        assert_eq!(&multi[..len], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(
+            &multi[..len],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        );
 
         // Trailing status-only packet
-        let mut trailing_status = [
-            0x01, 0x60, 1, 2, 3, 4, 5, 6,
-            0x01, 0x60,
-        ];
+        let mut trailing_status = [0x01, 0x60, 1, 2, 3, 4, 5, 6, 0x01, 0x60];
         let len = strip_ftdi_status_bytes(&mut trailing_status, 8);
         assert_eq!(len, 6);
         assert_eq!(&trailing_status[..len], &[1, 2, 3, 4, 5, 6]);
@@ -853,8 +853,8 @@ mod tests {
         assert!(convert_baudrate(0, ChipType::Ft2232h, PortInterfaceType::InterfaceA).is_none());
         assert!(convert_baudrate(-10, ChipType::Ft2232h, PortInterfaceType::InterfaceA).is_none());
 
-        let r1m = convert_baudrate(1_000_000, ChipType::Ft2232h, PortInterfaceType::InterfaceB)
-            .unwrap();
+        let r1m =
+            convert_baudrate(1_000_000, ChipType::Ft2232h, PortInterfaceType::InterfaceB).unwrap();
         assert_eq!(r1m.best_baud, 1_000_000);
         assert_eq!(r1m.index & 0x00FF, PortInterfaceType::InterfaceB.index());
 

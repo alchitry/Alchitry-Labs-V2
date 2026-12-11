@@ -48,7 +48,7 @@ fn every_example_project_checks_with_components_and_xilinx_stubs() -> Result<(),
             .to_string_lossy();
         let (diagnostics, paths) = check_project(
             &[components.clone(), project_dir.join("source")],
-            &[stubs.clone()],
+            std::slice::from_ref(&stubs),
             Some("alchitry_top".to_owned()),
         )?;
         let errors: Vec<_> = diagnostics

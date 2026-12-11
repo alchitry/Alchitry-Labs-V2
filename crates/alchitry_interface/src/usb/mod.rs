@@ -40,7 +40,11 @@ pub fn has_libusb() -> bool {
     usb_device::has_libusb()
 }
 
-pub const fn preferred_backend_for(is_windows: bool, has_d2xx: bool, has_libusb: bool) -> UsbBackend {
+pub const fn preferred_backend_for(
+    is_windows: bool,
+    has_d2xx: bool,
+    has_libusb: bool,
+) -> UsbBackend {
     if is_windows {
         if has_d2xx {
             UsbBackend::D2xx
@@ -107,7 +111,9 @@ impl UsbUtil {
         Self::detect_attached_boards_with_backend(preferred_backend())
     }
 
-    pub fn detect_attached_boards_with_backend(backend: UsbBackend) -> HashMap<Option<Board>, usize> {
+    pub fn detect_attached_boards_with_backend(
+        backend: UsbBackend,
+    ) -> HashMap<Option<Board>, usize> {
         match Self::try_detect_attached_boards_with_backend(backend) {
             Ok(map) => map,
             Err(err) => {
@@ -218,10 +224,7 @@ impl UsbUtil {
         }
     }
 
-    pub fn open_serial(
-        board: Board,
-        device_index: usize,
-    ) -> Result<Option<Box<dyn SerialDevice>>> {
+    pub fn open_serial(board: Board, device_index: usize) -> Result<Option<Box<dyn SerialDevice>>> {
         Self::open_serial_with_backend(board, device_index, preferred_backend())
     }
 

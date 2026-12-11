@@ -535,7 +535,7 @@ impl CheckContext<'_> {
             let expressions: Vec<_> = selector.exprs().collect();
             let size = current_width
                 .array_size()
-                .or_else(|| match current_width {
+                .or(match current_width {
                     Width::Bits(size) => Some(*size),
                     _ => None,
                 })
@@ -603,7 +603,7 @@ impl CheckContext<'_> {
             };
             let dimension = current_width
                 .array_size()
-                .or_else(|| match current_width {
+                .or(match current_width {
                     Width::Bits(size) => Some(*size),
                     _ => None,
                 })

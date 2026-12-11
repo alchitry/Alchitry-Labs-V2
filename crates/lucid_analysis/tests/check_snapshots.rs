@@ -52,7 +52,7 @@ fn check_fixture_snapshots() -> Result<(), Box<dyn Error>> {
             })
             .collect::<String>();
         let relative = path.strip_prefix(&root)?.to_string_lossy();
-        let snapshot_name = relative.replace('/', "__").replace('\\', "__");
+        let snapshot_name = relative.replace(['/', '\\'], "__");
         insta::assert_snapshot!(snapshot_name, rendered);
     }
     Ok(())

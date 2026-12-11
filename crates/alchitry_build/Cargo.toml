@@ -12,6 +12,7 @@ alchitry_library = { path = "../alchitry_library" }
 alchitry_project = { path = "../alchitry_project" }
 lucid_analysis = { path = "../lucid_analysis" }
 lucid_sv = { path = "../lucid_sv" }
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -60,9 +60,7 @@ impl AlchitryFt {
             InterfaceError::DeviceNotFound(format!("No device found at index {index}"))
         })?;
         let ft_type = FtType::from_device_info(device).ok_or_else(|| {
-            InterfaceError::Unsupported(format!(
-                "The device at index {index} was not an Ft or Ft+"
-            ))
+            InterfaceError::Unsupported(format!("The device at index {index} was not an Ft or Ft+"))
         })?;
 
         let connection = D3xx::connect_device(index)?;

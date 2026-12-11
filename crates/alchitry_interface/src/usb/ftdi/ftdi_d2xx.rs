@@ -133,9 +133,10 @@ impl Ftdi for FtdiD2xx {
                 decoded.len()
             )));
         }
-        let handle = self.handle.as_ref().ok_or_else(|| {
-            InterfaceError::DeviceNotFound("D2XX handle already closed".into())
-        })?;
+        let handle = self
+            .handle
+            .as_ref()
+            .ok_or_else(|| InterfaceError::DeviceNotFound("D2XX handle already closed".into()))?;
         Log::println("Programming EEPROM:");
         Log::println("Erasing...");
         D2xx::erase_ee(handle)?;

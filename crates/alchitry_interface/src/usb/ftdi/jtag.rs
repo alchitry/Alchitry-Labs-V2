@@ -72,11 +72,9 @@ impl Jtag {
                     (0x7F & transitions.tms) as u8,
                 ])?;
             } else {
-                self.mpsse.ftdi.write_data(&[
-                    0x4B,
-                    6,
-                    (0x7F & transitions.tms) as u8,
-                ])?;
+                self.mpsse
+                    .ftdi
+                    .write_data(&[0x4B, 6, (0x7F & transitions.tms) as u8])?;
                 self.mpsse.ftdi.write_data(&[
                     0x4B,
                     (transitions.moves - 8) as u8,
@@ -340,12 +338,7 @@ impl Jtag {
         self.navigate_to_state(JtagState::RunTestIdle)
     }
 
-    pub fn shift_ir(
-        &mut self,
-        bits: usize,
-        write: &[u8],
-        read: Option<&mut [u8]>,
-    ) -> Result<()> {
+    pub fn shift_ir(&mut self, bits: usize, write: &[u8], read: Option<&mut [u8]>) -> Result<()> {
         self.navigate_to_state(JtagState::ShiftIr)?;
         self.shift_data(bits, write, read, |_| {})?;
         self.navigate_to_state(JtagState::RunTestIdle)

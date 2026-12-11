@@ -115,7 +115,11 @@ impl LatticeSpi {
         if n < 1 {
             return Ok(0);
         }
-        let buf = [DATA_IN | DATA_OUT | DATA_OCN | DATA_BITS, (n - 1) as u8, data];
+        let buf = [
+            DATA_IN | DATA_OUT | DATA_OCN | DATA_BITS,
+            (n - 1) as u8,
+            data,
+        ];
         self.mpsse.ftdi_mut().write_data(&buf)?;
         self.rx_byte()
     }

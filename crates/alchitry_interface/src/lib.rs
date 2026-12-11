@@ -8,7 +8,9 @@ pub use alchitry_boards::{BOARDS, Board, FpgaFamily};
 pub use alchitry_ft::{AlchitryFt, FtType};
 pub use board::{ALL_BOARDS, BoardHardwareExt, UsbDescriptor};
 pub use error::{D2xxStatus, D3xxStatus, InterfaceError, Result};
-pub use log::{Log, LogListener, NoopLogger, ProgressBarHandle, StdoutLogger, log_listener, set_log_listener};
+pub use log::{
+    Log, LogListener, NoopLogger, ProgressBarHandle, StdoutLogger, log_listener, set_log_listener,
+};
 pub use usb::board_loader::{
     BoardLoader, create_loader, erase, erase_with_backend, load_bytes, load_bytes_with_backend,
     load_file, load_file_with_backend,

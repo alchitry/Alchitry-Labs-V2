@@ -169,9 +169,9 @@ impl UsbDevice {
 
         let timeout = Duration::from_millis(u64::from(self.read_timeout_ms));
         while offset < data.len() {
-            let actual_length = self
-                .handle
-                .read_bulk(self.out_endpoint, &mut self.read_buffer, timeout)?;
+            let actual_length =
+                self.handle
+                    .read_bulk(self.out_endpoint, &mut self.read_buffer, timeout)?;
             if actual_length == 0 {
                 self.reset_read_buffer();
                 return Ok(offset);
@@ -269,9 +269,7 @@ impl UsbDevice {
                     } else {
                         b.usb_descriptor()
                     };
-                    descriptor
-                        .product
-                        .is_none_or(|product| product == s_desc)
+                    descriptor.product.is_none_or(|product| product == s_desc)
                 });
                 devices.push(UsbDeviceEntry {
                     board: matched,

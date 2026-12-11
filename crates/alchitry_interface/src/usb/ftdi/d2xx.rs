@@ -334,9 +334,8 @@ impl D2xx {
         parity: u8,
     ) -> Result<()> {
         let api = api()?;
-        let status = unsafe {
-            (api.set_data_characteristics)(handle.0, word_length, stop_bits, parity)
-        };
+        let status =
+            unsafe { (api.set_data_characteristics)(handle.0, word_length, stop_bits, parity) };
         check_status(status, "FT_SetDataCharacteristics")
     }
 

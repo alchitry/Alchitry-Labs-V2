@@ -313,7 +313,186 @@ fn stage_ip_core(
     if !staged.is_file() {
         fs::copy(xci, &staged)?;
     }
+    stage_xci_references(xci, &staged, cores_directory)?;
     Ok(Some(staged))
+}
+
+fn stage_xci_references(
+    source_xci: &Path,
+    staged_xci: &Path,
+    cores_directory: &Path,
+) -> Result<(), BuildError> {
+    let source_text = fs::read_to_string(source_xci)?;
+    let references = xci_file_references(&source_text);
+    if references.is_empty() {
+        return Ok(());
+    }
+
+    let Some(source_directory) = source_xci.parent() else {
+        return Ok(());
+    };
+    let Some(staged_directory) = staged_xci.parent() else {
+        return Ok(());
+    };
+    let cores_directory = normalize_path(cores_directory);
+    let mut staged_text = fs::read_to_string(staged_xci)?;
+    let mut changed = false;
+
+    for reference in references {
+        if is_absolute_reference(&reference) {
+            continue;
+        }
+
+        let source = resolve_relative_reference(source_directory, &reference);
+        let destination = resolve_relative_reference(staged_directory, &reference);
+        if destination.starts_with(&cores_directory) {
+            if source.is_file() {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(source, destination)?;
+            }
+        } else {
+            let absolute_source = if source.is_absolute() {
+                source
+            } else {
+                std::path::absolute(source)?
+            };
+            let absolute_source = normalize_path(&absolute_source);
+            let replacement = absolute_source.to_string_lossy();
+            let rewritten = replace_xci_reference(&staged_text, &reference, &replacement);
+            changed |= rewritten != staged_text;
+            staged_text = rewritten;
+        }
+    }
+
+    if changed {
+        fs::write(staged_xci, staged_text)?;
+    }
+    Ok(())
+}
+
+fn xci_file_references(text: &str) -> Vec<String> {
+    let mut references = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        collect_json_xci_references(&value, &mut references);
+    } else {
+        let mut cursor = 0;
+        while let Some(index) = text[cursor..].find("XML_INPUT_FILE") {
+            let start = cursor + index;
+            let Some(open_end) = text[start..].find('>') else {
+                break;
+            };
+            let value_start = start + open_end + 1;
+            let Some(value_end) = text[value_start..].find('<') else {
+                break;
+            };
+            let value = text[value_start..value_start + value_end].trim();
+            if !value.is_empty() {
+                references.push(value.to_owned());
+            }
+            cursor = value_start + value_end + 1;
+        }
+    }
+
+    let mut seen = HashSet::new();
+    references.retain(|reference| seen.insert(reference.clone()));
+    references
+}
+
+fn collect_json_xci_references(value: &serde_json::Value, references: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                if key == "XML_INPUT_FILE" {
+                    collect_json_reference_values(value, references);
+                } else {
+                    collect_json_xci_references(value, references);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_json_xci_references(value, references);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_json_reference_values(value: &serde_json::Value, references: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(value) if !value.is_empty() => references.push(value.clone()),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_json_reference_values(value, references);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            if let Some(value) = object.get("value") {
+                collect_json_reference_values(value, references);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn replace_xci_reference(text: &str, old: &str, new: &str) -> String {
+    if serde_json::from_str::<serde_json::Value>(text).is_ok()
+        && let (Ok(old), Ok(new)) = (serde_json::to_string(old), serde_json::to_string(new))
+    {
+        text.replace(&old, &new)
+    } else {
+        text.replace(old, &escape_xml_text(new))
+    }
+}
+
+fn escape_xml_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn is_absolute_reference(reference: &str) -> bool {
+    let bytes = reference.as_bytes();
+    Path::new(reference).is_absolute()
+        || reference.starts_with('/')
+        || reference.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn resolve_relative_reference(directory: &Path, reference: &str) -> PathBuf {
+    let mut path = directory.to_path_buf();
+    for component in reference.split(['/', '\\']) {
+        if !component.is_empty() {
+            path.push(component);
+        }
+    }
+    normalize_path(&path)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                normalized.push(component.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            std::path::Component::Normal(_) => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn sanitized_core_name(name: &str) -> String {
@@ -394,12 +573,15 @@ fn staged_name(id: u32, path: &Path, fallback_extension: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use alchitry_boards::Board;
     use alchitry_project::{FileRole, Workspace};
 
-    use super::{prepare, stage_sources};
+    use super::{
+        prepare, resolve_relative_reference, stage_ip_core, stage_sources, stage_xci_references,
+        xci_file_references,
+    };
     use crate::{BuildError, StageTarget};
 
     #[test]
@@ -506,6 +688,119 @@ mod tests {
         assert!(
             script.find("synth_ip").unwrap() < script.find("synth_design").unwrap(),
             "{script}"
+        );
+        std::fs::remove_dir_all(project_root).unwrap();
+    }
+
+    #[test]
+    fn xci_file_references_support_json_and_xml_formats() {
+        let json =
+            r#"{"parameters":{"XML_INPUT_FILE":[{"value":"../managed_ip_project/mig.prj"}]}}"#;
+        assert_eq!(xci_file_references(json), ["../managed_ip_project/mig.prj"]);
+
+        let xml = r#"<xci><parameter name="XML_INPUT_FILE">../managed_ip_project/mig.prj</parameter></xci>"#;
+        assert_eq!(xci_file_references(xml), ["../managed_ip_project/mig.prj"]);
+    }
+
+    #[test]
+    fn relative_xci_references_accept_windows_separators() {
+        assert_eq!(
+            resolve_relative_reference(
+                Path::new("/build/cores/mig_7series_0"),
+                r"..\managed_ip_project\mig.prj"
+            ),
+            PathBuf::from("/build/cores/managed_ip_project/mig.prj")
+        );
+    }
+
+    #[test]
+    fn staging_mig_copies_its_referenced_project_file() {
+        use alchitry_library::ComponentLibrary;
+
+        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("build-mig-ip-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let core_directory = project_root.join("cores").join("mig_7series_0");
+        let managed_ip_directory = project_root.join("cores").join("managed_ip_project");
+        std::fs::create_dir_all(&core_directory).unwrap();
+        std::fs::create_dir_all(&managed_ip_directory).unwrap();
+        let xci_text =
+            r#"{"parameters":{"XML_INPUT_FILE":[{"value":"../managed_ip_project/mig.prj"}]}}"#;
+        std::fs::write(core_directory.join("mig_7series_0.xci"), xci_text).unwrap();
+        std::fs::write(
+            managed_ip_directory.join("mig.prj"),
+            "MIG project contents\n",
+        )
+        .unwrap();
+
+        let mut workspace = Workspace::new();
+        workspace.load_project(
+            project_root.join("project.alp"),
+            r#"{"project":{"type":"V1.3","projectName":"MIG IP","ipCores":[{"name":"mig_7series_0","files":[{"type":"DiskFile","path":"cores/mig_7series_0/mig_7series_0.xci"}]}]}}"#,
+            &ComponentLibrary::default(),
+        );
+        let inputs = workspace.build_inputs();
+        let build_cores_directory = project_root.join("build").join("cores");
+
+        let staged_xci = stage_ip_core(&inputs.ip_cores[0], &build_cores_directory)
+            .unwrap()
+            .unwrap();
+
+        let staged_mig_prj = build_cores_directory
+            .join("managed_ip_project")
+            .join("mig.prj");
+        assert_eq!(
+            std::fs::read_to_string(staged_mig_prj).unwrap(),
+            "MIG project contents\n"
+        );
+        assert_eq!(std::fs::read_to_string(staged_xci).unwrap(), xci_text);
+        std::fs::remove_dir_all(project_root).unwrap();
+    }
+
+    #[test]
+    fn staging_rewrites_references_that_escape_the_cores_directory() {
+        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("build-xci-reference-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let source_xci = project_root
+            .join("cores")
+            .join("test_ip")
+            .join("test_ip.xci");
+        let staged_xci = project_root
+            .join("build")
+            .join("cores")
+            .join("test_ip")
+            .join("test_ip.xci");
+        let cores_directory = project_root.join("build").join("cores");
+        let referenced_file = project_root.join("mig.prj");
+        std::fs::create_dir_all(source_xci.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(staged_xci.parent().unwrap()).unwrap();
+        std::fs::write(&referenced_file, "MIG project contents\n").unwrap();
+        let xci_text = r#"{"parameters":{"XML_INPUT_FILE":[{"value":"../../mig.prj"}]}}"#;
+        std::fs::write(&source_xci, xci_text).unwrap();
+        std::fs::write(&staged_xci, xci_text).unwrap();
+
+        stage_xci_references(&source_xci, &staged_xci, &cores_directory).unwrap();
+
+        let staged_value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&staged_xci).unwrap()).unwrap();
+        assert_eq!(
+            staged_value["parameters"]["XML_INPUT_FILE"][0]["value"],
+            referenced_file
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
         );
         std::fs::remove_dir_all(project_root).unwrap();
     }

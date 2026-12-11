@@ -238,9 +238,10 @@ fn case_label_follows(parser: &Parser<'_>) -> bool {
                 SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
                 SyntaxKind::L_BRACE => nesting.push(SyntaxKind::R_BRACE),
                 SyntaxKind::R_PAREN | SyntaxKind::R_BRACKET | SyntaxKind::R_BRACE
-                    if nesting.last() == Some(&kind) => {
-                        nesting.pop();
-                    }
+                    if nesting.last() == Some(&kind) =>
+                {
+                    nesting.pop();
+                }
                 _ => {}
             }
             previous = kind;
@@ -359,9 +360,10 @@ fn assignment_follows(parser: &Parser<'_>) -> bool {
                 SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
                 SyntaxKind::L_BRACE => nesting.push(SyntaxKind::R_BRACE),
                 SyntaxKind::R_PAREN | SyntaxKind::R_BRACKET | SyntaxKind::R_BRACE
-                    if nesting.last() == Some(&kind) => {
-                        nesting.pop();
-                    }
+                    if nesting.last() == Some(&kind) =>
+                {
+                    nesting.pop();
+                }
                 _ => {}
             }
         }

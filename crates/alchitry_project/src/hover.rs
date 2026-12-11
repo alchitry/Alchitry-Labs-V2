@@ -1,6 +1,4 @@
 use alchitry_diagnostics::{FileId, Severity};
-use lucid_analysis::value::{StructType, Width};
-use lucid_analysis::{ModuleRef, global_scope, module_types, project_index};
 use lucid_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, ast};
 use text_size::{TextRange, TextSize};
 
@@ -150,7 +148,6 @@ impl Workspace {
 
         let mut member_ast = None;
         let mut struct_dec = None;
-        let mut module_ast = None;
         let mut global_ast = None;
         for ancestor in token.parent_ancestors() {
             if member_ast.is_none() {
@@ -158,9 +155,6 @@ impl Workspace {
             }
             if struct_dec.is_none() {
                 struct_dec = ast::StructDec::cast(ancestor.clone());
-            }
-            if module_ast.is_none() {
-                module_ast = ast::Module::cast(ancestor.clone());
             }
             if global_ast.is_none() {
                 global_ast = ast::Global::cast(ancestor);
@@ -190,55 +184,6 @@ impl Workspace {
             .unwrap_or_default();
         let member_decl = format!("{signed_prefix}{member_name}{ast_width}");
         let line = format!("struct {qualified_struct} {{\n    {member_decl}\n}}");
-
-        self.refresh_sv_analysis();
-        let externals = self.sync_external_modules();
-        self.sync_lucid_project_inputs(externals);
-        let index = project_index(&self.db, self.project);
-        let mut known_structs = Vec::new();
-        if let Some((_, first_global)) = index.globals.first() {
-            known_structs.extend(
-                global_scope(&self.db, self.project, *first_global)
-                    .structs
-                    .iter()
-                    .cloned(),
-            );
-        }
-        if let Some(module_name) = module_ast
-            .as_ref()
-            .and_then(|module| module.name())
-            .map(|name| name.text())
-            && let Some((_, ModuleRef::Lucid(module_id))) =
-                index.modules.iter().find(|(name, _)| *name == module_name)
-        {
-            known_structs.extend(
-                module_types(&self.db, self.project, *module_id)
-                    .structs
-                    .iter()
-                    .cloned(),
-            );
-        }
-
-        let resolved_member = known_structs
-            .iter()
-            .find(|struct_type| struct_type.name == qualified_struct)
-            .and_then(|struct_type| {
-                struct_type
-                    .members
-                    .iter()
-                    .find(|member| member.name == member_name)
-                    .cloned()
-            });
-
-        let width_desc = match resolved_member {
-            Some(member) => format_member_width(
-                &member.width,
-                member.signed,
-                member_ast.width().as_ref(),
-                &known_structs,
-            ),
-            None => format_ast_member_width(member_ast.is_signed(), member_ast.width().as_ref()),
-        };
 
         Some(HoverDeclaration {
             line,
@@ -634,124 +579,6 @@ fn sv_port_direction_declaration(
                     .any(|identifier| identifier == port_name)
         })
         .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-fn format_member_width(
-    width: &Width,
-    signed: bool,
-    ast_width: Option<&ast::SignalWidth>,
-    structs: &[StructType],
-) -> String {
-    let signed_prefix = if signed { "signed " } else { "" };
-    match width {
-        Width::Bits(1) => format!("{signed_prefix}1 bit"),
-        Width::Bits(bits) => format!("{signed_prefix}{bits} bits"),
-        Width::Array(_, _) => {
-            let formatted = format_width_shape(width, structs);
-            match total_width_bits(width, structs) {
-                Some(bits) => format!("{signed_prefix}{formatted} ({bits} bits)"),
-                None => format!("{signed_prefix}{formatted}"),
-            }
-        }
-        Width::Struct(id) => {
-            let name = structs
-                .iter()
-                .find(|struct_type| struct_type.id == *id)
-                .map(|struct_type| format!("<{}>", struct_type.name))
-                .or_else(|| {
-                    ast_width.and_then(|w| w.struct_type()).map(|st| {
-                        let parts = st.names().map(|n| n.text()).collect::<Vec<_>>();
-                        format!("<{}>", parts.join("."))
-                    })
-                })
-                .unwrap_or_else(|| "<struct>".to_owned());
-            match total_width_bits(width, structs) {
-                Some(bits) => format!("{signed_prefix}{name} ({bits} bits)"),
-                None => format!("{signed_prefix}{name}"),
-            }
-        }
-        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => {
-            format_ast_member_width(signed, ast_width)
-        }
-    }
-}
-
-fn format_ast_member_width(signed: bool, ast_width: Option<&ast::SignalWidth>) -> String {
-    let signed_prefix = if signed { "signed " } else { "" };
-    match ast_width {
-        None => format!("{signed_prefix}1 bit"),
-        Some(width) => {
-            let formatted = format_lucid_width(width);
-            if formatted.is_empty() {
-                format!("{signed_prefix}1 bit")
-            } else {
-                format!("{signed_prefix}{formatted}")
-            }
-        }
-    }
-}
-
-fn format_width_shape(width: &Width, structs: &[StructType]) -> String {
-    let mut dims = Vec::new();
-    let mut current = width;
-    loop {
-        match current {
-            Width::Array(size, inner) => {
-                dims.push(format!("[{size}]"));
-                current = inner;
-            }
-            Width::UnknownArray(inner) => {
-                dims.push("[?]".to_owned());
-                current = inner;
-            }
-            Width::Bits(bits) => {
-                if *bits > 1 || dims.is_empty() {
-                    dims.push(format!("[{bits}]"));
-                }
-                break;
-            }
-            Width::Struct(id) => {
-                if let Some(struct_type) = structs.iter().find(|s| s.id == *id) {
-                    dims.push(format!("<{}>", struct_type.name));
-                }
-                break;
-            }
-            Width::UnknownBits | Width::Unknown => break,
-        }
-    }
-    dims.join("")
-}
-
-fn total_width_bits(width: &Width, structs: &[StructType]) -> Option<u64> {
-    let mut visited = Vec::new();
-    total_width_bits_inner(width, structs, &mut visited)
-}
-
-fn total_width_bits_inner(
-    width: &Width,
-    structs: &[StructType],
-    visited: &mut Vec<u32>,
-) -> Option<u64> {
-    match width {
-        Width::Bits(bits) => Some(u64::from(*bits)),
-        Width::Array(size, element) => {
-            total_width_bits_inner(element, structs, visited)?.checked_mul(u64::from(*size))
-        }
-        Width::Struct(id) => {
-            if visited.contains(id) {
-                return None;
-            }
-            visited.push(*id);
-            let struct_type = structs.iter().find(|s| s.id == *id)?;
-            let mut sum = 0u64;
-            for member in &struct_type.members {
-                sum = sum.checked_add(total_width_bits_inner(&member.width, structs, visited)?)?;
-            }
-            visited.pop();
-            Some(sum)
-        }
-        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
-    }
 }
 
 fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> {
