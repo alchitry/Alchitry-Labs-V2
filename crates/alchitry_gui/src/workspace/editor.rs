@@ -573,7 +573,7 @@ impl Render for EditorTabPanel {
                             .separator(),
                             None => menu,
                         };
-                        menu.menu("Split Right", Box::new(SplitEditorRight))
+                        menu.menu("Split", Box::new(SplitEditorRight))
                             .separator()
                             .menu_with_check(
                                 "Wrap Lines",

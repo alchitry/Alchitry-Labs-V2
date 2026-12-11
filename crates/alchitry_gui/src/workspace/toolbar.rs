@@ -32,6 +32,11 @@ impl WorkspaceShell {
                     .gap_1()
                     .flex_1()
                     .child(
+                        img("alchitry/icons/alchitry_icon.svg")
+                            .size(px(20.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
                         Button::new("application-menu")
                             .ghost()
                             .small()
@@ -53,12 +58,6 @@ impl WorkspaceShell {
                                     .menu("Dark Theme", Box::new(DarkTheme))
                                     .menu("Light Theme", Box::new(LightTheme))
                             }),
-                    )
-                    .child(
-                        svg()
-                            .path("alchitry/icons/alchitry_icon.svg")
-                            .size(px(20.))
-                            .flex_shrink_0(),
                     )
                     .child(div().text_sm().font_semibold().child("Alchitry Labs"))
                     .child(div().flex_1())
