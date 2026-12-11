@@ -429,9 +429,11 @@ impl Render for ProjectSummaryPanel {
                     .pb_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
+                    .children(rows)
                     // Show a scrollbar whenever the diagnostic list overflows.
-                    .vertical_scrollbar(&self.scroll_handle)
-                    .children(rows),
+                    // Added after the rows so the scrollbar layer paints on top
+                    // of them, including their hover backgrounds.
+                    .vertical_scrollbar(&self.scroll_handle),
             )
             .into_any_element()
     }
