@@ -243,7 +243,7 @@ impl Workspace {
         Some(HoverDeclaration {
             line,
             language: decl_language,
-            detail: Some(format!("Width: {width_desc}")),
+            detail: None,
         })
     }
 }
