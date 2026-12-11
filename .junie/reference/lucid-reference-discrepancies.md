@@ -1,0 +1,32 @@
+# Lucid Reference and Implementation Discrepancies
+
+This audit compares `..` with the parser and analyzer behavior pinned by `crates/lucid_syntax/tests/reference_syntax.rs` and `crates/lucid_analysis/tests/reference.rs`. Items below distinguish fixed bugs from remaining implementation gaps and ambiguities; they do not imply that every unimplemented reference feature is scheduled for implementation.
+
+### Bugs fixed
+
+- **`$cdiv` result signedness — Functions / Built-in (`$cdiv`, around line 1221).** The evaluator previously constructed every result as signed, so `$cdiv(7, 2)` had a 3-bit signed representation and was interpreted as `-4`. It now marks a result signed only when negative: the positive example is unsigned `4` in 3 bits, and negative results remain signed at their minimum required width. The reference specifies ceiling division but does not state the result signedness; it should document this rule.
+- **Default parameter outer dimension — Parameters (lines 79–85).** The reference permits any outer array size while requiring the remaining dimensions to match. Parameter compatibility now ignores only the default's outermost array size; dimensions contributed by an instance array are stripped and checked strictly first. Tests cover a valid changed outer dimension and an invalid changed nested dimension.
+
+### Intentional deviations
+
+- **Simulation syntax and execution — Testbenches, Test Blocks, User Created, and Simulation Only (lines 357–393, 1232–1272).** The parser reports `L0002` for a testbench and rejects `test` and `fun` blocks; evaluation reports `L0003` for simulation-only calls such as `$tick()` and `$print()`. This implementation does not provide the reference's simulation workflow. Keep these cases explicitly marked unsupported in implementation-facing documentation, or implement the simulator and syntax together.
+- **Statement terminators — Always Blocks (line 249).** A statement immediately followed by `}` without a newline or semicolon, as in `always { o = 0 }`, is rejected with a missing-terminator parse error. This agrees with the reference's separator requirement; the parser test pins the boundary so it is not mistaken for support of an unterminated statement.
+
+### Unenforced rules and unsupported reference behavior
+
+- **Required `~` parameters — Parameters (lines 59–64).** A `~ test_value` declaration is treated as having a usable default by instantiation analysis: omitting the parameter does not emit `L0402`. The reference says the test value is only for standalone checking and the parameter is required at instantiation. Preserve the test value separately from a default and diagnose omission, or clarify the supported behavior in the reference.
+- **Exact bit-width compatibility — Parameters (lines 79–85) and Module Instances (line 178).** Array shape mismatches are diagnosed, but scalar bit widths are considered assignment-compatible regardless of their numeric size. For example, a 4-bit port can connect to an 8-bit port, and a `[2][4]` parameter value is accepted against a `[3][8]` default after the allowed outer-size relaxation. This does not enforce the reference's matching-width language for the inner `[8]`; implement exact width checks if required, otherwise narrow the wording in the reference. Constant literal truncation remains separately diagnosed with `L0205`.
+- **Partial indexed writes — Always Blocks (lines 268–282).** Branch-based incomplete assignments are diagnosed (`L0513`), but assigning only `value[0]` of an output vector does not produce a latch/coverage diagnostic for the unwritten bits. Track bit/array selection coverage if the rule is intended to apply to partial writes as well.
+- **Internal high-impedance values — Inout and Literals (lines 130–138, 1151–1153).** The reference restricts `z` to top-level outputs and inouts, but assigning `1bz` to an internal signal currently produces no diagnostic. Add a context-sensitive check, or document that this restriction is not enforced by the analyzer.
+- **Per-instance parameter splitting — Connection Blocks and Module Instances (lines 214–229).** The reference describes an inline parameter array as assigning one element to each instance in an instance array. The implementation carries the connected parameter as one value in the instance parameter environment; it does not split that value into per-instance environments. Add per-instance expansion or document that per-instance parameter values are unsupported.
+- **Struct flattening — Functions / Built-in (`$flatten`, around line 1224).** The reference says `$flatten` accepts anything, including structs, and flattens struct members in declaration order. The evaluator rejects struct values with `L0204`. Implement recursive flattening in member order or qualify the reference's argument/support statement.
+
+### Reference errors and ambiguities
+
+- **`$width` example — Functions / Built-in (line 1217).** The reference states `$width({4b0,4b0}) == 2`, while the evaluator returns `8`, the total bit count of the two 4-bit elements. Decide whether `$width` means the outer dimension or total bit count; update either the evaluator or the example and add a confirming example for multidimensional arrays.
+- **Parameter width terminology — Parameters (lines 79–85).** “All of its dimensions except the outermost dimension must match” can be read as requiring the inner bit width to match exactly. The implementation enforces nested array dimensions but uses ordinary bit-width assignment compatibility for the innermost `Bits` width. Clarify whether “dimension” includes the bit width of each leaf element.
+- **`$cdiv` signedness — Functions / Built-in (line 1221).** The ceiling rule is stated, but result signedness is not. The implementation now returns an unsigned positive result and a signed negative result; documenting this would make the intended value representation explicit.
+
+### Undocumented extensions
+
+- No additional undocumented syntax or built-in behavior was confirmed in this pass. The added parser and evaluator tests otherwise use forms described in the reference; the behavior listed above is recorded as either a supported limitation or a direct mismatch, not as an extension.
