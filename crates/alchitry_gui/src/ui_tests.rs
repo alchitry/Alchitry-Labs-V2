@@ -20,7 +20,7 @@ use crate::{
     language,
     project::ProjectSession,
     svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
-    workspace::{BuildState, SplitEditorRight, WorkspaceShell},
+    workspace::{BuildState, SplitEditorRight, WorkspaceShell, code_gutter_style},
 };
 use alchitry_build::{ResourceUsage, TimingSummary, UtilizationSummary};
 use alchitry_library::list_templates;
@@ -2340,6 +2340,83 @@ fn diagnostics_highlight_editor_and_project_tree(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn editor_fold_icon_is_larger_centered_and_spaced_from_line_numbers(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8b0\n    }\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        let top_id = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|document| document.path == top_path)
+            .unwrap()
+            .id;
+        let panel = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == top_id)
+            .unwrap()
+            .panel
+            .clone();
+        let editor = panel.read(cx).editor.clone();
+        editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
+        window.render_frame(cx);
+
+        let fold_icon = window.find(("editor-fold-icon", 0usize)).bounds();
+        let row = editor
+            .read(cx)
+            .row_bounds(0)
+            .expect("first editor row should be visible");
+        assert!(
+            (fold_icon.size.width - px(16.)).abs() <= px(0.5),
+            "fold icon should be 16px wide, got {fold_icon:?}"
+        );
+        assert!(
+            (fold_icon.center().y - row.center().y).abs() <= px(0.5),
+            "fold icon should be vertically centered on its row: {fold_icon:?} vs {row:?}"
+        );
+        assert!(
+            fold_icon.left() >= row.left() - px(9.),
+            "fold icon should sit in the gap after the line number: {fold_icon:?} vs {row:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_gutter_uses_theme_line_number_colors(cx: &mut TestAppContext) {
+    let _ = workspace(cx);
+
+    cx.update(|cx| {
+        let style = code_gutter_style(cx);
+        let highlight = &cx.theme().highlight_theme.style;
+        assert_eq!(
+            style.line_number_color(),
+            highlight.editor_line_number,
+            "inactive line number color should use the configured theme color"
+        );
+        assert_eq!(
+            style.active_line_number_color(),
+            highlight.editor_active_line_number,
+            "active line number color should use the configured theme color"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn editor_line_bands_extend_to_the_right_edge(cx: &mut TestAppContext) {
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
@@ -3506,11 +3583,18 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
                     ..Default::default()
                 }),
                 utilization: Some(UtilizationSummary {
-                    resources: vec![ResourceUsage {
-                        name: "LUT".to_owned(),
-                        used: 26.0,
-                        available: Some(20_800.0),
-                    }],
+                    resources: vec![
+                        ResourceUsage {
+                            name: "LUT".to_owned(),
+                            used: 26.0,
+                            available: Some(20_800.0),
+                        },
+                        ResourceUsage {
+                            name: "IO".to_owned(),
+                            used: 164.0,
+                            available: Some(170.0),
+                        },
+                    ],
                 }),
             });
             shell.summary_panel.update(cx, |_, cx| cx.notify());
@@ -3536,6 +3620,31 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
                 .label()
                 .is_some_and(|label| label.contains("LUT 26 / 20800 (0.1%)")),
             "expected the LUT utilization details"
+        );
+        assert!(
+            window
+                .find("summary-utilization-1")
+                .label()
+                .is_some_and(|label| label.contains("IO 164 / 170 (96.5%)")),
+            "expected the IO utilization details"
+        );
+        let utilization_card = window.find("summary-utilization-1").bounds();
+        let bar = window.find("summary-utilization-bar-1").bounds();
+        let fill = window.find("summary-utilization-fill-1").bounds();
+        assert!(
+            bar.size.width > px(100.),
+            "utilization track should expand to the full content width: {bar:?}"
+        );
+        assert!(
+            ((bar.left() - utilization_card.left()) - (utilization_card.right() - bar.right()))
+                .abs()
+                <= px(0.5),
+            "utilization track should span the card's padded content width: {bar:?} vs {utilization_card:?}"
+        );
+        let fill_fraction = fill.size.width / bar.size.width;
+        assert!(
+            (fill_fraction - 164.0 / 170.0).abs() <= 0.01,
+            "utilization fill should match 164/170 (96.5%), got {fill_fraction:.3}"
         );
 
         // Clicking a problem opens its file with the caret at the problem.

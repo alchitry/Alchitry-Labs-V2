@@ -20,7 +20,7 @@ pub(crate) use actions::{
     SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, register_keybindings,
 };
 pub(crate) use dock_skin::{AlchitryDockRenderer, sash_handle_appearance};
-pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel};
+pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel, code_gutter_style};
 pub(crate) use frame_rate::FrameRateTracker;
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;

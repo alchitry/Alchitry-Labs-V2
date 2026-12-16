@@ -13,14 +13,15 @@ use gpui_kit::{
     base::{
         TestSupportExt,
         input::{
-            GutterDecoration, GutterDecorationCollection, LineDecoration, LineDecorationCollection,
-            LineDecorationProvider, OverviewRulerDecoration, OverviewRulerDecorationCollection,
-            OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
-            RopeExt as _, TextDecoration, TextDecorationCollection,
+            GutterDecoration, GutterDecorationCollection, InputEditorStyle, LineDecoration,
+            LineDecorationCollection, LineDecorationProvider, OverviewRulerDecoration,
+            OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
+            RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TextDecoration,
+            TextDecorationCollection,
         },
     },
     component::{
-        ActiveTheme, IconName, Sizable,
+        ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Editor, EditorState, GutterStyle, InputEvent, TabSize, default_context_menu},
@@ -649,6 +650,61 @@ fn severity_band_color(
     }
 }
 
+pub(crate) fn code_gutter_style(cx: &App) -> GutterStyle {
+    let highlight = &cx.theme().highlight_theme.style;
+    let mut style = GutterStyle::default().with_gap(px(11.));
+    if let Some(color) = highlight.editor_line_number {
+        style = style.with_line_number_color(color);
+    }
+    if let Some(color) = highlight.editor_active_line_number {
+        style = style.with_active_line_number_color(color);
+    }
+    style
+}
+
+fn code_editor_style(cx: &App) -> InputEditorStyle {
+    let theme = cx.theme();
+    let highlight = &theme.highlight_theme.style;
+    let mut style = InputEditorStyle::default();
+    style.foreground = theme.foreground;
+    style.muted_foreground = theme.muted_foreground;
+    style.background = highlight.editor_background.unwrap_or(theme.background);
+    style.border = theme.border;
+    style.selection = theme.selection;
+    style.caret = theme.caret;
+    style.diagnostics = gpui_kit::base::input::DiagnosticColors {
+        error: highlight.status.error(cx),
+        warning: highlight.status.warning(cx),
+        info: highlight.status.info(cx),
+        hint: highlight.status.hint(cx),
+    };
+    style.highlight_styles = theme.highlight_theme.clone();
+    style.editor_invisible = highlight.editor_invisible;
+    style.editor_active_line = highlight.editor_active_line;
+    style.editor_gutter_background = highlight.editor_gutter_background;
+    let muted_foreground = theme.muted_foreground;
+    style.fold_icon_renderer = Some(Rc::new(move |ix, is_folded| {
+        let icon = if is_folded {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        div()
+            .id(("editor-fold-icon", ix))
+            .test_support()
+            .absolute()
+            .left(px(2.))
+            .top(px(-1.))
+            .size(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::new(icon).size(px(16.)).text_color(muted_foreground))
+            .into_any_element()
+    }));
+    style
+}
+
 impl Render for EditorTabPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -690,7 +746,7 @@ impl Render for EditorTabPanel {
                     &self.editor,
                     &self.smooth_scroll,
                     Editor::new(&self.editor)
-                        .gutter_style(GutterStyle::default().with_gap(px(11.)))
+                        .gutter_style(code_gutter_style(cx))
                         .aria_label("Source editor")
                         .size_full()
                         .bordered(false)
@@ -720,6 +776,7 @@ impl Render for EditorTabPanel {
                                 )
                         }),
                 )
+                .editor_style(Rc::new(code_editor_style))
                 .on_scrollability(Rc::new(move |scrollable, window, cx| {
                     if can_scroll.replace(scrollable) == scrollable {
                         return;

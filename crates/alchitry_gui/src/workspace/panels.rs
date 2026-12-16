@@ -301,15 +301,21 @@ impl Render for ProjectSummaryPanel {
                             Some(_) => theme.success,
                             None => muted,
                         };
+                        let fraction = percent.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
                         let bar = div()
-                            .w(px(100.))
+                            .id(format!("summary-utilization-bar-{index}"))
+                            .test_support()
+                            .w_full()
                             .h(px(3.))
                             .rounded_sm()
-                            .bg(theme.muted)
+                            .bg(theme.border)
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .id(format!("summary-utilization-fill-{index}"))
+                                    .test_support()
                                     .h_full()
-                                    .w(px(percent.unwrap_or(0.0).clamp(0.0, 100.0) as f32))
+                                    .w(relative(fraction as f32))
                                     .bg(bar_color),
                             );
                         div()

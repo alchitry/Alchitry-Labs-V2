@@ -96,6 +96,7 @@ pub(crate) struct LabsTheme {
     pub sash: u32,
     pub title_bar: u32,
     pub muted_foreground: u32,
+    pub line_number: u32,
     pub accent: u32,
     pub selection: u32,
     pub syntax: SyntaxPalette,
@@ -112,6 +113,7 @@ impl LabsTheme {
             sash: 0x424242,
             title_bar: 0x1f1f1f,
             muted_foreground: 0xa1a1a1,
+            line_number: 0x6b6b6b,
             accent: 0xb98416,
             selection: 0x6c5600,
             syntax: SyntaxPalette::default(),
@@ -128,6 +130,7 @@ impl LabsTheme {
             sash: 0xcccccc,
             title_bar: 0xf0f0f0,
             muted_foreground: 0x101010,
+            line_number: 0x9a9a9a,
             accent: 0xfaac1f,
             selection: 0xffd68f,
             syntax: SyntaxPalette::default(),
@@ -200,8 +203,9 @@ impl LabsTheme {
             } else {
                 rgb(0x000000).alpha(0.04).into()
             });
-            highlight_theme.style.editor_line_number = Some(rgb(self.muted_foreground).into());
-            highlight_theme.style.editor_active_line_number = Some(foreground);
+            highlight_theme.style.editor_line_number = Some(rgb(self.line_number).into());
+            highlight_theme.style.editor_active_line_number =
+                Some(rgb(self.muted_foreground).into());
             theme.highlight_theme = Arc::new(highlight_theme);
         });
         install_code_block_highlighter(cx);

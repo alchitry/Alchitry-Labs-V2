@@ -3,8 +3,8 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EntityId,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    ScrollDelta, ScrollEvent, ScrollHandle, WeakEntity, Window, component::input::EditorState,
-    fill, point, px, size,
+    ScrollDelta, ScrollEvent, ScrollHandle, WeakEntity, Window, base::input::InputEditorStyle,
+    component::input::EditorState, fill, point, px, size,
 };
 
 const SMOOTH_SCROLL_TAU_SECS: f64 = 0.048;
@@ -305,6 +305,7 @@ pub(crate) struct SmoothScrollEditor {
     smooth: Rc<RefCell<SmoothScrollState>>,
     line_bands: Option<LineBands>,
     on_scrollability: Option<ScrollabilityChanged>,
+    editor_style: Option<Rc<dyn Fn(&App) -> InputEditorStyle>>,
     child: AnyElement,
 }
 
@@ -321,6 +322,7 @@ impl SmoothScrollEditor {
             smooth: smooth.clone(),
             line_bands: None,
             on_scrollability: None,
+            editor_style: None,
             child: child.into_any_element(),
         }
     }
@@ -332,6 +334,14 @@ impl SmoothScrollEditor {
 
     pub(crate) fn on_scrollability(mut self, callback: ScrollabilityChanged) -> Self {
         self.on_scrollability = Some(callback);
+        self
+    }
+
+    pub(crate) fn editor_style(
+        mut self,
+        editor_style: Rc<dyn Fn(&App) -> InputEditorStyle>,
+    ) -> Self {
+        self.editor_style = Some(editor_style);
         self
     }
 }
@@ -407,6 +417,11 @@ impl Element for SmoothScrollEditor {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        if let Some(editor_style) = &self.editor_style {
+            let editor_style = editor_style(cx);
+            self.editor
+                .update(cx, |state, _| state.set_editor_style(editor_style));
+        }
         self.child.prepaint(window, cx);
         self.smooth.borrow_mut().clear_pending_prepaint();
         if let Some(on_scrollability) = &self.on_scrollability {
