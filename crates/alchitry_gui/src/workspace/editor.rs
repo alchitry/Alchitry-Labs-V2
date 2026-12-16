@@ -706,23 +706,25 @@ pub(crate) fn code_gutter_style(cx: &App) -> GutterStyle {
 fn code_editor_style(cx: &App) -> InputEditorStyle {
     let theme = cx.theme();
     let highlight = &theme.highlight_theme.style;
-    let mut style = InputEditorStyle::default();
-    style.foreground = theme.foreground;
-    style.muted_foreground = theme.muted_foreground;
-    style.background = highlight.editor_background.unwrap_or(theme.background);
-    style.border = theme.border;
-    style.selection = theme.selection;
-    style.caret = theme.caret;
-    style.diagnostics = gpui_kit::base::input::DiagnosticColors {
-        error: highlight.status.error(cx),
-        warning: highlight.status.warning(cx),
-        info: highlight.status.info(cx),
-        hint: highlight.status.hint(cx),
+    let mut style = InputEditorStyle {
+        foreground: theme.foreground,
+        muted_foreground: theme.muted_foreground,
+        background: highlight.editor_background.unwrap_or(theme.background),
+        border: theme.border,
+        selection: theme.selection,
+        caret: theme.caret,
+        diagnostics: gpui_kit::base::input::DiagnosticColors {
+            error: highlight.status.error(cx),
+            warning: highlight.status.warning(cx),
+            info: highlight.status.info(cx),
+            hint: highlight.status.hint(cx),
+        },
+        highlight_styles: theme.highlight_theme.clone(),
+        editor_invisible: highlight.editor_invisible,
+        editor_active_line: highlight.editor_active_line,
+        editor_gutter_background: highlight.editor_gutter_background,
+        ..Default::default()
     };
-    style.highlight_styles = theme.highlight_theme.clone();
-    style.editor_invisible = highlight.editor_invisible;
-    style.editor_active_line = highlight.editor_active_line;
-    style.editor_gutter_background = highlight.editor_gutter_background;
     let muted_foreground = theme.muted_foreground;
     style.fold_icon_renderer = Some(Rc::new(move |ix, is_folded| {
         let icon = if is_folded {

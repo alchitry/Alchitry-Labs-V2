@@ -121,9 +121,9 @@ impl Workspace {
             Language::Python | Language::NativeConstraint(_) | Language::Alp => &[],
         };
         let mut candidates = HashMap::<String, (CompletionKind, String)>::new();
-        for keyword in keywords.iter().copied() {
+        for keyword in keywords {
             candidates.insert(
-                keyword.to_owned(),
+                keyword.to_string(),
                 (CompletionKind::Keyword, "Keyword".to_owned()),
             );
         }

@@ -14,6 +14,7 @@ const SETTLE_EPSILON_PX: f64 = 0.25;
 const EXTERNAL_SCROLL_EPSILON_PX: f64 = 0.75;
 pub(crate) type LineBands = Rc<dyn Fn(&App) -> Vec<(usize, Hsla)>>;
 pub(crate) type ScrollabilityChanged = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(crate) type EditorStyle = Rc<dyn Fn(&App) -> InputEditorStyle>;
 
 #[derive(Default)]
 pub(crate) struct SmoothScrollState {
@@ -323,7 +324,7 @@ pub(crate) struct SmoothScrollEditor {
     smooth: Rc<RefCell<SmoothScrollState>>,
     line_bands: Option<LineBands>,
     on_scrollability: Option<ScrollabilityChanged>,
-    editor_style: Option<Rc<dyn Fn(&App) -> InputEditorStyle>>,
+    editor_style: Option<EditorStyle>,
     child: AnyElement,
 }
 
@@ -357,7 +358,7 @@ impl SmoothScrollEditor {
 
     pub(crate) fn editor_style(
         mut self,
-        editor_style: Rc<dyn Fn(&App) -> InputEditorStyle>,
+        editor_style: EditorStyle,
     ) -> Self {
         self.editor_style = Some(editor_style);
         self

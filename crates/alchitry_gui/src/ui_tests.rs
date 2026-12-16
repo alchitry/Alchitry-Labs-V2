@@ -2156,6 +2156,11 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
                 *shell.shared.job_output.borrow_mut() = Vec::new();
                 shell.output_panel.update(cx, |_, cx| cx.notify());
             });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
+            });
             window.render_frame(cx);
 
             for chunk in 0..4 {
@@ -2188,8 +2193,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_region = window.find("output-region").bounds();
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         assert!(
-            (status_bounds.size.height - px(39.)).abs() <= px(0.5),
-            "expected 39px status bar, got {status_bounds:?}"
+            (status_bounds.size.height - px(18. * 1.625)).abs() <= px(0.5),
+            "expected a 1.625rem status bar, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
@@ -2240,8 +2245,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         let output_region = window.find("output-region").bounds();
         assert!(
-            (status_bounds.size.height - px(39.)).abs() <= px(0.5),
-            "expected 39px status bar after resize, got {status_bounds:?}"
+            (status_bounds.size.height - px(18. * 1.625)).abs() <= px(0.5),
+            "expected a 1.625rem status bar after resize, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
@@ -2858,6 +2863,11 @@ fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppC
                     .job_output
                     .borrow_mut()
                     .extend((0..200).map(|line| format!("build output line {line}")));
+            });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
             });
             window.render_frame(cx);
             assert!(window.try_find("editor-minimap").is_some());
@@ -3621,11 +3631,11 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
         let theme = cx.theme();
         let expected_dark_bg: gpui_kit::Hsla = gpui_kit::rgb(0x282828).into();
         let expected_dark_sash: gpui_kit::Hsla = gpui_kit::rgb(0x424242).into();
-        let expected_dark_title_bar: gpui_kit::Hsla = gpui_kit::rgb(0x1f1f1f).into();
+        let expected_dark_title_bar: gpui_kit::Hsla = gpui_kit::rgb(0x232323).into();
         let expected_dark_accent: gpui_kit::Hsla = gpui_kit::rgb(0xb98416).into();
         assert_eq!(theme.background, expected_dark_bg);
         assert_eq!(theme.font_family, "Ubuntu");
-        assert_eq!(theme.font_size, px(24.));
+        assert_eq!(theme.font_size, px(18.));
         assert_eq!(theme.mono_font_family, "Ubuntu Mono");
         assert_eq!(theme.mono_font_size, px(20.));
         assert_eq!(theme.colors.list, expected_dark_bg);
@@ -3681,7 +3691,7 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
         let expected_light_accent: gpui_kit::Hsla = gpui_kit::rgb(0xfaac1f).into();
         assert_eq!(theme.background, expected_light_bg);
         assert_eq!(theme.font_family, "Ubuntu");
-        assert_eq!(theme.font_size, px(24.));
+        assert_eq!(theme.font_size, px(18.));
         assert_eq!(theme.mono_font_family, "Ubuntu Mono");
         assert_eq!(theme.mono_font_size, px(20.));
         assert_eq!(theme.colors.list, expected_light_bg);
@@ -3825,7 +3835,7 @@ fn parameter_constraints_struct_member_tooltips_definitions_and_stripped_compone
             HoverContents::Markup(markup) => {
                 assert!(markup.value.contains("struct Types.packet"));
                 assert!(markup.value.contains("data[8]"));
-                assert!(markup.value.contains("Width: 8 bits"));
+                assert!(!markup.value.contains("Width:"));
             }
             other => panic!("expected markdown hover, got {other:?}"),
         }
@@ -4156,10 +4166,10 @@ fn project_summary_severity_label_column_scales_with_font_size(cx: &mut TestAppC
         });
         window.render_frame(cx);
 
-        // The app theme bumps the base font size and the rem size grows with it, so the
-        // severity label column has to scale: "Warning" must stay on a single line.
+        // The app theme sets the rem size, so the severity label column has to scale:
+        // "Warning" must stay on a single line.
         let rem = window.rem_size();
-        assert_eq!(rem, px(24.), "expected the app's bumped font size");
+        assert_eq!(rem, px(18.), "expected the app's font size");
         let mut checked = 0;
         let mut index = 0usize;
         while let Some(label) = window.try_find(("summary-problem-label", index)) {

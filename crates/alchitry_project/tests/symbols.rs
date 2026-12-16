@@ -703,6 +703,7 @@ fn hover_skips_declaration_sites_and_formats_clean_declarations() {
     );
 }
 
+#[cfg(feature = "lsp")]
 #[test]
 fn hover_prioritizes_highest_severity_diagnostic_and_formats_markdown() {
     use alchitry_project::lsp_convert::{LineIndex, to_lsp_hover};
@@ -750,9 +751,6 @@ fn hover_shows_parameter_constraints() {
 
 #[test]
 fn struct_member_hover_and_definition_cover_local_and_global_structs() {
-    use alchitry_project::lsp_convert::{LineIndex, to_lsp_hover};
-    use lsp_types::{HoverContents, MarkupKind};
-
     let globals = "global Types {\n    const DATA_W = 8\n    struct inner {\n        flag,\n        code[4]\n    }\n    struct packet {\n        valid,\n        data[DATA_W],\n        sub<inner>\n    }\n}\n";
     let top = "module top (\n    input clk,\n    input in_pkt<Types.packet>,\n    output out_valid,\n    output out_data[8],\n    output out_flag\n) {\n    struct local_item {\n        signed delta[6],\n        ready\n    }\n    sig item<local_item>\n    dff reg_pkt<Types.packet> (.clk(clk))\n    always {\n        item = <local_item>(.delta(6b0), .ready(1))\n        reg_pkt.d = in_pkt\n        out_valid = reg_pkt.q.valid & item.ready\n        out_data = in_pkt.data\n        out_flag = in_pkt.sub.flag\n        if (item.delta == 0) {\n            out_valid = 0\n        }\n    }\n}\n";
 
@@ -781,7 +779,7 @@ fn struct_member_hover_and_definition_cover_local_and_global_structs() {
         .expect("hover on reg_pkt.q.valid");
     let valid_decl = valid_hover.declaration.as_ref().unwrap();
     assert_eq!(valid_decl.line, "struct Types.packet {\n    valid\n}");
-    assert_eq!(valid_decl.detail.as_deref(), Some("Width: 1 bit"));
+    assert_eq!(valid_decl.detail, None);
 
     // Usage site on global struct evaluated-width member via port
     let data_hover = workspace
@@ -789,17 +787,7 @@ fn struct_member_hover_and_definition_cover_local_and_global_structs() {
         .expect("hover on in_pkt.data");
     let data_decl = data_hover.declaration.as_ref().unwrap();
     assert_eq!(data_decl.line, "struct Types.packet {\n    data[DATA_W]\n}");
-    assert_eq!(data_decl.detail.as_deref(), Some("Width: 8 bits"));
-
-    let lsp_hover = to_lsp_hover(&LineIndex::new(top), &data_hover);
-    match lsp_hover.contents {
-        HoverContents::Markup(markup) => {
-            assert_eq!(markup.kind, MarkupKind::Markdown);
-            assert!(markup.value.contains("struct Types.packet"));
-            assert!(markup.value.contains("Width: 8 bits"));
-        }
-        other => panic!("expected markdown hover, got {other:?}"),
-    }
+    assert_eq!(data_decl.detail, None);
 
     // Nested struct member
     let flag_hover = workspace
@@ -809,10 +797,7 @@ fn struct_member_hover_and_definition_cover_local_and_global_structs() {
         flag_hover.declaration.as_ref().unwrap().line,
         "struct Types.inner {\n    flag\n}"
     );
-    assert_eq!(
-        flag_hover.declaration.as_ref().unwrap().detail.as_deref(),
-        Some("Width: 1 bit")
-    );
+    assert_eq!(flag_hover.declaration.as_ref().unwrap().detail, None);
 
     // Local struct signed member via struct constant `.delta(...)` and signal `.delta`
     let delta_const_hover = workspace
@@ -822,15 +807,7 @@ fn struct_member_hover_and_definition_cover_local_and_global_structs() {
         delta_const_hover.declaration.as_ref().unwrap().line,
         "struct local_item {\n    signed delta[6]\n}"
     );
-    assert_eq!(
-        delta_const_hover
-            .declaration
-            .as_ref()
-            .unwrap()
-            .detail
-            .as_deref(),
-        Some("Width: signed 6 bits")
-    );
+    assert_eq!(delta_const_hover.declaration.as_ref().unwrap().detail, None);
 
     // Go-to-definition from struct member opens struct declaration in globals.luc / top.luc.
     let data_def = workspace
@@ -844,4 +821,31 @@ fn struct_member_hover_and_definition_cover_local_and_global_structs() {
         .expect("definition for local struct member");
     assert_eq!(ready_def.file, top_file);
     assert_eq!(ready_def.range.start(), at(top, "ready\n"));
+}
+
+#[cfg(feature = "lsp")]
+#[test]
+fn struct_member_hover_formats_without_width_detail() {
+    use alchitry_project::lsp_convert::{LineIndex, to_lsp_hover};
+    use lsp_types::{HoverContents, MarkupKind};
+
+    let globals = "global Types {\n    struct packet {\n        data[8]\n    }\n}\n";
+    let top = "module top (\n    input in_pkt<Types.packet>,\n    output out_data[8]\n) {\n    always {\n        out_data = in_pkt.data\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    add_lucid(&mut workspace, "globals.luc", globals);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+    let hover = workspace
+        .hover(top_file, at(top, "in_pkt.data") + TextSize::from(7))
+        .expect("hover on struct member");
+
+    let lsp_hover = to_lsp_hover(&LineIndex::new(top), &hover);
+    match lsp_hover.contents {
+        HoverContents::Markup(markup) => {
+            assert_eq!(markup.kind, MarkupKind::Markdown);
+            assert!(markup.value.contains("struct Types.packet"));
+            assert!(markup.value.contains("data[8]"));
+            assert!(!markup.value.contains("Width:"));
+        }
+        other => panic!("expected markdown hover, got {other:?}"),
+    }
 }

@@ -318,6 +318,7 @@ pub fn lucid_completions(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_context(
     db: &dyn Db,
     project: Project,
@@ -578,7 +579,7 @@ fn connection_access(
     } else {
         let instance = ancestors
             .iter()
-            .find_map(|ancestor| ast::ModuleInst::cast(ancestor.clone()))?;
+            .find_map(|ancestor| ast::ModuleInst::cast((*ancestor).clone()))?;
         let module_name = instance.module_name()?.text();
         let interface = resolve_interface(db, project, modules, &module_name)?;
         let port = interface.ports.iter().find(|port| port.name == name)?;
@@ -596,7 +597,7 @@ fn resolve_interface(
         .iter()
         .find_map(|(name, module)| (name == module_name).then_some(*module))?;
     let env = match module_ref {
-        ModuleRef::Lucid(module_id) => default_env(db, project, module_id).clone(),
+        ModuleRef::Lucid(module_id) => *default_env(db, project, module_id),
         ModuleRef::External(_) => ParamEnv::new(db, Vec::new()),
     };
     Some(module_interface(db, project, module_ref, env).clone())
@@ -854,7 +855,7 @@ fn add_instance_candidate(
         return;
     };
     let env = match module_ref {
-        ModuleRef::Lucid(module_id) => default_env(db, project, module_id).clone(),
+        ModuleRef::Lucid(module_id) => *default_env(db, project, module_id),
         ModuleRef::External(_) => ParamEnv::new(db, Vec::new()),
     };
     let interface = module_interface(db, project, module_ref, env).clone();
