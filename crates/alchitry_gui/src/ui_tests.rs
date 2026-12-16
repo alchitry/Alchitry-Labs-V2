@@ -1331,7 +1331,7 @@ fn dock_tabs_scale_with_theme_font_size(cx: &mut TestAppContext) {
     let (_directory, path) = project();
     let (window_handle, shell) = workspace(cx);
 
-    let (font_size, title, close, tab) = cx
+    let (font_size, title, label, close, tab) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, path, window, cx)
@@ -1342,6 +1342,9 @@ fn dock_tabs_scale_with_theme_font_size(cx: &mut TestAppContext) {
             let panel = &shell.read(cx).editor_panels[0].panel;
             let file = panel.read(cx).file;
             let title = window.find(format!("editor-tab-{}", file.0)).bounds();
+            let label = window
+                .find(format!("editor-tab-label-{}", file.0))
+                .bounds();
             let close = window
                 .find(("close-tab", panel.entity_id().as_u64()))
                 .bounds();
@@ -1356,7 +1359,7 @@ fn dock_tabs_scale_with_theme_font_size(cx: &mut TestAppContext) {
                 })
                 .expect("editor title should be contained by its dock tab")
                 .bounds();
-            (font_size, title, close, tab)
+            (font_size, title, label, close, tab)
         })
         .unwrap();
 
@@ -1379,6 +1382,16 @@ fn dock_tabs_scale_with_theme_font_size(cx: &mut TestAppContext) {
     assert!(
         (title.center().y - tab.center().y).abs() <= px(1.),
         "tab title {title:?} is not vertically centred in tab {tab:?}"
+    );
+    assert_eq!(
+        close.size.width, close.size.height,
+        "tab close button {close:?} should be square so its hover fill is a circle"
+    );
+    let label_to_close = close.left() - label.right();
+    let close_to_tab_edge = tab.right() - close.right();
+    assert!(
+        (label_to_close - close_to_tab_edge).abs() <= px(0.5),
+        "expected even horizontal spacing around close button: label gap {label_to_close:?}, edge gap {close_to_tab_edge:?}"
     );
 
     cx.update(|cx| {

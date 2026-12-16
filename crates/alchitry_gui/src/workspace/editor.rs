@@ -24,7 +24,7 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Editor, EditorState, GutterStyle, InputEvent, TabSize, default_context_menu},
     },
@@ -109,6 +109,11 @@ impl BasePanel for EditorTabPanel {
 
 impl Panel for EditorTabPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let foreground = theme.tab_foreground;
+        let hover_foreground = theme.foreground;
+        let hover = theme.foreground.alpha(0.1);
+        let pressed = theme.foreground.alpha(0.2);
         let label = self
             .shared
             .documents
@@ -139,11 +144,20 @@ impl Panel for EditorTabPanel {
             .id(format!("editor-tab-{}", self.file.0))
             .flex()
             .items_center()
-            .gap_1()
+            // The close button pulls into the dock tab's 0.75rem padding by
+            // 0.25rem, so it sits 0.5rem from both the label and the tab's
+            // right edge.
+            .gap(rems(0.5))
             .test_support()
-            .child(label)
             .child(
                 div()
+                    .id(format!("editor-tab-label-{}", self.file.0))
+                    .test_support()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .mr(-rems(0.25))
                     .with_spring(
                         ("tab-close-fade", entity_id.as_u64()),
                         // Twice as fast as a 300/36 spring (stiffness scales with
@@ -157,7 +171,22 @@ impl Panel for EditorTabPanel {
                         Button::new(("close-tab", entity_id.as_u64()))
                             .icon(IconName::Close)
                             .xsmall()
-                            .ghost()
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .foreground(hover_foreground)
+                                    .hover_foreground(hover_foreground)
+                                    .hover(hover)
+                                    .active(pressed),
+                            )
+                            // The variant's foreground is also used while pressed,
+                            // so it carries the hover colour and only the resting
+                            // state is dimmed, like the window controls.
+                            .text_color(foreground)
+                            // A fixed square with fully rounded corners keeps the
+                            // hover fill a true circle.
+                            .size_5()
+                            .p_0()
+                            .rounded_full()
                             .tab_stop(false)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
