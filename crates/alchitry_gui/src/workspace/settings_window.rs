@@ -7,6 +7,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, InputState},
+        radio::Radio,
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder,
@@ -15,8 +16,8 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::settings::{
-    ToolSettings, clean_input_path, icecube_license_status, icecube_status, tclsh_status,
-    vivado_status,
+    ScrollbarStyle, ToolSettings, clean_input_path, icecube_license_status, icecube_status,
+    tclsh_status, vivado_status,
 };
 
 use super::shell::WorkspaceShell;
@@ -27,6 +28,7 @@ enum SettingsSection {
     IceCube,
     Tcl,
     LineWrap,
+    Scrollbars,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,6 +49,8 @@ pub(crate) struct SettingsWindow {
     tclsh_path_input: Entity<InputState>,
     editor_line_wrap: bool,
     build_log_line_wrap: bool,
+    editor_scrollbar: ScrollbarStyle,
+    build_log_scrollbar: ScrollbarStyle,
     error: Option<String>,
     browse_pending: bool,
 }
@@ -105,6 +109,8 @@ impl SettingsWindow {
             tclsh_path_input,
             editor_line_wrap: settings.editor_line_wrap,
             build_log_line_wrap: settings.build_log_line_wrap,
+            editor_scrollbar: settings.editor_scrollbar,
+            build_log_scrollbar: settings.build_log_scrollbar,
             error: None,
             browse_pending: false,
         }
@@ -205,6 +211,8 @@ impl SettingsWindow {
             tclsh_path: clean_input_path(&self.tclsh_path_input.read(cx).value()),
             editor_line_wrap: self.editor_line_wrap,
             build_log_line_wrap: self.build_log_line_wrap,
+            editor_scrollbar: self.editor_scrollbar,
+            build_log_scrollbar: self.build_log_scrollbar,
             ..self.base_settings.clone()
         };
         let shell = self.shell.clone();
@@ -238,6 +246,7 @@ impl SettingsWindow {
                 SettingsSection::IceCube => "settings-section-icecube",
                 SettingsSection::Tcl => "settings-section-tcl",
                 SettingsSection::LineWrap => "settings-section-line-wrap",
+                SettingsSection::Scrollbars => "settings-section-scrollbars",
             })
             .flex()
             .items_center()
@@ -327,8 +336,9 @@ impl SettingsWindow {
         }
         tree = tree.child(self.render_tree_group(SettingsGroup::Editor, "Editor", cx));
         if !self.collapsed_groups.contains(&SettingsGroup::Editor) {
-            tree =
-                tree.child(self.render_section_row(SettingsSection::LineWrap, "Line Wrapping", cx));
+            tree = tree
+                .child(self.render_section_row(SettingsSection::LineWrap, "Line Wrapping", cx))
+                .child(self.render_section_row(SettingsSection::Scrollbars, "Scroll Bars", cx));
         }
         tree
     }
@@ -473,6 +483,97 @@ impl SettingsWindow {
                             })),
                     );
             }
+            SettingsSection::Scrollbars => {
+                form = form
+                    .child(section_description(
+                        "Choose the scroll bar style for the editor and build output.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().font_medium().child("Editor"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(
+                                        Radio::new("settings-editor-scrollbar-minimap")
+                                            .label("Minimap")
+                                            .checked(
+                                                self.editor_scrollbar == ScrollbarStyle::Minimap,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.editor_scrollbar =
+                                                            ScrollbarStyle::Minimap;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Radio::new("settings-editor-scrollbar-minimal")
+                                            .label("Minimal")
+                                            .checked(
+                                                self.editor_scrollbar == ScrollbarStyle::Minimal,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.editor_scrollbar =
+                                                            ScrollbarStyle::Minimal;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(div().text_sm().font_medium().child("Build output"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(
+                                        Radio::new("settings-build-log-scrollbar-minimap")
+                                            .label("Minimap")
+                                            .checked(
+                                                self.build_log_scrollbar == ScrollbarStyle::Minimap,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.build_log_scrollbar =
+                                                            ScrollbarStyle::Minimap;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Radio::new("settings-build-log-scrollbar-minimal")
+                                            .label("Minimal")
+                                            .checked(
+                                                self.build_log_scrollbar == ScrollbarStyle::Minimal,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.build_log_scrollbar =
+                                                            ScrollbarStyle::Minimal;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    );
+            }
         }
 
         if let Some(error) = &self.error {
@@ -492,6 +593,7 @@ impl SettingsWindow {
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::Tcl => "Tcl",
             SettingsSection::LineWrap => "Line Wrapping",
+            SettingsSection::Scrollbars => "Scroll Bars",
         }
     }
 

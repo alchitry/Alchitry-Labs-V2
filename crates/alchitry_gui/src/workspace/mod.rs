@@ -4,6 +4,7 @@ mod dock_skin;
 mod editor;
 mod frame_rate;
 mod job_workflows;
+mod minimap;
 mod panels;
 mod project_panel;
 mod project_workflows;

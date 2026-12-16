@@ -259,10 +259,7 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                             .pt(px(2.))
                             .border_b_2()
                             .border_color(if selected { primary } else { transparent })
-                            .hover(|this| {
-                                this.bg(tab_hover_bg)
-                                    .text_color(tab_active_foreground)
-                            })
+                            .hover(|this| this.bg(tab_hover_bg).text_color(tab_active_foreground))
                             // Track hover on the whole tab so an editor tab
                             // fades its close button in and out with the tab's
                             // own highlight instead of only the title text.

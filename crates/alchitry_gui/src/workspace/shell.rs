@@ -114,6 +114,12 @@ impl WorkspaceShell {
             build_log_line_wrap: Rc::new(Cell::new(
                 settings_store.line_wrap(LineWrapTarget::BuildLog),
             )),
+            editor_scrollbar: Rc::new(Cell::new(
+                settings_store.scrollbar_style(LineWrapTarget::Editor),
+            )),
+            build_log_scrollbar: Rc::new(Cell::new(
+                settings_store.scrollbar_style(LineWrapTarget::BuildLog),
+            )),
         };
         let shell_weak = cx.entity().downgrade();
         let shell_for_keystrokes = shell_weak.clone();

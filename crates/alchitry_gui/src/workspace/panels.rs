@@ -2,7 +2,10 @@ use std::{cell::RefCell, ops::Range, path::Path, rc::Rc};
 
 use alchitry_diagnostics::{Diagnostic, FileId, Severity};
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::{
+        Scrollbar, ScrollbarAxis, StyledExt, TestSupportExt,
+        input::{EditorScrollbarContext, EditorScrollbarRenderer},
+    },
     component::{
         ActiveTheme,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
@@ -17,8 +20,12 @@ use gpui_kit::{
 
 use super::{
     BuildState, SharedWorkspace, SmoothScrollArea, SmoothScrollEditor, SmoothScrollState,
-    WorkspaceShell, actions::ToggleBuildLogLineWrap, editor::minimal_text_edit,
+    WorkspaceShell,
+    actions::ToggleBuildLogLineWrap,
+    editor::minimal_text_edit,
+    minimap::{Minimap, MinimapState},
 };
+use crate::settings::ScrollbarStyle;
 
 pub(crate) struct ProjectSummaryPanel {
     pub(super) focus_handle: FocusHandle,
@@ -460,6 +467,8 @@ pub(crate) struct OutputPanel {
     pub(super) shared: SharedWorkspace,
     pub(crate) editor: Entity<EditorState>,
     smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    minimap_state: Rc<RefCell<MinimapState>>,
+    minimap_revision: u64,
     decorations: TextDecorationCollection,
     last_header_text: String,
     last_job_text: String,
@@ -495,6 +504,8 @@ impl OutputPanel {
             shared,
             editor,
             smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            minimap_state: Rc::new(RefCell::new(MinimapState::default())),
+            minimap_revision: 0,
             decorations,
             last_header_text: String::new(),
             last_job_text: String::new(),
@@ -638,6 +649,9 @@ impl OutputPanel {
             }
         }
         self.decorations.set(decorations, cx);
+        if self.last_job_text != job_text {
+            self.minimap_revision = self.minimap_revision.wrapping_add(1);
+        }
         self.last_header_text = header_text;
         self.last_job_text = job_text;
     }
@@ -686,40 +700,135 @@ impl Render for OutputPanel {
         self.synchronize_output(window, cx);
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.build_log_line_wrap.clone();
+        let scrollbar_style = self.shared.build_log_scrollbar.get();
+        let scrollbar_renderer = (scrollbar_style == ScrollbarStyle::Minimap).then(|| {
+            Rc::new(
+                |context: EditorScrollbarContext, _: &mut Window, _: &mut App| {
+                    if context.axis() == ScrollbarAxis::Both {
+                        Scrollbar::new(&context)
+                            .axis(ScrollbarAxis::Horizontal)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }
+                },
+            ) as EditorScrollbarRenderer
+        });
+        self.editor.update(cx, |state, _| {
+            state.set_scrollbar_renderer(scrollbar_renderer)
+        });
         let font_family = cx.theme().font_family.clone();
         let font_size = cx.theme().font_size;
+        let (minimap, minimap_width) = if scrollbar_style == ScrollbarStyle::Minimap {
+            let foreground = cx.theme().foreground;
+            let spans = {
+                let mut spans = Vec::new();
+                let mut offset = 0;
+                let lines = self.last_job_text.split('\n').collect::<Vec<_>>();
+                for (line_index, line) in lines.iter().enumerate() {
+                    if let Some(color) = log_line_color(line, cx) {
+                        spans.push((offset..offset + line.len(), color));
+                    }
+                    offset += line.len() + usize::from(line_index + 1 < lines.len());
+                }
+                spans
+            };
+            let (model, line_height, content_height, viewport_height, scroll_y) = {
+                let state = self.editor.read(cx);
+                let model = self.minimap_state.borrow_mut().update(
+                    self.minimap_revision,
+                    &self.last_job_text,
+                    &spans,
+                    foreground,
+                    state.display_map(),
+                );
+                (
+                    model,
+                    f64::from(f32::from(
+                        state.line_height().unwrap_or_else(|| window.line_height()),
+                    )),
+                    state.content_height_f64(),
+                    f64::from(f32::from(state.input_bounds().size.height)),
+                    state.scroll_y_f64(),
+                )
+            };
+            let text_system = window.text_system();
+            let font_id = text_system.resolve_font(&font(font_family.clone()));
+            let char_advance =
+                f64::from(f32::from(text_system.layout_width(font_id, font_size, '0')));
+            let panel = cx.weak_entity();
+            let on_hover_change = Rc::new(move |cx: &mut App| {
+                let _ = panel.update(cx, |_, cx| cx.notify());
+            });
+            let minimap = Minimap::new(
+                "build-log-minimap",
+                &self.editor,
+                &self.smooth_scroll,
+                model,
+                line_height,
+                char_advance,
+                content_height,
+                viewport_height,
+                scroll_y,
+                Vec::new(),
+                cx.theme().background,
+                cx.theme().muted.alpha(0.28),
+                cx.theme().muted_foreground.alpha(0.35),
+                cx.theme().foreground.alpha(0.55),
+                &self.minimap_state,
+                on_hover_change,
+            );
+            (Some(minimap), Some(Minimap::element_width()))
+        } else {
+            (None, None)
+        };
+        let editor_view = SmoothScrollEditor::new(
+            "smooth-scroll-output",
+            &self.editor,
+            &self.smooth_scroll,
+            Editor::new(&self.editor)
+                .aria_label("Build Log")
+                .size_full()
+                .bordered(false)
+                .rounded_none()
+                .readonly(true)
+                .context_menu(move |menu, _, cx| {
+                    let menu = match menu_editor.upgrade() {
+                        Some(editor) => {
+                            default_context_menu(menu, editor.read(cx).context_menu_capabilities())
+                                .separator()
+                        }
+                        None => menu,
+                    };
+                    menu.menu_with_check(
+                        "Wrap Lines",
+                        line_wrap.get(),
+                        Box::new(ToggleBuildLogLineWrap),
+                    )
+                }),
+        );
+        let mut output_row = div()
+            .flex()
+            .size_full()
+            .child(div().flex_1().h_full().child(editor_view));
+        if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
+            output_row = output_row.child(
+                div()
+                    .id("build-log-minimap")
+                    .test_support()
+                    .w(width)
+                    .flex_none()
+                    .h_full()
+                    .child(minimap),
+            );
+        }
         div()
             .id("output-region")
             .size_full()
             .font_family(font_family)
             .text_size(font_size)
             .test_support()
-            .child(SmoothScrollEditor::new(
-                "smooth-scroll-output",
-                &self.editor,
-                &self.smooth_scroll,
-                Editor::new(&self.editor)
-                    .aria_label("Build Log")
-                    .size_full()
-                    .bordered(false)
-                    .rounded_none()
-                    .readonly(true)
-                    .context_menu(move |menu, _, cx| {
-                        let menu = match menu_editor.upgrade() {
-                            Some(editor) => default_context_menu(
-                                menu,
-                                editor.read(cx).context_menu_capabilities(),
-                            )
-                            .separator(),
-                            None => menu,
-                        };
-                        menu.menu_with_check(
-                            "Wrap Lines",
-                            line_wrap.get(),
-                            Box::new(ToggleBuildLogLineWrap),
-                        )
-                    }),
-            ))
+            .child(output_row)
     }
 }
 

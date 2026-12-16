@@ -65,6 +65,38 @@ impl SmoothScrollState {
         }
     }
 
+    fn sync_with_actual(&mut self, actual_x: f64, actual_y: f64) {
+        if !self.animating {
+            self.current_x = actual_x;
+            self.current_y = actual_y;
+            self.target_x = actual_x;
+            self.target_y = actual_y;
+        } else if !self.pending_prepaint {
+            if (actual_x - self.last_applied_x).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current_x = actual_x;
+                self.target_x = actual_x;
+            }
+            if (actual_y - self.last_applied_y).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current_y = actual_y;
+                self.target_y = actual_y;
+            }
+        }
+    }
+
+    pub(crate) fn animate_to_y(
+        &mut self,
+        target_y: f64,
+        actual_x: f64,
+        actual_y: f64,
+        min_y: f64,
+        now: Instant,
+    ) -> (f64, f64, bool) {
+        self.sync_with_actual(actual_x, actual_y);
+        let target_y = target_y.clamp(min_y, 0.0);
+        let dy = target_y - self.target_y;
+        self.accumulate_wheel_delta(0.0, dy, actual_x, actual_y, min_y, now)
+    }
+
     pub(crate) fn accumulate_wheel_delta(
         &mut self,
         dx: f64,
@@ -96,21 +128,7 @@ impl SmoothScrollState {
         min_y: f64,
         now: Instant,
     ) -> (f64, f64, bool) {
-        if !self.animating {
-            self.current_x = actual_x;
-            self.current_y = actual_y;
-            self.target_x = actual_x;
-            self.target_y = actual_y;
-        } else if !self.pending_prepaint {
-            if (actual_x - self.last_applied_x).abs() > EXTERNAL_SCROLL_EPSILON_PX {
-                self.current_x = actual_x;
-                self.target_x = actual_x;
-            }
-            if (actual_y - self.last_applied_y).abs() > EXTERNAL_SCROLL_EPSILON_PX {
-                self.current_y = actual_y;
-                self.target_y = actual_y;
-            }
-        }
+        self.sync_with_actual(actual_x, actual_y);
 
         self.target_x = (self.target_x + dx).clamp(min_x, 0.0);
         self.target_y = (self.target_y + dy).clamp(min_y, 0.0);
@@ -455,58 +473,7 @@ impl Element for SmoothScrollEditor {
             if phase != DispatchPhase::Capture || !hitbox_id.should_handle_scroll(window) {
                 return;
             }
-            if matches!(event.delta, ScrollDelta::Pixels(_)) || cx.reduce_motion() {
-                smooth.borrow_mut().reset();
-                return;
-            }
-
-            let (input_bounds, line_height, content_height, current_offset, current_y) = {
-                let state = editor.read(cx);
-                (
-                    state.input_bounds(),
-                    state.line_height().unwrap_or_else(|| window.line_height()),
-                    state.content_height_f64(),
-                    state.scroll_offset(),
-                    state.scroll_y_f64(),
-                )
-            };
-            if input_bounds.size.width > px(0.)
-                && input_bounds.size.height > px(0.)
-                && !input_bounds.contains(&event.position)
-            {
-                return;
-            }
-
-            let delta = event.delta.pixel_delta(line_height);
-            if delta.x == px(0.) && delta.y == px(0.) {
-                return;
-            }
-            let viewport_height = f64::from(f32::from(input_bounds.size.height));
-            let min_y = -(content_height - viewport_height).max(0.0);
-            let overflows_v = can_scroll_vertically(content_height, viewport_height);
-            if delta.y.abs() >= delta.x.abs() && !overflows_v {
-                return;
-            }
-
-            let now = cx.background_executor().now();
-            let current_x = f64::from(f32::from(current_offset.x));
-            let dx = f64::from(f32::from(delta.x));
-            let dy = f64::from(f32::from(delta.y));
-
-            let (next_x, next_y, needs_next_frame) = {
-                let mut state = smooth.borrow_mut();
-                state.accumulate_wheel_delta(dx, dy, current_x, current_y, min_y, now)
-            };
-
-            editor.update(cx, |state, cx| {
-                state.set_scroll_offset(point(px(next_x as f32), px(next_y as f32)), cx);
-                state.set_scroll_y_f64(next_y, cx);
-            });
-            cx.stop_propagation();
-
-            if needs_next_frame {
-                ensure_next_frame(smooth.clone(), editor.downgrade(), window);
-            }
+            smooth_scroll_wheel(&editor, &smooth, event, true, window, cx);
         });
 
         if let Some(line_bands) = &self.line_bands {
@@ -521,6 +488,112 @@ impl Element for SmoothScrollEditor {
         }
 
         self.child.paint(window, cx);
+    }
+}
+
+pub(crate) fn smooth_scroll_wheel(
+    editor: &Entity<EditorState>,
+    smooth: &Rc<RefCell<SmoothScrollState>>,
+    event: &ScrollEvent,
+    check_input_bounds: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if matches!(event.delta, ScrollDelta::Pixels(_)) || cx.reduce_motion() {
+        smooth.borrow_mut().reset();
+        return;
+    }
+
+    let (input_bounds, line_height, content_height, current_offset, current_y) = {
+        let state = editor.read(cx);
+        (
+            state.input_bounds(),
+            state.line_height().unwrap_or_else(|| window.line_height()),
+            state.content_height_f64(),
+            state.scroll_offset(),
+            state.scroll_y_f64(),
+        )
+    };
+    if check_input_bounds
+        && input_bounds.size.width > px(0.)
+        && input_bounds.size.height > px(0.)
+        && !input_bounds.contains(&event.position)
+    {
+        return;
+    }
+
+    let delta = event.delta.pixel_delta(line_height);
+    if delta.x == px(0.) && delta.y == px(0.) {
+        return;
+    }
+    let viewport_height = f64::from(f32::from(input_bounds.size.height));
+    let min_y = -(content_height - viewport_height).max(0.0);
+    let overflows_v = can_scroll_vertically(content_height, viewport_height);
+    if delta.y.abs() >= delta.x.abs() && !overflows_v {
+        return;
+    }
+
+    let now = cx.background_executor().now();
+    let current_x = f64::from(f32::from(current_offset.x));
+    let dx = f64::from(f32::from(delta.x));
+    let dy = f64::from(f32::from(delta.y));
+
+    let (next_x, next_y, needs_next_frame) = {
+        let mut state = smooth.borrow_mut();
+        state.accumulate_wheel_delta(dx, dy, current_x, current_y, min_y, now)
+    };
+
+    editor.update(cx, |state, cx| {
+        state.set_scroll_offset(point(px(next_x as f32), px(next_y as f32)), cx);
+        state.set_scroll_y_f64(next_y, cx);
+    });
+    cx.stop_propagation();
+
+    if needs_next_frame {
+        ensure_next_frame(smooth.clone(), editor.downgrade(), window);
+    }
+}
+
+pub(crate) fn smooth_scroll_editor_to_y(
+    editor: &Entity<EditorState>,
+    smooth: &Rc<RefCell<SmoothScrollState>>,
+    target_y: f64,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (current_offset, current_y, content_height, viewport_height) = {
+        let state = editor.read(cx);
+        (
+            state.scroll_offset(),
+            state.scroll_y_f64(),
+            state.content_height_f64(),
+            f64::from(f32::from(state.input_bounds().size.height)),
+        )
+    };
+    let current_x = f64::from(f32::from(current_offset.x));
+    let min_y = -(content_height - viewport_height).max(0.0);
+    let target_y = target_y.clamp(min_y, 0.0);
+
+    if cx.reduce_motion() {
+        smooth.borrow_mut().reset();
+        editor.update(cx, |state, cx| {
+            let offset = state.scroll_offset();
+            state.set_scroll_offset(point(offset.x, px(target_y as f32)), cx);
+            state.set_scroll_y_f64(target_y, cx);
+        });
+        return;
+    }
+
+    let now = cx.background_executor().now();
+    let (next_x, next_y, needs_next_frame) = smooth
+        .borrow_mut()
+        .animate_to_y(target_y, current_x, current_y, min_y, now);
+    editor.update(cx, |state, cx| {
+        state.set_scroll_offset(point(px(next_x as f32), px(next_y as f32)), cx);
+        state.set_scroll_y_f64(next_y, cx);
+    });
+    if needs_next_frame {
+        ensure_next_frame(smooth.clone(), editor.downgrade(), window);
     }
 }
 
@@ -795,6 +868,23 @@ mod tests {
         );
         assert!(active);
         assert_eq!(smooth.target_y, -200.0);
+    }
+
+    #[test]
+    fn animate_to_y_eases_clamps_and_retargets_the_absolute_destination() {
+        let mut smooth = SmoothScrollState::default();
+        let t0 = Instant::now();
+
+        let (_, first_y, active) = smooth.animate_to_y(-500.0, 0.0, 0.0, -200.0, t0);
+        assert!(active);
+        assert!(first_y < 0.0 && first_y > -200.0);
+        assert_eq!(smooth.target_y, -200.0);
+
+        let (_, second_y, active) =
+            smooth.animate_to_y(50.0, 0.0, first_y, -200.0, t0 + Duration::from_millis(16));
+        assert!(active);
+        assert!(second_y > first_y && second_y < 0.0);
+        assert_eq!(smooth.target_y, 0.0);
     }
 
     #[test]

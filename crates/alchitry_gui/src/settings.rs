@@ -19,6 +19,8 @@ pub(crate) struct ToolSettings {
     pub last_project: Option<PathBuf>,
     pub editor_line_wrap: bool,
     pub build_log_line_wrap: bool,
+    pub editor_scrollbar: ScrollbarStyle,
+    pub build_log_scrollbar: ScrollbarStyle,
 }
 
 impl Default for ToolSettings {
@@ -31,8 +33,18 @@ impl Default for ToolSettings {
             last_project: None,
             editor_line_wrap: false,
             build_log_line_wrap: true,
+            editor_scrollbar: ScrollbarStyle::Minimap,
+            build_log_scrollbar: ScrollbarStyle::Minimap,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ScrollbarStyle {
+    Minimal,
+    #[default]
+    Minimap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +221,13 @@ impl SettingsStore {
         }
     }
 
+    pub fn scrollbar_style(&self, target: LineWrapTarget) -> ScrollbarStyle {
+        match target {
+            LineWrapTarget::Editor => self.settings.editor_scrollbar,
+            LineWrapTarget::BuildLog => self.settings.build_log_scrollbar,
+        }
+    }
+
     /// Persist a line-wrap preference; the in-memory value changes even when the
     /// settings file cannot be written so the toggle still takes effect.
     pub fn set_line_wrap(&mut self, target: LineWrapTarget, wrap: bool) -> Result<(), String> {
@@ -252,7 +271,7 @@ impl SettingsStore {
 mod tests {
     use std::{fs, path::PathBuf};
 
-    use super::{LineWrapTarget, SettingsStore, ToolSettings};
+    use super::{LineWrapTarget, ScrollbarStyle, SettingsStore, ToolSettings};
 
     #[test]
     fn settings_store_round_trips_and_validates_paths() {
@@ -291,6 +310,8 @@ mod tests {
             last_project: Some(root.join("demo/demo.alp")),
             editor_line_wrap: true,
             build_log_line_wrap: false,
+            editor_scrollbar: ScrollbarStyle::Minimal,
+            build_log_scrollbar: ScrollbarStyle::Minimap,
         };
         store.update(saved.clone()).unwrap();
 
@@ -339,6 +360,46 @@ mod tests {
             reloaded.settings().last_project,
             Some(PathBuf::from("/tmp/demo.alp"))
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scrollbar_styles_default_for_old_settings_and_persist() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-scrollbar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(
+            store.scrollbar_style(LineWrapTarget::Editor),
+            ScrollbarStyle::Minimap
+        );
+        assert_eq!(
+            store.scrollbar_style(LineWrapTarget::BuildLog),
+            ScrollbarStyle::Minimap
+        );
+
+        let mut updated = store.settings().clone();
+        updated.editor_scrollbar = ScrollbarStyle::Minimal;
+        updated.build_log_scrollbar = ScrollbarStyle::Minimal;
+        store.update(updated).unwrap();
+
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(
+            reloaded.scrollbar_style(LineWrapTarget::Editor),
+            ScrollbarStyle::Minimal
+        );
+        assert_eq!(
+            reloaded.scrollbar_style(LineWrapTarget::BuildLog),
+            ScrollbarStyle::Minimal
+        );
+        let serialized = serde_json::to_value(reloaded.settings()).unwrap();
+        assert_eq!(serialized["editor_scrollbar"], "minimal");
+        assert_eq!(serialized["build_log_scrollbar"], "minimal");
 
         let _ = fs::remove_dir_all(root);
     }

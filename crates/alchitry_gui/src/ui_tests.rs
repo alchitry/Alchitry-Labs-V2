@@ -19,6 +19,7 @@ use gpui_kit::{
 use crate::{
     language,
     project::ProjectSession,
+    settings::{ScrollbarStyle, SettingsStore},
     svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
     workspace::{BuildState, SplitEditorRight, WorkspaceShell, code_gutter_style},
 };
@@ -2649,9 +2650,13 @@ fn overview_ruler_markers_only_show_when_editor_can_scroll(cx: &mut TestAppConte
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, project_path, window, cx);
             });
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            panel.update(cx, |panel, cx| {
+                panel.shared.editor_scrollbar.set(ScrollbarStyle::Minimal);
+                panel.sync_overview_ruler(cx);
+            });
             window.render_frame(cx);
 
-            let panel = shell.read(cx).editor_panels[0].panel.clone();
             let file = panel.read(cx).file;
             let diagnostic = Diagnostic {
                 severity: Severity::Error,
@@ -2697,6 +2702,90 @@ fn overview_ruler_markers_only_show_when_editor_can_scroll(cx: &mut TestAppConte
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(!panel.read(cx).overview_marks_shown());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let source_path = directory.0.join("project/source/alchitry_top.luc");
+    let source = (0..200)
+        .map(|line| format!("// source line {line}\n"))
+        .collect::<String>();
+    fs::write(&source_path, source).unwrap();
+    let settings_path = directory.0.join("gui_settings.json");
+    let (window_handle, shell) = workspace(cx);
+
+    let editor = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.settings_store = SettingsStore::load_from(settings_path.clone());
+                open_project_for_ui_test(shell, project_path, window, cx);
+                shell
+                    .shared
+                    .job_output
+                    .borrow_mut()
+                    .extend((0..200).map(|line| format!("build output line {line}")));
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("editor-minimap").is_some());
+            assert!(window.try_find("build-log-minimap").is_some());
+            shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .editor
+                .clone()
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let before = editor.read(cx).scroll_y_f64();
+        window.click("editor-minimap", cx);
+        window.render_frame(cx);
+        assert!(
+            editor.read(cx).scroll_y_f64() < before,
+            "clicking the editor minimap should move the editor viewport"
+        );
+        window.click("open-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).settings_window)
+        .expect("settings dialog should open");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-scrollbars", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("settings-editor-scrollbar-minimap")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("settings-build-log-scrollbar-minimap")
+                .is_some()
+        );
+        window.click("settings-editor-scrollbar-minimal", cx);
+        window.click("settings-build-log-scrollbar-minimal", cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let saved = SettingsStore::load_from(settings_path);
+    assert_eq!(saved.settings().editor_scrollbar, ScrollbarStyle::Minimal);
+    assert_eq!(
+        saved.settings().build_log_scrollbar,
+        ScrollbarStyle::Minimal
+    );
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("editor-minimap").is_none());
+        assert!(window.try_find("build-log-minimap").is_none());
     })
     .unwrap();
 }

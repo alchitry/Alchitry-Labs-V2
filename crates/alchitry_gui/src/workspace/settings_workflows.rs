@@ -105,9 +105,19 @@ impl WorkspaceShell {
     ) -> Result<(), String> {
         let editor_line_wrap = updated.editor_line_wrap;
         let build_log_line_wrap = updated.build_log_line_wrap;
+        let editor_scrollbar = updated.editor_scrollbar;
+        let build_log_scrollbar = updated.build_log_scrollbar;
         self.settings_store.update(updated)?;
         self.apply_line_wrap(LineWrapTarget::Editor, editor_line_wrap, window, cx);
         self.apply_line_wrap(LineWrapTarget::BuildLog, build_log_line_wrap, window, cx);
+        self.shared.editor_scrollbar.set(editor_scrollbar);
+        self.shared.build_log_scrollbar.set(build_log_scrollbar);
+        self.prune_closed_editor_panels(cx);
+        for entry in &self.editor_panels {
+            entry
+                .panel
+                .update(cx, |panel, cx| panel.sync_overview_ruler(cx));
+        }
         *self.shared.status.borrow_mut() = "Saved settings.".to_owned();
         self.notify_panels(cx);
         cx.notify();

@@ -8,17 +8,18 @@ use crate::language::{
     WorkspaceLanguageProvider, fuzzy_completion_highlights, highlighter_factory,
     matching_bracket_pair, show_document_handler,
 };
+use crate::{language, settings::ScrollbarStyle};
 use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
 use alchitry_project::Language;
 use gpui_kit::{
     base::{
-        TestSupportExt,
+        Scrollbar, ScrollbarAxis, TestSupportExt,
         input::{
-            GutterDecoration, GutterDecorationCollection, InputEditorStyle, LineDecoration,
-            LineDecorationCollection, LineDecorationProvider, OverviewRulerDecoration,
-            OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
-            RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TextDecoration,
-            TextDecorationCollection,
+            EditorScrollbarContext, EditorScrollbarRenderer, GutterDecoration,
+            GutterDecorationCollection, InputEditorStyle, LineDecoration, LineDecorationCollection,
+            LineDecorationProvider, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+            OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+            RopeExt as _, TextDecoration, TextDecorationCollection,
         },
     },
     component::{
@@ -33,6 +34,7 @@ use gpui_kit::{
 use super::{
     SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
     actions::{FormatDocument, SplitEditorRight, ToggleEditorLineWrap},
+    minimap::{Minimap, MinimapState},
     symbol_hover::{PanelHoverProvider, SymbolHover},
 };
 
@@ -42,6 +44,7 @@ pub(crate) struct EditorTabPanel {
     pub(crate) editor: Entity<EditorState>,
     language_id: &'static str,
     smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    minimap_state: Rc<RefCell<MinimapState>>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
     overview_marks: Vec<OverviewRulerDecoration>,
@@ -140,32 +143,33 @@ impl Panel for EditorTabPanel {
             .test_support()
             .child(label)
             .child(
-                div().with_spring(
-                    ("tab-close-fade", entity_id.as_u64()),
-                    // Twice as fast as a 300/36 spring (stiffness scales with
-                    // frequency squared) and still slightly overdamped so the
-                    // fade never overshoots its target opacity in either
-                    // direction.
-                    SpringAnimation::new(SpringConfig::new(1200., 72., 1.)).to(close_opacity),
-                    move |close_button, opacity| close_button.opacity(opacity),
-                )
-                .child(
-                    Button::new(("close-tab", entity_id.as_u64()))
-                        .icon(IconName::Close)
-                        .xsmall()
-                        .ghost()
-                        .tab_stop(false)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let shell = this.shell.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.close_editor_panel(entity_id, window, cx);
+                div()
+                    .with_spring(
+                        ("tab-close-fade", entity_id.as_u64()),
+                        // Twice as fast as a 300/36 spring (stiffness scales with
+                        // frequency squared) and still slightly overdamped so the
+                        // fade never overshoots its target opacity in either
+                        // direction.
+                        SpringAnimation::new(SpringConfig::new(1200., 72., 1.)).to(close_opacity),
+                        move |close_button, opacity| close_button.opacity(opacity),
+                    )
+                    .child(
+                        Button::new(("close-tab", entity_id.as_u64()))
+                            .icon(IconName::Close)
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(false)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let shell = this.shell.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = shell.update(cx, |shell, cx| {
+                                        shell.close_editor_panel(entity_id, window, cx);
+                                    });
                                 });
-                            });
-                        })),
-                ),
+                            })),
+                    ),
             )
     }
 
@@ -276,6 +280,7 @@ impl EditorTabPanel {
             editor,
             language_id: language,
             smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            minimap_state: Rc::new(RefCell::new(MinimapState::default())),
             gutter_decorations,
             overview_decorations,
             overview_marks: Vec::new(),
@@ -456,8 +461,11 @@ impl EditorTabPanel {
         }
     }
 
-    fn sync_overview_ruler(&mut self, cx: &mut App) {
-        if self.can_scroll.get() && !self.overview_marks.is_empty() {
+    pub(crate) fn sync_overview_ruler(&mut self, cx: &mut App) {
+        if self.shared.editor_scrollbar.get() == ScrollbarStyle::Minimal
+            && self.can_scroll.get()
+            && !self.overview_marks.is_empty()
+        {
             self.overview_decorations
                 .set(self.overview_marks.clone(), cx);
             self.overview_shown = true;
@@ -715,6 +723,23 @@ impl Render for EditorTabPanel {
         self.render_count.set(self.render_count.get() + 1);
         self.synchronize_view(window, cx);
         self.update_bracket_highlights(cx);
+        let scrollbar_style = self.shared.editor_scrollbar.get();
+        let scrollbar_renderer = (scrollbar_style == ScrollbarStyle::Minimap).then(|| {
+            Rc::new(
+                |context: EditorScrollbarContext, _: &mut Window, _: &mut App| {
+                    if context.axis() == ScrollbarAxis::Both {
+                        Scrollbar::new(&context)
+                            .axis(ScrollbarAxis::Horizontal)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }
+                },
+            ) as EditorScrollbarRenderer
+        });
+        self.editor.update(cx, |state, _| {
+            state.set_scrollbar_renderer(scrollbar_renderer)
+        });
         let read_only = self
             .shared
             .documents
@@ -733,10 +758,173 @@ impl Render for EditorTabPanel {
             .style
             .editor_background
             .unwrap_or(cx.theme().background);
+        let (minimap, minimap_width) = if scrollbar_style == ScrollbarStyle::Minimap {
+            let document = self.shared.documents.borrow().get(self.file).cloned();
+            let text = self.editor.read(cx).value().to_string();
+            let revision = document.map_or(self.synced_revision, |document| document.revision);
+            let foreground = cx.theme().foreground;
+            let spans = language::highlight_code_block(self.language_id, &text)
+                .into_iter()
+                .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
+                .collect::<Vec<_>>();
+            let (model, line_height, content_height, viewport_height, scroll_y) = {
+                let state = self.editor.read(cx);
+                let model = self.minimap_state.borrow_mut().update(
+                    revision,
+                    &text,
+                    &spans,
+                    foreground,
+                    state.display_map(),
+                );
+                (
+                    model,
+                    f64::from(f32::from(
+                        state.line_height().unwrap_or_else(|| window.line_height()),
+                    )),
+                    state.content_height_f64(),
+                    f64::from(f32::from(state.input_bounds().size.height)),
+                    state.scroll_y_f64(),
+                )
+            };
+            let text_system = window.text_system();
+            let font_id = text_system.resolve_font(&font(mono_font_family.clone()));
+            let char_advance = f64::from(f32::from(text_system.layout_width(
+                font_id,
+                mono_font_size,
+                '0',
+            )));
+            let theme = cx.theme();
+            let markers = self
+                .line_severities
+                .borrow()
+                .iter()
+                .map(|(&line, &severity)| {
+                    let color = match severity {
+                        Severity::Error => theme.danger,
+                        Severity::Warning => theme.warning,
+                        Severity::Info => theme.info,
+                    };
+                    (model.row_for_line(line), color)
+                })
+                .collect();
+            let panel = cx.weak_entity();
+            let on_hover_change = Rc::new(move |cx: &mut App| {
+                let _ = panel.update(cx, |_, cx| cx.notify());
+            });
+            let minimap = Minimap::new(
+                ("editor-minimap", entity_id),
+                &self.editor,
+                &self.smooth_scroll,
+                model,
+                line_height,
+                char_advance,
+                content_height,
+                viewport_height,
+                scroll_y,
+                markers,
+                editor_background,
+                cx.theme().muted.alpha(0.28),
+                cx.theme().muted_foreground.alpha(0.25),
+                cx.theme().muted_foreground.alpha(0.25),
+                &self.minimap_state,
+                on_hover_change,
+            );
+            (Some(minimap), Some(Minimap::element_width()))
+        } else {
+            (None, None)
+        };
         let line_severities = self.line_severities.clone();
         let can_scroll = self.can_scroll.clone();
         let panel = cx.weak_entity();
         let editor_for_bands = self.editor.clone();
+        let editor_view = SmoothScrollEditor::new(
+            ("smooth-scroll-inner", entity_id),
+            &self.editor,
+            &self.smooth_scroll,
+            Editor::new(&self.editor)
+                .gutter_style(code_gutter_style(cx))
+                .aria_label("Source editor")
+                .size_full()
+                .bordered(false)
+                .rounded_none()
+                .appearance(false)
+                .readonly(read_only)
+                .context_menu(move |menu, _, cx| {
+                    let menu = match menu_editor.upgrade() {
+                        Some(editor) => {
+                            default_context_menu(menu, editor.read(cx).context_menu_capabilities())
+                                .separator()
+                        }
+                        None => menu,
+                    };
+                    let menu = if read_only {
+                        menu
+                    } else {
+                        menu.menu("Format Code", Box::new(FormatDocument))
+                    };
+                    menu.menu("Split", Box::new(SplitEditorRight))
+                        .separator()
+                        .menu_with_check(
+                            "Wrap Lines",
+                            line_wrap.get(),
+                            Box::new(ToggleEditorLineWrap),
+                        )
+                }),
+        )
+        .editor_style(Rc::new(code_editor_style))
+        .on_scrollability(Rc::new(move |scrollable, window, cx| {
+            if can_scroll.replace(scrollable) == scrollable {
+                return;
+            }
+            let panel = panel.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = panel.update(cx, |panel, cx| panel.sync_overview_ruler(cx));
+            });
+        }))
+        .line_bands(Rc::new(move |cx| {
+            let theme = cx.theme();
+            let diagnostic_colors = (
+                theme.danger.alpha(0.08),
+                theme.warning.alpha(0.08),
+                theme.info.alpha(0.06),
+            );
+            let mut bands = line_severities
+                .borrow()
+                .iter()
+                .map(|(&row, &severity)| {
+                    (
+                        row,
+                        severity_band_color(
+                            severity,
+                            diagnostic_colors.0,
+                            diagnostic_colors.1,
+                            diagnostic_colors.2,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if let Some(color) = theme.highlight_theme.style.editor_active_line {
+                let state = editor_for_bands.read(cx);
+                let row = state.text().offset_to_position(state.cursor()).line as usize;
+                bands.push((row, color));
+            }
+            bands
+        }));
+        let mut editor_row = div()
+            .flex()
+            .size_full()
+            .child(div().flex_1().h_full().child(editor_view));
+        if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
+            editor_row = editor_row.child(
+                div()
+                    .id("editor-minimap")
+                    .test_support()
+                    .w(width)
+                    .flex_none()
+                    .h_full()
+                    .child(minimap),
+            );
+        }
         div()
             .id(("smooth-scroll-editor", entity_id))
             .test_support()
@@ -744,82 +932,7 @@ impl Render for EditorTabPanel {
             .bg(editor_background)
             .font_family(mono_font_family)
             .text_size(mono_font_size)
-            .child(
-                SmoothScrollEditor::new(
-                    ("smooth-scroll-inner", entity_id),
-                    &self.editor,
-                    &self.smooth_scroll,
-                    Editor::new(&self.editor)
-                        .gutter_style(code_gutter_style(cx))
-                        .aria_label("Source editor")
-                        .size_full()
-                        .bordered(false)
-                        .rounded_none()
-                        .appearance(false)
-                        .readonly(read_only)
-                        .context_menu(move |menu, _, cx| {
-                            let menu = match menu_editor.upgrade() {
-                                Some(editor) => default_context_menu(
-                                    menu,
-                                    editor.read(cx).context_menu_capabilities(),
-                                )
-                                .separator(),
-                                None => menu,
-                            };
-                            let menu = if read_only {
-                                menu
-                            } else {
-                                menu.menu("Format Code", Box::new(FormatDocument))
-                            };
-                            menu.menu("Split", Box::new(SplitEditorRight))
-                                .separator()
-                                .menu_with_check(
-                                    "Wrap Lines",
-                                    line_wrap.get(),
-                                    Box::new(ToggleEditorLineWrap),
-                                )
-                        }),
-                )
-                .editor_style(Rc::new(code_editor_style))
-                .on_scrollability(Rc::new(move |scrollable, window, cx| {
-                    if can_scroll.replace(scrollable) == scrollable {
-                        return;
-                    }
-                    let panel = panel.clone();
-                    window.defer(cx, move |_, cx| {
-                        let _ = panel.update(cx, |panel, cx| panel.sync_overview_ruler(cx));
-                    });
-                }))
-                .line_bands(Rc::new(move |cx| {
-                    let theme = cx.theme();
-                    let diagnostic_colors = (
-                        theme.danger.alpha(0.08),
-                        theme.warning.alpha(0.08),
-                        theme.info.alpha(0.06),
-                    );
-                    let mut bands = line_severities
-                        .borrow()
-                        .iter()
-                        .map(|(&row, &severity)| {
-                            (
-                                row,
-                                severity_band_color(
-                                    severity,
-                                    diagnostic_colors.0,
-                                    diagnostic_colors.1,
-                                    diagnostic_colors.2,
-                                ),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    if let Some(color) = theme.highlight_theme.style.editor_active_line {
-                        let state = editor_for_bands.read(cx);
-                        let row = state.text().offset_to_position(state.cursor()).line as usize;
-                        bands.push((row, color));
-                    }
-                    bands
-                })),
-            )
+            .child(editor_row)
             .children(symbol_hover)
     }
 }
