@@ -421,6 +421,52 @@ fn status_bar_keeps_long_multiline_status_within_its_bounds(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn settings_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
+    let (main_window, shell) = workspace(cx);
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).settings_window)
+        .expect("settings dialog should open");
+    let (main_close_size, main_titlebar_height) = cx
+        .update_window(main_window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find("close-window").bounds().size,
+                window.find("title-bar").bounds().size.height,
+            )
+        })
+        .unwrap();
+    let (settings_close_size, settings_titlebar_height) = cx
+        .update_window(settings_window, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window
+                    .try_find("close-window")
+                    .expect("settings close button should be present")
+                    .bounds()
+                    .size,
+                window.find("title-bar").bounds().size.height,
+            )
+        })
+        .unwrap();
+    assert_eq!(settings_close_size, main_close_size);
+    assert_eq!(settings_titlebar_height, main_titlebar_height);
+
+    cx.update_window(settings_window, |_, window, cx| {
+        window.click("close-window", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).settings_window), None);
+}
+
+#[gpui_kit::test]
 fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) {
     let (window_handle, _) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {

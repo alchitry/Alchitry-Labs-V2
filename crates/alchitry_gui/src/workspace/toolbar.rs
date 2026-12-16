@@ -33,6 +33,7 @@ fn toolbar_icon_button(
         cx,
         id,
         Icon::default().path(icon_path),
+        0.5,
         tooltip,
         theme.title_bar.mix(foreground, 0.95),
         theme.title_bar.mix(foreground, 0.9),
@@ -53,6 +54,7 @@ fn toolbar_action_button(
         cx,
         id,
         icon,
+        0.7,
         tooltip,
         theme.title_bar.mix(foreground, 0.95),
         theme.title_bar.mix(foreground, 0.9),
@@ -64,6 +66,7 @@ fn toolbar_icon_button_with_colors(
     cx: &App,
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
+    icon_scale: f32,
     tooltip: impl Into<SharedString>,
     hover: Hsla,
     active: Hsla,
@@ -84,9 +87,23 @@ fn toolbar_icon_button_with_colors(
         .w_auto()
         .aspect_square()
         .p_0()
-        .child(icon.into().size(relative(0.6)))
+        .child(icon.into().size(relative(icon_scale)))
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
+}
+
+pub(super) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> Button {
+    toolbar_icon_button_with_colors(
+        cx,
+        id,
+        Icon::default().path("alchitry/icons/close.svg"),
+        0.5,
+        "Close",
+        cx.theme().danger,
+        cx.theme().danger.mix(cx.theme().foreground, 0.8),
+        cx.theme().foreground,
+    )
+    .text_color(cx.theme().muted_foreground.alpha(0.5))
 }
 
 impl WorkspaceShell {
@@ -240,7 +257,7 @@ impl WorkspaceShell {
                             toolbar_action_button(
                                 cx,
                                 "open-settings",
-                                Icon::new(IconName::Settings),
+                                Icon::default().path("alchitry/icons/settings.svg"),
                                 "Settings",
                             )
                             .on_click(
@@ -287,21 +304,13 @@ impl WorkspaceShell {
                             .on_click(|_, window, _| window.zoom_window()),
                         )
                         .child(
-                            toolbar_icon_button_with_colors(
-                                cx,
-                                "close-window",
-                                Icon::default().path("alchitry/icons/close.svg"),
-                                "Close",
-                                cx.theme().danger,
-                                cx.theme().danger.mix(cx.theme().foreground, 0.8),
-                                cx.theme().foreground,
-                            )
-                            .text_color(cx.theme().muted_foreground.alpha(0.5))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.request_close(window, cx) {
-                                    window.remove_window();
-                                }
-                            })),
+                            titlebar_close_button(cx, "close-window").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    if this.request_close(window, cx) {
+                                        window.remove_window();
+                                    }
+                                }),
+                            ),
                         ),
                 ),
             )

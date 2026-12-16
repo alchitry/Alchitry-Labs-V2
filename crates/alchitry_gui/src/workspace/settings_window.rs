@@ -20,7 +20,7 @@ use crate::settings::{
     tclsh_status, vivado_status,
 };
 
-use super::shell::WorkspaceShell;
+use super::{shell::WorkspaceShell, toolbar::titlebar_close_button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingsSection {
@@ -671,19 +671,30 @@ impl Render for SettingsWindow {
             .rounded_br(radii.bottom_right)
             .child(
                 TitleBar::new()
-                    .h_12()
+                    .h_10()
                     .border_b_0()
+                    .pl_0()
                     .bg(cx.theme().title_bar)
-                    .on_close_window(cx.listener(|_, _, window, _| window.remove_window()))
-                    .child(
-                        div()
+                    .window_controls(false)
+                    .child(div().flex().items_center().flex_1().h_full().child({
+                        #[cfg(target_os = "macos")]
+                        let title_padding = div().pl(px(80.));
+                        #[cfg(not(target_os = "macos"))]
+                        let title_padding = div().px_3();
+                        title_padding
                             .flex()
                             .items_center()
+                            .flex_1()
                             .h_full()
-                            .px_3()
                             .text_sm()
                             .font_medium()
-                            .child("Settings"),
+                            .child("Settings")
+                    }))
+                    .child(
+                        div().flex().items_center().justify_end().h_full().child(
+                            titlebar_close_button(cx, "close-window")
+                                .on_click(|_, window, _| window.remove_window()),
+                        ),
                     ),
             )
             .child(

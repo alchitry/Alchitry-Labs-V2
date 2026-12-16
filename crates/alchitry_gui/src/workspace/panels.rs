@@ -773,8 +773,8 @@ impl Render for OutputPanel {
                 Vec::new(),
                 cx.theme().background,
                 cx.theme().muted.alpha(0.28),
-                cx.theme().muted_foreground.alpha(0.35),
-                cx.theme().foreground.alpha(0.55),
+                cx.theme().muted_foreground.alpha(0.25),
+                cx.theme().muted_foreground.alpha(0.25),
                 &self.minimap_state,
                 on_hover_change,
             );
