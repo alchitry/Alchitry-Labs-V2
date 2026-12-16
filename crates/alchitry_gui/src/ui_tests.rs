@@ -3786,7 +3786,7 @@ fn project_summary_severity_label_column_scales_with_font_size(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn project_summary_diagnostic_list_overflows_and_scrolls(cx: &mut TestAppContext) {
+fn project_summary_tab_overflows_and_scrolls(cx: &mut TestAppContext) {
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let mut top_text = String::from("module alchitry_top (input clk, output led[8]) {\n");
@@ -3810,9 +3810,14 @@ fn project_summary_diagnostic_list_overflows_and_scrolls(cx: &mut TestAppContext
         });
         window.render_frame(cx);
 
-        // With 40 warnings the rows extend past the visible list area, which
-        // is exactly when the list must show its scrollbar.
-        let list = window.find("summary-problems").bounds();
+        // With 40 warnings the rows extend past the visible summary area, so
+        // the whole tab must scroll to reach them.
+        let region = window.find("project-summary-region").bounds();
+        let summary = window.find("project-summary").bounds();
+        assert_eq!(summary.top(), region.top());
+        assert_eq!(summary.bottom(), region.bottom());
+        assert_eq!(summary.left(), region.left());
+        assert_eq!(summary.right(), region.right());
         let mut last_row = None;
         let mut index = 0usize;
         while let Some(row) = window.try_find(("summary-problem", index)) {
@@ -3822,31 +3827,144 @@ fn project_summary_diagnostic_list_overflows_and_scrolls(cx: &mut TestAppContext
         assert!(index >= 40, "expected one row per warning, got {index}");
         let last_row = last_row.unwrap();
         assert!(
-            last_row.top() > list.bottom(),
-            "expected the diagnostic list to overflow: last row={last_row:?}, list={list:?}"
+            last_row.top() > summary.bottom(),
+            "expected the summary tab to overflow: last row={last_row:?}, summary={summary:?}"
         );
 
-        // Scrolling the list with the mouse wheel brings later rows into view.
+        // Scrolling the summary moves both its header and diagnostic rows.
+        let build_status = window.find("summary-build-status").bounds();
         let first_row = window
             .try_find(("summary-problem", 0usize))
             .expect("first problem row should render")
             .bounds();
         window.scroll(
-            "summary-problems",
+            "project-summary",
             gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-400.))),
             cx,
         );
         window.render_frame(cx);
+        let scrolled_build_status = window.find("summary-build-status").bounds();
         let scrolled_first = window
             .try_find(("summary-problem", 0usize))
             .expect("first problem row should still render")
             .bounds();
         assert!(
-            scrolled_first.top() < first_row.top() - px(100.),
-            "expected the diagnostic list to scroll: before={first_row:?}, after={scrolled_first:?}"
+            scrolled_build_status.top() < build_status.top() - px(100.),
+            "expected the summary header to scroll: before={build_status:?}, after={scrolled_build_status:?}"
         );
+        assert!(
+            scrolled_first.top() < first_row.top() - px(100.),
+            "expected the diagnostic rows to scroll: before={first_row:?}, after={scrolled_first:?}"
+        );
+        let header_scroll = build_status.top() - scrolled_build_status.top();
+        let row_scroll = first_row.top() - scrolled_first.top();
+        assert!(
+            header_scroll >= row_scroll - px(2.) && header_scroll <= row_scroll + px(2.),
+            "expected the header and first row to move together: header scroll={header_scroll:?}, row scroll={row_scroll:?}"
+        );
+        let scrolled_region = window.find("project-summary-region").bounds();
+        let scrolled_summary = window.find("project-summary").bounds();
+        assert_eq!(scrolled_region.top(), region.top());
+        assert_eq!(scrolled_region.bottom(), region.bottom());
+        assert_eq!(scrolled_summary.top(), summary.top());
+        assert_eq!(scrolled_summary.bottom(), summary.bottom());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let mut top_text = String::from("module alchitry_top (input clk, output led[8]) {\n");
+    for index in 0..40 {
+        top_text.push_str(&format!("    sig unused_{index}\n"));
+    }
+    top_text.push_str("    always {\n        led = 8b0\n    }\n}\n");
+    fs::write(&top_path, top_text).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let scroll_handle = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
+            shell.update(cx, |shell, cx| {
+                shell.output_dock_area.update(cx, |area, cx| {
+                    area.select_panel(summary_id, window, cx);
+                });
+            });
+            window.render_frame(cx);
+            shell.read(cx).summary_panel.read(cx).scroll_handle.clone()
+        })
+        .unwrap();
+
+    let target_y = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let max_y = f64::from(f32::from(scroll_handle.max_offset().y));
+            assert!(
+                max_y > 100.0,
+                "expected project summary to overflow vertically, got max_offset.y={max_y}"
+            );
+            assert_eq!(scroll_handle.offset().y, px(0.));
+
+            let bounds = window.find("project-summary-region").bounds();
+            let line_height = f64::from(f32::from(window.line_height()));
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                    position: bounds.center(),
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+
+            let first_y = f64::from(f32::from(scroll_handle.offset().y));
+            let target_y = (-3.0 * line_height).clamp(-max_y, 0.0);
+            assert!(
+                first_y < 0.0 && first_y > target_y + 1.0,
+                "project summary: expected smooth partial first step between 0 and {target_y}, got {first_y}"
+            );
+            target_y
+        })
+        .unwrap();
+
+    let mut prev_y = f64::from(f32::from(scroll_handle.offset().y));
+    let mut saw_intermediate = false;
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let current_y = cx
+            .update_window(window_handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+                f64::from(f32::from(scroll_handle.offset().y))
+            })
+            .unwrap();
+        assert!(
+            current_y <= prev_y + 0.01,
+            "project summary: scroll moved backwards ({current_y} > {prev_y})"
+        );
+        if current_y < prev_y - 0.5 && current_y > target_y + 0.5 {
+            saw_intermediate = true;
+        }
+        prev_y = current_y;
+        if (current_y - target_y).abs() < 0.3 {
+            break;
+        }
+    }
+    assert!(
+        saw_intermediate,
+        "project summary: expected multiple smooth animation steps"
+    );
+    assert!(
+        (prev_y - target_y).abs() < 0.5,
+        "project summary: expected smooth scroll to settle near {target_y}, got {prev_y}"
+    );
 }
 
 #[gpui_kit::test]

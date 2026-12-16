@@ -1,10 +1,11 @@
 use gpui_kit::{
+    App,
     component::{
         ActiveTheme, Icon, IconName, Sizable, TitleBar,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
         menu::DropdownMenu,
     },
-    *,
+    px, *,
 };
 
 use super::{
@@ -16,6 +17,28 @@ use super::{
     shell::WorkspaceShell,
 };
 use crate::svg_image::svg_image;
+
+/// A toolbar button that fills the toolbar's height with a 1:1 aspect ratio
+/// and shows only an icon. The given text is displayed as a tooltip on hover,
+/// and the button gets a darker background with square corners while hovered.
+fn toolbar_icon_button(
+    cx: &App,
+    id: impl Into<ElementId>,
+    icon_path: &'static str,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    // The accent-tinted hover is more noticeable than the ghost variant's
+    // semi-transparent fill, and the button keeps a 1:1 aspect at the
+    // title bar's `h_12` height.
+    let accent = cx.theme().primary;
+    let hover = accent.opacity(if cx.theme().mode.is_dark() { 0.7 } else { 0.9 });
+    Button::new(id)
+        .custom(ButtonCustomVariant::new(cx).hover(hover))
+        .rounded(ButtonRounded::None)
+        .size(px(48.))
+        .icon(Icon::default().path(icon_path))
+        .tooltip(tooltip)
+}
 
 impl WorkspaceShell {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -157,6 +180,24 @@ impl WorkspaceShell {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
                             ),
+                    )
+                    .child(
+                        toolbar_icon_button(
+                            cx,
+                            "minimize-window",
+                            "alchitry/icons/minimize.svg",
+                            "Minimize",
+                        )
+                        .on_click(|_, window, _| window.minimize_window()),
+                    )
+                    .child(
+                        toolbar_icon_button(
+                            cx,
+                            "maximize-window",
+                            "alchitry/icons/maximize.svg",
+                            "Maximize",
+                        )
+                        .on_click(|_, window, _| window.zoom_window()),
                     ),
             )
     }

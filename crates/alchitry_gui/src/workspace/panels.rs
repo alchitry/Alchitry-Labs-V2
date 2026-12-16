@@ -16,15 +16,16 @@ use gpui_kit::{
 };
 
 use super::{
-    BuildState, SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
-    actions::ToggleBuildLogLineWrap, editor::minimal_text_edit,
+    BuildState, SharedWorkspace, SmoothScrollArea, SmoothScrollEditor, SmoothScrollState,
+    WorkspaceShell, actions::ToggleBuildLogLineWrap, editor::minimal_text_edit,
 };
 
 pub(crate) struct ProjectSummaryPanel {
     pub(super) focus_handle: FocusHandle,
     pub(super) shared: SharedWorkspace,
     pub(super) shell: WeakEntity<WorkspaceShell>,
-    pub(super) scroll_handle: ScrollHandle,
+    pub(crate) scroll_handle: ScrollHandle,
+    pub(super) smooth_scroll: Rc<RefCell<SmoothScrollState>>,
 }
 
 /// One live analysis problem as listed in the project summary.
@@ -397,50 +398,60 @@ impl Render for ProjectSummaryPanel {
                 })
         });
         div()
-            .id("project-summary")
+            .id("project-summary-region")
             .test_support()
-            .flex()
-            .flex_col()
             .size_full()
             .min_h_0()
-            .text_sm()
-            .child(div().flex_none().px_3().pt_2().pb_1().child(header))
-            .child(div().flex_none().px_3().py_1().child(build_section))
-            .child(
+            .relative()
+            .overflow_hidden()
+            .child(SmoothScrollArea::new(
+                "smooth-scroll-project-summary",
+                &self.scroll_handle,
+                &self.smooth_scroll,
                 div()
-                    .id("summary-problem-count")
+                    .id("project-summary")
                     .test_support()
-                    .flex_none()
-                    .px_3()
-                    .pb_1()
-                    .font_semibold()
-                    .aria_label(format!(
-                        "Problems: {}, {}",
-                        plural(errors, "error"),
-                        plural(warnings, "warning")
-                    ))
-                    .child(format!(
-                        "Problems · {} · {}",
-                        plural(errors, "error"),
-                        plural(warnings, "warning")
-                    )),
-            )
-            .child(
-                div()
-                    .id("summary-problems")
-                    .test_support()
-                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .size_full()
                     .min_h_0()
-                    .px_1()
-                    .pb_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
-                    .children(rows)
-                    // Show a scrollbar whenever the diagnostic list overflows.
-                    // Added after the rows so the scrollbar layer paints on top
-                    // of them, including their hover backgrounds.
-                    .vertical_scrollbar(&self.scroll_handle),
-            )
+                    .text_sm()
+                    .child(div().flex_none().px_3().pt_2().pb_1().child(header))
+                    .child(div().flex_none().px_3().py_1().child(build_section))
+                    .child(
+                        div()
+                            .id("summary-problem-count")
+                            .test_support()
+                            .flex_none()
+                            .px_3()
+                            .pb_1()
+                            .font_semibold()
+                            .aria_label(format!(
+                                "Problems: {}, {}",
+                                plural(errors, "error"),
+                                plural(warnings, "warning")
+                            ))
+                            .child(format!(
+                                "Problems · {} · {}",
+                                plural(errors, "error"),
+                                plural(warnings, "warning")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("summary-problems")
+                            .test_support()
+                            .flex_none()
+                            .px_1()
+                            .pb_2()
+                            .children(rows),
+                    ),
+            ))
+            // Added to the fixed wrapper so the scrollbar stays in place while
+            // scrolling and paints on top of the rows, including hover backgrounds.
+            .vertical_scrollbar(&self.scroll_handle)
             .into_any_element()
     }
 }

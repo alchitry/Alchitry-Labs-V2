@@ -34,6 +34,7 @@ use gpui_kit::{
 use super::{
     AlchitryDockRenderer, BuildState, DocumentChanged, EditorTabPanel, EmptyEditorPanel,
     FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel, SharedWorkspace,
+    SmoothScrollState,
     actions::{register_keybindings, register_menus},
     sash_handle_appearance,
 };
@@ -139,13 +140,14 @@ impl WorkspaceShell {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
         });
+        let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
         let summary_panel = cx.new(|cx| ProjectSummaryPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
             shell: shell_weak,
             scroll_handle: ScrollHandle::new(),
+            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
         });
-        let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
         let (dock_area, dock_skin) =
             AlchitryDockRenderer::dock_area("alchitry-editors", Some(1), window, cx);
         dock_skin.set_panel_style(PanelStyle::TabBar, cx);
