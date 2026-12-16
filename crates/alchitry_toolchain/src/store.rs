@@ -24,6 +24,8 @@ pub struct Installed {
     pub kind: InstallKind,
     pub release: Release,
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub openxc7: Option<String>,
     pub size_bytes: u64,
     pub smoke: SmokeReport,
     pub installed_at: String,

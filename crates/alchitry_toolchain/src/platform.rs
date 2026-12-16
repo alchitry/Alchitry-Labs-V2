@@ -71,6 +71,7 @@ pub struct Artifact {
 pub struct PlatformSpec {
     pub platform: Platform,
     pub archive: Artifact,
+    pub openxc7: Option<Artifact>,
     pub binary_format: BinaryFormat,
     pub exe_suffix: String,
     pub tool_dirs: BTreeMap<String, String>,
@@ -94,6 +95,7 @@ pub enum PythonSource {
 pub enum Profile {
     Sim,
     Ice40,
+    Artix7,
 }
 
 impl Profile {
@@ -101,6 +103,7 @@ impl Profile {
         match self {
             Self::Sim => "sim",
             Self::Ice40 => "ice40",
+            Self::Artix7 => "artix7",
         }
     }
 }
@@ -122,6 +125,7 @@ pub struct ProfileSpec {
 #[derive(Deserialize)]
 struct Config {
     oss_cad: OssCadConfig,
+    openxc7: OpenXc7Config,
     platforms: BTreeMap<String, RawPlatform>,
     python: PythonConfig,
     profiles: BTreeMap<String, RawProfile>,
@@ -131,6 +135,13 @@ struct Config {
 #[derive(Deserialize)]
 struct OssCadConfig {
     date: String,
+}
+
+#[derive(Deserialize)]
+struct OpenXc7Config {
+    date: String,
+    keep_globs: Vec<String>,
+    platforms: BTreeMap<String, RawArtifact>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +174,7 @@ struct RawPython {
 
 #[derive(Deserialize)]
 struct RawArtifact {
+    #[serde(default)]
     name: String,
     url: String,
     sha256: String,
@@ -185,8 +197,33 @@ pub fn pinned_date() -> Result<String, ToolchainError> {
     Ok(config()?.oss_cad.date)
 }
 
+pub fn openxc7_release() -> Result<String, ToolchainError> {
+    Ok(config()?.openxc7.date)
+}
+
+pub fn openxc7_keep_globs() -> Result<Vec<String>, ToolchainError> {
+    Ok(config()?.openxc7.keep_globs)
+}
+
 pub fn default_profiles() -> Result<Vec<Profile>, ToolchainError> {
     Ok(config()?.default_profiles)
+}
+
+pub fn supported_profiles(platform: Platform) -> Result<Vec<Profile>, ToolchainError> {
+    let has_openxc7 = config()?.openxc7.platforms.contains_key(platform.key());
+    Ok(profile_specs()?
+        .into_iter()
+        .map(|spec| spec.profile)
+        .filter(|profile| *profile != Profile::Artix7 || has_openxc7)
+        .collect())
+}
+
+pub fn default_profiles_for_host() -> Result<Vec<Profile>, ToolchainError> {
+    let supported = supported_profiles(Platform::host()?)?;
+    Ok(default_profiles()?
+        .into_iter()
+        .filter(|profile| supported.contains(profile))
+        .collect())
 }
 
 pub fn platform_spec(platform: Platform) -> Result<PlatformSpec, ToolchainError> {
@@ -243,6 +280,25 @@ pub fn platform_spec(platform: Platform) -> Result<PlatformSpec, ToolchainError>
             )));
         }
     };
+    let openxc7 = config
+        .openxc7
+        .platforms
+        .get(platform.key())
+        .map(|artifact| Artifact {
+            name: if artifact.name.is_empty() {
+                artifact
+                    .url
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("openxc7.tgz")
+                    .to_owned()
+            } else {
+                artifact.name.clone()
+            },
+            url: artifact.url.clone(),
+            sha256: artifact.sha256.clone(),
+            size: artifact.size,
+        });
     Ok(PlatformSpec {
         platform,
         archive: Artifact {
@@ -251,6 +307,7 @@ pub fn platform_spec(platform: Platform) -> Result<PlatformSpec, ToolchainError>
             sha256: raw.sha256.clone(),
             size: Some(raw.size),
         },
+        openxc7,
         binary_format: raw.binary_format,
         exe_suffix: raw.exe_suffix.clone(),
         tool_dirs: raw.tool_dirs.clone(),
@@ -270,6 +327,7 @@ pub fn profile_specs() -> Result<Vec<ProfileSpec>, ToolchainError> {
             let profile = match key.as_str() {
                 "sim" => Profile::Sim,
                 "ice40" => Profile::Ice40,
+                "artix7" => Profile::Artix7,
                 _ => {
                     return Err(ToolchainError::InvalidConfig(format!(
                         "unknown profile `{key}`"
@@ -292,7 +350,10 @@ pub fn profile_specs() -> Result<Vec<ProfileSpec>, ToolchainError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryFormat, Platform, PlatformSpec, Profile, default_profiles, platform_spec};
+    use super::{
+        BinaryFormat, Platform, PlatformSpec, Profile, default_profiles, default_profiles_for_host,
+        openxc7_keep_globs, openxc7_release, platform_spec, supported_profiles,
+    };
 
     #[test]
     fn manifest_resolves_all_supported_platforms() {
@@ -323,10 +384,55 @@ mod tests {
     }
 
     #[test]
-    fn default_profiles_are_sim_and_ice40() {
+    fn default_profiles_include_artix7_but_host_defaults_are_supported() {
         assert_eq!(
             default_profiles().unwrap(),
-            vec![Profile::Sim, Profile::Ice40]
+            vec![Profile::Sim, Profile::Ice40, Profile::Artix7]
         );
+        let supported = supported_profiles(Platform::host().unwrap()).unwrap();
+        let expected = default_profiles()
+            .unwrap()
+            .into_iter()
+            .filter(|profile| supported.contains(profile))
+            .collect::<Vec<_>>();
+        assert_eq!(default_profiles_for_host().unwrap(), expected);
+    }
+
+    #[test]
+    fn openxc7_release_is_pinned_only_on_supported_hosts() {
+        assert_eq!(openxc7_release().unwrap(), "2026-12-15");
+        for platform in [
+            Platform::LinuxX64,
+            Platform::DarwinArm64,
+            Platform::WindowsX64,
+        ] {
+            let artifact = platform_spec(platform).unwrap().openxc7.unwrap();
+            assert_eq!(artifact.sha256.len(), 64);
+            assert!(artifact.url.contains("2026-12-15"));
+            assert!(
+                supported_profiles(platform)
+                    .unwrap()
+                    .contains(&Profile::Artix7)
+            );
+        }
+        assert!(
+            platform_spec(Platform::LinuxArm64)
+                .unwrap()
+                .openxc7
+                .is_none()
+        );
+        assert!(
+            !supported_profiles(Platform::LinuxArm64)
+                .unwrap()
+                .contains(&Profile::Artix7)
+        );
+    }
+
+    #[test]
+    fn openxc7_keep_globs_include_au_and_pt_parts_but_not_unneeded_families() {
+        let globs = openxc7_keep_globs().unwrap();
+        assert!(globs.iter().any(|glob| glob.contains("xc7a35tftg256-1")));
+        assert!(globs.iter().any(|glob| glob.contains("xc7a200tfbg484-2")));
+        assert!(!globs.iter().any(|glob| glob.contains("xc7k")));
     }
 }

@@ -554,7 +554,10 @@ fn cached_panels_skip_shell_only_updates_and_refresh_on_panel_changes(cx: &mut T
                 .iter()
                 .filter(|document| {
                     document.language == Language::Lucid
-                        && !document.path.to_string_lossy().starts_with("alchitry-component:")
+                        && !document
+                            .path
+                            .to_string_lossy()
+                            .starts_with("alchitry-component:")
                 })
                 .map(|document| document.id)
                 .take(2)
@@ -1145,7 +1148,10 @@ fn moving_and_splitting_editor_tabs_preserves_project_panel_width(cx: &mut TestA
                 .iter()
                 .filter(|document| {
                     document.language == Language::Lucid
-                        && !document.path.to_string_lossy().starts_with("alchitry-component:")
+                        && !document
+                            .path
+                            .to_string_lossy()
+                            .starts_with("alchitry-component:")
                 })
                 .map(|document| document.id);
             (ids.next().unwrap(), ids.next().unwrap())
@@ -1302,7 +1308,10 @@ fn editor_and_summary_tabs_hide_zoom_and_close_menus(cx: &mut TestAppContext) {
                 .iter()
                 .find(|document| {
                     document.language == Language::Lucid
-                        && !document.path.to_string_lossy().starts_with("alchitry-component:")
+                        && !document
+                            .path
+                            .to_string_lossy()
+                            .starts_with("alchitry-component:")
                         && Some(document.id) != active
                 })
                 .unwrap()
@@ -1388,9 +1397,7 @@ fn dock_tabs_scale_with_theme_font_size(cx: &mut TestAppContext) {
             let panel = &shell.read(cx).editor_panels[0].panel;
             let file = panel.read(cx).file;
             let title = window.find(format!("editor-tab-{}", file.0)).bounds();
-            let label = window
-                .find(format!("editor-tab-label-{}", file.0))
-                .bounds();
+            let label = window.find(format!("editor-tab-label-{}", file.0)).bounds();
             let close = window
                 .find(("close-tab", panel.entity_id().as_u64()))
                 .bounds();
@@ -1564,6 +1571,10 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
         window.input(icecube_dir.to_string_lossy().as_ref(), cx);
         window.click("settings-icecube-license-input", cx);
         window.input(license.to_string_lossy().as_ref(), cx);
+        window.click("settings-section-open-source", cx);
+        window.render_frame(cx);
+        window.click("settings-cu-open-source-build", cx);
+        window.click("settings-au-pt-open-source-build", cx);
         window.click("save-settings", cx);
     })
     .unwrap();
@@ -1584,6 +1595,14 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     assert_eq!(config.vivado_path.as_deref(), Some(vivado_dir.as_path()));
     assert_eq!(config.icecube_path.as_deref(), Some(icecube_dir.as_path()));
     assert_eq!(config.icecube_license.as_deref(), Some(license.as_path()));
+    assert_eq!(
+        config.ice40_backend,
+        alchitry_build::Ice40Backend::OpenSource
+    );
+    assert_eq!(
+        config.artix7_backend,
+        alchitry_build::Artix7Backend::OpenSource
+    );
     assert!(reloaded.settings().editor_line_wrap);
 
     // Reopening repopulates saved fields; Clear remains local until Save.
@@ -2359,7 +2378,11 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
                 .documents
                 .borrow()
                 .iter()
-                .filter(|doc| doc.path.to_string_lossy().starts_with("alchitry-component:"))
+                .filter(|doc| {
+                    doc.path
+                        .to_string_lossy()
+                        .starts_with("alchitry-component:")
+                })
                 .map(|doc| doc.id.0)
                 .collect();
             assert!(
@@ -4544,7 +4567,8 @@ fn resizing_wrapped_editor_and_build_log_with_minimap_stays_fast(cx: &mut TestAp
 
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
-    let mut source = String::from("module alchitry_top (input clk, output led[8]) {\n    always {\n");
+    let mut source =
+        String::from("module alchitry_top (input clk, output led[8]) {\n    always {\n");
     for line in 0..1_200 {
         source.push_str(&format!(
             "        // wrapped comment line {line:04} with enough text to wrap across multiple visual rows when resized narrowly\n"

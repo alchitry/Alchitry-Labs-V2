@@ -2,7 +2,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
         menu::DropdownMenu,
-        ActiveTheme, Colorize, Icon, IconName, TitleBar,
+        ActiveTheme, Colorize, Icon, TitleBar,
     },
     px, App, *,
 };
@@ -62,6 +62,7 @@ fn toolbar_action_button(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toolbar_icon_button_with_colors(
     cx: &App,
     id: impl Into<ElementId>,

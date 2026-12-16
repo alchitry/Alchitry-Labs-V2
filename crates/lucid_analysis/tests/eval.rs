@@ -92,6 +92,21 @@ fn arithmetic_width_and_value_rules_match_lucid_expression_sizing() {
 }
 
 #[test]
+fn hex_literal_width_warnings_only_report_changed_values() {
+    for source in ["7h00", "7h7F"] {
+        let (_, diagnostics) = number(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:#?}");
+    }
+
+    for source in ["7hFF", "4h1F", "7hx0"] {
+        let (_, diagnostics) = number(source);
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:#?}");
+        assert_eq!(diagnostics[0].severity, Severity::Warning);
+        assert_eq!(diagnostics[0].code, "L0205");
+    }
+}
+
+#[test]
 fn ternary_signedness_requires_both_branches_to_be_signed() {
     let signed = ExprInfo::new(
         Value::Bits(BitList::from_bigint(&BigInt::from(-3), 4, true)),

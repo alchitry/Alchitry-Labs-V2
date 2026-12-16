@@ -1,6 +1,6 @@
 use std::{
     ffi::OsString,
-    fs,
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -60,7 +60,13 @@ pub(crate) fn run(
     if profiles.contains(&Profile::Ice40) {
         run_ice40_smoke(root, platform, &temp.path, &mut report)?;
     }
-    if !profiles.contains(&Profile::Sim) && !profiles.contains(&Profile::Ice40) {
+    if profiles.contains(&Profile::Artix7) {
+        run_artix7_smoke(root, platform, &temp.path, &mut report)?;
+    }
+    if !profiles.contains(&Profile::Sim)
+        && !profiles.contains(&Profile::Ice40)
+        && !profiles.contains(&Profile::Artix7)
+    {
         report.checks.push(skipped(
             "no profile smoke tests",
             "no supported profiles selected",
@@ -320,6 +326,126 @@ fn run_ice40_smoke(
     Ok(())
 }
 
+fn run_artix7_smoke(
+    root: &Path,
+    platform: &PlatformSpec,
+    temp: &Path,
+    report: &mut SmokeReport,
+) -> Result<(), ToolchainError> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let part = "xc7a35tftg256-1";
+    let source = temp.join("blinky.sv");
+    let xdc = temp.join("blinky.xdc");
+    let json = temp.join("blinky.json");
+    let routed = temp.join("blinky_routed.json");
+    let fasm = temp.join("blinky.fasm");
+    let frames = temp.join("blinky.frames");
+    let bitstream = temp.join("blinky.bit");
+    fs::write(
+        &source,
+        "module blinky(input logic clk, output logic led);\n  logic [23:0] counter = '0;\n  always_ff @(posedge clk) counter <= counter + 1'b1;\n  assign led = counter[23];\nendmodule\n",
+    )?;
+    fs::write(
+        &xdc,
+        "set_property PACKAGE_PIN M16 [get_ports clk]\nset_property IOSTANDARD LVCMOS33 [get_ports clk]\nset_property PACKAGE_PIN L14 [get_ports led]\nset_property IOSTANDARD LVCMOS33 [get_ports led]\ncreate_clock -period 10 [get_ports clk]\n",
+    )?;
+    let script = temp.join("yosys.ys");
+    fs::write(
+        &script,
+        "read_slang -top blinky blinky.sv\nsynth_xilinx -top blinky -flatten -arch xc7\nwrite_json blinky.json\n",
+    )?;
+    let yosys = tool_path(&root, platform, "yosys");
+    let synth = run_check(
+        "yosys-xilinx-smoke",
+        command(&root, platform, &yosys)
+            .args(["-m", "slang", "-s"])
+            .arg(&script)
+            .current_dir(temp),
+        None,
+    );
+    let synthesized = synth.passed;
+    report.checks.push(synth);
+    if !synthesized {
+        return Ok(());
+    }
+
+    let chipdb = root
+        .join("openxc7/share/nextpnr/himbaechel/xilinx")
+        .join("chipdb-xc7a50t.bin");
+    let nextpnr = openxc7_tool_path(&root, platform, "nextpnr-xilinx");
+    let place = run_check(
+        "nextpnr-xilinx-smoke",
+        openxc7_command(&root, platform, &nextpnr)
+            .args(["--chipdb"])
+            .arg(chipdb)
+            .args(["--device", part, "--json"])
+            .arg(&json)
+            .args(["--write"])
+            .arg(&routed)
+            .args(["--report"])
+            .arg(temp.join("report.json"))
+            .args(["-o"])
+            .arg(format!("xdc={}", xdc.display()))
+            .args(["-o"])
+            .arg(format!("fasm={}", fasm.display()))
+            .arg("--timing-allow-fail")
+            .current_dir(temp),
+        None,
+    );
+    let placed = place.passed;
+    report.checks.push(place);
+    if !placed {
+        return Ok(());
+    }
+
+    let db_root = root.join("openxc7/share/nextpnr/external/prjxray-db/artix7");
+    let fasm2frames_path = openxc7_tool_path(&root, platform, "fasm2frames");
+    let mut fasm2frames = openxc7_command(&root, platform, &fasm2frames_path);
+    let fasm2frames = run_check_to_file(
+        "fasm2frames-smoke",
+        fasm2frames
+            .args(["--part", part, "--db-root"])
+            .arg(&db_root)
+            .arg(&fasm)
+            .current_dir(temp),
+        &frames,
+    );
+    let framed = fasm2frames.passed;
+    report.checks.push(fasm2frames);
+    if !framed {
+        return Ok(());
+    }
+
+    let frames2bit_path = openxc7_tool_path(&root, platform, "xc7frames2bit");
+    let part_file = db_root.join(part).join("part.yaml");
+    let packed = run_check(
+        "xc7frames2bit-smoke",
+        openxc7_command(&root, platform, &frames2bit_path)
+            .args(["--part_file"])
+            .arg(part_file)
+            .args(["--part_name", part, "--frm_file"])
+            .arg(&frames)
+            .args(["--output_file"])
+            .arg(&bitstream)
+            .current_dir(temp),
+        None,
+    );
+    let packed_ok = packed.passed;
+    report.checks.push(packed);
+    if packed_ok {
+        let valid = fs::metadata(&bitstream).is_ok_and(|metadata| metadata.len() > 0);
+        report.checks.push(if valid {
+            passed("xilinx-bitstream-output", "generated a non-empty .bit file")
+        } else {
+            failed(
+                "xilinx-bitstream-output",
+                "no bitstream output was generated".to_owned(),
+            )
+        });
+    }
+    Ok(())
+}
+
 fn tool_path(root: &Path, platform: &PlatformSpec, tool: &str) -> PathBuf {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let directory = platform
@@ -354,6 +480,66 @@ fn python_path(root: &Path, platform: &PlatformSpec) -> PathBuf {
     } else {
         root.join("libexec/python3.11")
     }
+}
+
+fn openxc7_tool_path(root: &Path, platform: &PlatformSpec, tool: &str) -> PathBuf {
+    let directory = if platform.platform == Platform::WindowsX64 && tool == "fasm2frames" {
+        "libexec"
+    } else {
+        "bin"
+    };
+    let suffix = if platform.platform == Platform::WindowsX64 && tool != "fasm2frames" {
+        ".exe"
+    } else {
+        ""
+    };
+    root.canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .join("openxc7")
+        .join(directory)
+        .join(format!("{tool}{suffix}"))
+}
+
+fn openxc7_command(root: &Path, platform: &PlatformSpec, executable: &Path) -> Command {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let is_windows_fasm = platform.platform == Platform::WindowsX64
+        && executable
+            .file_name()
+            .is_some_and(|name| name == "fasm2frames");
+    let mut command = if is_windows_fasm {
+        let mut command = Command::new(root.join("python/python.exe"));
+        command
+            .arg(executable)
+            .env("PYTHONHOME", root.join("python"))
+            .env(
+                "PYTHONPATH",
+                root.join("openxc7/lib/python3.12/site-packages"),
+            );
+        command
+    } else {
+        Command::new(executable)
+    };
+    command.env(
+        "PRJXRAY_DB_DIR",
+        root.join("openxc7/share/nextpnr/external/prjxray-db/artix7"),
+    );
+    if platform.platform == Platform::WindowsX64 {
+        let mut paths = vec![root.join("openxc7/bin"), root.join("openxc7/lib")];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(path) = std::env::join_paths(paths) {
+            command.env("PATH", path);
+        }
+    } else {
+        command
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("DYLD_LIBRARY_PATH")
+            .env_remove("DYLD_FALLBACK_LIBRARY_PATH");
+    }
+    command
 }
 
 fn make_for_verilator(root: &Path, platform: &PlatformSpec, system_make: &Path) -> PathBuf {
@@ -471,6 +657,52 @@ fn run_check(name: &str, command: &mut Command, stdin: Option<&[u8]>) -> SmokeRe
     }
 }
 
+fn run_check_to_file(name: &str, command: &mut Command, stdout_path: &Path) -> SmokeResult {
+    let stdout_file = match File::create(stdout_path) {
+        Ok(file) => file,
+        Err(error) => return failed(name, format!("could not create output file: {error}")),
+    };
+    command
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return failed(name, format!("could not start process: {error}")),
+    };
+    let stderr = child.stderr.take().map(spawn_reader);
+    let deadline = Instant::now() + SMOKE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                kill_tree(&mut child);
+                break Err(format!("timed out after {} s", SMOKE_TIMEOUT.as_secs()));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                kill_tree(&mut child);
+                break Err(error.to_string());
+            }
+        }
+    };
+    let text = collect_reader(stderr);
+    match status {
+        Ok(status) if status.success() => SmokeResult {
+            name: name.to_owned(),
+            passed: true,
+            skipped: false,
+            output: text,
+        },
+        Ok(status) => failed(name, format!("exit status {status}; {text}")),
+        Err(error) => failed(name, format!("{error}; {text}")),
+    }
+}
+
 /// Real installs compile with Verilator and run nextpnr, so allow generous time per check.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -507,6 +739,15 @@ fn failed(name: &str, output: String) -> SmokeResult {
         passed: false,
         skipped: false,
         output,
+    }
+}
+
+fn passed(name: &str, output: &str) -> SmokeResult {
+    SmokeResult {
+        name: name.to_owned(),
+        passed: true,
+        skipped: false,
+        output: output.to_owned(),
     }
 }
 

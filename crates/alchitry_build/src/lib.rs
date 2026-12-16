@@ -1,3 +1,4 @@
+mod icestorm;
 pub mod process;
 mod runner;
 mod scripts;
@@ -5,6 +6,7 @@ mod stage;
 mod timing;
 mod tools;
 mod utilization;
+mod xray;
 
 use std::{
     error::Error,
@@ -21,7 +23,9 @@ use lucid_sv::Translation;
 
 pub use runner::{BuildReports, board_bin_path, read_build_reports};
 pub use stage::stage_sources;
-pub use timing::{ClockTiming, TimingSummary, parse_icecube_timing, parse_vivado_timing};
+pub use timing::{
+    ClockTiming, TimingSummary, parse_icecube_timing, parse_nextpnr_report, parse_vivado_timing,
+};
 pub use tools::{
     IceCubePaths, detect_icecube_dir, detect_vivado_dir, resolve_icecube_license,
     resolve_icecube_paths, resolve_tclsh, resolve_vivado_executable,
@@ -36,6 +40,8 @@ pub struct BuildConfig {
     pub icecube_path: Option<PathBuf>,
     pub icecube_license: Option<PathBuf>,
     pub tclsh_path: PathBuf,
+    pub ice40_backend: Ice40Backend,
+    pub artix7_backend: Artix7Backend,
     pub jobs: usize,
 }
 
@@ -46,9 +52,25 @@ impl Default for BuildConfig {
             icecube_path: None,
             icecube_license: None,
             tclsh_path: PathBuf::from("tclsh"),
+            ice40_backend: Ice40Backend::IceCube,
+            artix7_backend: Artix7Backend::Vivado,
             jobs: std::thread::available_parallelism().map_or(1, usize::from),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ice40Backend {
+    #[default]
+    IceCube,
+    OpenSource,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Artix7Backend {
+    #[default]
+    Vivado,
+    OpenSource,
 }
 
 #[derive(Clone, Debug)]

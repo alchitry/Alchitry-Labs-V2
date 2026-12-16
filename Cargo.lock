@@ -235,6 +235,7 @@ dependencies = [
  "alchitry_diagnostics",
  "alchitry_library",
  "alchitry_project",
+ "alchitry_toolchain",
  "libc",
  "lucid_analysis",
  "lucid_sv",

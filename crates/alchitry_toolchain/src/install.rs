@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Installed, Release, SmokeReport, ToolchainError,
-    platform::{Platform, PlatformSpec, Profile, PythonSource, platform_spec},
+    platform::{
+        Platform, PlatformSpec, Profile, PythonSource, openxc7_keep_globs, openxc7_release,
+        platform_spec,
+    },
     shims, smoke,
     store::Store,
     trim,
@@ -93,7 +96,18 @@ impl Installer<'_> {
             ))
         })?;
         let spec = platform_spec(platform)?;
-        let id = install_id(release, profiles);
+        let openxc7_date = if profiles.contains(&Profile::Artix7) {
+            if spec.openxc7.is_none() {
+                return Err(ToolchainError::Unsupported(format!(
+                    "the Artix-7 open source toolchain is not available on {}",
+                    platform.key()
+                )));
+            }
+            Some(openxc7_release()?)
+        } else {
+            None
+        };
+        let id = install_id(release, profiles, openxc7_date.as_deref());
         if !self.force
             && let Some(existing) = self
                 .store
@@ -165,6 +179,7 @@ impl Installer<'_> {
             size_bytes,
             smoke: smoke_report,
             installed_at: timestamp(),
+            openxc7: openxc7_date,
         };
         self.store.write_install(&Installed {
             root: staging.clone(),
@@ -217,6 +232,22 @@ impl Installer<'_> {
             crate::overlay::install_python(staging, runtime, wheels, progress, cancel)?;
         }
         shims::install(staging, spec)?;
+        if profiles.contains(&Profile::Artix7) {
+            let artifact = spec.openxc7.as_ref().ok_or_else(|| {
+                ToolchainError::Unsupported(format!(
+                    "the Artix-7 open source toolchain is not available on {}",
+                    spec.platform.key()
+                ))
+            })?;
+            crate::overlay::install_openxc7(
+                staging,
+                artifact,
+                &openxc7_keep_globs()?,
+                &self.store.root().join("cache"),
+                progress,
+                cancel,
+            )?;
+        }
 
         progress.stage(InstallStage::Smoke);
         let smoke_report = smoke::run(staging, profiles, spec)?;
@@ -231,7 +262,7 @@ impl Installer<'_> {
     }
 }
 
-fn install_id(release: &Release, profiles: &[Profile]) -> String {
+fn install_id(release: &Release, profiles: &[Profile], openxc7_date: Option<&str>) -> String {
     let mut profile_names: Vec<_> = profiles.iter().map(|profile| profile.key()).collect();
     profile_names.sort_unstable();
     let hash = Sha256::digest(profile_names.join(",").as_bytes());
@@ -240,7 +271,14 @@ fn install_id(release: &Release, profiles: &[Profile]) -> String {
         .take(4)
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!("oss-{}-{profile_hash}", release.date.replace('-', ""))
+    match openxc7_date {
+        Some(date) => format!(
+            "oss-{}-xc7{}-{profile_hash}",
+            release.date.replace('-', ""),
+            date.replace('-', "")
+        ),
+        None => format!("oss-{}-{profile_hash}", release.date.replace('-', "")),
+    }
 }
 
 fn cached_archive_valid(path: &Path, expected: &str) -> Result<bool, ToolchainError> {
@@ -474,7 +512,9 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha256};
 
-    use super::{CancelToken, Installer, NoopProgress, archive_relative_path, extract_tgz_strip};
+    use super::{
+        CancelToken, Installer, NoopProgress, archive_relative_path, extract_tgz_strip, install_id,
+    };
     use crate::{InstallKind, Installed, Platform, Profile, Release, SmokeReport, Store};
 
     #[test]
@@ -494,6 +534,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn artix7_release_version_contributes_to_install_id() {
+        let release = Release {
+            id: "fixture".to_owned(),
+            date: "2026-12-08".to_owned(),
+            platform: Platform::LinuxX64.key().to_owned(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        };
+        let ice40_id = install_id(&release, &[Profile::Ice40], None);
+        let artix7_id = install_id(&release, &[Profile::Artix7], Some("2026-12-15"));
+        assert_ne!(ice40_id, artix7_id);
+        assert!(artix7_id.contains("xc720261215"));
     }
 
     #[test]
@@ -589,6 +645,7 @@ mod tests {
                 size: 0,
             },
             profiles: vec![Profile::Ice40],
+            openxc7: None,
             size_bytes: 0,
             smoke: SmokeReport::default(),
             installed_at: "0".to_owned(),
@@ -624,7 +681,7 @@ mod tests {
             fs::read(store.root().join("state.json")).unwrap(),
             state_before
         );
-        let id = super::install_id(&release, &[Profile::Ice40]);
+        let id = super::install_id(&release, &[Profile::Ice40], None);
         assert!(!store.staging_dir(&id).exists());
         let _ = fs::remove_dir_all(root);
     }

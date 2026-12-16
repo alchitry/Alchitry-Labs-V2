@@ -4,8 +4,8 @@ use std::{
 };
 
 use alchitry_build::{
-    BuildConfig, resolve_icecube_license, resolve_icecube_paths, resolve_tclsh,
-    resolve_vivado_executable,
+    Artix7Backend, BuildConfig, Ice40Backend, resolve_icecube_license, resolve_icecube_paths,
+    resolve_tclsh, resolve_vivado_executable,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,10 @@ pub(crate) struct ToolSettings {
     pub vivado_path: Option<PathBuf>,
     pub icecube_path: Option<PathBuf>,
     pub icecube_license: Option<PathBuf>,
+    #[serde(default)]
+    pub cu_open_source_build: bool,
+    #[serde(default)]
+    pub au_pt_open_source_build: bool,
     pub tclsh_path: Option<PathBuf>,
     pub last_project: Option<PathBuf>,
     pub editor_line_wrap: bool,
@@ -29,6 +33,8 @@ impl Default for ToolSettings {
             vivado_path: None,
             icecube_path: None,
             icecube_license: None,
+            cu_open_source_build: false,
+            au_pt_open_source_build: false,
             tclsh_path: None,
             last_project: None,
             editor_line_wrap: false,
@@ -61,24 +67,38 @@ impl ToolSettings {
             icecube_license: clean_path(self.icecube_license.as_deref()),
             tclsh_path: clean_path(self.tclsh_path.as_deref())
                 .unwrap_or_else(|| PathBuf::from("tclsh")),
+            ice40_backend: if self.cu_open_source_build {
+                Ice40Backend::OpenSource
+            } else {
+                Ice40Backend::IceCube
+            },
+            artix7_backend: if self.au_pt_open_source_build {
+                Artix7Backend::OpenSource
+            } else {
+                Artix7Backend::Vivado
+            },
             jobs: std::thread::available_parallelism().map_or(1, usize::from),
         }
     }
 
     pub fn validate_for_save(&self) -> Result<(), String> {
-        if let Some(vivado) = clean_path(self.vivado_path.as_deref()) {
+        if !self.au_pt_open_source_build
+            && let Some(vivado) = clean_path(self.vivado_path.as_deref())
+        {
             resolve_vivado_executable(Some(&vivado)).map_err(|error| error.to_string())?;
         }
-        if let Some(icecube) = clean_path(self.icecube_path.as_deref()) {
-            resolve_icecube_paths(Some(&icecube)).map_err(|error| error.to_string())?;
-        }
-        if let Some(license) = clean_path(self.icecube_license.as_deref())
-            && !license.is_file()
-        {
-            return Err(format!(
-                "iCEcube2 license file was not found at `{}`.",
-                license.display()
-            ));
+        if !self.cu_open_source_build {
+            if let Some(icecube) = clean_path(self.icecube_path.as_deref()) {
+                resolve_icecube_paths(Some(&icecube)).map_err(|error| error.to_string())?;
+            }
+            if let Some(license) = clean_path(self.icecube_license.as_deref())
+                && !license.is_file()
+            {
+                return Err(format!(
+                    "iCEcube2 license file was not found at `{}`.",
+                    license.display()
+                ));
+            }
         }
         if let Some(tclsh) = clean_path(self.tclsh_path.as_deref()) {
             resolve_tclsh(&tclsh).map_err(|error| error.to_string())?;
@@ -271,7 +291,9 @@ impl SettingsStore {
 mod tests {
     use std::{fs, path::PathBuf};
 
-    use super::{LineWrapTarget, ScrollbarStyle, SettingsStore, ToolSettings};
+    use super::{
+        Artix7Backend, Ice40Backend, LineWrapTarget, ScrollbarStyle, SettingsStore, ToolSettings,
+    };
 
     #[test]
     fn settings_store_round_trips_and_validates_paths() {
@@ -306,6 +328,8 @@ mod tests {
             vivado_path: Some(vivado_dir.clone()),
             icecube_path: Some(icecube_dir.clone()),
             icecube_license: Some(license.clone()),
+            cu_open_source_build: true,
+            au_pt_open_source_build: true,
             tclsh_path: None,
             last_project: Some(root.join("demo/demo.alp")),
             editor_line_wrap: true,
@@ -321,6 +345,8 @@ mod tests {
         assert_eq!(build_config.vivado_path, Some(vivado_dir));
         assert_eq!(build_config.icecube_path, Some(icecube_dir));
         assert_eq!(build_config.icecube_license, Some(license));
+        assert_eq!(build_config.ice40_backend, Ice40Backend::OpenSource);
+        assert_eq!(build_config.artix7_backend, Artix7Backend::OpenSource);
         assert_eq!(build_config.tclsh_path, PathBuf::from("tclsh"));
 
         let invalid = ToolSettings {
@@ -348,6 +374,16 @@ mod tests {
         );
         assert!(!store.line_wrap(LineWrapTarget::Editor));
         assert!(store.line_wrap(LineWrapTarget::BuildLog));
+        assert!(!store.settings().cu_open_source_build);
+        assert!(!store.settings().au_pt_open_source_build);
+        assert_eq!(
+            store.settings().to_build_config().ice40_backend,
+            Ice40Backend::IceCube
+        );
+        assert_eq!(
+            store.settings().to_build_config().artix7_backend,
+            Artix7Backend::Vivado
+        );
 
         store.set_line_wrap(LineWrapTarget::Editor, true).unwrap();
         store
@@ -402,5 +438,34 @@ mod tests {
         assert_eq!(serialized["build_log_scrollbar"], "minimal");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn open_source_cu_build_does_not_require_icecube_installation_or_license() {
+        let settings = ToolSettings {
+            cu_open_source_build: true,
+            icecube_path: Some(PathBuf::from("missing-icecube")),
+            icecube_license: Some(PathBuf::from("missing-license.dat")),
+            ..Default::default()
+        };
+        assert!(settings.validate_for_save().is_ok());
+        assert_eq!(
+            settings.to_build_config().ice40_backend,
+            Ice40Backend::OpenSource
+        );
+    }
+
+    #[test]
+    fn open_source_au_pt_build_does_not_require_vivado() {
+        let settings = ToolSettings {
+            au_pt_open_source_build: true,
+            vivado_path: Some(PathBuf::from("missing-vivado")),
+            ..Default::default()
+        };
+        assert!(settings.validate_for_save().is_ok());
+        assert_eq!(
+            settings.to_build_config().artix7_backend,
+            Artix7Backend::OpenSource
+        );
     }
 }

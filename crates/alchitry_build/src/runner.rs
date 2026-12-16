@@ -8,9 +8,9 @@ use std::{
 use alchitry_boards::{Board, FpgaFamily};
 
 use crate::{
-    BuildConfig, BuildError, BuildResult, PreparedBuild, TimingSummary, UtilizationSummary,
-    parse_icecube_timing, parse_icecube_utilization, parse_vivado_timing, parse_vivado_utilization,
-    process, tools,
+    Artix7Backend, BuildConfig, BuildError, BuildResult, Ice40Backend, PreparedBuild,
+    TimingSummary, UtilizationSummary, icestorm, parse_icecube_timing, parse_icecube_utilization,
+    parse_nextpnr_report, parse_vivado_timing, parse_vivado_utilization, process, tools, xray,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -24,6 +24,15 @@ pub fn read_build_reports(
     board: Board,
     captured_output: Option<&str>,
 ) -> BuildReports {
+    if let Ok(text) = fs::read_to_string(directory.join("alchitry_nextpnr.json")) {
+        let (timing, utilization) = parse_nextpnr_report(&text);
+        if !timing.clocks.is_empty() || !utilization.resources.is_empty() {
+            return BuildReports {
+                timing: (!timing.clocks.is_empty()).then_some(timing),
+                utilization: (!utilization.resources.is_empty()).then_some(utilization),
+            };
+        }
+    }
     let timing = find_timing_report(directory)
         .and_then(|path| fs::read_to_string(path).ok())
         .map(|text| {
@@ -77,16 +86,25 @@ pub(crate) fn run_prepared(
         output(line);
     };
     let status = if prepared.board.family() == FpgaFamily::Artix7 {
-        let vivado = tools::resolve_vivado_executable(config.vivado_path.as_deref())?;
-        let mut command = tools::vivado_command(&vivado, &prepared);
-        run_tool(
-            &mut command,
-            "Vivado",
-            &vivado,
-            cancelled,
-            &mut capture_output,
-        )?
+        if config.artix7_backend == Artix7Backend::OpenSource {
+            xray::build(&prepared, cancelled, &mut capture_output)?
+        } else {
+            remove_stale_open_source_outputs(&prepared.directory, prepared.board)?;
+            let vivado = tools::resolve_vivado_executable(config.vivado_path.as_deref())?;
+            let mut command = tools::vivado_command(&vivado, &prepared);
+            run_tool(
+                &mut command,
+                "Vivado",
+                &vivado,
+                cancelled,
+                &mut capture_output,
+            )?
+        }
+    } else if config.ice40_backend == Ice40Backend::OpenSource {
+        icestorm::build(&prepared, cancelled, &mut capture_output)?
     } else {
+        remove_if_exists(&prepared.directory.join("alchitry_nextpnr.json"))?;
+        remove_if_exists(&board_bin_path(&prepared.directory, prepared.board))?;
         let icecube = tools::resolve_icecube_paths(config.icecube_path.as_deref())?;
         let license = tools::resolve_icecube_license(config.icecube_license.as_deref())?;
         let tclsh = tools::resolve_tclsh(&config.tclsh_path)?;
@@ -123,7 +141,11 @@ pub(crate) fn run_prepared(
     }
     let reports = read_build_reports(&prepared.directory, prepared.board, Some(&captured_output));
     let board_bin_destination = board_bin_path(&prepared.directory, prepared.board);
-    let bitstream = find_bitstream(&prepared, &board_bin_destination)
+    let allow_direct_oss_output = match prepared.board.family() {
+        FpgaFamily::Ice40 => config.ice40_backend == Ice40Backend::OpenSource,
+        FpgaFamily::Artix7 => config.artix7_backend == Artix7Backend::OpenSource,
+    };
+    let bitstream = find_bitstream(&prepared, &board_bin_destination, allow_direct_oss_output)
         .map(|bitstream| {
             if bitstream
                 .extension()
@@ -184,6 +206,26 @@ fn sanitized_board_name(board: Board) -> String {
         .collect()
 }
 
+fn remove_if_exists(path: &Path) -> Result<(), std::io::Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_stale_open_source_outputs(directory: &Path, board: Board) -> Result<(), std::io::Error> {
+    for path in [
+        directory.join("alchitry_nextpnr.json"),
+        directory.join("alchitry.bit"),
+        directory.join("alchitry.bin"),
+        board_bin_path(directory, board),
+    ] {
+        remove_if_exists(&path)?;
+    }
+    Ok(())
+}
+
 fn find_timing_report(directory: &Path) -> Option<PathBuf> {
     find_file(directory, |name| {
         name == "timing_summary_routed.rpt"
@@ -197,7 +239,14 @@ fn find_utilization_report(directory: &Path) -> Option<PathBuf> {
         .or_else(|| find_file(directory, |name| name == "placer.log"))
 }
 
-fn find_bitstream(prepared: &PreparedBuild, board_bin_destination: &Path) -> Option<PathBuf> {
+fn find_bitstream(
+    prepared: &PreparedBuild,
+    board_bin_destination: &Path,
+    allow_direct_ice40_output: bool,
+) -> Option<PathBuf> {
+    if allow_direct_ice40_output && board_bin_destination.is_file() {
+        return Some(board_bin_destination.to_path_buf());
+    }
     if prepared.board.family() == FpgaFamily::Artix7 {
         for candidate in [
             prepared.directory.join("alchitry.bin"),
@@ -262,7 +311,10 @@ mod tests {
 
     use alchitry_boards::Board;
 
-    use super::{board_bin_path, find_bitstream, find_timing_report, find_utilization_report};
+    use super::{
+        board_bin_path, find_bitstream, find_timing_report, find_utilization_report,
+        read_build_reports, remove_stale_open_source_outputs,
+    };
     use crate::PreparedBuild;
 
     #[test]
@@ -306,10 +358,86 @@ mod tests {
                 diagnostics: Vec::new(),
             },
         };
-        assert_eq!(find_bitstream(&prepared, &stale_copy), Some(fresh_bitmap));
+        assert_eq!(
+            find_bitstream(&prepared, &stale_copy, false),
+            Some(fresh_bitmap)
+        );
         assert_eq!(find_timing_report(&root), Some(timing));
         assert_eq!(find_utilization_report(&root), Some(utilization));
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nextpnr_report_is_preferred_for_ice40_builds() {
+        let root = std::env::temp_dir().join(format!("build-nextpnr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("alchitry_nextpnr.json"),
+            r#"{"fmax":[{"clk":"clk","constraint":100,"achieved":80}],"utilization":{"ICESTORM_LC":{"used":12,"available":7680}}}"#,
+        )
+        .unwrap();
+
+        let reports = read_build_reports(&root, Board::Cu, None);
+        let timing = reports.timing.unwrap();
+        assert!(!timing.constraints_met);
+        assert!((timing.wns_ns.unwrap() + 2.5).abs() < 0.0001);
+        assert_eq!(reports.utilization.unwrap().resources[0].name, "LC");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nextpnr_report_is_preferred_for_artix7_builds() {
+        let root =
+            std::env::temp_dir().join(format!("build-artix7-nextpnr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("alchitry_nextpnr.json"),
+            r#"{"fmax":{"clk":{"constraint":100,"achieved":125}},"utilization":{"SLICE_LUTX":{"used":40,"available":5200}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("timing_summary_routed.rpt"),
+            "WNS(ns): -9 TNS(ns): -9",
+        )
+        .unwrap();
+
+        let reports = read_build_reports(&root, Board::Au, None);
+        let timing = reports.timing.unwrap();
+        assert!(timing.constraints_met);
+        assert_eq!(timing.wns_ns, Some(2.0));
+        let utilization = reports.utilization.unwrap();
+        let lut = utilization
+            .resources
+            .iter()
+            .find(|resource| resource.name == "LUT")
+            .unwrap();
+        assert_eq!(lut.used, 40.0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vivado_backend_removes_stale_open_source_bitstreams_and_reports() {
+        let root = std::env::temp_dir().join(format!("build-vivado-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [
+            "alchitry_nextpnr.json",
+            "alchitry.bit",
+            "alchitry.bin",
+            "alchitry_au.bin",
+        ] {
+            std::fs::write(root.join(name), "stale").unwrap();
+        }
+
+        remove_stale_open_source_outputs(&root, Board::Au).unwrap();
+
+        assert!(!root.join("alchitry_nextpnr.json").exists());
+        assert!(!root.join("alchitry.bit").exists());
+        assert!(!root.join("alchitry.bin").exists());
+        assert!(!root.join("alchitry_au.bin").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -10,6 +10,7 @@ use std::{
 
 use alchitry_toolchain::{
     CancelToken, InstallStage, Installer, Pinned, Profile, Progress, ReleaseSource, Store,
+    default_profiles_for_host,
 };
 
 fn main() {
@@ -30,7 +31,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
 fn toolchain(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut release_date = "latest".to_owned();
-    let mut profiles = vec![Profile::Sim, Profile::Ice40];
+    let mut profiles = default_profiles_for_host()?;
     let mut activate = true;
     let mut force = false;
     let mut index = 0;
@@ -85,6 +86,9 @@ fn toolchain(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             .join(","),
         installed.size_bytes as f64 / (1024.0 * 1024.0)
     );
+    if let Some(version) = installed.openxc7 {
+        println!("OpenXC7 overlay: {version}");
+    }
     Ok(())
 }
 
@@ -94,6 +98,7 @@ fn parse_profiles(value: &str) -> Result<Vec<Profile>, Box<dyn Error>> {
         let profile = match item {
             "sim" => Profile::Sim,
             "ice40" => Profile::Ice40,
+            "artix7" => Profile::Artix7,
             _ => return Err(format!("unknown profile `{item}`").into()),
         };
         if !profiles.contains(&profile) {

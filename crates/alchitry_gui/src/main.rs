@@ -5,6 +5,7 @@ mod language;
 mod project;
 mod settings;
 pub mod svg_image;
+mod toolchain_manager;
 mod workspace;
 
 fn main() {

@@ -14,7 +14,10 @@ pub use catalog::{OssCadLatest, Pinned, Release, ReleaseSource};
 pub use cxx::{CxxStatus, detect_cxx};
 pub use install::{CancelToken, InstallStage, Installer, NoopProgress, Progress};
 pub use locate::{Missing, Tool, Toolchain, require};
-pub use platform::{Artifact, BinaryFormat, Platform, PlatformSpec, Profile, profile_specs};
+pub use platform::{
+    Artifact, BinaryFormat, Platform, PlatformSpec, Profile, default_profiles,
+    default_profiles_for_host, openxc7_release, profile_specs, supported_profiles,
+};
 pub use smoke::{SmokeReport, SmokeResult};
 pub use store::{InstallKind, InstallLock, Installed, Store};
 pub use update::check_updates;

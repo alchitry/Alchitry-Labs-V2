@@ -1,0 +1,380 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+    sync::atomic::AtomicBool,
+};
+
+use alchitry_boards::Board;
+use alchitry_toolchain::{Profile, Tool, Toolchain, require};
+
+use crate::{BuildError, PreparedBuild, board_bin_path, process};
+
+const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
+
+pub(crate) fn build(
+    prepared: &PreparedBuild,
+    cancelled: &AtomicBool,
+    output: &mut impl FnMut(&str),
+) -> Result<ExitStatus, BuildError> {
+    let toolchain = Toolchain::locate().map_err(|missing| BuildError::MissingTool {
+        tool: "Alchitry open source toolchain".to_owned(),
+        detail: format!(
+            "{}. Install an Open Source Toolchain in Settings > Open Source Toolchain.",
+            missing.hint
+        ),
+    })?;
+    require(&toolchain, Profile::Ice40).map_err(|error| BuildError::MissingTool {
+        tool: "Alchitry open source toolchain".to_owned(),
+        detail: format!("{error}. Install the Ice40 profile in Settings > Open Source Toolchain."),
+    })?;
+
+    let inputs = source_files(&prepared.source_directory)?;
+    if inputs.is_empty() {
+        return Err(BuildError::MissingTool {
+            tool: "SystemVerilog sources".to_owned(),
+            detail: format!(
+                "No Verilog or SystemVerilog sources were found in `{}`.",
+                prepared.source_directory.display()
+            ),
+        });
+    }
+    remove_stale_icecube_reports(&prepared.directory)?;
+
+    let json = prepared.directory.join("alchitry.json");
+    let asc = prepared.directory.join("alchitry.asc");
+    let report = prepared.directory.join(NEXT_PNR_REPORT);
+    let pcf = prepared.directory.join("alchitry_nextpnr.pcf");
+    let bitstream = board_bin_path(&prepared.directory, prepared.board);
+    for path in [&json, &asc, &report, &pcf, &bitstream] {
+        remove_if_exists(path)?;
+    }
+
+    let pcf_text = merged_pcf(&prepared.constraint_directory)?;
+    fs::write(&pcf, pcf_text)?;
+    let script_path = prepared.directory.join("yosys.ys");
+    fs::write(&script_path, yosys_script(&prepared.sv_top, &inputs))?;
+
+    output("Starting Yosys (slang)...");
+    let mut yosys = toolchain.command(Tool::Yosys);
+    yosys
+        .args(["-m", "slang", "-s"])
+        .arg(&script_path)
+        .current_dir(&prepared.directory);
+    let status = run_tool(
+        &mut yosys,
+        "Yosys",
+        &toolchain.path(Tool::Yosys),
+        cancelled,
+        output,
+    )?;
+    ensure_success(status, "Yosys")?;
+
+    output("Starting nextpnr-ice40...");
+    let mut nextpnr = toolchain.command(Tool::NextpnrIce40);
+    nextpnr
+        .args(nextpnr_args(prepared.board, &json, &pcf, &asc, &report)?)
+        .current_dir(&prepared.directory);
+    let status = run_tool(
+        &mut nextpnr,
+        "nextpnr-ice40",
+        &toolchain.path(Tool::NextpnrIce40),
+        cancelled,
+        output,
+    )?;
+    ensure_success(status, "nextpnr-ice40")?;
+
+    output("Starting icepack...");
+    let mut icepack = toolchain.command(Tool::Icepack);
+    icepack
+        .arg(&asc)
+        .arg(&bitstream)
+        .current_dir(&prepared.directory);
+    let status = run_tool(
+        &mut icepack,
+        "icepack",
+        &toolchain.path(Tool::Icepack),
+        cancelled,
+        output,
+    )?;
+    ensure_success(status, "icepack")?;
+    Ok(status)
+}
+
+fn run_tool(
+    command: &mut Command,
+    tool: &str,
+    executable: &Path,
+    cancelled: &AtomicBool,
+    output: &mut impl FnMut(&str),
+) -> Result<ExitStatus, BuildError> {
+    process::run(command, cancelled, output).map_err(|error| match error {
+        BuildError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
+            BuildError::MissingTool {
+                tool: tool.to_owned(),
+                detail: format!(
+                    "Could not start {tool} at `{}`: {io_error}. Check the Open Source Toolchain installation in Settings.",
+                    executable.display()
+                ),
+            }
+        }
+        other => other,
+    })
+}
+
+fn ensure_success(status: ExitStatus, tool: &str) -> Result<(), BuildError> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(BuildError::ToolFailed {
+            tool: tool.to_owned(),
+            status,
+        })
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), std::io::Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_stale_icecube_reports(directory: &Path) -> Result<(), std::io::Error> {
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(current)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if name == "timing_summary_routed.rpt"
+                || name.ends_with("_timing_summary_routed.rpt")
+                || name.ends_with(".srr")
+                || name == "utilization_routed.rpt"
+                || name == "placer.log"
+            {
+                fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("v") || extension.eq_ignore_ascii_case("sv")
+            })
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
+    let mut script = format!("read_slang -top {top} -I source");
+    for input in inputs {
+        script.push(' ');
+        script.push_str("source/");
+        script.push_str(&yosys_escape(
+            &input.file_name().unwrap_or_default().to_string_lossy(),
+        ));
+    }
+    script.push_str("\nsynth_ice40 -top ");
+    script.push_str(top);
+    script.push_str(" -json alchitry.json\n");
+    script
+}
+
+fn yosys_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace(' ', "\\ ")
+}
+
+fn nextpnr_args(
+    board: Board,
+    json: &Path,
+    pcf: &Path,
+    asc: &Path,
+    report: &Path,
+) -> Result<Vec<String>, BuildError> {
+    let device = board.ice_device().ok_or_else(|| BuildError::MissingTool {
+        tool: "nextpnr-ice40 device".to_owned(),
+        detail: format!("Board {} does not specify an iCE40 device.", board.name()),
+    })?;
+    let package = board.ice_package().ok_or_else(|| BuildError::MissingTool {
+        tool: "nextpnr-ice40 package".to_owned(),
+        detail: format!("Board {} does not specify an iCE40 package.", board.name()),
+    })?;
+    let device = device
+        .strip_prefix("iCE40")
+        .unwrap_or(device)
+        .to_ascii_lowercase();
+    Ok(vec![
+        format!("--{device}"),
+        "--package".to_owned(),
+        package.to_ascii_lowercase(),
+        "--json".to_owned(),
+        json.to_string_lossy().into_owned(),
+        "--pcf".to_owned(),
+        pcf.to_string_lossy().into_owned(),
+        "--asc".to_owned(),
+        asc.to_string_lossy().into_owned(),
+        "--report".to_owned(),
+        report.to_string_lossy().into_owned(),
+        "--opt-timing".to_owned(),
+        "--timing-allow-fail".to_owned(),
+    ])
+}
+
+fn merged_pcf(directory: &Path) -> Result<String, std::io::Error> {
+    let mut pcf_files = Vec::new();
+    let mut sdc_files = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("pcf") => pcf_files.push(path),
+            Some("sdc") => sdc_files.push(path),
+            _ => {}
+        }
+    }
+    pcf_files.sort();
+    sdc_files.sort();
+
+    let mut merged = String::new();
+    for path in pcf_files {
+        append_lines(&mut merged, &fs::read_to_string(path)?);
+    }
+    for path in sdc_files {
+        for (port, frequency_mhz) in parse_clock_constraints(&fs::read_to_string(path)?) {
+            merged.push_str(&format!("set_frequency {port} {frequency_mhz:.6}\n"));
+        }
+    }
+    Ok(merged)
+}
+
+fn append_lines(output: &mut String, text: &str) {
+    output.push_str(text);
+    if !text.is_empty() && !text.ends_with('\n') {
+        output.push('\n');
+    }
+}
+
+fn parse_clock_constraints(text: &str) -> Vec<(String, f64)> {
+    text.lines()
+        .filter_map(|line| {
+            if line.trim_start().starts_with('#') {
+                return None;
+            }
+            let period = line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find(|window| window[0] == "-period")
+                .and_then(|window| window[1].trim_end_matches(';').parse::<f64>().ok())?;
+            if !period.is_finite() || period <= 0.0 {
+                return None;
+            }
+            let port_text = line.split_once("get_ports")?.1;
+            let end = port_text.find(']')?;
+            let port = port_text[..end]
+                .trim()
+                .trim_start_matches('[')
+                .trim()
+                .trim_matches(['{', '}', '"', '\'']);
+            if port.is_empty() {
+                return None;
+            }
+            Some((port.to_owned(), 1000.0 / period))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use alchitry_boards::Board;
+
+    use super::{merged_pcf, nextpnr_args, parse_clock_constraints, yosys_script};
+
+    #[test]
+    fn merges_generated_and_native_pcf_and_converts_sdc_periods() {
+        let root = std::env::temp_dir().join(format!("alchitry-pcf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("alchitry.pcf"), "set_io clk A1\n").unwrap();
+        fs::write(root.join("extra.pcf"), "set_io led B2").unwrap();
+        fs::write(
+            root.join("alchitry.sdc"),
+            "create_clock -name {clk} -period 10.000 [get_ports {clk}]\n",
+        )
+        .unwrap();
+
+        let merged = merged_pcf(&root).unwrap();
+        assert!(merged.contains("set_io clk A1\n"));
+        assert!(merged.contains("set_io led B2\n"));
+        assert!(merged.contains("set_frequency clk 100.000000\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_braced_and_plain_clock_ports_and_ignores_invalid_periods() {
+        assert_eq!(
+            parse_clock_constraints(
+                "create_clock -period 5.0 [get_ports {clk}]\ncreate_clock -period 20 [get_ports data]\ncreate_clock -period 0 [get_ports bad]"
+            ),
+            [("clk".to_owned(), 200.0), ("data".to_owned(), 50.0)]
+        );
+    }
+
+    #[test]
+    fn generates_slang_script_with_top_include_and_sources() {
+        let script = yosys_script(
+            "alchitry_top",
+            &[Path::new("build/source/a.sv").to_path_buf()],
+        );
+        assert!(script.contains("read_slang -top alchitry_top -I source"));
+        assert!(script.contains("source/a.sv"));
+        assert!(script.contains("synth_ice40 -top alchitry_top -json alchitry.json"));
+    }
+
+    #[test]
+    fn derives_supported_nextpnr_arguments_from_board_metadata() {
+        let args = nextpnr_args(
+            Board::Cu,
+            Path::new("alchitry.json"),
+            Path::new("alchitry_nextpnr.pcf"),
+            Path::new("alchitry.asc"),
+            Path::new("alchitry_nextpnr.json"),
+        )
+        .unwrap();
+        assert_eq!(args[0], "--hx8k");
+        assert_eq!(args[1..3], ["--package", "cb132"]);
+        assert!(args.contains(&"--opt-timing".to_owned()));
+        assert!(args.contains(&"--timing-allow-fail".to_owned()));
+    }
+}

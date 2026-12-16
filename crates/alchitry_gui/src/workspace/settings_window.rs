@@ -1,5 +1,6 @@
 use std::{collections::HashSet, path::Path};
 
+use alchitry_toolchain::InstallKind;
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
@@ -19,6 +20,10 @@ use crate::settings::{
     ScrollbarStyle, ToolSettings, clean_input_path, icecube_license_status, icecube_status,
     tclsh_status, vivado_status,
 };
+use crate::toolchain_manager::{
+    InstallRelease, ToolchainAction, ToolchainEvent, ToolchainInstall, ToolchainManager,
+    ToolchainProgress, ToolchainSnapshot,
+};
 
 use super::{shell::WorkspaceShell, toolbar::titlebar_close_button};
 
@@ -26,6 +31,7 @@ use super::{shell::WorkspaceShell, toolbar::titlebar_close_button};
 enum SettingsSection {
     Vivado,
     IceCube,
+    OpenSource,
     Tcl,
     LineWrap,
     Scrollbars,
@@ -51,6 +57,14 @@ pub(crate) struct SettingsWindow {
     build_log_line_wrap: bool,
     editor_scrollbar: ScrollbarStyle,
     build_log_scrollbar: ScrollbarStyle,
+    cu_open_source_build: bool,
+    au_pt_open_source_build: bool,
+    toolchain_manager: ToolchainManager,
+    toolchain_snapshot: ToolchainSnapshot,
+    toolchain_busy: bool,
+    toolchain_progress: Option<ToolchainProgress>,
+    toolchain_message: Option<String>,
+    toolchain_error: Option<String>,
     error: Option<String>,
     browse_pending: bool,
 }
@@ -87,6 +101,9 @@ impl SettingsWindow {
             window,
             cx,
         );
+        let toolchain_manager = ToolchainManager::new();
+        let toolchain_snapshot = toolchain_manager.snapshot();
+        let toolchain_events = toolchain_manager.events();
         let shell_on_release = shell.clone();
         cx.on_release(move |_, cx| {
             let _ = shell_on_release.update(cx, |shell, cx| {
@@ -95,6 +112,15 @@ impl SettingsWindow {
                 cx.notify();
             });
             let _ = main_window.update(cx, |_, window, _| window.activate_window());
+        })
+        .detach();
+        let settings_entity = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            while let Ok(event) = toolchain_events.recv().await {
+                let _ = settings_entity.update(cx, |settings, cx| {
+                    settings.handle_toolchain_event(event, cx);
+                });
+            }
         })
         .detach();
         Self {
@@ -111,6 +137,14 @@ impl SettingsWindow {
             build_log_line_wrap: settings.build_log_line_wrap,
             editor_scrollbar: settings.editor_scrollbar,
             build_log_scrollbar: settings.build_log_scrollbar,
+            cu_open_source_build: settings.cu_open_source_build,
+            au_pt_open_source_build: settings.au_pt_open_source_build,
+            toolchain_manager,
+            toolchain_snapshot,
+            toolchain_busy: false,
+            toolchain_progress: None,
+            toolchain_message: None,
+            toolchain_error: None,
             error: None,
             browse_pending: false,
         }
@@ -119,6 +153,70 @@ impl SettingsWindow {
     fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.selected_section = section;
         self.error = None;
+        cx.notify();
+    }
+
+    fn start_toolchain_action(&mut self, action: ToolchainAction, cx: &mut Context<Self>) {
+        if self.toolchain_busy {
+            return;
+        }
+        match self.toolchain_manager.start(action) {
+            Ok(()) => {
+                self.toolchain_busy = true;
+                self.toolchain_progress = None;
+                self.toolchain_message = None;
+                self.toolchain_error = None;
+            }
+            Err(error) => self.toolchain_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn cancel_toolchain_action(&mut self, cx: &mut Context<Self>) {
+        if self.toolchain_busy {
+            self.toolchain_manager.cancel();
+            self.toolchain_message = Some("Cancellation requested…".to_owned());
+            cx.notify();
+        }
+    }
+
+    fn handle_toolchain_event(&mut self, event: ToolchainEvent, cx: &mut Context<Self>) {
+        match event {
+            ToolchainEvent::Progress(progress) => {
+                let mut current = self.toolchain_progress.take().unwrap_or(ToolchainProgress {
+                    stage: None,
+                    bytes_done: None,
+                    bytes_total: None,
+                    log: None,
+                });
+                if progress.stage.is_some() {
+                    current.stage = progress.stage;
+                }
+                if progress.bytes_done.is_some() {
+                    current.bytes_done = progress.bytes_done;
+                    current.bytes_total = progress.bytes_total;
+                }
+                if progress.log.is_some() {
+                    current.log = progress.log;
+                }
+                self.toolchain_progress = Some(current);
+            }
+            ToolchainEvent::Completed { message, snapshot } => {
+                self.toolchain_manager.finish_operation();
+                self.toolchain_snapshot = snapshot;
+                self.toolchain_busy = false;
+                self.toolchain_progress = None;
+                self.toolchain_message = Some(message);
+                self.toolchain_error = None;
+            }
+            ToolchainEvent::Failed { message, snapshot } => {
+                self.toolchain_manager.finish_operation();
+                self.toolchain_snapshot = snapshot;
+                self.toolchain_busy = false;
+                self.toolchain_progress = None;
+                self.toolchain_error = Some(message);
+            }
+        }
         cx.notify();
     }
 
@@ -208,6 +306,8 @@ impl SettingsWindow {
             vivado_path: clean_input_path(&self.vivado_path_input.read(cx).value()),
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
+            cu_open_source_build: self.cu_open_source_build,
+            au_pt_open_source_build: self.au_pt_open_source_build,
             tclsh_path: clean_input_path(&self.tclsh_path_input.read(cx).value()),
             editor_line_wrap: self.editor_line_wrap,
             build_log_line_wrap: self.build_log_line_wrap,
@@ -244,6 +344,7 @@ impl SettingsWindow {
             .id(match section {
                 SettingsSection::Vivado => "settings-section-vivado",
                 SettingsSection::IceCube => "settings-section-icecube",
+                SettingsSection::OpenSource => "settings-section-open-source",
                 SettingsSection::Tcl => "settings-section-tcl",
                 SettingsSection::LineWrap => "settings-section-line-wrap",
                 SettingsSection::Scrollbars => "settings-section-scrollbars",
@@ -332,6 +433,11 @@ impl SettingsWindow {
             tree = tree
                 .child(self.render_section_row(SettingsSection::Vivado, "Vivado", cx))
                 .child(self.render_section_row(SettingsSection::IceCube, "iCEcube2", cx))
+                .child(self.render_section_row(
+                    SettingsSection::OpenSource,
+                    "Open Source Toolchain",
+                    cx,
+                ))
                 .child(self.render_section_row(SettingsSection::Tcl, "Tcl", cx));
         }
         tree = tree.child(self.render_tree_group(SettingsGroup::Editor, "Editor", cx));
@@ -341,6 +447,234 @@ impl SettingsWindow {
                 .child(self.render_section_row(SettingsSection::Scrollbars, "Scroll Bars", cx));
         }
         tree
+    }
+
+    fn render_open_source_toolchain(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_description = self.toolchain_snapshot.active.as_ref().map_or_else(
+            || "No active open source toolchain was found.".to_owned(),
+            |active| {
+                format!(
+                    "{} · {}{} · {} · {}",
+                    active.id,
+                    active.date,
+                    active
+                        .openxc7
+                        .as_ref()
+                        .map_or_else(String::new, |date| format!(" · openXC7 {date}")),
+                    install_kind_label(active.kind),
+                    active.root.display()
+                )
+            },
+        );
+        let mut rows = div().flex().flex_col().gap_2();
+        if self.toolchain_snapshot.installs.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No installed toolchains were found."),
+            );
+        }
+        for install in &self.toolchain_snapshot.installs {
+            let mut row = div()
+                .id(format!("settings-toolchain-install-{}", install.id))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(format!(
+                            "{} · {}{}{}",
+                            install.id,
+                            install.date,
+                            install
+                                .openxc7
+                                .as_ref()
+                                .map_or_else(String::new, |date| format!(" · openXC7 {date}")),
+                            if install.active { " · Active" } else { "" }
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    install_kind_label(install.kind),
+                                    profile_labels(install),
+                                    install.root.display()
+                                )),
+                        ),
+                );
+            if install.kind == InstallKind::User && !install.active {
+                let id = install.id.clone();
+                row = row.child(
+                    Button::new(format!("settings-toolchain-use-{}", install.id))
+                        .outline()
+                        .small()
+                        .label("Use")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_toolchain_action(ToolchainAction::Use(id.clone()), cx)
+                        })),
+                );
+                let id = install.id.clone();
+                row = row.child(
+                    Button::new(format!("settings-toolchain-remove-{}", install.id))
+                        .ghost()
+                        .small()
+                        .label("Remove")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_toolchain_action(ToolchainAction::Remove(id.clone()), cx)
+                        })),
+                );
+            }
+            rows = rows.child(row);
+        }
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_description(
+                "Install and manage the open source FPGA toolchain used by the Cu (iCE40) and Au/Pt (Artix-7) build backends.",
+                cx,
+            ))
+            .child(
+                Checkbox::new("settings-cu-open-source-build")
+                    .label("Use the open source toolchain for Cu builds")
+                    .checked(self.cu_open_source_build)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.cu_open_source_build = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Checkbox::new("settings-au-pt-open-source-build")
+                    .label("Use the open source toolchain for Au and Pt builds")
+                    .checked(self.au_pt_open_source_build)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.au_pt_open_source_build = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(section_description(
+                "Toolchain operations take effect immediately. Cu and Au/Pt backend choices are saved with Save.",
+                cx,
+            ))
+            .child(div().text_sm().child(format!("Active toolchain: {active_description}")))
+            .child(div().text_sm().font_medium().child("Installed toolchains"))
+            .child(rows)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("settings-toolchain-install-pinned")
+                            .outline()
+                            .label("Install pinned")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_toolchain_action(
+                                    ToolchainAction::Install(InstallRelease::Pinned),
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-toolchain-check-updates")
+                            .outline()
+                            .label("Check for updates")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_toolchain_action(ToolchainAction::CheckUpdates, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-toolchain-install-latest")
+                            .outline()
+                            .label("Install latest")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_toolchain_action(
+                                    ToolchainAction::Install(InstallRelease::Latest),
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
+
+        if let Some(progress) = &self.toolchain_progress {
+            let stage = progress.stage.as_deref().unwrap_or("Working");
+            let progress_text = match (progress.bytes_done, progress.bytes_total) {
+                (Some(done), Some(total)) => {
+                    format!("{stage} · {} / {}", format_bytes(done), format_bytes(total))
+                }
+                (Some(done), None) => format!("{stage} · {}", format_bytes(done)),
+                _ => stage.to_owned(),
+            };
+            let mut progress_row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().text_sm().child(progress_text));
+            if self.toolchain_busy {
+                progress_row = progress_row.child(
+                    Button::new("settings-toolchain-cancel")
+                        .outline()
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_toolchain_action(cx))),
+                );
+            }
+            content = content.child(progress_row);
+            if let Some(log) = &progress.log {
+                content = content.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(log.clone()),
+                );
+            }
+        } else if self.toolchain_busy {
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child("Starting toolchain operation…"),
+                    )
+                    .child(
+                        Button::new("settings-toolchain-cancel")
+                            .outline()
+                            .small()
+                            .label("Cancel")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.cancel_toolchain_action(cx)),
+                            ),
+                    ),
+            );
+        }
+        if let Some(message) = &self.toolchain_message {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(message.clone()),
+            );
+        }
+        if let Some(error) = &self.toolchain_error {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        content
     }
 
     fn render_settings_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -363,6 +697,12 @@ impl SettingsWindow {
                         "Configure the Vivado installation used for Artix-7 boards (Au and Pt). Leave blank to auto-detect or use PATH.",
                         cx,
                     ))
+                    .when(self.au_pt_open_source_build, |form| {
+                        form.child(section_description(
+                            "The open source toolchain is currently selected for Au and Pt builds; the Vivado path is not used by that backend.",
+                            cx,
+                        ))
+                    })
                     .child(self.render_path_setting_row(
                         "Vivado location",
                         "settings-vivado-input",
@@ -392,6 +732,12 @@ impl SettingsWindow {
                         "Configure iCEcube2 for the iCE40 board (Cu), including its license file.",
                         cx,
                     ))
+                    .when(self.cu_open_source_build, |form| {
+                        form.child(section_description(
+                            "The open source toolchain is currently selected for Cu builds; these iCEcube2 paths are not used by that backend.",
+                            cx,
+                        ))
+                    })
                     .child(self.render_path_setting_row(
                         "iCEcube2 location",
                         "settings-icecube-input",
@@ -429,6 +775,9 @@ impl SettingsWindow {
                         }),
                         cx,
                     ));
+            }
+            SettingsSection::OpenSource => {
+                form = form.child(self.render_open_source_toolchain(cx));
             }
             SettingsSection::Tcl => {
                 let path = clean_input_path(&self.tclsh_path_input.read(cx).value());
@@ -591,6 +940,7 @@ impl SettingsWindow {
         match self.selected_section {
             SettingsSection::Vivado => "Vivado",
             SettingsSection::IceCube => "iCEcube2",
+            SettingsSection::OpenSource => "Open Source Toolchain",
             SettingsSection::Tcl => "Tcl",
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
@@ -756,6 +1106,29 @@ impl Render for SettingsWindow {
                     ),
             )
     }
+}
+
+fn install_kind_label(kind: InstallKind) -> &'static str {
+    match kind {
+        InstallKind::User => "User installation",
+        InstallKind::Bundled => "Bundled with application",
+        InstallKind::Dev => "Development installation",
+        InstallKind::Override => "Environment override",
+    }
+}
+
+fn profile_labels(install: &ToolchainInstall) -> String {
+    install
+        .profiles
+        .iter()
+        .map(|profile| format!("{profile:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    format!("{:.1} MiB", bytes as f64 / MIB)
 }
 
 fn path_input(

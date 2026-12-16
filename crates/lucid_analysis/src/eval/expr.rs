@@ -262,14 +262,20 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         };
 
         let natural_width = match marker {
-            'h' => u32::try_from(
-                digits
-                    .chars()
-                    .filter(|ch| *ch != '_')
-                    .count()
-                    .saturating_mul(4),
-            )
-            .unwrap_or(u32::MAX),
+            'h' => {
+                let full_width = u32::try_from(
+                    digits
+                        .chars()
+                        .filter(|ch| *ch != '_')
+                        .count()
+                        .saturating_mul(4),
+                )
+                .unwrap_or(u32::MAX);
+                BitList::from_hex_digits(digits, full_width, false)
+                    .and_then(|bits| bits.bits.iter().rposition(|bit| *bit != Bit::B0))
+                    .map(|index| u32::try_from(index + 1).unwrap_or(u32::MAX))
+                    .unwrap_or(0)
+            }
             'b' => {
                 u32::try_from(digits.chars().filter(|ch| *ch != '_').count()).unwrap_or(u32::MAX)
             }

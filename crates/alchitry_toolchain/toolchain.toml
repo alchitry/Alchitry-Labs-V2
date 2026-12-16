@@ -1,7 +1,50 @@
-default_profiles = ["sim", "ice40"]
+default_profiles = ["sim", "ice40", "artix7"]
 
 [oss_cad]
 date = "2026-12-08"
+
+[openxc7]
+date = "2026-12-15"
+keep_globs = [
+  "bin/**", "libexec/**", "lib/**",
+  "share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin",
+  "share/nextpnr/himbaechel/xilinx/chipdb-xc7a100t.bin",
+  "share/nextpnr/himbaechel/xilinx/chipdb-xc7a200t.bin",
+  "share/nextpnr/himbaechel/xilinx/chipdb-id.txt",
+  "share/nextpnr/himbaechel/xilinx/XILINX-PARTS-INVENTORY.json",
+  "share/nextpnr/external/prjxray-db/artix7/*.json",
+  "share/nextpnr/external/prjxray-db/artix7/*.txt",
+  "share/nextpnr/external/prjxray-db/artix7/*.yaml",
+  "share/nextpnr/external/prjxray-db/artix7/*.csv",
+  "share/nextpnr/external/prjxray-db/artix7/*.db",
+  "share/nextpnr/external/prjxray-db/artix7/timings/**",
+  "share/nextpnr/external/prjxray-db/artix7/mapping/**",
+  "share/nextpnr/external/prjxray-db/artix7/cells_data/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a50t/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a100t/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a200t/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a35tftg256-1/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a100tftg256-1/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a35tftg256-2/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a50tftg256-2/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a100tfgg484-2/**",
+  "share/nextpnr/external/prjxray-db/artix7/xc7a200tfbg484-2/**"
+]
+
+[openxc7.platforms."linux-x64"]
+url = "https://github.com/openXC7/distribution/releases/download/2026-12-15/openxc7-toolchain-linux-x86-64-20261215.tgz"
+sha256 = "9442005ba47a352fb2c250a6bcc5fb66d4260ad044353bc425d3aa30cfd56132"
+size = 170886885
+
+[openxc7.platforms."darwin-arm64"]
+url = "https://github.com/openXC7/distribution/releases/download/2026-12-15/openxc7-toolchain-darwin-arm64-20261215.tgz"
+sha256 = "71ec4ffb06b30d5b810cce2ce2c16dcfd5a15af000d47b678153ab27ce18a4ed"
+size = 155626335
+
+[openxc7.platforms."windows-x64"]
+url = "https://github.com/openXC7/distribution/releases/download/2026-12-15/openxc7-toolchain-windows-amd64-20261215.tgz"
+sha256 = "c59a57e95ba2b73a3beedd11ce0f95b7ce8f8fbcbadbcdce64922323f3caf121"
+size = 153013804
 
 [platforms."linux-x64"]
 url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-linux-x64-20261208.tgz"
@@ -125,6 +168,14 @@ budget_mb = { "linux-x64" = 450, "linux-arm64" = 450, "darwin-arm64" = 450, "win
 keep_globs = [
   "bin/yosys*", "libexec/yosys*", "bin/nextpnr-ice40*", "libexec/nextpnr-ice40*",
   "bin/icepack*", "libexec/icepack*", "bin/icetime*", "libexec/icetime*",
-  "share/yosys/ice40/**", "share/yosys/include/**", "share/yosys/*.v",
+  "lib/python3.11/**", "share/yosys/ice40/**", "share/yosys/include/**", "share/yosys/*.v",
   "share/yosys/plugins/slang.*", "share/icebox/chipdb-8k.txt", "share/icebox/timings_hx8k.txt"
+]
+
+[profiles.artix7]
+budget_mb = { "linux-x64" = 500, "linux-arm64" = 500, "darwin-arm64" = 500, "windows-x64" = 500 }
+keep_globs = [
+  "bin/yosys*", "libexec/yosys*", "share/yosys/xilinx/**",
+  "lib/python3.11/**", "share/yosys/include/**", "share/yosys/*.v", "share/yosys/plugins/slang.*",
+  "include/**"
 ]

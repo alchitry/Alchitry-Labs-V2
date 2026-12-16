@@ -7,7 +7,8 @@ use std::{
 
 use alchitry_toolchain::{
     CancelToken, CxxStatus, InstallStage, Installed, Installer, OssCadLatest, Pinned, Platform,
-    Profile, Progress, Release, ReleaseSource, Store, Toolchain, check_updates, detect_cxx,
+    Profile, Progress, Release, ReleaseSource, Store, Toolchain, check_updates,
+    default_profiles_for_host, detect_cxx,
 };
 use serde::Serialize;
 
@@ -57,7 +58,7 @@ pub(crate) fn parse_update_flag(args: &[String]) -> Result<bool, Box<dyn Error>>
 
 pub(crate) fn parse_install_args(args: &[String]) -> Result<InstallArgs, Box<dyn Error>> {
     let mut release = None;
-    let mut profiles = vec![Profile::Sim, Profile::Ice40];
+    let mut profiles = default_profiles_for_host()?;
     let mut force = false;
     let mut index = 0;
     while index < args.len() {
@@ -86,6 +87,7 @@ struct StatusReport {
     platform: String,
     active: Option<String>,
     active_root: Option<String>,
+    active_openxc7_version: Option<String>,
     installs: Vec<InstallSummary>,
     verilator: CompilerSummary,
     pinned_release: Option<String>,
@@ -98,6 +100,7 @@ struct InstallSummary {
     id: String,
     kind: String,
     release: String,
+    openxc7_version: Option<String>,
     profiles: Vec<String>,
     size_mib: f64,
     active: bool,
@@ -158,6 +161,10 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
             .ok()
             .map(|toolchain| toolchain.installed.id.clone()),
         active_root: active_root.as_ref().map(|root| root.display().to_string()),
+        active_openxc7_version: located
+            .as_ref()
+            .ok()
+            .and_then(|toolchain| toolchain.installed.openxc7.clone()),
         installs,
         verilator,
         pinned_release: pinned.map(|release| release.date),
@@ -177,6 +184,9 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
             report.missing_hint.as_deref().unwrap_or_default()
         ),
     }
+    if let Some(version) = &report.active_openxc7_version {
+        println!("OpenXC7:  {version}");
+    }
     if report.installs.is_empty() {
         println!("Installed: none");
     } else {
@@ -191,6 +201,9 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
                 install.profiles.join(","),
                 install.size_mib
             );
+            if let Some(version) = &install.openxc7_version {
+                println!("    openXC7 {version}");
+            }
         }
     }
     if report.verilator.available {
@@ -213,6 +226,7 @@ fn summary(installed: &Installed, active_root: Option<&std::path::Path>) -> Inst
         id: installed.id.clone(),
         kind: format!("{:?}", installed.kind).to_ascii_lowercase(),
         release: installed.release.date.clone(),
+        openxc7_version: installed.openxc7.clone(),
         profiles: installed
             .profiles
             .iter()
@@ -267,6 +281,7 @@ fn parse_profiles(value: &str) -> Result<Vec<Profile>, Box<dyn Error>> {
         let profile = match item {
             "sim" => Profile::Sim,
             "ice40" => Profile::Ice40,
+            "artix7" => Profile::Artix7,
             _ => {
                 return Err(IoError::new(
                     ErrorKind::InvalidInput,
@@ -343,7 +358,9 @@ fn update(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let profiles = store
         .active()
         .map(|active| active.profiles)
-        .unwrap_or_else(|| vec![Profile::Sim, Profile::Ice40]);
+        .unwrap_or_else(|| {
+            default_profiles_for_host().unwrap_or_else(|_| vec![Profile::Sim, Profile::Ice40])
+        });
     let installed = install_release(&release, &profiles, false)?;
     println!(
         "Updated to {} ({}). The previous version is kept; roll back with `alchitry toolchain use <id>`.",

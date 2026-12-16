@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use alchitry_build::{BuildConfig, build as build_project};
+use alchitry_build::{Artix7Backend, BuildConfig, Ice40Backend, build as build_project};
 use alchitry_library::ComponentLibrary;
 use alchitry_project::Workspace;
 
@@ -59,6 +59,10 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> Result<BuildArgs, Box<dyn E
             }
             Some("--icecube-license") => {
                 config.icecube_license = Some(next_arg_path(args, &mut index, usage_error)?);
+            }
+            Some("--oss") => {
+                config.ice40_backend = Ice40Backend::OpenSource;
+                config.artix7_backend = Artix7Backend::OpenSource;
             }
             Some("--tclsh") => {
                 config.tclsh_path = next_arg_path(args, &mut index, usage_error)?;

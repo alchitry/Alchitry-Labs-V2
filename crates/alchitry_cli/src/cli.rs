@@ -10,11 +10,11 @@ use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
 
-pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--tclsh path] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove";
+pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--tclsh path] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove";
 
 pub(crate) const SIM_USAGE: &str = "usage: alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>]";
 
-pub(crate) const TOOLCHAIN_USAGE: &str = "usage: alchitry toolchain status [--json]\n       alchitry toolchain install [--release <date>|latest] [--profile sim,ice40] [--force]\n       alchitry toolchain update [--check]\n       alchitry toolchain use <id>\n       alchitry toolchain remove <id>";
+pub(crate) const TOOLCHAIN_USAGE: &str = "usage: alchitry toolchain status [--json]\n       alchitry toolchain install [--release <date>|latest] [--profile sim,ice40,artix7] [--force]\n       alchitry toolchain update [--check]\n       alchitry toolchain use <id>\n       alchitry toolchain remove <id>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
@@ -248,8 +248,9 @@ mod tests {
     use std::{ffi::OsString, path::PathBuf};
 
     use alchitry_boards::Board;
+    use alchitry_build::{Artix7Backend, Ice40Backend};
     use alchitry_sim::{Simulator, Trace};
-    use alchitry_toolchain::Profile;
+    use alchitry_toolchain::{Profile, default_profiles_for_host};
 
     use super::{
         OutputFormat, next_arg_str, next_arg_value, parse_board, parse_jobs, parse_output_format,
@@ -383,6 +384,7 @@ mod tests {
             "/usr/bin/tclsh",
             "--jobs",
             "6",
+            "--oss",
         ]))
         .unwrap();
         assert_eq!(build.path, PathBuf::from("proj.alp"));
@@ -397,6 +399,8 @@ mod tests {
         );
         assert_eq!(build.config.tclsh_path, PathBuf::from("/usr/bin/tclsh"));
         assert_eq!(build.config.jobs, 6);
+        assert_eq!(build.config.ice40_backend, Ice40Backend::OpenSource);
+        assert_eq!(build.config.artix7_backend, Artix7Backend::OpenSource);
 
         assert!(parse_build_args(&os_args(&["proj.alp", "--jobs", "0"])).is_err());
         assert!(parse_build_args(&os_args(&["proj.luc"])).is_err());
@@ -451,7 +455,7 @@ mod tests {
     fn toolchain_command_flags() {
         let defaults = parse_install_args(&[]).unwrap();
         assert_eq!(defaults.release, None);
-        assert_eq!(defaults.profiles, vec![Profile::Sim, Profile::Ice40]);
+        assert_eq!(defaults.profiles, default_profiles_for_host().unwrap());
         assert!(!defaults.force);
 
         let custom = parse_install_args(&string_args(&[
@@ -465,6 +469,9 @@ mod tests {
         assert_eq!(custom.release.as_deref(), Some("2026-12-08"));
         assert_eq!(custom.profiles, vec![Profile::Sim]);
         assert!(custom.force);
+
+        let artix7 = parse_install_args(&string_args(&["--profile", "sim,artix7"])).unwrap();
+        assert_eq!(artix7.profiles, vec![Profile::Sim, Profile::Artix7]);
 
         assert!(parse_install_args(&string_args(&["--release"])).is_err());
         assert!(parse_install_args(&string_args(&["--profile", "unknown"])).is_err());

@@ -1,5 +1,7 @@
 use std::{
+    fs::File,
     io::{BufRead, BufReader},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -88,6 +90,65 @@ pub fn run_split(
     join_readers(stdout_thread, stderr_thread);
     while let Ok((stream, line)) = receiver.try_recv() {
         output(stream, &line);
+    }
+    Ok(status)
+}
+
+pub fn run_to_file(
+    command: &mut Command,
+    stdout_path: &Path,
+    cancelled: &AtomicBool,
+    output: &mut impl FnMut(&str),
+) -> Result<ExitStatus, BuildError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let stdout = File::create(stdout_path)?;
+    let mut child = command
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .spawn()?;
+    #[cfg(windows)]
+    let job = WindowsJob::assign(&child).ok();
+    let (sender, receiver) = mpsc::channel::<(OutputStream, String)>();
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        let sender = sender.clone();
+        thread::spawn(move || forward_lines(stderr, sender, OutputStream::Stderr))
+    });
+    drop(sender);
+
+    let status = loop {
+        while let Ok((_, line)) = receiver.try_recv() {
+            output(&format!("stderr: {line}"));
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            terminate(
+                &mut child,
+                #[cfg(windows)]
+                job.as_ref(),
+            );
+            #[cfg(windows)]
+            drop(job);
+            join_readers(None, stderr_thread);
+            while let Ok((_, line)) = receiver.try_recv() {
+                output(&format!("stderr: {line}"));
+            }
+            return Err(BuildError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Ok((_, line)) = receiver.recv_timeout(Duration::from_millis(10)) {
+            output(&format!("stderr: {line}"));
+        }
+    };
+    #[cfg(windows)]
+    drop(job);
+    join_readers(None, stderr_thread);
+    while let Ok((_, line)) = receiver.try_recv() {
+        output(&format!("stderr: {line}"));
     }
     Ok(status)
 }
@@ -225,7 +286,7 @@ impl Drop for WindowsJob {
 mod tests {
     use std::{process::Command, sync::atomic::AtomicBool};
 
-    use super::run;
+    use super::{run, run_to_file};
 
     #[test]
     fn windows_and_unix_line_reading_normalizes_crlf() {
@@ -261,6 +322,27 @@ mod tests {
         assert!(status.success());
         assert!(lines.iter().any(|line| line == "last stdout"));
         assert!(lines.iter().any(|line| line == "stderr: last stderr"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captures_binary_stdout_without_text_conversion() {
+        let output_path =
+            std::env::temp_dir().join(format!("build-stdout-{}.bin", std::process::id()));
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"printf '\000\377A'"#]);
+
+        let status = run_to_file(
+            &mut command,
+            &output_path,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert!(status.success());
+        assert_eq!(std::fs::read(&output_path).unwrap(), [0, 255, b'A']);
+        std::fs::remove_file(output_path).unwrap();
     }
 
     #[cfg(unix)]

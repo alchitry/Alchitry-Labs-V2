@@ -10,6 +10,7 @@ alchitry_constraints = { path = "../alchitry_constraints" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_library = { path = "../alchitry_library" }
 alchitry_project = { path = "../alchitry_project" }
+alchitry_toolchain = { path = "../alchitry_toolchain" }
 lucid_analysis = { path = "../lucid_analysis" }
 lucid_sv = { path = "../lucid_sv" }
 serde_json.workspace = true
