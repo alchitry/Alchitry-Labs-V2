@@ -20,6 +20,7 @@ pub enum CompletionKind {
     StructMember,
     Enum,
     EnumMember,
+    Instance,
     Keyword,
 }
 
@@ -36,6 +37,39 @@ impl Workspace {
         let Some(source) = self.file(file).cloned() else {
             return Vec::new();
         };
+        if source.language == Language::Lucid {
+            let _ = self.diagnostics();
+            return lucid_analysis::lucid_completions(
+                &self.db,
+                self.project,
+                source.source,
+                offset,
+            )
+            .into_iter()
+            .map(|completion| WorkspaceCompletion {
+                label: completion.label,
+                kind: match completion.kind {
+                    lucid_analysis::LucidCompletionKind::Module => CompletionKind::Module,
+                    lucid_analysis::LucidCompletionKind::Global => CompletionKind::Global,
+                    lucid_analysis::LucidCompletionKind::Param => CompletionKind::Param,
+                    lucid_analysis::LucidCompletionKind::Port => CompletionKind::Port,
+                    lucid_analysis::LucidCompletionKind::Signal => CompletionKind::Signal,
+                    lucid_analysis::LucidCompletionKind::Dff => CompletionKind::Dff,
+                    lucid_analysis::LucidCompletionKind::Constant => CompletionKind::Constant,
+                    lucid_analysis::LucidCompletionKind::Struct => CompletionKind::Struct,
+                    lucid_analysis::LucidCompletionKind::StructMember => {
+                        CompletionKind::StructMember
+                    }
+                    lucid_analysis::LucidCompletionKind::Enum => CompletionKind::Enum,
+                    lucid_analysis::LucidCompletionKind::EnumMember => CompletionKind::EnumMember,
+                    lucid_analysis::LucidCompletionKind::Instance => CompletionKind::Instance,
+                    lucid_analysis::LucidCompletionKind::Keyword => CompletionKind::Keyword,
+                },
+                detail: completion.detail,
+                insert_text: None,
+            })
+            .collect();
+        }
         let cursor = (u32::from(offset) as usize).min(source.text.len());
         let Some(before_cursor) = source.text.get(..cursor) else {
             return Vec::new();
@@ -87,11 +121,7 @@ impl Workspace {
             Language::Python | Language::NativeConstraint(_) | Language::Alp => &[],
         };
         let mut candidates = HashMap::<String, (CompletionKind, String)>::new();
-        for keyword in keywords
-            .iter()
-            .copied()
-            .filter(|keyword| keyword.starts_with(prefix))
-        {
+        for keyword in keywords.iter().copied() {
             candidates.insert(
                 keyword.to_owned(),
                 (CompletionKind::Keyword, "Keyword".to_owned()),
@@ -116,41 +146,54 @@ impl Workspace {
             }) else {
                 continue;
             };
-            if name.starts_with(prefix) {
-                let (kind, detail) = match &occurrence.key {
-                    SymbolKey::Module(_) => (CompletionKind::Module, "Module"),
-                    SymbolKey::Port(_, _) => (CompletionKind::Port, "Port"),
-                    SymbolKey::Param(_, _) => (CompletionKind::Param, "Parameter"),
-                    SymbolKey::Global(namespace, _) => (CompletionKind::Global, namespace.as_str()),
-                    SymbolKey::GlobalEnumVariant(namespace, _, _) => {
-                        (CompletionKind::EnumMember, namespace.as_str())
-                    }
-                    SymbolKey::LocalStructMember(_, _) => {
-                        (CompletionKind::StructMember, "Struct member")
-                    }
-                    SymbolKey::GlobalStructMember(namespace, _, _) => {
-                        (CompletionKind::StructMember, namespace.as_str())
-                    }
-                    SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => {
-                        (CompletionKind::Signal, "Local symbol")
-                    }
-                };
-                candidates
-                    .entry(name)
-                    .or_insert_with(|| (kind, detail.to_owned()));
-            }
+            let (kind, detail) = match &occurrence.key {
+                SymbolKey::Module(_) => (CompletionKind::Module, "Module"),
+                SymbolKey::Port(_, _) => (CompletionKind::Port, "Port"),
+                SymbolKey::Param(_, _) => (CompletionKind::Param, "Parameter"),
+                SymbolKey::Global(namespace, _) => (CompletionKind::Global, namespace.as_str()),
+                SymbolKey::GlobalEnumVariant(namespace, _, _) => {
+                    (CompletionKind::EnumMember, namespace.as_str())
+                }
+                SymbolKey::LocalStructMember(_, _) => {
+                    (CompletionKind::StructMember, "Struct member")
+                }
+                SymbolKey::GlobalStructMember(namespace, _, _) => {
+                    (CompletionKind::StructMember, namespace.as_str())
+                }
+                SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => {
+                    (CompletionKind::Signal, "Local symbol")
+                }
+            };
+            candidates
+                .entry(name)
+                .or_insert_with(|| (kind, detail.to_owned()));
         }
         let mut completions = candidates
             .into_iter()
-            .map(|(label, (kind, detail))| WorkspaceCompletion {
-                label,
-                kind,
-                detail: Some(detail),
-                insert_text: None,
+            .filter_map(|(label, (kind, detail))| {
+                let score = lucid_analysis::completion_match_score(&label, prefix)?;
+                Some((
+                    score,
+                    WorkspaceCompletion {
+                        label,
+                        kind,
+                        detail: Some(detail),
+                        insert_text: None,
+                    },
+                ))
             })
             .collect::<Vec<_>>();
-        completions.sort_by(|left, right| left.label.cmp(&right.label));
+        completions.sort_by(|left, right| left.1.label.cmp(&right.1.label));
+        completions.dedup_by(|left, right| left.1.label == right.1.label);
+        completions.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.label.cmp(&right.1.label))
+        });
         completions
+            .into_iter()
+            .map(|(_, completion)| completion)
+            .collect()
     }
 }
 

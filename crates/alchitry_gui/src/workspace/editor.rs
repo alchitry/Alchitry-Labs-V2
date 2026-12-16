@@ -5,7 +5,8 @@ use std::{
 };
 
 use crate::language::{
-    WorkspaceLanguageProvider, highlighter_factory, matching_bracket_pair, show_document_handler,
+    WorkspaceLanguageProvider, fuzzy_completion_highlights, highlighter_factory,
+    matching_bracket_pair, show_document_handler,
 };
 use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
 use alchitry_project::Language;
@@ -240,6 +241,9 @@ impl EditorTabPanel {
         ) = editor.update(cx, |state, cx| {
             state.set_highlighter_factory(highlighter_factory(), cx);
             state.set_highlighter(language, cx);
+            state
+                .lsp_mut()
+                .set_completion_highlighter(Rc::new(fuzzy_completion_highlights));
             state.lsp_mut().completion_provider = Some(provider.clone());
             state.lsp_mut().hover_provider = Some(hover_provider);
             state.lsp_mut().definition_provider = Some(provider);

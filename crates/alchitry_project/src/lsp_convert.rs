@@ -29,7 +29,9 @@ pub fn from_lsp_range(index: &LineIndex, range: lsp_types::Range) -> Option<Text
 
 pub fn to_lsp_completion_kind(kind: CompletionKind) -> lsp_types::CompletionItemKind {
     match kind {
-        CompletionKind::Module | CompletionKind::Global => lsp_types::CompletionItemKind::MODULE,
+        CompletionKind::Module | CompletionKind::Global | CompletionKind::Instance => {
+            lsp_types::CompletionItemKind::MODULE
+        }
         CompletionKind::Param => lsp_types::CompletionItemKind::TYPE_PARAMETER,
         CompletionKind::Port => lsp_types::CompletionItemKind::PROPERTY,
         CompletionKind::Signal | CompletionKind::Dff => lsp_types::CompletionItemKind::VARIABLE,
@@ -252,6 +254,10 @@ mod tests {
                 lsp_types::CompletionItemKind::FIELD,
             ),
             (CompletionKind::Enum, lsp_types::CompletionItemKind::ENUM),
+            (
+                CompletionKind::Instance,
+                lsp_types::CompletionItemKind::MODULE,
+            ),
             (
                 CompletionKind::EnumMember,
                 lsp_types::CompletionItemKind::ENUM_MEMBER,

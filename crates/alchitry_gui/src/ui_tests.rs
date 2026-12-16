@@ -786,6 +786,165 @@ fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
 }
 
 #[gpui_kit::test]
+fn typing_requests_signal_completions_for_the_text_that_includes_the_keystroke(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{EntityInputHandler, base::input::CompletionProvider};
+    use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
+
+    cx.executor().allow_parking();
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let top_text = "module child (input child_input, output child_output) {}\nmodule alchitry_top (input clk, input rst_n, output led[8]) {\n    sig counter[8]\n    child my_inst ()\n    always {\n        counter = 0\n        \n        led = counter\n    }\n}\n";
+    fs::write(&top_path, top_text).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let editor = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .editor
+                .clone()
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let insert_at = top_text.find("led = counter").unwrap() + "led = ".len();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.focus_handle(cx).focus(window, cx);
+            state.replace_text_in_range(
+                Some(insert_at..insert_at + "counter".len()),
+                "c",
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let task = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let shared = shell.read(cx).shared.clone();
+            let file = shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|document| document.path.ends_with("alchitry_top.luc"))
+                .unwrap()
+                .id;
+            let provider = language::WorkspaceLanguageProvider::new(shared, file);
+            let text = editor.read(cx).text().clone();
+            provider.completions(
+                &text,
+                insert_at + 1,
+                CompletionContext {
+                    trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+                    trigger_character: Some("c".to_owned()),
+                },
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    let CompletionResponse::Array(items) = cx.foreground_executor().block_test(task).unwrap()
+    else {
+        panic!("expected a completion array");
+    };
+    let direct_labels = items
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(direct_labels.contains(&"counter"), "{direct_labels:?}");
+    assert!(direct_labels.contains(&"clk"), "{direct_labels:?}");
+    cx.run_until_parked();
+    let read_menu = cx.update(|cx| {
+        let menu = editor.read(cx).completion_menu_state();
+        assert!(menu.open, "{menu:?}");
+        menu.items
+            .iter()
+            .map(|item| item.label.clone())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        read_menu.iter().any(|label| label == "counter"),
+        "{read_menu:?}"
+    );
+    assert!(
+        read_menu.iter().any(|label| label == "clk"),
+        "{read_menu:?}"
+    );
+    assert!(
+        !read_menu.iter().any(|label| label == "led"),
+        "{read_menu:?}"
+    );
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.replace_text_in_range(Some(insert_at..insert_at + 1), "my", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let task = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let shared = shell.read(cx).shared.clone();
+            let file = shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|document| document.path.ends_with("alchitry_top.luc"))
+                .unwrap()
+                .id;
+            let provider = language::WorkspaceLanguageProvider::new(shared, file);
+            let text = editor.read(cx).text().clone();
+            provider.completions(
+                &text,
+                insert_at + 2,
+                CompletionContext {
+                    trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+                    trigger_character: Some("my".to_owned()),
+                },
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    let CompletionResponse::Array(items) = cx.foreground_executor().block_test(task).unwrap()
+    else {
+        panic!("expected a completion array");
+    };
+    let direct_labels = items
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        direct_labels.contains(&"my_inst.child_output"),
+        "{direct_labels:?}"
+    );
+    cx.run_until_parked();
+    let instance_menu = cx.update(|cx| {
+        let menu = editor.read(cx).completion_menu_state();
+        assert!(menu.open, "{menu:?}");
+        menu.items
+            .iter()
+            .map(|item| item.label.clone())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        instance_menu
+            .iter()
+            .any(|label| label == "my_inst.child_output"),
+        "{instance_menu:?}"
+    );
+}
+
+#[gpui_kit::test]
 fn closing_all_file_tabs_restores_placeholder_and_reopening_replaces_it(cx: &mut TestAppContext) {
     let (_directory, path) = project();
     let (window_handle, shell) = workspace(cx);

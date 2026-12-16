@@ -16,8 +16,11 @@ use gpui_kit::{
     },
     *,
 };
-use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink, Uri};
-use text_size::TextSize;
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Hover, LocationLink,
+    TextEdit, Uri,
+};
+use text_size::{TextRange, TextSize};
 use url::Url;
 
 use super::workspace::{SharedWorkspace, WorkspaceShell};
@@ -461,10 +464,90 @@ impl WorkspaceLanguageProvider {
     }
 }
 
+fn completion_prefix_start(text: &str, offset: usize) -> Option<usize> {
+    let before_cursor = text.get(..offset)?;
+    Some(
+        before_cursor
+            .char_indices()
+            .rev()
+            .take_while(|(_, character)| character.is_alphanumeric() || *character == '_')
+            .last()
+            .map(|(offset, _)| offset)
+            .unwrap_or(before_cursor.len()),
+    )
+}
+
+fn is_completion_trigger(new_text: &str) -> bool {
+    new_text.chars().last().is_some_and(|character| {
+        character.is_alphanumeric() || matches!(character, '_' | '.' | ':' | '#')
+    })
+}
+
+fn completion_item_with_edit(
+    completion: &WorkspaceCompletion,
+    text: &str,
+    offset: usize,
+) -> Option<lsp_types::CompletionItem> {
+    let prefix_start = completion_prefix_start(text, offset)?;
+    let range = TextRange::new(
+        TextSize::from(u32::try_from(prefix_start).ok()?),
+        TextSize::from(u32::try_from(offset).ok()?),
+    );
+    let mut item = to_lsp_completion(completion);
+    item.text_edit = Some(CompletionTextEdit::Edit(TextEdit {
+        range: to_lsp_range(&LineIndex::new(text), range),
+        new_text: completion
+            .insert_text
+            .clone()
+            .unwrap_or_else(|| completion.label.clone()),
+    }));
+    item.filter_text = Some(completion.label.clone());
+    Some(item)
+}
+
+pub(super) fn fuzzy_completion_highlights(
+    query: &str,
+    item: &CompletionItem,
+) -> Vec<ByteRange<usize>> {
+    let ranges = gpui_kit::base::input::highlight_characters(query, item);
+    if !ranges.is_empty() || !query.contains('.') {
+        return ranges;
+    }
+    let member_query = query.rsplit('.').next().unwrap_or(query);
+    gpui_kit::base::input::highlight_characters(member_query, item)
+}
+
+impl WorkspaceLanguageProvider {
+    fn request_completions(
+        &self,
+        text: &str,
+        cursor: usize,
+    ) -> Option<async_channel::Receiver<Result<Vec<WorkspaceCompletion>, String>>> {
+        if !self.is_current() {
+            return None;
+        }
+        let revision = {
+            let documents = self.shared.documents.borrow();
+            let document = documents.get(self.file)?;
+            if document.text != text {
+                return None;
+            }
+            document.revision
+        };
+        self.shared.session.borrow().as_ref().map(|session| {
+            session.analysis.completions(
+                self.file,
+                TextSize::from(cursor.min(u32::MAX as usize) as u32),
+                revision,
+            )
+        })
+    }
+}
+
 impl CompletionProvider for WorkspaceLanguageProvider {
     fn completions(
         &self,
-        _: &Rope,
+        text: &Rope,
         offset: usize,
         _: CompletionContext,
         _: &mut Window,
@@ -473,40 +556,41 @@ impl CompletionProvider for WorkspaceLanguageProvider {
         if !self.is_current() {
             return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
         }
-        let revision = self
-            .shared
-            .documents
-            .borrow()
-            .get(self.file)
-            .map(|document| document.revision)
-            .unwrap_or_default();
-        let receiver: async_channel::Receiver<Result<Vec<WorkspaceCompletion>, String>> = self
-            .shared
-            .session
-            .borrow()
-            .as_ref()
-            .filter(|_| self.is_current())
-            .map(|session| {
-                session.analysis.completions(
-                    self.file,
-                    TextSize::from(offset.min(u32::MAX as usize) as u32),
-                    revision,
-                )
-            })
-            .unwrap_or_else(closed_receiver);
-        cx.background_executor().spawn(async move {
+        let text = text.to_string();
+        let cursor = offset.min(text.len());
+        if completion_prefix_start(&text, cursor).is_none() {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        }
+        let provider = self.clone();
+        // The editor asks for completions while it is still applying the
+        // keystroke, before its change event syncs the new text to the analysis
+        // worker. Defer the request until that event has run so the worker
+        // answers for the text that includes the typed character.
+        cx.spawn(async move |cx| {
+            let receiver = cx.update(|_| provider.request_completions(&text, cursor));
+            let Some(receiver) = receiver else {
+                return Ok(CompletionResponse::Array(Vec::new()));
+            };
             let completions = match receiver.recv().await {
                 Ok(Ok(completions)) => completions,
                 Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
                 Err(_) => return Ok(CompletionResponse::Array(Vec::new())),
             };
-            let items = completions.iter().map(to_lsp_completion).collect();
+            let items = completions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, completion)| {
+                    let mut item = completion_item_with_edit(completion, &text, cursor)?;
+                    item.sort_text = Some(format!("{index:08}"));
+                    Some(item)
+                })
+                .collect();
             Ok(CompletionResponse::Array(items))
         })
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        self.is_current() && (new_text.ends_with('.') || new_text.ends_with(':'))
+        self.is_current() && is_completion_trigger(new_text)
     }
 }
 
@@ -1229,7 +1313,8 @@ fn python_fold_ranges(text: &str) -> Vec<FoldRange> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block, lucid_fold_ranges,
+        AlchitryHighlighter, acf_tokens, completion_item_with_edit, fuzzy_completion_highlights,
+        generic_tokens, highlight_code_block, is_completion_trigger, lucid_fold_ranges,
         lucid_tokens, matching_bracket_pair, python_fold_ranges, sv_fold_ranges,
     };
     use gpui_kit::{
@@ -1262,6 +1347,60 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].0.end == pair[1].0.start)
         );
+    }
+
+    #[test]
+    fn completion_edits_replace_only_the_identifier_after_a_dot() {
+        let completion = alchitry_project::WorkspaceCompletion {
+            label: "output".to_owned(),
+            kind: alchitry_project::CompletionKind::Port,
+            detail: None,
+            insert_text: None,
+        };
+        let item = completion_item_with_edit(&completion, "inst.ou", "inst.ou".len()).unwrap();
+        let Some(lsp_types::CompletionTextEdit::Edit(edit)) = item.text_edit else {
+            panic!("expected a completion text edit");
+        };
+        assert_eq!(edit.range.start.character, 5);
+        assert_eq!(edit.range.end.character, 7);
+        assert_eq!(edit.new_text, "output");
+        assert_eq!(item.filter_text.as_deref(), Some("output"));
+
+        let unicode_text = "😀inst.ou";
+        let item =
+            completion_item_with_edit(&completion, unicode_text, unicode_text.len()).unwrap();
+        let Some(lsp_types::CompletionTextEdit::Edit(edit)) = item.text_edit else {
+            panic!("expected a completion text edit");
+        };
+        assert_eq!(edit.range.start.character, 7);
+    }
+
+    #[test]
+    fn completion_highlights_fuzzy_characters_and_member_suffixes() {
+        let item = lsp_types::CompletionItem {
+            label: "counter".to_owned(),
+            ..lsp_types::CompletionItem::default()
+        };
+        assert_eq!(
+            fuzzy_completion_highlights("cntr", &item),
+            vec![0..1, 3..5, 6..7]
+        );
+
+        let member = lsp_types::CompletionItem {
+            label: "child_output".to_owned(),
+            ..lsp_types::CompletionItem::default()
+        };
+        assert_eq!(fuzzy_completion_highlights("inst.ou", &member), vec![6..8]);
+    }
+
+    #[test]
+    fn completion_triggers_follow_identifier_characters_and_member_delimiters() {
+        for character in ["a", "_", ".", ":", "#"] {
+            assert!(is_completion_trigger(character));
+        }
+        for character in [" ", "=", "+"] {
+            assert!(!is_completion_trigger(character));
+        }
     }
 
     #[test]

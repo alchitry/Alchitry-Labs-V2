@@ -1,5 +1,6 @@
 mod check;
 pub mod codes;
+mod completion;
 mod db;
 mod diag;
 mod drivers;
@@ -19,6 +20,10 @@ pub mod value;
 pub use check::{
     AlwaysFlow, DeclarationType, ExpressionType, ModuleFacts, ModuleTypes, SignalAccess,
     SignalFact, SignalKind, check_module, module_types, module_types_in,
+};
+pub use completion::{
+    LucidCompletion, LucidCompletionKind, completion_match_positions, completion_match_score,
+    lucid_completions,
 };
 pub use db::{
     AnalysisDatabase, Db, Direction, ExternalModule, GlobalId, ModuleId, ModuleInterface,

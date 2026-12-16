@@ -159,8 +159,13 @@ pub(crate) fn completion(state: &mut ServerState, params: &Value) -> Result<Valu
     let items = state
         .workspace
         .completions(file_id, offset)
-        .iter()
-        .map(to_lsp_completion)
+        .into_iter()
+        .enumerate()
+        .map(|(index, completion)| {
+            let mut item = to_lsp_completion(&completion);
+            item.sort_text = Some(format!("{index:08}"));
+            item
+        })
         .collect();
     serde_json::to_value(CompletionResponse::Array(items)).map_err(ServerError::internal)
 }

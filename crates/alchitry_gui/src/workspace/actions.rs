@@ -1,5 +1,6 @@
 use crate::{jobs::LoadTarget, language, settings::LineWrapTarget};
 use alchitry_project::NewFileKind;
+use gpui_kit::base::input::ShowCompletions;
 use gpui_kit::*;
 
 use super::shell::WorkspaceShell;
@@ -219,6 +220,7 @@ pub(crate) fn register_keybindings(cx: &mut App) {
         save_shortcut,
         save_copy_shortcut,
         settings_shortcut,
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Input")),
     ];
     if cx.platform_info().is_mac() {
         bindings.push(KeyBinding::new(
