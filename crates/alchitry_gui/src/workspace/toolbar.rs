@@ -1,11 +1,10 @@
 use gpui_kit::{
-    App,
     component::{
-        ActiveTheme, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
         menu::DropdownMenu,
+        ActiveTheme, Colorize, Icon, IconName, TitleBar,
     },
-    px, *,
+    px, App, *,
 };
 
 use super::{
@@ -20,64 +19,124 @@ use crate::svg_image::svg_image;
 
 /// A toolbar button that fills the toolbar's height with a 1:1 aspect ratio
 /// and shows only an icon. The given text is displayed as a tooltip on hover,
-/// and the button gets a darker background with square corners while hovered.
+/// and the button gets a subtle background with square corners while hovered.
+/// The returned button can be disabled by its caller.
 fn toolbar_icon_button(
     cx: &App,
     id: impl Into<ElementId>,
     icon_path: &'static str,
     tooltip: impl Into<SharedString>,
 ) -> Button {
-    // The accent-tinted hover is more noticeable than the ghost variant's
-    // semi-transparent fill, and the button keeps a 1:1 aspect at the
-    // title bar's `h_12` height.
-    let accent = cx.theme().primary;
-    let hover = accent.opacity(if cx.theme().mode.is_dark() { 0.7 } else { 0.9 });
+    let theme = cx.theme();
+    let foreground = theme.foreground;
+    toolbar_icon_button_with_colors(
+        cx,
+        id,
+        Icon::default().path(icon_path),
+        tooltip,
+        theme.title_bar.mix(foreground, 0.95),
+        theme.title_bar.mix(foreground, 0.9),
+        foreground,
+    )
+    .text_color(theme.muted_foreground)
+}
+
+fn toolbar_action_button(
+    cx: &App,
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    let theme = cx.theme();
+    let foreground = theme.foreground;
+    toolbar_icon_button_with_colors(
+        cx,
+        id,
+        icon,
+        tooltip,
+        theme.title_bar.mix(foreground, 0.95),
+        theme.title_bar.mix(foreground, 0.9),
+        foreground,
+    )
+}
+
+fn toolbar_icon_button_with_colors(
+    cx: &App,
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+    hover: Hsla,
+    active: Hsla,
+    foreground: Hsla,
+) -> Button {
+    let tooltip = tooltip.into();
     Button::new(id)
-        .custom(ButtonCustomVariant::new(cx).hover(hover))
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(foreground)
+                .hover_foreground(foreground)
+                .hover(hover)
+                .active(active),
+        )
         .rounded(ButtonRounded::None)
-        .size(px(48.))
-        .icon(Icon::default().path(icon_path))
+        .flex_shrink_0()
+        .h_full()
+        .w_auto()
+        .aspect_square()
+        .p_0()
+        .child(icon.into().size(relative(0.6)))
+        .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
 }
 
 impl WorkspaceShell {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new()
-            .h_12()
+            .h_10()
             .border_b_0()
+            .pl_0()
             .bg(cx.theme().title_bar)
-            .on_close_window(cx.listener(|this, _, window, cx| {
-                if this.request_close(window, cx) {
-                    window.remove_window();
-                }
-            }))
+            .window_controls(false)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_1()
-                    .h_full()
-                    .child(
-                        div()
-                            .id("alchitry-logo")
-                            .h_full()
-                            .aspect_square()
-                            .flex_shrink_0()
-                            .test_support()
-                            .child(
-                                svg_image(
-                                    include_bytes!("../../assets/icons/alchitry_icon.svg")
-                                        .as_slice(),
-                                )
-                                .size_full(),
-                            ),
-                    )
-                    .child(
-                        Button::new("application-menu")
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().path("alchitry/icons/menu.svg"))
+                div().flex().items_center().flex_1().h_full().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .h_full()
+                        .child({
+                            #[cfg(target_os = "macos")]
+                            let width = px(80.);
+                            #[cfg(not(target_os = "macos"))]
+                            let width = px(12.);
+                            div().w(width).flex_shrink_0()
+                        })
+                        .child(
+                            div()
+                                .id("alchitry-logo")
+                                .h_full()
+                                .aspect_square()
+                                .flex_shrink_0()
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    svg_image(
+                                        include_bytes!("../../assets/icons/alchitry_icon.svg")
+                                            .as_slice(),
+                                    )
+                                    .size(relative(0.8)),
+                                ),
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "application-menu",
+                                Icon::default().path("alchitry/icons/menu.svg"),
+                                "Menu",
+                            )
+                            .h_10()
+                            .w_10()
                             .dropdown_menu(|menu, _, _| {
                                 menu.menu("New Project", Box::new(NewProject))
                                     .menu("Open Project", Box::new(OpenProject))
@@ -99,106 +158,152 @@ impl WorkspaceShell {
                                     .menu("Dark Theme", Box::new(DarkTheme))
                                     .menu("Light Theme", Box::new(LightTheme))
                             }),
-                    )
-                    .child(div().text_sm().child("Alchitry Labs"))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("save-files")
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().path("alchitry/icons/save.svg"))
-                            .label("Save")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "save-files",
+                                Icon::default().path("alchitry/icons/save.svg"),
+                                "Save",
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.save_all(cx))),
-                    )
-                    .child(
-                        Button::new("build-project")
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().path("alchitry/icons/build.svg"))
-                            .label("Build")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "build-project",
+                                Icon::default().path("alchitry/icons/build.svg"),
+                                "Build",
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.start_build(window, cx)),
                             ),
-                    )
-                    .child(
-                        Button::new("load-project")
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().path("alchitry/icons/build.svg"))
-                            .label("Load")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "load-project",
+                                Icon::default().path("alchitry/icons/build.svg"),
+                                "Load",
+                            )
+                            .h_10()
+                            .w_10()
                             .dropdown_menu(|menu, _, _| {
                                 menu.menu("Load to RAM", Box::new(LoadToRam))
                                     .menu("Load to Flash", Box::new(LoadToFlash))
                                     .menu("Erase Flash", Box::new(EraseFlash))
                             }),
-                    )
-                    .child(
-                        Button::new("run-simulation")
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().path("alchitry/icons/simulate.svg"))
-                            .label("Run")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "run-simulation",
+                                Icon::default().path("alchitry/icons/simulate.svg"),
+                                "Run",
+                            )
                             .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.start_simulation(window, cx)
-                                }),
+                                cx.listener(|this, _, window, cx| this.start_simulation(window, cx)),
                             ),
-                    )
-                    .child(
-                        Button::new("cancel-job")
-                            .ghost()
-                            .small()
-                            .label("Cancel")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "cancel-job",
+                                Icon::default().path("alchitry/icons/close.svg"),
+                                "Cancel",
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
-                    )
-                    .child(
-                        Button::new("open-project")
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().path("alchitry/icons/open.svg"))
-                            .label("Open")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "open-project",
+                                Icon::default().path("alchitry/icons/open.svg"),
+                                "Open",
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_project(window, cx)),
                             ),
-                    )
-                    .child(
-                        Button::new("new-project")
-                            .ghost()
-                            .small()
-                            .icon(Icon::default().path("alchitry/icons/add.svg"))
-                            .label("New")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "new-project",
+                                Icon::default().path("alchitry/icons/add.svg"),
+                                "New",
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.begin_create_project(window, cx)
                             })),
-                    )
-                    .child(
-                        Button::new("open-settings")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::Settings))
-                            .label("Settings")
+                        )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "open-settings",
+                                Icon::new(IconName::Settings),
+                                "Settings",
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
                             ),
-                    )
-                    .child(
-                        toolbar_icon_button(
-                            cx,
-                            "minimize-window",
-                            "alchitry/icons/minimize.svg",
-                            "Minimize",
+                        ),
+                )
+                .child(
+                    div()
+                        .id("titlebar-title")
+                        .test_support()
+                        .flex_shrink_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .px_2()
+                        .text_base()
+                        .child(format!("Alchitry Labs - {}", env!("CARGO_PKG_VERSION"))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .flex_1()
+                        .h_full()
+                        .child(
+                            toolbar_icon_button(
+                                cx,
+                                "minimize-window",
+                                "alchitry/icons/minimize.svg",
+                                "Minimize",
+                            )
+                            .on_click(|_, window, _| window.minimize_window()),
                         )
-                        .on_click(|_, window, _| window.minimize_window()),
-                    )
-                    .child(
-                        toolbar_icon_button(
-                            cx,
-                            "maximize-window",
-                            "alchitry/icons/maximize.svg",
-                            "Maximize",
+                        .child(
+                            toolbar_icon_button(
+                                cx,
+                                "maximize-window",
+                                "alchitry/icons/maximize.svg",
+                                "Maximize",
+                            )
+                            .on_click(|_, window, _| window.zoom_window()),
                         )
-                        .on_click(|_, window, _| window.zoom_window()),
-                    ),
+                        .child(
+                            toolbar_icon_button_with_colors(
+                                cx,
+                                "close-window",
+                                Icon::default().path("alchitry/icons/close.svg"),
+                                "Close",
+                                cx.theme().danger,
+                                cx.theme().danger.mix(cx.theme().foreground, 0.2),
+                                cx.theme().foreground,
+                            )
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.request_close(window, cx) {
+                                    window.remove_window();
+                                }
+                            })),
+                        ),
+                ),
             )
     }
 }

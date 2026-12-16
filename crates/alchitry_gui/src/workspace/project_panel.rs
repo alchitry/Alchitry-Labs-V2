@@ -36,6 +36,9 @@ pub(crate) struct ProjectPanel {
     pub(crate) scroll_handle: ScrollHandle,
     smooth_scroll: Rc<RefCell<SmoothScrollState>>,
     collapsed_folders: HashSet<String>,
+    /// Keys whose default-collapsed state has already been seeded, so user
+    /// toggles are not overwritten on subsequent renders.
+    default_collapsed_applied: HashSet<String>,
     context_target_file: Rc<Cell<Option<FileId>>>,
     #[cfg(test)]
     render_count: Cell<usize>,
@@ -54,6 +57,7 @@ impl ProjectPanel {
             scroll_handle: ScrollHandle::new(),
             smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
             collapsed_folders: HashSet::new(),
+            default_collapsed_applied: HashSet::new(),
             context_target_file: Rc::new(Cell::new(None)),
             #[cfg(test)]
             render_count: Cell::new(0),
@@ -369,6 +373,28 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
     }
 }
 
+/// Collects the keys of nodes that start collapsed: the "Components" folder
+/// together with every folder nested inside it, plus each IP core that has a
+/// stub file so the stub is hidden until the core is expanded.
+fn collect_default_collapsed_keys(node: &TreeNode, keys: &mut HashSet<String>) {
+    match node {
+        TreeNode::Folder {
+            key, name, children, ..
+        } => {
+            if name == "Components" || key.contains("/Components/") {
+                keys.insert(key.clone());
+            }
+            for child in children {
+                collect_default_collapsed_keys(child, keys);
+            }
+        }
+        TreeNode::IpCore { key, stub: Some(_), .. } => {
+            keys.insert(key.clone());
+        }
+        TreeNode::File(_) | TreeNode::IpCore { stub: None, .. } => {}
+    }
+}
+
 fn node_severity(node: &TreeNode, file_severities: &HashMap<FileId, Severity>) -> Option<Severity> {
     match node {
         TreeNode::File(file) => file_severities.get(&file.id).copied(),
@@ -441,11 +467,7 @@ impl ProjectPanel {
             } => {
                 let collapsed = self.collapsed_folders.contains(key);
                 let severity = node_severity(node, file_severities);
-                let default_color = if *is_root {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
-                };
+                let default_color = cx.theme().foreground;
                 let text_color = severity_color(severity, default_color, cx);
                 let chevron = if collapsed {
                     IconName::ChevronRight
@@ -478,7 +500,7 @@ impl ProjectPanel {
                     .child(
                         Icon::new(chevron)
                             .xsmall()
-                            .text_color(cx.theme().muted_foreground),
+                            .text_color(cx.theme().foreground),
                     )
                     .child(Icon::new(folder_icon).xsmall().text_color(text_color))
                     .child(div().truncate().child(name.clone()))
@@ -523,11 +545,7 @@ impl ProjectPanel {
                 };
                 let is_active = active_file == Some(id);
                 let severity = file_severities.get(&id).copied();
-                let default_color = if file.read_only {
-                    cx.theme().muted_foreground
-                } else {
-                    cx.theme().foreground
-                };
+                let default_color = cx.theme().foreground;
                 let text_color = severity_color(severity, default_color, cx);
                 let target_cell = self.context_target_file.clone();
                 let action_context = self.focus_handle.clone();
@@ -594,7 +612,7 @@ impl ProjectPanel {
             }
             TreeNode::IpCore { key, name, stub } => {
                 let severity = node_severity(node, file_severities);
-                let text_color = severity_color(severity, cx.theme().muted_foreground, cx);
+                let text_color = severity_color(severity, cx.theme().foreground, cx);
                 if let Some(stub_file) = stub {
                     let collapsed = self.collapsed_folders.contains(key);
                     let chevron = if collapsed {
@@ -621,7 +639,7 @@ impl ProjectPanel {
                         .child(
                             Icon::new(chevron)
                                 .xsmall()
-                                .text_color(cx.theme().muted_foreground),
+                                .text_color(cx.theme().foreground),
                         )
                         .child(Icon::new(IconName::Cpu).xsmall().text_color(text_color))
                         .child(div().truncate().child(name.clone()))
@@ -689,6 +707,13 @@ impl Render for ProjectPanel {
         let mut content = div().flex().flex_col().gap_0p5().p_2().text_sm();
         if let Some(session) = session.as_ref() {
             let tree = build_project_tree(session);
+            let mut default_collapsed = HashSet::new();
+            collect_default_collapsed_keys(&tree, &mut default_collapsed);
+            for key in default_collapsed {
+                if self.default_collapsed_applied.insert(key.clone()) {
+                    self.collapsed_folders.insert(key);
+                }
+            }
             for element in self.render_tree_node(&tree, 0, &file_severities, active_file, cx) {
                 content = content.child(element);
             }

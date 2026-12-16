@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "acf_syntax"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "insta",
  "logos 0.15.1",
@@ -224,11 +224,11 @@ dependencies = [
 
 [[package]]
 name = "alchitry_boards"
-version = "0.1.0"
+version = "2.1.0"
 
 [[package]]
 name = "alchitry_build"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_boards",
  "alchitry_constraints",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_cli"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "acf_syntax",
  "alchitry_boards",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_constraints"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "acf_syntax",
  "alchitry_boards",
@@ -275,14 +275,14 @@ dependencies = [
 
 [[package]]
 name = "alchitry_diagnostics"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "text-size",
 ]
 
 [[package]]
 name = "alchitry_gui"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "acf_syntax",
  "alchitry_boards",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_interface"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_boards",
  "base64 0.22.1",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_library"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_boards",
  "flate2",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_lsp"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_boards",
  "alchitry_build",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_project"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "acf_syntax",
  "alchitry_boards",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_sim"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_boards",
  "alchitry_build",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "alchitry_toolchain"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "dirs 6.0.0",
  "flate2",
@@ -4777,7 +4777,7 @@ dependencies = [
 
 [[package]]
 name = "lucid_analysis"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_diagnostics",
  "insta",
@@ -4791,7 +4791,7 @@ dependencies = [
 
 [[package]]
 name = "lucid_sv"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_diagnostics",
  "alchitry_library",
@@ -4809,7 +4809,7 @@ dependencies = [
 
 [[package]]
 name = "lucid_syntax"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "insta",
  "logos 0.15.1",
@@ -7657,7 +7657,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sv_adapter"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_diagnostics",
  "astli",
@@ -9680,7 +9680,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "2.1.0"
 dependencies = [
  "alchitry_toolchain",
  "ctrlc",

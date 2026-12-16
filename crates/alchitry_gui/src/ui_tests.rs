@@ -55,9 +55,16 @@ fn workspace(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<WorkspaceSh
         language::theme::LabsTheme::dark().apply(cx);
         crate::workspace::register_keybindings(cx);
     });
+    workspace_with_width(cx, 1400.)
+}
+
+fn workspace_with_width(
+    cx: &mut TestAppContext,
+    width: f32,
+) -> (WindowHandle<Root>, Entity<WorkspaceShell>) {
     let mut shell = None;
     let window = cx.open_window(
-        size(px(1400.), px(900.)),
+        size(px(width), px(900.)),
         |window, cx: &mut Context<Root>| {
             let view = cx.new(|cx| WorkspaceShell::new(window, cx));
             shell = Some(view.clone());
@@ -431,8 +438,43 @@ fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) 
         let logo = window.find("alchitry-logo").bounds();
         let source =
             SvgSource::from(include_bytes!("../assets/icons/alchitry_icon.svg").as_slice());
-        let raster_size = device_size_for_test(logo.size, window.scale_factor());
+        let image_size = size(logo.size.width * 0.8, logo.size.height * 0.8);
+        let raster_size = device_size_for_test(image_size, window.scale_factor());
         assert!(raster_cache_contains(&source, raster_size));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn titlebar_title_shows_version_and_avoids_buttons(cx: &mut TestAppContext) {
+    let (wide_window, _) = workspace(cx);
+    cx.update_window(wide_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let title = window.find("titlebar-title").bounds();
+        let title_bar = window.find("title-bar").bounds();
+        let title_center = title.left() + title.size.width / 2.;
+        let title_bar_center = title_bar.left() + title_bar.size.width / 2.;
+        assert!(
+            (title_center - title_bar_center).abs() <= px(1.),
+            "title should be centered in the full title bar: title={title:?}, bar={title_bar:?}"
+        );
+    })
+    .unwrap();
+
+    let (narrow_window, _) = workspace_with_width(cx, 700.);
+    cx.update_window(narrow_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let title = window.find("titlebar-title").bounds();
+        let settings = window.find("open-settings").bounds();
+        let minimize = window.find("minimize-window").bounds();
+        assert!(
+            title.left() >= settings.right(),
+            "title overlaps the left toolbar buttons: title={title:?}, settings={settings:?}"
+        );
+        assert!(
+            title.right() <= minimize.left(),
+            "title overlaps the window controls: title={title:?}, minimize={minimize:?}"
+        );
     })
     .unwrap();
 }
@@ -440,6 +482,13 @@ fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn cached_panels_skip_shell_only_updates_and_refresh_on_panel_changes(cx: &mut TestAppContext) {
     let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
     let (window_handle, shell) = workspace(cx);
     let (first_file, second_file) = cx
         .update_window(window_handle.into(), |_, window, cx| {
@@ -452,7 +501,10 @@ fn cached_panels_skip_shell_only_updates_and_refresh_on_panel_changes(cx: &mut T
                 .documents
                 .borrow()
                 .iter()
-                .filter(|document| document.language == Language::Lucid)
+                .filter(|document| {
+                    document.language == Language::Lucid
+                        && !document.path.to_string_lossy().starts_with("alchitry-component:")
+                })
                 .map(|document| document.id)
                 .take(2)
                 .collect::<Vec<_>>();
@@ -1019,6 +1071,13 @@ fn project_creation_validation_and_theme_actions_are_visible(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn moving_and_splitting_editor_tabs_preserves_project_panel_width(cx: &mut TestAppContext) {
     let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
     let (window_handle, shell) = workspace(cx);
     let (first_file, second_file) = cx
         .update_window(window_handle.into(), |_, window, cx| {
@@ -1028,7 +1087,10 @@ fn moving_and_splitting_editor_tabs_preserves_project_panel_width(cx: &mut TestA
             let documents = shell.read(cx).shared.documents.borrow();
             let mut ids = documents
                 .iter()
-                .filter(|document| document.language == Language::Lucid)
+                .filter(|document| {
+                    document.language == Language::Lucid
+                        && !document.path.to_string_lossy().starts_with("alchitry-component:")
+                })
                 .map(|document| document.id);
             (ids.next().unwrap(), ids.next().unwrap())
         })
@@ -1165,6 +1227,13 @@ fn moving_and_splitting_editor_tabs_preserves_project_panel_width(cx: &mut TestA
 #[gpui_kit::test]
 fn editor_and_summary_tabs_hide_zoom_and_close_menus(cx: &mut TestAppContext) {
     let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
     let (window_handle, shell) = workspace(cx);
     let second_file = cx
         .update_window(window_handle.into(), |_, window, cx| {
@@ -1176,7 +1245,9 @@ fn editor_and_summary_tabs_hide_zoom_and_close_menus(cx: &mut TestAppContext) {
             documents
                 .iter()
                 .find(|document| {
-                    document.language == Language::Lucid && Some(document.id) != active
+                    document.language == Language::Lucid
+                        && !document.path.to_string_lossy().starts_with("alchitry-component:")
+                        && Some(document.id) != active
                 })
                 .unwrap()
                 .id
@@ -2190,6 +2261,33 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
                     .try_find("project-folder-group:Sources/Components")
                     .is_some()
             );
+            // The Components section starts collapsed, hiding its component files.
+            assert!(
+                shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("group:Sources/Components")
+            );
+            let component_ids: Vec<u32> = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .filter(|doc| doc.path.to_string_lossy().starts_with("alchitry-component:"))
+                .map(|doc| doc.id.0)
+                .collect();
+            assert!(
+                !component_ids.is_empty(),
+                "expected the template project to include component files"
+            );
+            for id in component_ids {
+                assert!(
+                    window.try_find(format!("project-file-{id}")).is_none(),
+                    "component file {id} should be hidden while Components is collapsed"
+                );
+            }
 
             let (top_id, helper_id) = shell.read(cx).shared.documents.borrow().iter().fold(
                 (None, None),
@@ -3390,13 +3488,20 @@ fn ip_core_stubs_appear_under_ip_cores_and_editor_has_gutter_margin(cx: &mut Tes
             let ip_group_top = window.find("project-folder-group:IpCores").bounds().top();
             let ip_entry_top = window.find("project-ip-core-ip:0:clk_wiz_0").bounds().top();
             let stub_el_id = format!("project-file-{}", stub_id.0);
+            // IP cores start collapsed, so their stub files are hidden initially.
+            assert!(
+                window.try_find(stub_el_id.clone()).is_none(),
+                "stub file should be hidden while the IP core entry is collapsed"
+            );
+
+            // Expanding the IP core entry shows its stub file under the entry; collapsing hides it again.
+            window.click("project-ip-core-ip:0:clk_wiz_0", cx);
+            window.render_frame(cx);
             let stub_top = window.find(stub_el_id.clone()).bounds().top();
             assert!(
                 ip_group_top > constraints_top && ip_entry_top > ip_group_top && stub_top > ip_entry_top,
                 "expected stub row under IP Cores entry: constraints={constraints_top:?}, ip_group={ip_group_top:?}, ip_entry={ip_entry_top:?}, stub={stub_top:?}"
             );
-
-            // Collapsing the IP core entry hides its stub file; expanding shows it again.
             window.click("project-ip-core-ip:0:clk_wiz_0", cx);
             assert!(window.try_find(stub_el_id.clone()).is_none());
             window.click("project-ip-core-ip:0:clk_wiz_0", cx);
