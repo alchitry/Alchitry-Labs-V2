@@ -467,7 +467,11 @@ impl ProjectPanel {
             } => {
                 let collapsed = self.collapsed_folders.contains(key);
                 let severity = node_severity(node, file_severities);
-                let default_color = cx.theme().foreground;
+                let default_color = if *is_root {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                };
                 let text_color = severity_color(severity, default_color, cx);
                 let chevron = if collapsed {
                     IconName::ChevronRight
@@ -500,7 +504,7 @@ impl ProjectPanel {
                     .child(
                         Icon::new(chevron)
                             .xsmall()
-                            .text_color(cx.theme().foreground),
+                            .text_color(cx.theme().muted_foreground),
                     )
                     .child(Icon::new(folder_icon).xsmall().text_color(text_color))
                     .child(div().truncate().child(name.clone()))
@@ -545,7 +549,11 @@ impl ProjectPanel {
                 };
                 let is_active = active_file == Some(id);
                 let severity = file_severities.get(&id).copied();
-                let default_color = cx.theme().foreground;
+                let default_color = if file.read_only {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                };
                 let text_color = severity_color(severity, default_color, cx);
                 let target_cell = self.context_target_file.clone();
                 let action_context = self.focus_handle.clone();
@@ -612,7 +620,7 @@ impl ProjectPanel {
             }
             TreeNode::IpCore { key, name, stub } => {
                 let severity = node_severity(node, file_severities);
-                let text_color = severity_color(severity, cx.theme().foreground, cx);
+                let text_color = severity_color(severity, cx.theme().muted_foreground, cx);
                 if let Some(stub_file) = stub {
                     let collapsed = self.collapsed_folders.contains(key);
                     let chevron = if collapsed {
@@ -639,7 +647,7 @@ impl ProjectPanel {
                         .child(
                             Icon::new(chevron)
                                 .xsmall()
-                                .text_color(cx.theme().foreground),
+                                .text_color(cx.theme().muted_foreground),
                         )
                         .child(Icon::new(IconName::Cpu).xsmall().text_color(text_color))
                         .child(div().truncate().child(name.clone()))

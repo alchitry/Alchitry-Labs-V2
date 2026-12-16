@@ -169,8 +169,8 @@ impl WorkspaceShell {
             AlchitryDockRenderer::dock_area("alchitry-output", Some(1), window, cx);
         output_dock_skin.set_panel_style(PanelStyle::TabBar, cx);
         let output_tabs = DockLayout::tabs()
-            .panel_view(panel_handle(output_panel.clone()), cx)
-            .panel_view(panel_handle(summary_panel.clone()), cx);
+            .panel_view(panel_handle(summary_panel.clone()), cx)
+            .panel_view(panel_handle(output_panel.clone()), cx);
         output_dock_area.update(cx, |area, cx| {
             area.set_locked(true, window, cx);
             area.set_center(output_tabs, window, cx);

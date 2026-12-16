@@ -147,6 +147,11 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, path, window, cx)
             });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
+            });
             let shared = &shell.read(cx).shared;
             let documents = shared.documents.borrow();
             let document = documents
@@ -511,6 +516,11 @@ fn cached_panels_skip_shell_only_updates_and_refresh_on_panel_changes(cx: &mut T
             assert_eq!(files.len(), 2);
             shell.update(cx, |shell, cx| {
                 shell.open_file(files[0], window, cx);
+            });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
             });
             (files[0], files[1])
         })
@@ -1583,6 +1593,11 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
                 *shell.shared.job_output.borrow_mut() = lines;
                 shell.output_panel.update(cx, |_, cx| cx.notify());
             });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
+            });
             window.render_frame(cx);
             shell.read(cx).output_panel.read(cx).editor.clone()
         })
@@ -1769,6 +1784,11 @@ fn editor_and_console_smooth_scroll_on_wheel_input(cx: &mut TestAppContext) {
                     .collect();
                 shell.output_panel.update(cx, |_, cx| cx.notify());
                 tab
+            });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
             });
             window.render_frame(cx);
 
@@ -3850,6 +3870,11 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
             *shell.shared.job_output.borrow_mut() = vec!["old build line".to_owned()];
             shell.output_panel.update(cx, |_, cx| cx.notify());
         });
+        let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+        let output_dock = shell.read(cx).output_dock_area.clone();
+        output_dock.update(cx, |area, cx| {
+            area.select_panel(output_id, window, cx);
+        });
         window.render_frame(cx);
 
         // The lower tab is renamed and contains only job output.
@@ -4352,6 +4377,11 @@ fn line_wrap_toggles_for_editor_and_build_log_and_persists(cx: &mut TestAppConte
                 open_project_for_ui_test(shell, project_path, window, cx);
                 *shell.shared.job_output.borrow_mut() = vec![format!("INFO: {long_comment}")];
                 shell.output_panel.update(cx, |_, cx| cx.notify());
+            });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
             });
             window.render_frame(cx);
             let editor = shell.read(cx).editor_panels[0]

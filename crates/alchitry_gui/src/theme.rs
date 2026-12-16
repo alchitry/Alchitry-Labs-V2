@@ -112,7 +112,7 @@ impl LabsTheme {
             surface_variant: 0x333333,
             sash: 0x424242,
             title_bar: 0x232323,
-            muted_foreground: 0x616161,
+            muted_foreground: 0xa1a1a1,
             line_number: 0x6b6b6b,
             accent: 0xb98416,
             selection: 0x6c5600,

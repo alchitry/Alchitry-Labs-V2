@@ -38,7 +38,7 @@ fn toolbar_icon_button(
         theme.title_bar.mix(foreground, 0.9),
         foreground,
     )
-    .text_color(theme.muted_foreground)
+    .text_color(theme.muted_foreground.alpha(0.5))
 }
 
 fn toolbar_action_button(
@@ -293,10 +293,10 @@ impl WorkspaceShell {
                                 Icon::default().path("alchitry/icons/close.svg"),
                                 "Close",
                                 cx.theme().danger,
-                                cx.theme().danger.mix(cx.theme().foreground, 0.2),
+                                cx.theme().danger.mix(cx.theme().foreground, 0.8),
                                 cx.theme().foreground,
                             )
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(cx.theme().muted_foreground.alpha(0.5))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.request_close(window, cx) {
                                     window.remove_window();
