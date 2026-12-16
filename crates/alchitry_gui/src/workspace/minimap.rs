@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     ops::Range,
     rc::Rc,
 };
@@ -28,12 +29,14 @@ pub(crate) struct MinimapLineRun {
     pub(crate) color: Hsla,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MinimapModel {
     pub(crate) rows: Vec<Vec<MinimapLineRun>>,
     line_rows: Vec<usize>,
 }
 
+#[cfg(test)]
 impl MinimapModel {
     pub(crate) fn row_for_line(&self, line: usize) -> usize {
         self.line_rows
@@ -43,55 +46,392 @@ impl MinimapModel {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MinimapSource {
+    revision: u64,
+    text: String,
+    spans: Vec<(Range<usize>, Hsla)>,
+    line_ranges: Vec<Range<usize>>,
+    foreground: Hsla,
+}
+
+impl MinimapSource {
+    fn new(
+        revision: u64,
+        text: String,
+        spans: Vec<(Range<usize>, Hsla)>,
+        foreground: Hsla,
+    ) -> Self {
+        let line_ranges = compute_line_ranges(&text);
+        Self {
+            revision,
+            text,
+            spans,
+            line_ranges,
+            foreground,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MinimapRowsKey {
+    revision: u64,
+    foreground: [u32; 4],
+    use_display_map: bool,
+    display_map_version: usize,
+    display_row_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MinimapRasterKey {
+    rows_key: MinimapRowsKey,
+    visible_start: usize,
+    visible_end: usize,
+    left_bits: u64,
+    top_bits: u64,
+    width_bits: u64,
+    height_bits: u64,
+    scale_factor_bits: u64,
+    line_px_bits: u64,
+    char_advance_bits: u64,
+    minimap_scroll_bits: u64,
+    scroll_x_bits: u64,
+}
+
+fn hsla_bits(color: Hsla) -> [u32; 4] {
+    [
+        color.h.to_bits(),
+        color.s.to_bits(),
+        color.l.to_bits(),
+        color.a.to_bits(),
+    ]
+}
+
 #[derive(Default)]
 pub(crate) struct MinimapState {
     cached_revision: Option<u64>,
     cached_foreground: Option<Hsla>,
-    cached_display_map_version: Option<usize>,
-    cached_display_row_count: Option<usize>,
-    model: Option<Rc<MinimapModel>>,
+    source: Option<Rc<MinimapSource>>,
+    cached_rows_key: Option<MinimapRowsKey>,
+    cached_rows_start: usize,
+    cached_rows: VecDeque<Vec<MinimapLineRun>>,
+    cached_raster_key: Option<MinimapRasterKey>,
+    cached_quads: Vec<MinimapPixelQuad>,
     dragging: Rc<Cell<bool>>,
     drag_offset: Rc<Cell<f64>>,
     hovered: Rc<Cell<bool>>,
 }
 
 impl MinimapState {
-    pub(crate) fn update(
+    pub(crate) fn ensure_source(
         &mut self,
         revision: u64,
-        text: &str,
-        spans: &[(Range<usize>, Hsla)],
         foreground: Hsla,
-        display_map: &DisplayMap,
-    ) -> Rc<MinimapModel> {
-        let display_map_version = display_map.version();
-        let display_row_count = display_map.display_row_count();
+        build: impl FnOnce() -> (String, Vec<(Range<usize>, Hsla)>),
+    ) -> Rc<MinimapSource> {
         if self.cached_revision != Some(revision)
             || self.cached_foreground != Some(foreground)
-            || self.cached_display_map_version != Some(display_map_version)
-            || self.cached_display_row_count != Some(display_row_count)
+            || self.source.is_none()
         {
-            let (row_ranges, line_rows) = display_row_ranges(text, display_map)
-                .unwrap_or_else(|| plain_text_row_ranges(text));
-            self.model = Some(Rc::new(build_minimap_model(
-                text,
-                spans,
-                foreground,
-                &row_ranges,
-                line_rows,
+            let (text, spans) = build();
+            self.source = Some(Rc::new(MinimapSource::new(
+                revision, text, spans, foreground,
             )));
             self.cached_revision = Some(revision);
             self.cached_foreground = Some(foreground);
-            self.cached_display_map_version = Some(display_map_version);
-            self.cached_display_row_count = Some(display_row_count);
+            self.cached_rows_key = None;
+            self.cached_rows_start = 0;
+            self.cached_rows.clear();
+            self.cached_raster_key = None;
+            self.cached_quads.clear();
         }
-        self.model
+        self.source
             .as_ref()
             .cloned()
-            .expect("minimap model built before use")
+            .expect("minimap source built before use")
+    }
+
+    fn sync_visible_rows(
+        &mut self,
+        rows_key: MinimapRowsKey,
+        visible_rows: Range<usize>,
+        source: &MinimapSource,
+        display_map: &DisplayMap,
+        use_display_map: bool,
+    ) {
+        let old_start = self.cached_rows_start;
+        let old_end = old_start + self.cached_rows.len();
+        if self.cached_rows_key != Some(rows_key)
+            || visible_rows.is_empty()
+            || visible_rows.end <= old_start
+            || visible_rows.start >= old_end
+        {
+            self.cached_rows.clear();
+            self.cached_rows_start = visible_rows.start;
+            self.cached_rows_key = Some(rows_key);
+            self.cached_rows.reserve(visible_rows.len());
+            let mut span_index = 0usize;
+            let mut last_byte_offset = usize::MAX;
+            for row in visible_rows {
+                self.cached_rows.push_back(compute_row_runs(
+                    row,
+                    source,
+                    display_map,
+                    use_display_map,
+                    &mut span_index,
+                    &mut last_byte_offset,
+                ));
+            }
+            return;
+        }
+
+        while self.cached_rows_start < visible_rows.start {
+            self.cached_rows.pop_front();
+            self.cached_rows_start += 1;
+        }
+        while self.cached_rows_start + self.cached_rows.len() > visible_rows.end {
+            self.cached_rows.pop_back();
+        }
+
+        if visible_rows.start < self.cached_rows_start {
+            let missing_start = visible_rows.start;
+            let missing_end = self.cached_rows_start;
+            let mut prefix = Vec::with_capacity(missing_end - missing_start);
+            let mut span_index = 0usize;
+            let mut last_byte_offset = usize::MAX;
+            for row in missing_start..missing_end {
+                prefix.push(compute_row_runs(
+                    row,
+                    source,
+                    display_map,
+                    use_display_map,
+                    &mut span_index,
+                    &mut last_byte_offset,
+                ));
+            }
+            for runs in prefix.into_iter().rev() {
+                self.cached_rows.push_front(runs);
+            }
+            self.cached_rows_start = missing_start;
+        }
+
+        let current_end = self.cached_rows_start + self.cached_rows.len();
+        if current_end < visible_rows.end {
+            let mut span_index = 0usize;
+            let mut last_byte_offset = usize::MAX;
+            for row in current_end..visible_rows.end {
+                self.cached_rows.push_back(compute_row_runs(
+                    row,
+                    source,
+                    display_map,
+                    use_display_map,
+                    &mut span_index,
+                    &mut last_byte_offset,
+                ));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_rasterized(
+        &mut self,
+        source: &MinimapSource,
+        display_map: &DisplayMap,
+        use_display_map: bool,
+        display_map_version: usize,
+        row_count: usize,
+        visible_rows: Range<usize>,
+        geometry: MinimapGeometry,
+        char_advance: f64,
+        scroll_x: f64,
+        left: f64,
+        top: f64,
+        width: f64,
+        area_height: f64,
+        scale_factor: f64,
+    ) {
+        let rows_key = MinimapRowsKey {
+            revision: source.revision,
+            foreground: hsla_bits(source.foreground),
+            use_display_map,
+            display_map_version,
+            display_row_count: row_count,
+        };
+        let raster_key = MinimapRasterKey {
+            rows_key,
+            visible_start: visible_rows.start,
+            visible_end: visible_rows.end,
+            left_bits: left.to_bits(),
+            top_bits: top.to_bits(),
+            width_bits: width.to_bits(),
+            height_bits: area_height.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            line_px_bits: geometry.line_px.to_bits(),
+            char_advance_bits: char_advance.to_bits(),
+            minimap_scroll_bits: geometry.minimap_scroll.to_bits(),
+            scroll_x_bits: scroll_x.to_bits(),
+        };
+        if self.cached_raster_key == Some(raster_key) {
+            return;
+        }
+
+        self.sync_visible_rows(
+            rows_key,
+            visible_rows.clone(),
+            source,
+            display_map,
+            use_display_map,
+        );
+
+        let row_height = geometry.line_px;
+        let inset = 3.0;
+        let content_left = left + inset;
+        let content_right = (left + width - inset).max(content_left);
+        let mut ink_rects = Vec::new();
+        if row_height > 0.0 {
+            for (offset, runs) in self.cached_rows.iter().enumerate() {
+                let row = self.cached_rows_start + offset;
+                let y = top + row as f64 * geometry.line_px - geometry.minimap_scroll;
+                for run in runs {
+                    if let Some((x, end)) = minimap_run_span(
+                        run.start,
+                        run.end,
+                        char_advance,
+                        geometry.scale,
+                        scroll_x,
+                        content_left,
+                        content_right,
+                    ) {
+                        ink_rects.push(MinimapInkRect {
+                            rect: MinimapRect {
+                                left: x,
+                                top: y + row_height * MINIMAP_INK_TOP,
+                                right: end,
+                                bottom: y + row_height * MINIMAP_INK_BOTTOM,
+                            },
+                            color: run.color,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.cached_quads = rasterize_minimap(
+            &ink_rects,
+            scale_factor,
+            MinimapRect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + area_height,
+            },
+        );
+        self.cached_raster_key = Some(raster_key);
     }
 }
 
+fn compute_row_runs(
+    row: usize,
+    source: &MinimapSource,
+    display_map: &DisplayMap,
+    use_display_map: bool,
+    span_index: &mut usize,
+    last_byte_offset: &mut usize,
+) -> Vec<MinimapLineRun> {
+    let range = if use_display_map {
+        display_row_range(row, source, display_map)
+            .unwrap_or_else(|| source.line_ranges.get(row).cloned())
+    } else {
+        source.line_ranges.get(row).cloned()
+    };
+    let Some(range) = range.filter(|range| !range.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(row_text) = source.text.get(range.clone()) else {
+        return Vec::new();
+    };
+    if range.start < *last_byte_offset {
+        *span_index = source
+            .spans
+            .partition_point(|(span, _)| span.end <= range.start);
+    }
+    *last_byte_offset = range.start;
+    build_row_runs(
+        row_text,
+        range.start,
+        &source.spans,
+        span_index,
+        source.foreground,
+    )
+}
+
+fn compute_line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            ranges.push(start..index);
+            start = index + 1;
+        }
+    }
+    ranges.push(start..text.len());
+    ranges
+}
+
+fn build_row_runs(
+    row_text: &str,
+    row_start: usize,
+    spans: &[(Range<usize>, Hsla)],
+    span_index: &mut usize,
+    foreground: Hsla,
+) -> Vec<MinimapLineRun> {
+    let mut runs = Vec::new();
+    let mut column = 0usize;
+    let mut previous: Option<(usize, usize, Hsla)> = None;
+    for (row_byte_offset, character) in row_text.char_indices() {
+        let byte_offset = row_start + row_byte_offset;
+        if character == '\t' {
+            column = ((column / 4) + 1) * 4;
+            continue;
+        }
+        if character.is_whitespace() {
+            column += 1;
+            continue;
+        }
+        while *span_index < spans.len() && spans[*span_index].0.end <= byte_offset {
+            *span_index += 1;
+        }
+        let color = spans
+            .get(*span_index)
+            .filter(|(range, _)| range.start <= byte_offset && byte_offset < range.end)
+            .map_or(foreground, |(_, color)| *color);
+        match previous.take() {
+            Some((start, end, previous_color)) if previous_color == color && end == column => {
+                previous = Some((start, column + 1, previous_color));
+            }
+            Some((start, end, previous_color)) => {
+                runs.push(MinimapLineRun {
+                    start: start as f64,
+                    end: end as f64,
+                    color: previous_color,
+                });
+                previous = Some((column, column + 1, color));
+            }
+            None => previous = Some((column, column + 1, color)),
+        }
+        column += 1;
+    }
+    if let Some((start, end, color)) = previous {
+        runs.push(MinimapLineRun {
+            start: start as f64,
+            end: end as f64,
+            color,
+        });
+    }
+    runs
+}
+
+#[cfg(test)]
 fn build_minimap_model(
     text: &str,
     spans: &[(Range<usize>, Hsla)],
@@ -109,117 +449,37 @@ fn build_minimap_model(
         let Some(row_text) = text.get(range.clone()) else {
             continue;
         };
-        let mut column = 0usize;
-        let mut previous: Option<(usize, usize, usize, Hsla)> = None;
-        for (row_byte_offset, character) in row_text.char_indices() {
-            let byte_offset = range.start + row_byte_offset;
-            if character == '\t' {
-                column = ((column / 4) + 1) * 4;
-                continue;
-            }
-            if character.is_whitespace() {
-                column += 1;
-                continue;
-            }
-            while span_index < spans.len() && spans[span_index].0.end <= byte_offset {
-                span_index += 1;
-            }
-            let color = spans
-                .get(span_index)
-                .filter(|(range, _)| range.start <= byte_offset && byte_offset < range.end)
-                .map_or(foreground, |(_, color)| *color);
-            match previous.take() {
-                Some((_, start, end, previous_color))
-                    if previous_color == color && end == column =>
-                {
-                    previous = Some((row_index, start, column + 1, previous_color));
-                }
-                Some((_, start, end, previous_color)) => {
-                    rows[row_index].push(MinimapLineRun {
-                        start: start as f64,
-                        end: end as f64,
-                        color: previous_color,
-                    });
-                    previous = Some((row_index, column, column + 1, color));
-                }
-                None => previous = Some((row_index, column, column + 1, color)),
-            }
-            column += 1;
-        }
-        if let Some((_, start, end, color)) = previous {
-            rows[row_index].push(MinimapLineRun {
-                start: start as f64,
-                end: end as f64,
-                color,
-            });
-        }
+        rows[row_index] =
+            build_row_runs(row_text, range.start, spans, &mut span_index, foreground);
     }
 
     MinimapModel { rows, line_rows }
 }
 
-fn display_row_ranges(text: &str, display_map: &DisplayMap) -> Option<DisplayRowRanges> {
+fn display_row_range(
+    row: usize,
+    source: &MinimapSource,
+    display_map: &DisplayMap,
+) -> Option<Option<Range<usize>>> {
     let display_row_count = display_map.display_row_count();
-    if display_row_count == 0 {
+    if display_row_count == 0 || row >= display_row_count {
         return None;
     }
-
-    let lines = text.split('\n').collect::<Vec<_>>();
-    let mut line_ranges = Vec::with_capacity(lines.len());
-    let mut line_start = 0;
-    for (line_index, line) in lines.iter().enumerate() {
-        let line_end = line_start + line.len();
-        line_ranges.push(line_start..line_end);
-        line_start = line_end + usize::from(line_index + 1 < lines.len());
+    if display_map.is_spacer_row(row) {
+        return Some(None);
     }
 
-    let mut row_ranges = Vec::with_capacity(display_row_count);
-    for row in 0..display_row_count {
-        if display_map.is_spacer_row(row) {
-            row_ranges.push(None);
-            continue;
-        }
-
-        let line = display_map.display_row_to_buffer_line(row);
-        let line_range = line_ranges.get(line)?.clone();
-        let start = display_map.display_row_column_to_offset(row, 0);
-        if start < line_range.start || start > line_range.end || start > text.len() {
-            return None;
-        }
-        let next_row_same_line = ((row + 1)..display_row_count).find(|&next_row| {
-            !display_map.is_spacer_row(next_row)
-                && display_map.display_row_to_buffer_line(next_row) == line
-        });
-        let end = if let Some(next_row) = next_row_same_line {
-            display_map.display_row_column_to_offset(next_row, 0)
-        } else {
-            line_range.end
-        };
-        if end < start || end > line_range.end || end > text.len() {
-            return None;
-        }
-        row_ranges.push(Some(start..end));
+    let line = display_map.display_row_to_buffer_line(row);
+    let line_range = source.line_ranges.get(line)?;
+    let start = display_map.display_row_column_to_offset(row, 0);
+    if start < line_range.start || start > line_range.end || start > source.text.len() {
+        return None;
     }
-
-    let line_rows = (0..lines.len())
-        .map(|line| display_map.buffer_line_to_display_row(line))
-        .collect();
-    Some((row_ranges, line_rows))
-}
-
-type DisplayRowRanges = (Vec<Option<Range<usize>>>, Vec<usize>);
-
-fn plain_text_row_ranges(text: &str) -> (Vec<Option<Range<usize>>>, Vec<usize>) {
-    let lines = text.split('\n').collect::<Vec<_>>();
-    let mut ranges = Vec::with_capacity(lines.len());
-    let mut line_rows = Vec::with_capacity(lines.len());
-    let mut offset = 0;
-    for (line_index, line) in lines.iter().enumerate() {
-        ranges.push(Some(offset..offset + line.len()));
-        line_rows.push(line_index);
-        offset += line.len() + usize::from(line_index + 1 < lines.len());
+    let end = display_map.display_row_column_to_offset(row, line_range.end - start);
+    if end < start || end > line_range.end || end > source.text.len() {
+        return None;
     }
-    (ranges, line_rows)
+    Some(Some(start..end))
 }
 
 fn minimap_run_span(
@@ -267,6 +527,15 @@ struct MinimapPixelAccumulation {
     alpha: f64,
 }
 
+struct ClippedInkRect {
+    rect: MinimapRect,
+    color: Rgba,
+    first_y: i64,
+    end_y: i64,
+    first_x: i64,
+    end_x: i64,
+}
+
 fn rasterize_minimap(
     rects: &[MinimapInkRect],
     scale_factor: f64,
@@ -292,42 +561,106 @@ fn rasterize_minimap(
         return Vec::new();
     }
 
-    let clipped_rects = rects
-        .iter()
-        .filter_map(|ink| {
-            let rect = ink.rect;
-            if ![rect.left, rect.top, rect.right, rect.bottom]
-                .into_iter()
-                .all(f64::is_finite)
-            {
-                return None;
-            }
-            let clipped = MinimapRect {
-                left: rect.left.max(clip.left),
-                top: rect.top.max(clip.top),
-                right: rect.right.min(clip.right),
-                bottom: rect.bottom.min(clip.bottom),
-            };
-            (clipped.right > clipped.left && clipped.bottom > clipped.top)
-                .then(|| (clipped, ink.color.to_rgb()))
-        })
-        .collect::<Vec<_>>();
+    let mut clipped_rects = Vec::with_capacity(rects.len());
+    let mut sorted = true;
+    let mut prev_first_y = i64::MIN;
+    for ink in rects {
+        let rect = ink.rect;
+        if ![rect.left, rect.top, rect.right, rect.bottom]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            continue;
+        }
+        let clipped = MinimapRect {
+            left: rect.left.max(clip.left),
+            top: rect.top.max(clip.top),
+            right: rect.right.min(clip.right),
+            bottom: rect.bottom.min(clip.bottom),
+        };
+        if clipped.right <= clipped.left || clipped.bottom <= clipped.top {
+            continue;
+        }
+        let first_y = ((clipped.top * scale_factor).floor() as i64).max(min_y);
+        let end_y = ((clipped.bottom * scale_factor).ceil() as i64).min(max_y);
+        let first_x = ((clipped.left * scale_factor).floor() as i64).max(min_x);
+        let end_x = ((clipped.right * scale_factor).ceil() as i64).min(max_x);
+        if first_y >= end_y || first_x >= end_x {
+            continue;
+        }
+        if first_y < prev_first_y {
+            sorted = false;
+        }
+        prev_first_y = first_y;
+        clipped_rects.push(ClippedInkRect {
+            rect: clipped,
+            color: ink.color.to_rgb(),
+            first_y,
+            end_y,
+            first_x,
+            end_x,
+        });
+    }
+
+    if clipped_rects.is_empty() {
+        return Vec::new();
+    }
+    if !sorted {
+        clipped_rects.sort_by_key(|item| item.first_y);
+    }
 
     let mut quads = Vec::new();
-    for pixel_y in min_y..max_y {
+    let mut pixels = vec![MinimapPixelAccumulation::default(); pixel_width];
+    let mut active: Vec<usize> = Vec::new();
+    let mut next_rect = 0usize;
+    let mut pixel_y = min_y;
+
+    while pixel_y < max_y {
+        if active.is_empty() {
+            if next_rect >= clipped_rects.len() {
+                break;
+            }
+            pixel_y = pixel_y.max(clipped_rects[next_rect].first_y);
+            if pixel_y >= max_y {
+                break;
+            }
+        }
+        while next_rect < clipped_rects.len() && clipped_rects[next_rect].first_y <= pixel_y {
+            if clipped_rects[next_rect].end_y > pixel_y {
+                active.push(next_rect);
+            }
+            next_rect += 1;
+        }
+        if active.is_empty() {
+            pixel_y += 1;
+            continue;
+        }
+
         let pixel_top = pixel_y as f64 / scale_factor;
         let pixel_bottom = (pixel_y + 1) as f64 / scale_factor;
-        let mut pixels = vec![MinimapPixelAccumulation::default(); pixel_width];
+        let mut min_touched = pixel_width;
+        let mut max_touched = 0usize;
 
-        for (rect, color) in &clipped_rects {
+        for &rect_idx in &active {
+            let item = &clipped_rects[rect_idx];
+            let rect = item.rect;
             let overlap_top = rect.top.max(pixel_top);
             let overlap_bottom = rect.bottom.min(pixel_bottom);
             if overlap_bottom <= overlap_top {
                 continue;
             }
-            let first_x = ((rect.left * scale_factor).floor() as i64).max(min_x);
-            let end_x = ((rect.right * scale_factor).ceil() as i64).min(max_x);
-            for pixel_x in first_x..end_x {
+            let color = item.color;
+            let y_coverage = (overlap_bottom - overlap_top) * scale_factor;
+            let alpha_clamped = f64::from(color.a.clamp(0.0, 1.0));
+            let r = f64::from(color.r);
+            let g = f64::from(color.g);
+            let b = f64::from(color.b);
+            let start_col = (item.first_x - min_x) as usize;
+            let end_col = (item.end_x - min_x) as usize;
+            min_touched = min_touched.min(start_col);
+            max_touched = max_touched.max(end_col);
+
+            for pixel_x in item.first_x..item.end_x {
                 let pixel_left = pixel_x as f64 / scale_factor;
                 let pixel_right = (pixel_x + 1) as f64 / scale_factor;
                 let overlap_left = rect.left.max(pixel_left);
@@ -336,74 +669,85 @@ fn rasterize_minimap(
                     continue;
                 }
 
-                let coverage = ((overlap_right - overlap_left)
-                    * scale_factor
-                    * (overlap_bottom - overlap_top)
-                    * scale_factor)
+                let coverage = ((overlap_right - overlap_left) * scale_factor * y_coverage)
                     .clamp(0.0, 1.0);
-                let weight = coverage * f64::from(color.a.clamp(0.0, 1.0));
+                let weight = coverage * alpha_clamped;
                 let pixel = &mut pixels[(pixel_x - min_x) as usize];
-                pixel.red += f64::from(color.r) * weight;
-                pixel.green += f64::from(color.g) * weight;
-                pixel.blue += f64::from(color.b) * weight;
+                pixel.red += r * weight;
+                pixel.green += g * weight;
+                pixel.blue += b * weight;
                 pixel.coverage += coverage;
                 pixel.alpha += weight;
             }
         }
 
-        let quantized = pixels
-            .into_iter()
-            .map(|pixel| {
-                if pixel.alpha <= 0.0 {
-                    return None;
-                }
-                let alpha = (pixel.coverage.min(1.0)
-                    * (pixel.alpha / pixel.coverage)
-                    * MINIMAP_INK_DENSITY)
-                    .clamp(0.0, 1.0);
-                let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let color = Rgba {
-                    r: f32::from(channel(pixel.red / pixel.alpha)) / 255.0,
-                    g: f32::from(channel(pixel.green / pixel.alpha)) / 255.0,
-                    b: f32::from(channel(pixel.blue / pixel.alpha)) / 255.0,
-                    a: f32::from(channel(alpha)) / 255.0,
-                };
-                let key = [
-                    channel(pixel.red / pixel.alpha),
-                    channel(pixel.green / pixel.alpha),
-                    channel(pixel.blue / pixel.alpha),
-                    channel(alpha),
-                ];
-                Some((key, Hsla::from(color)))
-            })
-            .collect::<Vec<_>>();
+        if min_touched < max_touched {
+            let mut run_start: Option<usize> = None;
+            let mut run_key: [u8; 4] = [0; 4];
+            let mut run_color = Hsla::default();
 
-        let mut run_start: Option<usize> = None;
-        let mut run_color: Option<[u8; 4]> = None;
-        for index in 0..=quantized.len() {
-            let current = quantized.get(index).and_then(Option::as_ref);
-            let key = current.map(|(key, _)| *key);
-            if run_start.is_some() && key != run_color {
-                let start = run_start.take().expect("run start exists");
-                let color = quantized[start].as_ref().expect("run color exists").1;
+            for (offset, slot) in pixels[min_touched..max_touched].iter_mut().enumerate() {
+                let index = min_touched + offset;
+                let pixel = std::mem::take(slot);
+                let current = if pixel.alpha > 0.0 {
+                    let alpha = (pixel.coverage.min(1.0)
+                        * (pixel.alpha / pixel.coverage)
+                        * MINIMAP_INK_DENSITY)
+                        .clamp(0.0, 1.0);
+                    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    Some([
+                        channel(pixel.red / pixel.alpha),
+                        channel(pixel.green / pixel.alpha),
+                        channel(pixel.blue / pixel.alpha),
+                        channel(alpha),
+                    ])
+                } else {
+                    None
+                };
+
+                if let Some(start) = run_start
+                    && current != Some(run_key)
+                {
+                    quads.push(MinimapPixelQuad {
+                        rect: MinimapRect {
+                            left: (min_x + start as i64) as f64 / scale_factor,
+                            top: pixel_top,
+                            right: (min_x + index as i64) as f64 / scale_factor,
+                            bottom: pixel_bottom,
+                        },
+                        color: run_color,
+                    });
+                    run_start = None;
+                }
+                if run_start.is_none()
+                    && let Some(key) = current
+                {
+                    run_start = Some(index);
+                    run_key = key;
+                    run_color = Hsla::from(Rgba {
+                        r: f32::from(key[0]) / 255.0,
+                        g: f32::from(key[1]) / 255.0,
+                        b: f32::from(key[2]) / 255.0,
+                        a: f32::from(key[3]) / 255.0,
+                    });
+                }
+            }
+            if let Some(start) = run_start {
                 quads.push(MinimapPixelQuad {
                     rect: MinimapRect {
                         left: (min_x + start as i64) as f64 / scale_factor,
-                        top: pixel_y as f64 / scale_factor,
-                        right: (min_x + index as i64) as f64 / scale_factor,
+                        top: pixel_top,
+                        right: (min_x + max_touched as i64) as f64 / scale_factor,
                         bottom: pixel_bottom,
                     },
-                    color,
+                    color: run_color,
                 });
-                run_color = None;
-            }
-            if run_start.is_none()
-                && let Some((key, _)) = current
-            {
-                run_start = Some(index);
-                run_color = Some(*key);
             }
         }
+
+        let next_y = pixel_y + 1;
+        active.retain(|&idx| clipped_rects[idx].end_y > next_y);
+        pixel_y = next_y;
     }
 
     quads
@@ -494,12 +838,8 @@ pub(crate) struct Minimap {
     id: ElementId,
     editor: Entity<EditorState>,
     smooth: Rc<RefCell<SmoothScrollState>>,
-    model: Rc<MinimapModel>,
-    line_height: f64,
+    source: Rc<MinimapSource>,
     char_advance: f64,
-    content_height: f64,
-    viewport_height: f64,
-    scroll_y: f64,
     markers: Vec<(usize, Hsla)>,
     background: Hsla,
     track: Hsla,
@@ -516,12 +856,8 @@ impl Minimap {
         id: impl Into<ElementId>,
         editor: &Entity<EditorState>,
         smooth: &Rc<RefCell<SmoothScrollState>>,
-        model: Rc<MinimapModel>,
-        line_height: f64,
+        source: Rc<MinimapSource>,
         char_advance: f64,
-        content_height: f64,
-        viewport_height: f64,
-        scroll_y: f64,
         markers: Vec<(usize, Hsla)>,
         background: Hsla,
         track: Hsla,
@@ -534,12 +870,8 @@ impl Minimap {
             id: id.into(),
             editor: editor.clone(),
             smooth: smooth.clone(),
-            model,
-            line_height,
+            source,
             char_advance,
-            content_height,
-            viewport_height,
-            scroll_y,
             markers,
             background,
             track,
@@ -604,14 +936,76 @@ impl Element for Minimap {
     ) {
         self.child.paint(window, cx);
         let area_height = f64::from(f32::from(bounds.size.height));
-        let geometry = MinimapGeometry::new(
-            area_height,
-            MINIMAP_SCALE,
-            self.line_height,
-            self.content_height,
-            self.viewport_height,
-            self.scroll_y,
-        );
+        let left = f64::from(f32::from(bounds.left()));
+        let top = f64::from(f32::from(bounds.top()));
+        let width = f64::from(f32::from(bounds.size.width));
+        let scale_factor = f64::from(window.scale_factor());
+
+        let (geometry, marker_rows) = {
+            let editor_state = self.editor.read(cx);
+            let line_height = f64::from(f32::from(
+                editor_state
+                    .line_height()
+                    .unwrap_or_else(|| window.line_height()),
+            ));
+            let content_height = editor_state.content_height_f64();
+            let viewport_height = f64::from(f32::from(editor_state.input_bounds().size.height));
+            let scroll_y = editor_state.scroll_y_f64();
+            let scroll_x = f64::from(f32::from(editor_state.scroll_offset().x));
+            let geometry = MinimapGeometry::new(
+                area_height,
+                MINIMAP_SCALE,
+                line_height,
+                content_height,
+                viewport_height,
+                scroll_y,
+            );
+            let display_map = editor_state.display_map();
+            let display_row_count = display_map.display_row_count();
+            let use_display_map =
+                display_row_count > 0 && display_map.text().len() == self.source.text.len();
+            let row_count = if use_display_map {
+                display_row_count
+            } else {
+                self.source.line_ranges.len()
+            };
+            let visible_rows = geometry.visible_rows(row_count);
+            self.state.borrow_mut().ensure_rasterized(
+                &self.source,
+                display_map,
+                use_display_map,
+                display_map.version(),
+                row_count,
+                visible_rows.clone(),
+                geometry,
+                self.char_advance,
+                scroll_x,
+                left,
+                top,
+                width,
+                area_height,
+                scale_factor,
+            );
+            let buffer_line_count = display_map.buffer_line_count();
+            let marker_rows = self
+                .markers
+                .iter()
+                .filter_map(|&(line, color)| {
+                    let row = if use_display_map {
+                        if line < buffer_line_count {
+                            display_map.buffer_line_to_display_row(line)
+                        } else {
+                            row_count.saturating_sub(1)
+                        }
+                    } else {
+                        line.min(row_count.saturating_sub(1))
+                    };
+                    visible_rows.contains(&row).then_some((row, color))
+                })
+                .collect::<Vec<_>>();
+            (geometry, marker_rows)
+        };
+
         window.paint_quad(fill(bounds, self.background));
         if geometry.slider.is_some() {
             window.paint_quad(fill(
@@ -623,74 +1017,31 @@ impl Element for Minimap {
             ));
         }
 
-        let visible_rows = geometry.visible_rows(self.model.rows.len());
-        let left = f64::from(f32::from(bounds.left()));
-        let top = f64::from(f32::from(bounds.top()));
-        let width = f64::from(f32::from(bounds.size.width));
         let row_height = geometry.line_px;
-        let inset = 3.0;
-        let content_left = left + inset;
-        let content_right = (left + width - inset).max(content_left);
-        let scroll_x = f64::from(f32::from(self.editor.read(cx).scroll_offset().x));
-        let mut ink_rects = Vec::new();
-        for row in visible_rows.clone() {
-            let y = top + row as f64 * geometry.line_px - geometry.minimap_scroll;
-            for run in &self.model.rows[row] {
-                if let Some((x, end)) = minimap_run_span(
-                    run.start,
-                    run.end,
-                    self.char_advance,
-                    geometry.scale,
-                    scroll_x,
-                    content_left,
-                    content_right,
-                )
-                .filter(|_| row_height > 0.0)
-                {
-                    ink_rects.push(MinimapInkRect {
-                        rect: MinimapRect {
-                            left: x,
-                            top: y + row_height * MINIMAP_INK_TOP,
-                            right: end,
-                            bottom: y + row_height * MINIMAP_INK_BOTTOM,
-                        },
-                        color: run.color,
-                    });
-                }
-            }
-        }
-        for quad in rasterize_minimap(
-            &ink_rects,
-            f64::from(window.scale_factor()),
-            MinimapRect {
-                left,
-                top,
-                right: left + width,
-                bottom: top + area_height,
-            },
-        ) {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(quad.rect.left as f32), px(quad.rect.top as f32)),
-                    size(
-                        px((quad.rect.right - quad.rect.left) as f32),
-                        px((quad.rect.bottom - quad.rect.top) as f32),
-                    ),
-                ),
-                quad.color,
-            ));
-        }
-        for (row, color) in &self.markers {
-            if visible_rows.contains(row) {
-                let y = top + *row as f64 * geometry.line_px - geometry.minimap_scroll;
+        {
+            let state = self.state.borrow();
+            for quad in &state.cached_quads {
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(px((left + width - 6.0) as f32), px(y as f32)),
-                        size(px(4.0), px(row_height as f32)),
+                        point(px(quad.rect.left as f32), px(quad.rect.top as f32)),
+                        size(
+                            px((quad.rect.right - quad.rect.left) as f32),
+                            px((quad.rect.bottom - quad.rect.top) as f32),
+                        ),
                     ),
-                    *color,
+                    quad.color,
                 ));
             }
+        }
+        for (row, color) in marker_rows {
+            let y = top + row as f64 * geometry.line_px - geometry.minimap_scroll;
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px((left + width - 6.0) as f32), px(y as f32)),
+                    size(px(4.0), px(row_height as f32)),
+                ),
+                color,
+            ));
         }
         if let Some((slider_top, slider_height)) = geometry.slider {
             let is_active = self.state.borrow().dragging.get() || self.state.borrow().hovered.get();
@@ -1031,5 +1382,182 @@ mod tests {
         assert_eq!(model.rows[0][0].start, 1.0);
         assert_eq!(model.rows[0][0].end, 2.0);
         assert_eq!(model.row_for_line(1), 3);
+    }
+
+    #[test]
+    fn ensure_source_caches_by_revision_and_foreground() {
+        let mut state = super::MinimapState::default();
+        let fg1 = hsla(0.0, 0.0, 0.9, 1.0);
+        let fg2 = hsla(0.0, 0.0, 0.1, 1.0);
+        let mut calls = 0usize;
+
+        let first = state.ensure_source(1, fg1, || {
+            calls += 1;
+            ("abc\ndef".to_owned(), Vec::new())
+        });
+        let second = state.ensure_source(1, fg1, || {
+            calls += 1;
+            ("should not run".to_owned(), Vec::new())
+        });
+        assert_eq!(calls, 1);
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
+
+        let third = state.ensure_source(2, fg1, || {
+            calls += 1;
+            ("updated".to_owned(), Vec::new())
+        });
+        assert_eq!(calls, 2);
+        assert!(!std::rc::Rc::ptr_eq(&first, &third));
+
+        let fourth = state.ensure_source(2, fg2, || {
+            calls += 1;
+            ("updated".to_owned(), Vec::new())
+        });
+        assert_eq!(calls, 3);
+        assert!(!std::rc::Rc::ptr_eq(&third, &fourth));
+    }
+
+    #[test]
+    fn rasterizer_handles_unsorted_rects_and_stays_fast_for_dense_hidpi_minimap() {
+        let unsorted = rasterize_minimap(
+            &[
+                ink_rect(0.0, 5.0, 2.0, 6.0, hsla(0.3, 0.8, 0.5, 1.0)),
+                ink_rect(0.0, 1.0, 2.0, 2.0, hsla(0.0, 0.8, 0.5, 1.0)),
+                ink_rect(1.0, 1.0, 3.0, 2.0, hsla(0.6, 0.8, 0.5, 1.0)),
+            ],
+            1.0,
+            minimap_clip(0.0, 0.0, 4.0, 8.0),
+        );
+        let sorted = rasterize_minimap(
+            &[
+                ink_rect(0.0, 1.0, 2.0, 2.0, hsla(0.0, 0.8, 0.5, 1.0)),
+                ink_rect(1.0, 1.0, 3.0, 2.0, hsla(0.6, 0.8, 0.5, 1.0)),
+                ink_rect(0.0, 5.0, 2.0, 6.0, hsla(0.3, 0.8, 0.5, 1.0)),
+            ],
+            1.0,
+            minimap_clip(0.0, 0.0, 4.0, 8.0),
+        );
+        assert_eq!(unsorted, sorted);
+
+        let color_a = hsla(0.5, 0.8, 0.5, 1.0);
+        let color_b = hsla(0.1, 0.8, 0.5, 1.0);
+        let mut dense = Vec::with_capacity(500 * 10);
+        let line_px = 20.0 * MINIMAP_SCALE;
+        for row in 0..500 {
+            let y = row as f64 * line_px;
+            for token in 0..10 {
+                let left = 3.0 + token as f64 * 7.5;
+                dense.push(ink_rect(
+                    left,
+                    y + line_px * 0.2,
+                    left + 6.0,
+                    y + line_px * 0.8,
+                    if token % 2 == 0 { color_a } else { color_b },
+                ));
+            }
+        }
+        let start = std::time::Instant::now();
+        let quads = rasterize_minimap(&dense, 2.0, minimap_clip(0.0, 0.0, 90.0, 800.0));
+        let elapsed = start.elapsed();
+        assert!(!quads.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "rasterizing dense HiDPI minimap took too long: {elapsed:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn display_row_range_partitions_wrapped_lines_accurately(cx: &mut gpui_kit::TestAppContext) {
+        let mut text = String::new();
+        for i in 0..100 {
+            text.push_str(&format!(
+                "line {i:03} with enough words to soft-wrap across multiple display rows inside a narrow editor\n"
+            ));
+        }
+        text.push_str("final line");
+
+        let source = super::MinimapSource::new(1, text.clone(), Vec::new(), hsla(0.0, 0.0, 1.0, 1.0));
+        let (display_row_count, reconstructed) = cx.update(|cx| {
+            let mut map = gpui_kit::base::input::DisplayMap::new(
+                gpui_kit::font("Ubuntu Mono"),
+                gpui_kit::px(14.0),
+                Some(gpui_kit::px(180.0)),
+            );
+            let rope = gpui_kit::base::input::Rope::from(text.as_str());
+            map.set_text(&rope, cx);
+            let count = map.display_row_count();
+            assert!(
+                count > source.line_ranges.len(),
+                "expected lines to wrap into more display rows than buffer lines"
+            );
+            let mut by_line: Vec<String> = vec![String::new(); source.line_ranges.len()];
+            for row in 0..count {
+                let range = super::display_row_range(row, &source, &map)
+                    .expect("valid display row range")
+                    .expect("no spacer rows");
+                let line = map.display_row_to_buffer_line(row);
+                by_line[line].push_str(&source.text[range]);
+            }
+            (count, by_line.join("\n"))
+        });
+        assert!(display_row_count > 100);
+        assert_eq!(reconstructed, text);
+    }
+
+    #[gpui_kit::test]
+    fn sync_visible_rows_slides_window_and_invalidates_on_rewrap(cx: &mut gpui_kit::TestAppContext) {
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("line_{i:02} alpha beta gamma delta epsilon\n"));
+        }
+        let fg = hsla(0.0, 0.0, 1.0, 1.0);
+        let source = super::MinimapSource::new(1, text.clone(), Vec::new(), fg);
+        cx.update(|cx| {
+            let mut map = gpui_kit::base::input::DisplayMap::new(
+                gpui_kit::font("Ubuntu Mono"),
+                gpui_kit::px(14.0),
+                Some(gpui_kit::px(160.0)),
+            );
+            let rope = gpui_kit::base::input::Rope::from(text.as_str());
+            map.set_text(&rope, cx);
+            let count = map.display_row_count();
+            assert!(count >= 40);
+
+            let mut state = super::MinimapState::default();
+            let make_key = |m: &gpui_kit::base::input::DisplayMap| super::MinimapRowsKey {
+                revision: 1,
+                foreground: super::hsla_bits(fg),
+                use_display_map: true,
+                display_map_version: m.version(),
+                display_row_count: m.display_row_count(),
+            };
+
+            let key = make_key(&map);
+            let expected_row = |row: usize, m: &gpui_kit::base::input::DisplayMap| {
+                let mut span_index = 0;
+                let mut last_offset = usize::MAX;
+                super::compute_row_runs(row, &source, m, true, &mut span_index, &mut last_offset)
+            };
+
+            for window in [5..15, 10..20, 7..17, 25..35] {
+                state.sync_visible_rows(key, window.clone(), &source, &map, true);
+                assert_eq!(state.cached_rows_start, window.start);
+                assert_eq!(state.cached_rows.len(), window.len());
+                for (offset, row) in window.enumerate() {
+                    assert_eq!(state.cached_rows[offset], expected_row(row, &map));
+                }
+            }
+
+            // Rewrap to a different width and verify cache invalidation updates rows.
+            map.on_layout_changed(Some(gpui_kit::px(90.0)), cx);
+            let new_key = make_key(&map);
+            assert_ne!(new_key, key);
+            state.sync_visible_rows(new_key, 0..10, &source, &map, true);
+            assert_eq!(state.cached_rows_start, 0);
+            assert_eq!(state.cached_rows.len(), 10);
+            for (row, actual) in state.cached_rows.iter().enumerate() {
+                assert_eq!(actual, &expected_row(row, &map));
+            }
+        });
     }
 }

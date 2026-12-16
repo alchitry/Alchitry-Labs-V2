@@ -4537,3 +4537,73 @@ fn line_wrap_toggles_for_editor_and_build_log_and_persists(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn resizing_wrapped_editor_and_build_log_with_minimap_stays_fast(cx: &mut TestAppContext) {
+    use crate::workspace::ToggleEditorLineWrap;
+
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let mut source = String::from("module alchitry_top (input clk, output led[8]) {\n    always {\n");
+    for line in 0..1_200 {
+        source.push_str(&format!(
+            "        // wrapped comment line {line:04} with enough text to wrap across multiple visual rows when resized narrowly\n"
+        ));
+    }
+    source.push_str("        led = 8b0\n    }\n}\n");
+    fs::write(&top_path, &source).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.job_output.borrow_mut() = (0..1_200)
+                .map(|line| {
+                    format!(
+                        "INFO: step {line:04} synthesizing module with a long diagnostic message that wraps across rows"
+                    )
+                })
+                .collect();
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+        let output_dock = shell.read(cx).output_dock_area.clone();
+        output_dock.update(cx, |area, cx| {
+            area.select_panel(output_id, window, cx);
+        });
+        window.render_frame(cx);
+        let editor = shell.read(cx).editor_panels[0]
+            .panel
+            .read(cx)
+            .editor
+            .clone();
+        window.focus(&editor.focus_handle(cx), cx);
+        window.dispatch_action(Box::new(ToggleEditorLineWrap), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("editor-minimap").is_some());
+        assert!(window.try_find("build-log-minimap").is_some());
+    })
+    .unwrap();
+
+    let measure_resizes = |cx: &mut TestAppContext| {
+        let start = std::time::Instant::now();
+        for width in [960., 820., 680., 900., 740., 1040.] {
+            cx.simulate_window_resize(window_handle.into(), size(px(width), px(720.)));
+            cx.update_window(window_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+        start.elapsed()
+    };
+
+    let minimap_elapsed = measure_resizes(cx);
+    assert!(
+        minimap_elapsed < std::time::Duration::from_secs(2),
+        "resizing with line-wrap + minimap took too long: {minimap_elapsed:?}"
+    );
+}

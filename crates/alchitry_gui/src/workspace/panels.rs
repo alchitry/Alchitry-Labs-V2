@@ -470,6 +470,7 @@ pub(crate) struct OutputPanel {
     minimap_state: Rc<RefCell<MinimapState>>,
     minimap_revision: u64,
     decorations: TextDecorationCollection,
+    last_decoration_colors: Option<(Hsla, Hsla)>,
     last_header_text: String,
     last_job_text: String,
     #[cfg(test)]
@@ -507,6 +508,7 @@ impl OutputPanel {
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
             minimap_revision: 0,
             decorations,
+            last_decoration_colors: None,
             last_header_text: String::new(),
             last_job_text: String::new(),
             #[cfg(test)]
@@ -540,8 +542,19 @@ impl OutputPanel {
     }
 
     fn synchronize_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let decoration_colors = (cx.theme().danger, cx.theme().warning);
+        if self.last_header_text.is_empty()
+            && self.last_decoration_colors == Some(decoration_colors)
+            && job_output_matches_text(&self.shared.job_output.borrow(), &self.last_job_text)
+        {
+            return;
+        }
         let (header_text, job_text, decorations) = self.build_output_content(cx);
         if header_text == self.last_header_text && job_text == self.last_job_text {
+            if self.last_decoration_colors != Some(decoration_colors) {
+                self.decorations.set(decorations, cx);
+                self.last_decoration_colors = Some(decoration_colors);
+            }
             return;
         }
         let full_text = format!("{header_text}{job_text}");
@@ -649,6 +662,7 @@ impl OutputPanel {
             }
         }
         self.decorations.set(decorations, cx);
+        self.last_decoration_colors = Some(decoration_colors);
         if self.last_job_text != job_text {
             self.minimap_revision = self.minimap_revision.wrapping_add(1);
         }
@@ -721,37 +735,22 @@ impl Render for OutputPanel {
         let font_size = cx.theme().font_size;
         let (minimap, minimap_width) = if scrollbar_style == ScrollbarStyle::Minimap {
             let foreground = cx.theme().foreground;
-            let spans = {
-                let mut spans = Vec::new();
-                let mut offset = 0;
-                let lines = self.last_job_text.split('\n').collect::<Vec<_>>();
-                for (line_index, line) in lines.iter().enumerate() {
-                    if let Some(color) = log_line_color(line, cx) {
-                        spans.push((offset..offset + line.len(), color));
+            let last_job_text = &self.last_job_text;
+            let source = self.minimap_state.borrow_mut().ensure_source(
+                self.minimap_revision,
+                foreground,
+                || {
+                    let mut spans = Vec::new();
+                    let mut offset = 0;
+                    for line in last_job_text.split('\n') {
+                        if let Some(color) = log_line_color(line, cx) {
+                            spans.push((offset..offset + line.len(), color));
+                        }
+                        offset += line.len() + 1;
                     }
-                    offset += line.len() + usize::from(line_index + 1 < lines.len());
-                }
-                spans
-            };
-            let (model, line_height, content_height, viewport_height, scroll_y) = {
-                let state = self.editor.read(cx);
-                let model = self.minimap_state.borrow_mut().update(
-                    self.minimap_revision,
-                    &self.last_job_text,
-                    &spans,
-                    foreground,
-                    state.display_map(),
-                );
-                (
-                    model,
-                    f64::from(f32::from(
-                        state.line_height().unwrap_or_else(|| window.line_height()),
-                    )),
-                    state.content_height_f64(),
-                    f64::from(f32::from(state.input_bounds().size.height)),
-                    state.scroll_y_f64(),
-                )
-            };
+                    (last_job_text.clone(), spans)
+                },
+            );
             let text_system = window.text_system();
             let font_id = text_system.resolve_font(&font(font_family.clone()));
             let char_advance =
@@ -764,12 +763,8 @@ impl Render for OutputPanel {
                 "build-log-minimap",
                 &self.editor,
                 &self.smooth_scroll,
-                model,
-                line_height,
+                source,
                 char_advance,
-                content_height,
-                viewport_height,
-                scroll_y,
                 Vec::new(),
                 cx.theme().background,
                 cx.theme().muted.alpha(0.28),
@@ -832,6 +827,32 @@ impl Render for OutputPanel {
     }
 }
 
+fn job_output_matches_text(lines: &[String], text: &str) -> bool {
+    if lines.is_empty() {
+        return text.is_empty();
+    }
+    let expected_len: usize = lines.iter().map(String::len).sum::<usize>() + lines.len() - 1;
+    if expected_len != text.len() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            if bytes.get(offset) != Some(&b'\n') {
+                return false;
+            }
+            offset += 1;
+        }
+        let end = offset + line.len();
+        if &bytes[offset..end] != line.as_bytes() {
+            return false;
+        }
+        offset = end;
+    }
+    offset == bytes.len()
+}
+
 fn log_line_color(line: &str, cx: &App) -> Option<Hsla> {
     let trimmed = line.trim_start();
     if trimmed.starts_with("ERROR") || trimmed.starts_with("Job failed") {
@@ -861,4 +882,30 @@ fn adjust_selection_for_edit(
     let start = shift(range.start).min(new_len);
     let end = shift(range.end).clamp(start, new_len);
     start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::job_output_matches_text;
+
+    #[test]
+    fn job_output_matches_text_checks_empty_single_and_multiline_logs() {
+        assert!(job_output_matches_text(&[], ""));
+        assert!(!job_output_matches_text(&[], "x"));
+        assert!(!job_output_matches_text(&[String::new()], "x"));
+        assert!(job_output_matches_text(&[String::new()], ""));
+        assert!(job_output_matches_text(&["alpha".to_owned()], "alpha"));
+        assert!(job_output_matches_text(
+            &["alpha".to_owned(), "beta".to_owned(), String::new()],
+            "alpha\nbeta\n"
+        ));
+        assert!(!job_output_matches_text(
+            &["alpha".to_owned(), "beta".to_owned()],
+            "alpha\ngamma"
+        ));
+        assert!(!job_output_matches_text(
+            &["a\nb".to_owned()],
+            "a\nb\n"
+        ));
+    }
 }

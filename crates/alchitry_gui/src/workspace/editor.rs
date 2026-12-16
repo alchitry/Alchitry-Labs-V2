@@ -382,18 +382,23 @@ impl EditorTabPanel {
     }
 
     pub(crate) fn synchronize_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
-            return;
+        let updated = {
+            let documents = self.shared.documents.borrow();
+            let Some(document) = documents.get(self.file) else {
+                return;
+            };
+            if document.revision == self.synced_revision {
+                return;
+            }
+            (document.revision, document.text.clone())
         };
-        if document.revision == self.synced_revision {
-            return;
-        }
-        self.synced_revision = document.revision;
+        let (revision, updated_text) = updated;
+        self.synced_revision = revision;
         let current = self.editor.read(cx).value().to_string();
-        if current == document.text {
+        if current == updated_text {
             return;
         }
-        let Some((range, replacement)) = minimal_text_edit(&current, &document.text) else {
+        let Some((range, replacement)) = minimal_text_edit(&current, &updated_text) else {
             return;
         };
         self.editor.update(cx, |state, cx| {
@@ -512,15 +517,13 @@ impl EditorTabPanel {
             .get(self.file)
             .map(|document| document.revision)
             .unwrap_or_default();
-        let (cursor, text) = {
-            let state = self.editor.read(cx);
-            (state.cursor(), state.value().to_string())
-        };
+        let cursor = self.editor.read(cx).cursor();
         let is_dark = cx.theme().is_dark();
         if self.last_bracket_state == Some((cursor, revision, is_dark)) {
             return;
         }
         self.last_bracket_state = Some((cursor, revision, is_dark));
+        let text = self.editor.read(cx).value().to_string();
         let Some((left, right)) = matching_bracket_pair(self.language_id, &text, cursor) else {
             self.bracket_decorations.clear(cx);
             return;
@@ -790,33 +793,26 @@ impl Render for EditorTabPanel {
             .editor_background
             .unwrap_or(cx.theme().background);
         let (minimap, minimap_width) = if scrollbar_style == ScrollbarStyle::Minimap {
-            let document = self.shared.documents.borrow().get(self.file).cloned();
-            let text = self.editor.read(cx).value().to_string();
-            let revision = document.map_or(self.synced_revision, |document| document.revision);
+            let revision = self
+                .shared
+                .documents
+                .borrow()
+                .get(self.file)
+                .map_or(self.synced_revision, |document| document.revision);
             let foreground = cx.theme().foreground;
-            let spans = language::highlight_code_block(self.language_id, &text)
-                .into_iter()
-                .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
-                .collect::<Vec<_>>();
-            let (model, line_height, content_height, viewport_height, scroll_y) = {
-                let state = self.editor.read(cx);
-                let model = self.minimap_state.borrow_mut().update(
-                    revision,
-                    &text,
-                    &spans,
-                    foreground,
-                    state.display_map(),
-                );
-                (
-                    model,
-                    f64::from(f32::from(
-                        state.line_height().unwrap_or_else(|| window.line_height()),
-                    )),
-                    state.content_height_f64(),
-                    f64::from(f32::from(state.input_bounds().size.height)),
-                    state.scroll_y_f64(),
-                )
-            };
+            let language_id = self.language_id;
+            let source = self.minimap_state.borrow_mut().ensure_source(
+                revision,
+                foreground,
+                || {
+                    let text = self.editor.read(cx).value().to_string();
+                    let spans = language::highlight_code_block(language_id, &text)
+                        .into_iter()
+                        .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
+                        .collect::<Vec<_>>();
+                    (text, spans)
+                },
+            );
             let text_system = window.text_system();
             let font_id = text_system.resolve_font(&font(mono_font_family.clone()));
             let char_advance = f64::from(f32::from(text_system.layout_width(
@@ -835,7 +831,7 @@ impl Render for EditorTabPanel {
                         Severity::Warning => theme.warning,
                         Severity::Info => theme.info,
                     };
-                    (model.row_for_line(line), color)
+                    (line, color)
                 })
                 .collect();
             let panel = cx.weak_entity();
@@ -846,12 +842,8 @@ impl Render for EditorTabPanel {
                 ("editor-minimap", entity_id),
                 &self.editor,
                 &self.smooth_scroll,
-                model,
-                line_height,
+                source,
                 char_advance,
-                content_height,
-                viewport_height,
-                scroll_y,
                 markers,
                 editor_background,
                 cx.theme().muted.alpha(0.28),
