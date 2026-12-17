@@ -1,6 +1,6 @@
 use alchitry_project::NewFileKind;
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::{Disableable, StyledExt, TestSupportExt},
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
@@ -47,19 +47,43 @@ impl NewFileDialog {
         name_input.update(cx, |input, cx| {
             input.set_value(default_name, window, cx);
         });
-        // Editing the name clears a stale error until the next Create attempt.
-        let name_subscription = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) && this.error.take().is_some() {
-                cx.notify();
-            }
-        });
-        Self {
+        // Keep validation state synchronized with the current name.
+        let name_subscription = cx.subscribe_in(
+            &name_input,
+            window,
+            |_, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let dialog_entity = cx.entity().downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = dialog_entity.update(cx, |dialog, cx| dialog.validate(cx));
+                    });
+                }
+            },
+        );
+        let dialog = Self {
             shell,
             main_window,
             kind,
             name_input,
             error: None,
             _name_subscription: name_subscription,
+        };
+        let dialog_entity = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            let _ = dialog_entity.update(cx, |dialog, cx| dialog.validate(cx));
+        });
+        dialog
+    }
+
+    fn validate(&mut self, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value().to_string();
+        let validation = self.shell.read_with(cx, |shell, _| {
+            shell.validate_new_file_name(self.kind, &name)
+        });
+        let error = validation.ok().and_then(Result::err);
+        if self.error != error {
+            self.error = error;
+            cx.notify();
         }
     }
 
@@ -162,6 +186,7 @@ impl Render for NewFileDialog {
                         Button::new("create-project-file")
                             .primary()
                             .label("Create")
+                            .disabled(has_error)
                             .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                     ),
             )

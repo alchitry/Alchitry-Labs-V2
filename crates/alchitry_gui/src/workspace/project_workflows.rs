@@ -256,6 +256,42 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let name = self.validate_new_file_name(kind, file_name)?;
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return Err("Open a project before adding files.".to_owned());
+        };
+        let relative = project_relative_file_path(kind, &name);
+        let module_name = Path::new(&name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("new_module");
+        let contents = match kind {
+            NewFileKind::Lucid => format!("module {module_name} () {{\n}}\n"),
+            NewFileKind::SystemVerilog => format!("module {module_name};\nendmodule\n"),
+            NewFileKind::Acf => "// Pin and clock constraints\n".to_owned(),
+            NewFileKind::PythonTest => {
+                "import cocotb\n\n\n@cocotb.test()\nasync def test_placeholder(dut):\n    assert dut is not None\n".to_owned()
+            }
+        };
+        let path = create_project_file(&project_path, relative, kind, &contents)
+            .map_err(|error| format!("Could not create project file: {error}"))?;
+        *self.shared.status.borrow_mut() = format!("Created {}", path.display());
+        self.refresh_project_preserving_overlays(window, cx, Some(path));
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn validate_new_file_name(
+        &self,
+        kind: NewFileKind,
+        file_name: &str,
+    ) -> Result<String, String> {
         let name = normalize_new_file_name(file_name, kind)?;
         let Some(project_path) = self
             .shared
@@ -267,6 +303,12 @@ impl WorkspaceShell {
             return Err("Open a project before adding files.".to_owned());
         };
         let relative = project_relative_file_path(kind, &name);
+        if project_path
+            .parent()
+            .is_some_and(|root| root.join(&relative).exists())
+        {
+            return Err(format!("A file named '{name}' already exists."));
+        }
         let module_name = Path::new(&name)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -283,20 +325,7 @@ impl WorkspaceShell {
                 "A module named '{module_name}' already exists in the project."
             ));
         }
-        let contents = match kind {
-            NewFileKind::Lucid => format!("module {module_name} () {{\n}}\n"),
-            NewFileKind::SystemVerilog => format!("module {module_name};\nendmodule\n"),
-            NewFileKind::Acf => "// Pin and clock constraints\n".to_owned(),
-            NewFileKind::PythonTest => {
-                "import cocotb\n\n\n@cocotb.test()\nasync def test_placeholder(dut):\n    assert dut is not None\n".to_owned()
-            }
-        };
-        let path = create_project_file(&project_path, relative, kind, &contents)
-            .map_err(|error| format!("Could not create project file: {error}"))?;
-        *self.shared.status.borrow_mut() = format!("Created {}", path.display());
-        self.refresh_project_preserving_overlays(window, cx, Some(path));
-        cx.notify();
-        Ok(())
+        Ok(name)
     }
 
     pub(crate) fn start_rename_file(

@@ -466,10 +466,9 @@ impl ProjectPanel {
                         .context_menu(move |menu| {
                             build_new_file_menu(menu, category_copy, action_context.clone())
                         });
+                let item = if *is_root { item.no_icon() } else { item };
                 if let Some(subtitle) = subtitle {
                     item.secondary_label(format!("- {subtitle}"), text_color.alpha(0.5))
-                        .bold(false)
-                        .large(false)
                 } else {
                     item
                 }

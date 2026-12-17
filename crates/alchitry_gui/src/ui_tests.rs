@@ -703,6 +703,13 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
     cx: &mut TestAppContext,
 ) {
     let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/wrapper.luc",
+        NewFileKind::Lucid,
+        "module unique_module () {\n}\n",
+    )
+    .unwrap();
     let (window_handle, shell) = workspace(cx);
     let (source_file, source_path, original_text) = cx
         .update_window(window_handle.into(), |_, window, cx| {
@@ -913,7 +920,13 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
             "ctrl"
         };
         window.press(&format!("{mod_key}-a"), cx);
-        window.input("created_module", cx);
+        window.input("wrapper", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(duplicate_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-file-error").is_some());
         window.click("create-project-file", cx);
         window.render_frame(cx);
         assert!(window.try_find("new-file-error").is_some());
@@ -979,6 +992,12 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
             window.click("new-file-name-input", cx);
             window.press(&format!("{mod_key}-a"), cx);
             window.input(name, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(dialog, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("new-file-error").is_some());
             window.click("create-project-file", cx);
             window.render_frame(cx);
             assert!(window.try_find("new-file-error").is_some());
@@ -992,16 +1011,26 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     }
     // Editing the name clears the error.
     cx.update_window(dialog, |_, window, cx| {
-        window.input("x", cx);
+        window.press(&format!("{mod_key}-a"), cx);
+        window.input("valid_name", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("new-file-error").is_none());
     })
     .unwrap();
-    cx.run_until_parked();
     // The module name must also be unique across the project's source files.
     cx.update_window(dialog, |_, window, cx| {
         window.press(&format!("{mod_key}-a"), cx);
         window.input("unique_module", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-file-error").is_some());
         window.click("create-project-file", cx);
         window.render_frame(cx);
         assert!(window.try_find("new-file-error").is_some());

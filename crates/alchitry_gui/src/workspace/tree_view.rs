@@ -558,6 +558,7 @@ impl<V: 'static> TreeView<V> {
                     .flex_1()
                     .truncate()
                     .text_color(color)
+                    .font_normal()
                     .child(label.clone()),
             );
         }
