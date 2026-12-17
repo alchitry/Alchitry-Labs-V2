@@ -356,10 +356,7 @@ impl SmoothScrollEditor {
         self
     }
 
-    pub(crate) fn editor_style(
-        mut self,
-        editor_style: EditorStyle,
-    ) -> Self {
+    pub(crate) fn editor_style(mut self, editor_style: EditorStyle) -> Self {
         self.editor_style = Some(editor_style);
         self
     }

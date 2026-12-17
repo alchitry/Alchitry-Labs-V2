@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ToolSettings {
+    #[serde(default)]
+    pub theme: ThemeMode,
     pub vivado_path: Option<PathBuf>,
     pub icecube_path: Option<PathBuf>,
     pub icecube_license: Option<PathBuf>,
@@ -29,6 +31,7 @@ pub(crate) struct ToolSettings {
 impl Default for ToolSettings {
     fn default() -> Self {
         Self {
+            theme: ThemeMode::default(),
             vivado_path: None,
             icecube_path: None,
             icecube_license: None,
@@ -41,6 +44,14 @@ impl Default for ToolSettings {
             build_log_scrollbar: ScrollbarStyle::Minimap,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,7 +287,8 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use super::{
-        Artix7Backend, Ice40Backend, LineWrapTarget, ScrollbarStyle, SettingsStore, ToolSettings,
+        Artix7Backend, Ice40Backend, LineWrapTarget, ScrollbarStyle, SettingsStore, ThemeMode,
+        ToolSettings,
     };
 
     #[test]
@@ -309,6 +321,7 @@ mod tests {
         let settings_path = root.join("config").join("gui_settings.json");
         let mut store = SettingsStore::load_from(settings_path.clone());
         let saved = ToolSettings {
+            theme: ThemeMode::Light,
             vivado_path: Some(vivado_dir.clone()),
             icecube_path: Some(icecube_dir.clone()),
             icecube_license: Some(license.clone()),
@@ -382,6 +395,7 @@ mod tests {
             reloaded.settings().last_project,
             Some(PathBuf::from("/tmp/demo.alp"))
         );
+        assert_eq!(reloaded.settings().theme, ThemeMode::Dark);
 
         let _ = fs::remove_dir_all(root);
     }

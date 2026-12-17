@@ -903,9 +903,6 @@ mod tests {
             &["alpha".to_owned(), "beta".to_owned()],
             "alpha\ngamma"
         ));
-        assert!(!job_output_matches_text(
-            &["a\nb".to_owned()],
-            "a\nb\n"
-        ));
+        assert!(!job_output_matches_text(&["a\nb".to_owned()], "a\nb\n"));
     }
 }

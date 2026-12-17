@@ -449,8 +449,7 @@ fn build_minimap_model(
         let Some(row_text) = text.get(range.clone()) else {
             continue;
         };
-        rows[row_index] =
-            build_row_runs(row_text, range.start, spans, &mut span_index, foreground);
+        rows[row_index] = build_row_runs(row_text, range.start, spans, &mut span_index, foreground);
     }
 
     MinimapModel { rows, line_rows }
@@ -669,8 +668,8 @@ fn rasterize_minimap(
                     continue;
                 }
 
-                let coverage = ((overlap_right - overlap_left) * scale_factor * y_coverage)
-                    .clamp(0.0, 1.0);
+                let coverage =
+                    ((overlap_right - overlap_left) * scale_factor * y_coverage).clamp(0.0, 1.0);
                 let weight = coverage * alpha_clamped;
                 let pixel = &mut pixels[(pixel_x - min_x) as usize];
                 pixel.red += r * weight;
@@ -1476,7 +1475,8 @@ mod tests {
         }
         text.push_str("final line");
 
-        let source = super::MinimapSource::new(1, text.clone(), Vec::new(), hsla(0.0, 0.0, 1.0, 1.0));
+        let source =
+            super::MinimapSource::new(1, text.clone(), Vec::new(), hsla(0.0, 0.0, 1.0, 1.0));
         let (display_row_count, reconstructed) = cx.update(|cx| {
             let mut map = gpui_kit::base::input::DisplayMap::new(
                 gpui_kit::font("Ubuntu Mono"),
@@ -1505,7 +1505,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn sync_visible_rows_slides_window_and_invalidates_on_rewrap(cx: &mut gpui_kit::TestAppContext) {
+    fn sync_visible_rows_slides_window_and_invalidates_on_rewrap(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
         let mut text = String::new();
         for i in 0..40 {
             text.push_str(&format!("line_{i:02} alpha beta gamma delta epsilon\n"));

@@ -1,8 +1,7 @@
 use super::{
     actions::{
-        DarkTheme, EraseFlash, FormatDocument, LightTheme, LoadToFlash, LoadToRam, NewAcfFile,
-        NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile, OpenProject,
-        OpenSettings, SaveFiles, SaveProjectCopy,
+        NewAcfFile, NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile,
+        OpenProject, OpenSettings, SaveFiles, SaveProjectCopy,
     },
     alchitry_dialog::titlebar_close_button,
     shell::WorkspaceShell,
@@ -163,8 +162,6 @@ impl WorkspaceShell {
                                         .menu("New Python Testbench", Box::new(NewPythonTestbench))
                                         .separator()
                                         .menu("Settings…", Box::new(OpenSettings))
-                                        .menu("Dark Theme", Box::new(DarkTheme))
-                                        .menu("Light Theme", Box::new(LightTheme))
                                 }),
                             )
                             .child(
@@ -185,7 +182,7 @@ impl WorkspaceShell {
                                     Icon::default().path("alchitry/icons/cancel.svg"),
                                     "Cancel",
                                 )
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
                             )
                             .child(
                                 toolbar_action_button(
@@ -225,7 +222,7 @@ impl WorkspaceShell {
                                         this.start_load(LoadTarget::Erase, window, cx)
                                     },
                                 )),
-                            )
+                            ),
                     )
                     .child(
                         div()

@@ -1,4 +1,4 @@
-use crate::{jobs::LoadTarget, language, settings::LineWrapTarget};
+use crate::{jobs::LoadTarget, settings::LineWrapTarget};
 use alchitry_project::NewFileKind;
 use gpui_kit::base::input::ShowCompletions;
 use gpui_kit::*;
@@ -27,8 +27,6 @@ actions!(
         OpenSettings,
         FormatDocument,
         SplitEditorRight,
-        DarkTheme,
-        LightTheme,
         ToggleEditorLineWrap,
         ToggleBuildLogLineWrap
     ]
@@ -55,8 +53,6 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_split_editor_right))
-            .on_action(cx.listener(Self::on_dark_theme))
-            .on_action(cx.listener(Self::on_light_theme))
             .on_action(cx.listener(Self::on_toggle_editor_line_wrap))
             .on_action(cx.listener(Self::on_toggle_build_log_line_wrap))
     }
@@ -175,16 +171,6 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.split_editor(window, cx);
-    }
-
-    fn on_dark_theme(&mut self, _: &DarkTheme, _: &mut Window, cx: &mut Context<Self>) {
-        language::theme::LabsTheme::dark().apply(cx);
-        cx.refresh_windows();
-    }
-
-    fn on_light_theme(&mut self, _: &LightTheme, _: &mut Window, cx: &mut Context<Self>) {
-        language::theme::LabsTheme::light().apply(cx);
-        cx.refresh_windows();
     }
 }
 

@@ -35,7 +35,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Recursively collects files under `dir`, keyed by their `alchitry/`-namespaced
 /// path relative to the assets root, with the absolute path for `include_bytes!`.
-fn collect(root: &Path, dir: &Path, assets: &mut BTreeMap<String, PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+fn collect(
+    root: &Path,
+    dir: &Path,
+    assets: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {

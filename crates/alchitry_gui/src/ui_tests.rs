@@ -20,7 +20,7 @@ use crate::{
     jobs::{JobEvent, JobHandle},
     language,
     project::ProjectSession,
-    settings::{ScrollbarStyle, SettingsStore},
+    settings::{ScrollbarStyle, SettingsStore, ThemeMode},
     svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
     workspace::{BuildState, SplitEditorRight, WorkspaceShell, code_gutter_style},
 };
@@ -486,7 +486,9 @@ fn dialog_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
     let (main_window, shell) = workspace(cx);
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("open-settings", cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -582,7 +584,7 @@ fn titlebar_title_shows_version_and_avoids_buttons(cx: &mut TestAppContext) {
     cx.update_window(narrow_window.into(), |_, window, cx| {
         window.render_frame(cx);
         let title = window.find("titlebar-title").bounds();
-        let settings = window.find("open-settings").bounds();
+        let settings = window.find("application-menu").bounds();
         let minimize = window.find("minimize-window").bounds();
         assert!(
             title.left() >= settings.right(),
@@ -1220,14 +1222,16 @@ fn closing_all_file_tabs_restores_placeholder_and_reopening_replaces_it(cx: &mut
 }
 
 #[gpui_kit::test]
-fn project_creation_validation_and_theme_actions_are_visible(cx: &mut TestAppContext) {
+fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppContext) {
     let (window_handle, shell) = workspace(cx);
     cx.update(|cx| {
         gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(18.));
     });
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("new-project", cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("New Project");
+        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1289,13 +1293,32 @@ fn project_creation_validation_and_theme_actions_are_visible(cx: &mut TestAppCon
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.click("application-menu", cx);
-        let item = window.find_by_label("Light Theme");
-        assert!(item.visible());
+        assert!(window.try_find_by_label("Light Theme").is_none());
+        let item = window.find_by_label("Settings…");
         window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    let settings_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should open");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-theme", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-theme-dark").is_some());
+        assert!(window.try_find("settings-theme-light").is_some());
+        window.click("settings-theme-light", cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(cx.theme().background, gpui_kit::rgb(0xffffff).into());
+        assert_eq!(
+            shell.read(cx).settings_store.settings().theme,
+            ThemeMode::Light
+        );
     });
 }
 
@@ -1684,7 +1707,9 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
             open_project_for_ui_test(shell, project_path.clone(), window, cx);
         });
         window.render_frame(cx);
-        window.click("open-settings", cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
 
@@ -1779,7 +1804,9 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
 
     // Reopening repopulates saved fields; Clear remains local until Save.
     cx.update_window(main_window.into(), |_, window, cx| {
-        window.click("open-settings", cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -3240,7 +3267,9 @@ fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppC
             editor.read(cx).scroll_y_f64() < before,
             "clicking the editor minimap should move the editor viewport"
         );
-        window.click("open-settings", cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();

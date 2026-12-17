@@ -801,18 +801,17 @@ impl Render for EditorTabPanel {
                 .map_or(self.synced_revision, |document| document.revision);
             let foreground = cx.theme().foreground;
             let language_id = self.language_id;
-            let source = self.minimap_state.borrow_mut().ensure_source(
-                revision,
-                foreground,
-                || {
-                    let text = self.editor.read(cx).value().to_string();
-                    let spans = language::highlight_code_block(language_id, &text)
-                        .into_iter()
-                        .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
-                        .collect::<Vec<_>>();
-                    (text, spans)
-                },
-            );
+            let source =
+                self.minimap_state
+                    .borrow_mut()
+                    .ensure_source(revision, foreground, || {
+                        let text = self.editor.read(cx).value().to_string();
+                        let spans = language::highlight_code_block(language_id, &text)
+                            .into_iter()
+                            .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
+                            .collect::<Vec<_>>();
+                        (text, spans)
+                    });
             let text_system = window.text_system();
             let font_id = text_system.resolve_font(&font(mono_font_family.clone()));
             let char_advance = f64::from(f32::from(text_system.layout_width(

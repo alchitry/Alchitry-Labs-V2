@@ -1,6 +1,6 @@
 use gpui_kit::{Context, Render, Window, *};
 
-use crate::settings::LineWrapTarget;
+use crate::settings::{LineWrapTarget, ThemeMode};
 
 use super::{
     alchitry_dialog::{AlchitryDialogOptions, open_alchitry_dialog},
@@ -15,7 +15,7 @@ impl WorkspaceShell {
         let settings = self.settings_store.settings().clone();
         self.open_dialog(
             AlchitryDialogOptions::new("Settings")
-                .default_size(size(px(760.), px(520.)))
+                .default_size(size(px(1000.), px(750.)))
                 .min_size(size(px(480.), px(360.))),
             window,
             cx,
@@ -121,7 +121,13 @@ impl WorkspaceShell {
         let build_log_line_wrap = updated.build_log_line_wrap;
         let editor_scrollbar = updated.editor_scrollbar;
         let build_log_scrollbar = updated.build_log_scrollbar;
+        let theme = updated.theme;
         self.settings_store.update(updated)?;
+        match theme {
+            ThemeMode::Dark => crate::language::theme::LabsTheme::dark().apply(cx),
+            ThemeMode::Light => crate::language::theme::LabsTheme::light().apply(cx),
+        }
+        cx.refresh_windows();
         self.apply_line_wrap(LineWrapTarget::Editor, editor_line_wrap, window, cx);
         self.apply_line_wrap(LineWrapTarget::BuildLog, build_log_line_wrap, window, cx);
         self.shared.editor_scrollbar.set(editor_scrollbar);

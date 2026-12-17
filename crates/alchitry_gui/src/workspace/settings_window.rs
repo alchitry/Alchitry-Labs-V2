@@ -17,16 +17,16 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::settings::{
-    ScrollbarStyle, ToolSettings, clean_input_path, icecube_license_status, icecube_status,
-    vivado_status,
+    ScrollbarStyle, ThemeMode, ToolSettings, clean_input_path, icecube_license_status,
+    icecube_status, vivado_status,
 };
 use crate::toolchain_manager::{
     Component, ToolchainAction, ToolchainEvent, ToolchainInstall, ToolchainManager,
     ToolchainProgress, ToolchainSnapshot,
 };
 
-use super::tree_view::{TreeItem, TreeView, TreeViewState};
 use super::shell::WorkspaceShell;
+use super::tree_view::{TreeItem, TreeView, TreeViewState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingsSection {
@@ -35,12 +35,14 @@ enum SettingsSection {
     OpenSource,
     LineWrap,
     Scrollbars,
+    Theme,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingsGroup {
     Toolchains,
     Editor,
+    Appearance,
 }
 
 impl SettingsGroup {
@@ -48,6 +50,7 @@ impl SettingsGroup {
         match self {
             Self::Toolchains => "settings-group-toolchains",
             Self::Editor => "settings-group-editor",
+            Self::Appearance => "settings-group-appearance",
         }
     }
 }
@@ -65,6 +68,7 @@ pub(crate) struct SettingsWindow {
     build_log_line_wrap: bool,
     editor_scrollbar: ScrollbarStyle,
     build_log_scrollbar: ScrollbarStyle,
+    theme: ThemeMode,
     cu_open_source_build: bool,
     au_pt_open_source_build: bool,
     toolchain_manager: ToolchainManager,
@@ -138,6 +142,7 @@ impl SettingsWindow {
             build_log_line_wrap: settings.build_log_line_wrap,
             editor_scrollbar: settings.editor_scrollbar,
             build_log_scrollbar: settings.build_log_scrollbar,
+            theme: settings.theme,
             cu_open_source_build: settings.cu_open_source_build,
             au_pt_open_source_build: settings.au_pt_open_source_build,
             toolchain_manager,
@@ -311,6 +316,7 @@ impl SettingsWindow {
             build_log_line_wrap: self.build_log_line_wrap,
             editor_scrollbar: self.editor_scrollbar,
             build_log_scrollbar: self.build_log_scrollbar,
+            theme: self.theme,
             ..self.base_settings.clone()
         };
         let shell = self.shell.clone();
@@ -339,6 +345,7 @@ impl SettingsWindow {
             SettingsSection::OpenSource => "settings-section-open-source",
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
+            SettingsSection::Theme => "settings-section-theme",
         };
         TreeItem::leaf(id, id, label)
             .no_icon()
@@ -392,6 +399,11 @@ impl SettingsWindow {
                         self.section_tree_item(SettingsSection::LineWrap, "Line Wrapping"),
                         self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
                     ],
+                ),
+                self.render_tree_group(
+                    SettingsGroup::Appearance,
+                    "Appearance",
+                    vec![self.section_tree_item(SettingsSection::Theme, "Theme")],
                 ),
             ],
             Self::tree_state_mut,
@@ -1038,6 +1050,41 @@ impl SettingsWindow {
                             ),
                     );
             }
+            SettingsSection::Theme => {
+                form = form
+                    .child(section_description(
+                        "Choose the application color theme.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                Radio::new("settings-theme-dark")
+                                    .label("Dark")
+                                    .checked(self.theme == ThemeMode::Dark)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        if *checked {
+                                            this.theme = ThemeMode::Dark;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Radio::new("settings-theme-light")
+                                    .label("Light")
+                                    .checked(self.theme == ThemeMode::Light)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        if *checked {
+                                            this.theme = ThemeMode::Light;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    );
+            }
         }
 
         if let Some(error) = &self.error {
@@ -1058,6 +1105,7 @@ impl SettingsWindow {
             SettingsSection::OpenSource => "Open Source Toolchain",
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
+            SettingsSection::Theme => "Theme",
         }
     }
 
@@ -1118,68 +1166,66 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("settings-navigation")
-                            .w(px(208.))
-                            .flex_shrink_0()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().tab_active)
-                            .child(self.render_toolchains_tree(window, cx)),
-                    )
-                    .child(
-                        div()
-                            .id("settings-content")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scrollbar()
-                                    .child(self.render_settings_form(cx)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .gap_2()
-                                    .px_6()
-                                    .py_3()
-                                    .border_t_1()
-                                    .border_color(cx.theme().border)
-                                    .child(
-                                        Button::new("cancel-settings")
-                                            .outline()
-                                            .label("Cancel")
-                                            .on_click(cx.listener(|_, _, window, _| {
-                                                window.remove_window();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("save-settings")
-                                            .primary()
-                                            .label("Save")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+        div().size_full().flex().flex_col().child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("settings-navigation")
+                        .w(px(208.))
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().tab_active)
+                        .child(self.render_toolchains_tree(window, cx)),
+                )
+                .child(
+                    div()
+                        .id("settings-content")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .child(self.render_settings_form(cx)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .px_6()
+                                .py_3()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    Button::new("cancel-settings")
+                                        .outline()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|_, _, window, _| {
+                                            window.remove_window();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("save-settings")
+                                        .primary()
+                                        .label("Save")
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.save(window, cx)
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
+                                            }),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
     }
 }
 

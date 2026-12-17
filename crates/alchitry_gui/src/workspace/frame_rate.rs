@@ -150,7 +150,10 @@ mod tests {
         let start = Instant::now();
         let mut tracker = FrameRateTracker::default();
         tracker.record_render(start, Duration::from_millis(5));
-        tracker.record_render(start + Duration::from_millis(10), Duration::from_millis(120));
+        tracker.record_render(
+            start + Duration::from_millis(10),
+            Duration::from_millis(120),
+        );
         tracker.record_render(start + Duration::from_millis(20), Duration::from_millis(8));
 
         assert_eq!(
@@ -173,7 +176,10 @@ mod tests {
         let start = Instant::now();
         let mut tracker = FrameRateTracker::default();
         tracker.record_render(start, Duration::from_millis(100));
-        tracker.record_render(start + Duration::from_millis(250), Duration::from_millis(300));
+        tracker.record_render(
+            start + Duration::from_millis(250),
+            Duration::from_millis(300),
+        );
 
         assert_eq!(
             tracker.longest_render_time(start + Duration::from_millis(499)),

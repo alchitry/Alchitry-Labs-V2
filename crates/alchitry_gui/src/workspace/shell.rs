@@ -9,7 +9,7 @@ use crate::{
     jobs::JobControl,
     language,
     project::ProjectSession,
-    settings::{LineWrapTarget, SettingsStore},
+    settings::{LineWrapTarget, SettingsStore, ThemeMode},
 };
 use alchitry_build::read_build_reports;
 use alchitry_diagnostics::FileId;
@@ -95,6 +95,10 @@ impl WorkspaceShell {
                 SettingsStore::load_default()
             }
         };
+        match settings_store.settings().theme {
+            ThemeMode::Dark => language::theme::LabsTheme::dark().apply(cx),
+            ThemeMode::Light => language::theme::LabsTheme::light().apply(cx),
+        }
         let shared = SharedWorkspace {
             session: Rc::new(RefCell::new(None)),
             documents: Rc::new(RefCell::new(DocumentStore::default())),
@@ -846,7 +850,10 @@ impl Render for WorkspaceShell {
                         .child(frame_time)
                 }),
         )
-        .child(RenderTimeRecorder::new(self.frame_rate.clone(), render_start))
+        .child(RenderTimeRecorder::new(
+            self.frame_rate.clone(),
+            render_start,
+        ))
         .when(dialog_modal_blocked, |this| {
             this.child(
                 div()
