@@ -5,7 +5,8 @@ use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
-    NewFileKind, create_project_file, delete_project_file, rename_project_file, save_project_as,
+    Language, NewFileKind, create_project_file, delete_project_file, rename_project_file,
+    save_project_as,
 };
 use gpui_kit::{Context, Focusable as _, Window};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
@@ -270,6 +271,18 @@ impl WorkspaceShell {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("new_module");
+        if matches!(kind, NewFileKind::Lucid)
+            && self.shared.documents.borrow().iter().any(|document| {
+                matches!(document.language, Language::Lucid | Language::SystemVerilog)
+                    && declared_module_names(&document.text)
+                        .iter()
+                        .any(|name| name == &module_name)
+            })
+        {
+            return Err(format!(
+                "A module named '{module_name}' already exists in the project."
+            ));
+        }
         let contents = match kind {
             NewFileKind::Lucid => format!("module {module_name} () {{\n}}\n"),
             NewFileKind::SystemVerilog => format!("module {module_name};\nendmodule\n"),
@@ -602,6 +615,14 @@ fn normalize_new_file_name(value: &str, kind: NewFileKind) -> Result<String, Str
     {
         return Err("Use a name starting with a letter or underscore, followed by letters, digits, or underscores.".to_owned());
     }
+    if matches!(kind, NewFileKind::Lucid)
+        && !stem
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_lowercase())
+    {
+        return Err("Lucid module names must start with a lowercase letter.".to_owned());
+    }
     if matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
@@ -632,6 +653,69 @@ fn normalize_new_file_name(value: &str, kind: NewFileKind) -> Result<String, Str
     Ok(format!("{stem}.{extension}"))
 }
 
+fn declared_module_names(text: &str) -> Vec<String> {
+    fn is_start(byte: u8) -> bool {
+        byte.is_ascii_alphabetic() || byte == b'_'
+    }
+    fn is_character(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    let bytes = text.as_bytes();
+    let mut names = Vec::new();
+    let mut previous = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        match (bytes[index], bytes.get(index + 1)) {
+            (b'/', Some(b'/')) => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                previous = None;
+            }
+            (b'/', Some(b'*')) => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                previous = None;
+            }
+            (b'"', _) => {
+                index += 1;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => index += 2,
+                        b'"' => {
+                            index += 1;
+                            break;
+                        }
+                        _ => index += 1,
+                    }
+                }
+                previous = None;
+            }
+            _ if is_start(bytes[index]) => {
+                let start = index;
+                while index < bytes.len() && is_character(bytes[index]) {
+                    index += 1;
+                }
+                let word = &text[start..index];
+                match previous {
+                    Some("module") => {
+                        names.push(word.to_owned());
+                        previous = None;
+                    }
+                    _ => previous = Some(word),
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    names
+}
+
 fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
     let folder = match kind {
         NewFileKind::Lucid | NewFileKind::SystemVerilog => "source",
@@ -643,16 +727,19 @@ fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_new_file_name, project_relative_file_path};
+    use super::{declared_module_names, normalize_new_file_name, project_relative_file_path};
     use alchitry_project::NewFileKind;
     use std::path::Path;
 
     #[test]
     fn new_file_names_are_validated_and_receive_the_kind_extension() {
         assert_eq!(
-            normalize_new_file_name("Counter", NewFileKind::Lucid).unwrap(),
-            "Counter.luc"
+            normalize_new_file_name("counter", NewFileKind::Lucid).unwrap(),
+            "counter.luc"
         );
+        assert!(normalize_new_file_name("Counter", NewFileKind::Lucid).is_err());
+        assert!(normalize_new_file_name("_counter", NewFileKind::Lucid).is_err());
+        assert!(normalize_new_file_name("Counter", NewFileKind::SystemVerilog).is_ok());
         assert_eq!(
             normalize_new_file_name("counter.sv", NewFileKind::SystemVerilog).unwrap(),
             "counter.sv"
@@ -662,6 +749,14 @@ mod tests {
         assert!(normalize_new_file_name("9bad", NewFileKind::SystemVerilog).is_err());
         assert!(normalize_new_file_name("bad.txt", NewFileKind::Acf).is_err());
         assert!(normalize_new_file_name("CON", NewFileKind::PythonTest).is_err());
+    }
+
+    #[test]
+    fn declared_module_names_skips_comments_and_strings() {
+        let text =
+            "// module commented_out\nmodule real_name (input clk) {\n    /* module hidden */\n}\n";
+        assert_eq!(declared_module_names(text), vec!["real_name".to_owned()]);
+        assert!(declared_module_names("module \"hidden\" (input clk) {}").is_empty());
     }
 
     #[test]

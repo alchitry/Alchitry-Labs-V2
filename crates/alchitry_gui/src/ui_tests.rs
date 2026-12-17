@@ -935,6 +935,88 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
 }
 
 #[gpui_kit::test]
+fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    // Register a Lucid file whose module name differs from its file name.
+    create_project_file(
+        &path,
+        "source/wrapper.luc",
+        NewFileKind::Lucid,
+        "module unique_module () {\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path.clone(), window, cx);
+            shell.create_new_file(NewFileKind::Lucid, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("new file dialog should open");
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    // Let the dialog fit itself to its content before any error is shown.
+    cx.update_window(dialog, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+    let fitted_size = cx
+        .update_window(dialog, |_, window, _| window.bounds().size)
+        .unwrap();
+    // The test platform records the fitted size without resizing the viewport, so apply it.
+    cx.simulate_window_resize(dialog, fitted_size);
+    cx.run_until_parked();
+    // Uppercase and underscore-prefixed names are not valid Lucid module names.
+    for name in ["Counter", "_counter"] {
+        cx.update_window(dialog, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("new-file-name-input", cx);
+            window.press(&format!("{mod_key}-a"), cx);
+            window.input(name, cx);
+            window.click("create-project-file", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("new-file-error").is_some());
+            // The dialog is sized up front to fit the error above the buttons.
+            assert_eq!(window.bounds().size, fitted_size);
+            let error = window.find("new-file-error").bounds();
+            let create = window.find("create-project-file").bounds();
+            assert!(error.bottom() <= create.top());
+        })
+        .unwrap();
+    }
+    // Editing the name clears the error.
+    cx.update_window(dialog, |_, window, cx| {
+        window.input("x", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-file-error").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // The module name must also be unique across the project's source files.
+    cx.update_window(dialog, |_, window, cx| {
+        window.press(&format!("{mod_key}-a"), cx);
+        window.input("unique_module", cx);
+        window.click("create-project-file", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-file-error").is_some());
+        window.click("cancel-create-file", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    let source_dir = path.parent().unwrap().join("source");
+    assert!(!source_dir.join("Counter.luc").exists());
+    assert!(!source_dir.join("_counter.luc").exists());
+    assert!(!source_dir.join("unique_module.luc").exists());
+}
+
+#[gpui_kit::test]
 fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
     cx: &mut TestAppContext,
 ) {

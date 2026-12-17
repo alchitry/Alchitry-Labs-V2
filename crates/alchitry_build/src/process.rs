@@ -321,7 +321,7 @@ mod tests {
 
         assert!(status.success());
         assert!(lines.iter().any(|line| line == "last stdout"));
-        assert!(lines.iter().any(|line| line == "stderr: last stderr"));
+        assert!(lines.iter().any(|line| line == "last stderr"));
     }
 
     #[cfg(unix)]

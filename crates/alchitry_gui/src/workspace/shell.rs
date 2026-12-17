@@ -40,14 +40,6 @@ use super::{
 /// A dull red that flags the frame time indicator when a frame was dropped.
 const DROPPED_FRAME_COLOR: Hsla = hsla(0.0, 0.45, 0.45, 1.0);
 
-fn modal_blocker_tint(background: Hsla, is_dark: bool) -> Hsla {
-    if is_dark {
-        hsla(0.0, 0.0, 1.0, 0.14)
-    } else {
-        background.alpha(0.35)
-    }
-}
-
 pub(crate) struct EditorTabEntry {
     pub(crate) panel: Entity<EditorTabPanel>,
     _subscription: Subscription,
@@ -878,10 +870,7 @@ impl Render for WorkspaceShell {
                     .rounded_tr(radii.top_right)
                     .rounded_bl(radii.bottom_left)
                     .rounded_br(radii.bottom_right)
-                    .bg(modal_blocker_tint(
-                        cx.theme().background,
-                        cx.theme().is_dark(),
-                    ))
+                    .bg(cx.theme().foreground.alpha(0.05))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -918,24 +907,4 @@ pub(crate) fn run() {
             })
             .detach_and_log_err(cx);
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::modal_blocker_tint;
-    use gpui_kit::hsla;
-
-    #[gpui_kit::test]
-    fn modal_blocker_tint_varies_by_theme(_cx: &mut gpui_kit::TestAppContext) {
-        let background = hsla(0.0, 0.0, 0.1, 1.0);
-
-        assert_eq!(
-            modal_blocker_tint(background, true),
-            hsla(0.0, 0.0, 1.0, 0.14)
-        );
-        assert_eq!(
-            modal_blocker_tint(background, false),
-            background.alpha(0.35)
-        );
-    }
 }

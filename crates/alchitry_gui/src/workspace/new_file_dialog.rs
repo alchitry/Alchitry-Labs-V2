@@ -4,12 +4,22 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
     },
     *,
 };
 
 use super::shell::WorkspaceShell;
+
+/// Width of the dialog content, fixed so error messages wrap instead of widening the dialog.
+const DIALOG_WIDTH: Pixels = px(480.);
+/// Line height of the error message; the dialog reserves room for two lines up front so it is
+/// sized to fit an error before one is shown.
+const ERROR_LINE_HEIGHT: Rems = rems(1.25);
+const ERROR_LINES: f32 = 2.;
+/// Matches the width and opacity of the theme's focus ring.
+const ERROR_RING_WIDTH: Pixels = px(3.);
+const ERROR_RING_OPACITY: f32 = 0.5;
 
 pub(crate) struct NewFileDialog {
     shell: WeakEntity<WorkspaceShell>,
@@ -17,6 +27,7 @@ pub(crate) struct NewFileDialog {
     kind: NewFileKind,
     name_input: Entity<InputState>,
     error: Option<String>,
+    _name_subscription: Subscription,
 }
 
 impl NewFileDialog {
@@ -36,12 +47,19 @@ impl NewFileDialog {
         name_input.update(cx, |input, cx| {
             input.set_value(default_name, window, cx);
         });
+        // Editing the name clears a stale error until the next Create attempt.
+        let name_subscription = cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.error.take().is_some() {
+                cx.notify();
+            }
+        });
         Self {
             shell,
             main_window,
             kind,
             name_input,
             error: None,
+            _name_subscription: name_subscription,
         }
     }
 
@@ -70,7 +88,40 @@ impl Render for NewFileDialog {
             NewFileKind::Acf => ("New constraint file", ".acf"),
             NewFileKind::PythonTest => ("New Python testbench", ".py"),
         };
-        let mut form = div()
+        let has_error = self.error.is_some();
+        let mut input = Input::new(&self.name_input).id("new-file-name-input");
+        if has_error {
+            input = input.focus_bordered(false).border_color(cx.theme().danger);
+        }
+        let mut name_field = div().relative().child(input);
+        if has_error {
+            name_field = name_field.child(
+                div()
+                    .absolute()
+                    .top(-ERROR_RING_WIDTH)
+                    .left(-ERROR_RING_WIDTH)
+                    .right(-ERROR_RING_WIDTH)
+                    .bottom(-ERROR_RING_WIDTH)
+                    .border(ERROR_RING_WIDTH)
+                    .border_color(cx.theme().danger.alpha(ERROR_RING_OPACITY))
+                    .rounded(cx.theme().radius + ERROR_RING_WIDTH),
+            );
+        }
+        let mut error_area = div()
+            .text_sm()
+            .line_height(ERROR_LINE_HEIGHT)
+            .min_h(ERROR_LINE_HEIGHT * ERROR_LINES);
+        if let Some(error) = &self.error {
+            error_area = error_area.child(
+                div()
+                    .id("new-file-error")
+                    .test_support()
+                    .aria_label(error.clone())
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        let form = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -84,20 +135,11 @@ impl Render for NewFileDialog {
                         "The file will be created in its project folder with {extension}."
                     )),
             )
-            .child(Input::new(&self.name_input).id("new-file-name-input"));
-        if let Some(error) = &self.error {
-            form = form.child(
-                div()
-                    .id("new-file-error")
-                    .test_support()
-                    .aria_label(error.clone())
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
-        }
+            .child(name_field)
+            .child(error_area);
         div()
             .size_full()
+            .min_w(DIALOG_WIDTH)
             .flex()
             .flex_col()
             .child(div().flex_1().min_h_0().child(form))

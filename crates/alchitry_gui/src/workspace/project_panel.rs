@@ -156,6 +156,7 @@ enum TreeNode {
         name: String,
         category: Option<CategoryKind>,
         is_root: bool,
+        subtitle: Option<String>,
         children: Vec<TreeNode>,
     },
     File(FileNodeData),
@@ -192,6 +193,7 @@ fn finalize_folder(
             name: name.clone(),
             category,
             is_root: false,
+            subtitle: None,
             children,
         };
         if name == "Components" {
@@ -312,6 +314,7 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
             name: CategoryKind::Sources.title().to_owned(),
             category: Some(CategoryKind::Sources),
             is_root: false,
+            subtitle: None,
             children: finalize_folder("group:Sources", sources, Some(CategoryKind::Sources)),
         },
         TreeNode::Folder {
@@ -319,6 +322,7 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
             name: CategoryKind::Constraints.title().to_owned(),
             category: Some(CategoryKind::Constraints),
             is_root: false,
+            subtitle: None,
             children: finalize_folder(
                 "group:Constraints",
                 constraints,
@@ -330,6 +334,7 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
             name: CategoryKind::Testbenches.title().to_owned(),
             category: Some(CategoryKind::Testbenches),
             is_root: false,
+            subtitle: None,
             children: finalize_folder("group:Testbenches", tests, Some(CategoryKind::Testbenches)),
         },
     ];
@@ -351,6 +356,7 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
             name: "IP Cores".to_owned(),
             category: None,
             is_root: false,
+            subtitle: None,
             children: ip_children,
         });
     }
@@ -360,6 +366,7 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
         name: session.info.name.clone(),
         category: None,
         is_root: true,
+        subtitle: Some(project_root.display().to_string()),
         children: root_children,
     }
 }
@@ -435,28 +442,37 @@ impl ProjectPanel {
                 name,
                 category,
                 is_root,
+                subtitle,
                 children,
             } => {
                 let text_color = cx.theme().foreground;
                 let category_copy = *category;
                 let action_context = self.focus_handle.clone();
                 let toggle_key = key.clone();
-                TreeItem::branch(key.clone(), format!("project-folder-{key}"), name.clone())
-                    .icons(IconName::FolderClosed, IconName::FolderOpen)
-                    .text_color(text_color)
-                    .large(*is_root)
-                    .emphasized(*is_root)
-                    .on_click(move |this: &mut ProjectPanel, _, _, cx| {
-                        this.toggle_folder(&toggle_key, cx);
-                    })
-                    .children(
-                        children
-                            .iter()
-                            .map(|child| self.tree_item(child, file_severities, active_file, cx)),
-                    )
-                    .context_menu(move |menu| {
-                        build_new_file_menu(menu, category_copy, action_context.clone())
-                    })
+                let item =
+                    TreeItem::branch(key.clone(), format!("project-folder-{key}"), name.clone())
+                        .icons(IconName::FolderClosed, IconName::FolderOpen)
+                        .text_color(text_color)
+                        .large(*is_root)
+                        .emphasized(*is_root)
+                        .on_click(move |this: &mut ProjectPanel, _, _, cx| {
+                            this.toggle_folder(&toggle_key, cx);
+                        })
+                        .children(
+                            children.iter().map(|child| {
+                                self.tree_item(child, file_severities, active_file, cx)
+                            }),
+                        )
+                        .context_menu(move |menu| {
+                            build_new_file_menu(menu, category_copy, action_context.clone())
+                        });
+                if let Some(subtitle) = subtitle {
+                    item.secondary_label(format!("- {subtitle}"), text_color.alpha(0.5))
+                        .bold(false)
+                        .large(false)
+                } else {
+                    item
+                }
             }
             TreeNode::File(file) => {
                 let id = file.id;

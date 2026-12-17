@@ -226,6 +226,8 @@ pub(crate) struct TreeItem<V> {
     bold: bool,
     large: bool,
     aria_label: Option<SharedString>,
+    secondary_label: Option<SharedString>,
+    secondary_color: Option<Hsla>,
     on_click: Option<RowClick<V>>,
     context_menu: Option<RowContextMenu>,
 }
@@ -268,6 +270,8 @@ impl<V: 'static> TreeItem<V> {
             bold: false,
             large: false,
             aria_label: None,
+            secondary_label: None,
+            secondary_color: None,
             on_click: None,
             context_menu: None,
         }
@@ -323,6 +327,12 @@ impl<V: 'static> TreeItem<V> {
 
     pub(crate) fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.aria_label = Some(label.into());
+        self
+    }
+
+    pub(crate) fn secondary_label(mut self, label: impl Into<SharedString>, color: Hsla) -> Self {
+        self.secondary_label = Some(label.into());
+        self.secondary_color = Some(color);
         self
     }
 
@@ -535,7 +545,22 @@ impl<V: 'static> TreeView<V> {
                     })),
             );
         }
-        row = row.child(div().truncate().child(item.label.clone()));
+        let has_secondary = item.secondary_label.is_some();
+        let label_div = div().child(item.label.clone());
+        row = row.child(if has_secondary {
+            label_div.flex_none()
+        } else {
+            label_div.truncate()
+        });
+        if let (Some(label), Some(color)) = (&item.secondary_label, item.secondary_color) {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_color(color)
+                    .child(label.clone()),
+            );
+        }
         if let Some(label) = &item.aria_label {
             row = row.aria_label(label.clone());
         }
