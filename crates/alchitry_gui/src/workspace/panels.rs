@@ -19,8 +19,8 @@ use gpui_kit::{
 };
 
 use super::{
-    BuildState, SharedWorkspace, SmoothScrollArea, SmoothScrollEditor, SmoothScrollState,
-    WorkspaceShell,
+    BuildState, SharedWorkspace, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
+    SmoothScrollHandle, WorkspaceShell,
     actions::ToggleBuildLogLineWrap,
     editor::minimal_text_edit,
     minimap::{Minimap, MinimapState},
@@ -31,8 +31,7 @@ pub(crate) struct ProjectSummaryPanel {
     pub(super) focus_handle: FocusHandle,
     pub(super) shared: SharedWorkspace,
     pub(super) shell: WeakEntity<WorkspaceShell>,
-    pub(crate) scroll_handle: ScrollHandle,
-    pub(super) smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    pub(crate) scroll: SmoothScrollHandle,
 }
 
 /// One live analysis problem as listed in the project summary.
@@ -411,54 +410,56 @@ impl Render for ProjectSummaryPanel {
             .min_h_0()
             .relative()
             .overflow_hidden()
-            .child(SmoothScrollArea::new(
-                "smooth-scroll-project-summary",
-                &self.scroll_handle,
-                &self.smooth_scroll,
+            .child(
                 div()
                     .id("project-summary")
                     .test_support()
-                    .flex()
-                    .flex_col()
                     .size_full()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .text_sm()
-                    .child(div().flex_none().px_3().pt_2().pb_1().child(header))
-                    .child(div().flex_none().px_3().py_1().child(build_section))
                     .child(
                         div()
-                            .id("summary-problem-count")
-                            .test_support()
-                            .flex_none()
-                            .px_3()
-                            .pb_1()
-                            .font_semibold()
-                            .aria_label(format!(
-                                "Problems: {}, {}",
-                                plural(errors, "error"),
-                                plural(warnings, "warning")
-                            ))
-                            .child(format!(
-                                "Problems · {} · {}",
-                                plural(errors, "error"),
-                                plural(warnings, "warning")
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("summary-problems")
-                            .test_support()
-                            .flex_none()
-                            .px_1()
-                            .pb_2()
-                            .children(rows),
+                            .id("project-summary-scroll")
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .text_sm()
+                            .child(div().flex_none().px_3().pt_2().pb_1().child(header))
+                            .child(div().flex_none().px_3().py_1().child(build_section))
+                            .child(
+                                div()
+                                    .id("summary-problem-count")
+                                    .test_support()
+                                    .flex_none()
+                                    .px_3()
+                                    .pb_1()
+                                    .font_semibold()
+                                    .aria_label(format!(
+                                        "Problems: {}, {}",
+                                        plural(errors, "error"),
+                                        plural(warnings, "warning")
+                                    ))
+                                    .child(format!(
+                                        "Problems · {} · {}",
+                                        plural(errors, "error"),
+                                        plural(warnings, "warning")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("summary-problems")
+                                    .test_support()
+                                    .flex_none()
+                                    .px_1()
+                                    .pb_2()
+                                    .children(rows),
+                            )
+                            .smooth_scroll(&self.scroll),
                     ),
-            ))
+            )
             // Added to the fixed wrapper so the scrollbar stays in place while
             // scrolling and paints on top of the rows, including hover backgrounds.
-            .vertical_scrollbar(&self.scroll_handle)
+            .vertical_scrollbar(self.scroll.scroll_handle())
             .into_any_element()
     }
 }
@@ -466,7 +467,7 @@ impl Render for ProjectSummaryPanel {
 pub(crate) struct OutputPanel {
     pub(super) shared: SharedWorkspace,
     pub(crate) editor: Entity<EditorState>,
-    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    smooth_scroll: SmoothEditorScroll,
     minimap_state: Rc<RefCell<MinimapState>>,
     minimap_revision: u64,
     decorations: TextDecorationCollection,
@@ -501,10 +502,11 @@ impl OutputPanel {
         let decorations = editor.update(cx, |state, cx| {
             state.create_decorations_collection(Vec::new(), cx)
         });
+        let smooth_scroll = SmoothEditorScroll::new(&editor);
         Self {
             shared,
             editor,
-            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            smooth_scroll,
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
             minimap_revision: 0,
             decorations,
@@ -566,7 +568,7 @@ impl OutputPanel {
                 state.set_selected_range(end..end, cx);
                 state.set_scroll_y_f64(-1_000_000_000.0, cx);
             });
-            self.smooth_scroll.borrow_mut().reset();
+            self.smooth_scroll.stop();
         } else {
             let old_header_len = self.last_header_text.len();
             let job_edit =
@@ -640,16 +642,15 @@ impl OutputPanel {
 
                 if !(job_updated && !had_selection && was_at_bottom) {
                     state.set_selections(selections, cx);
-                    let smooth = self.smooth_scroll.borrow();
-                    if smooth.is_animating() {
-                        let (scroll_x, scroll_y) = smooth.last_applied_offset();
-                        state
-                            .set_scroll_offset(point(px(scroll_x as f32), px(scroll_y as f32)), cx);
-                        state.set_scroll_y_f64(scroll_y, cx);
-                    } else {
-                        state.set_scroll_offset(prev_scroll, cx);
-                        state.set_scroll_y_f64(prev_scroll_y, cx);
-                    }
+                    let effective = self.smooth_scroll.effective_offset(point(
+                        f64::from(f32::from(prev_scroll.x)),
+                        prev_scroll_y,
+                    ));
+                    state.set_scroll_offset(
+                        point(px(effective.x as f32), px(effective.y as f32)),
+                        cx,
+                    );
+                    state.set_scroll_y_f64(effective.y, cx);
                 } else {
                     let end = state.text().len();
                     state.set_selected_range(end..end, cx);
@@ -658,7 +659,7 @@ impl OutputPanel {
                 }
             });
             if tailing_to_bottom {
-                self.smooth_scroll.borrow_mut().reset();
+                self.smooth_scroll.stop();
             }
         }
         self.decorations.set(decorations, cx);
@@ -761,7 +762,6 @@ impl Render for OutputPanel {
             });
             let minimap = Minimap::new(
                 "build-log-minimap",
-                &self.editor,
                 &self.smooth_scroll,
                 source,
                 char_advance,
@@ -779,7 +779,6 @@ impl Render for OutputPanel {
         };
         let editor_view = SmoothScrollEditor::new(
             "smooth-scroll-output",
-            &self.editor,
             &self.smooth_scroll,
             Editor::new(&self.editor)
                 .aria_label("Build Log")

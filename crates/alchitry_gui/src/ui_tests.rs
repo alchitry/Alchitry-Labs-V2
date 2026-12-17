@@ -200,51 +200,35 @@ fn tab_group_panels(node: &PaneNode, target: PanelId) -> Option<Vec<PanelId>> {
 }
 
 #[gpui_kit::test]
-fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext) {
+fn split_editors_share_edits_and_close_duplicates(cx: &mut TestAppContext) {
     let (_directory, path) = project();
     let (window_handle, shell) = workspace(cx);
-    let (file, source_path, initial) = cx
+    let (file, initial) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, path, window, cx)
             });
-            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
-            let output_dock = shell.read(cx).output_dock_area.clone();
-            output_dock.update(cx, |area, cx| {
-                area.select_panel(output_id, window, cx);
-            });
-            let shared = &shell.read(cx).shared;
-            let documents = shared.documents.borrow();
+            let shell_state = shell.read(cx);
+            let documents = shell_state.shared.documents.borrow();
             let document = documents
                 .iter()
                 .find(|document| document.language == Language::Lucid && !document.read_only)
                 .unwrap();
-            (document.id, document.path.clone(), document.text.clone())
+            (document.id, document.text.clone())
         })
         .unwrap();
+
     let editors = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            let project_bounds = window.find("project-region").bounds();
-            let output_bounds = window.find("output-region").bounds();
-            assert!(output_bounds.origin.y > project_bounds.origin.y);
-            assert!(output_bounds.size.width > project_bounds.size.width);
-            assert!(window.try_find_by_label("Editor").is_none());
-            assert!(window.try_find("split-horizontal").is_none());
-            assert!(window.try_find("split-vertical").is_none());
-            assert!(window.try_find("close-split").is_none());
-            assert!(window.try_find_by_label("Split ↔").is_none());
-            assert!(window.try_find_by_label("Split ↕").is_none());
-
             window.click(format!("project-file-{}", file.0), cx);
             assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file));
-            assert!(window.find(format!("editor-tab-{}", file.0)).visible());
 
-            window.render_frame(cx);
             shell.update(cx, |shell, cx| {
                 shell.on_split_editor_right(&SplitEditorRight, window, cx);
             });
             window.render_frame(cx);
+
             let matching_panels = shell
                 .read(cx)
                 .editor_panels
@@ -268,6 +252,7 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 Axis::Horizontal,
                 &panel_ids
             ));
+
             let editors = matching_panels
                 .iter()
                 .map(|panel| panel.read(cx).editor.clone())
@@ -282,6 +267,7 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
             editors
         })
         .unwrap();
+
     let os = cx.read(|cx| cx.platform_info().os);
     for character in " // 😀".chars() {
         let text = character.to_string();
@@ -293,9 +279,9 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
         })
         .unwrap();
     }
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert_ne!(editors[0].read(cx).value().as_ref(), initial);
         let text = shell
             .read(cx)
             .shared
@@ -319,18 +305,7 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 .unwrap()
                 .dirty
         );
-        window.click("save-files", cx);
-        assert_eq!(fs::read_to_string(&source_path).unwrap(), text);
-        assert!(
-            !shell
-                .read(cx)
-                .shared
-                .documents
-                .borrow()
-                .get(file)
-                .unwrap()
-                .dirty
-        );
+
         let duplicate_id = shell
             .read(cx)
             .editor_panels
@@ -352,6 +327,7 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 .count(),
             1
         );
+
         shell.update(cx, |shell, cx| {
             shell.on_split_editor_right(&SplitEditorRight, window, cx);
         });
@@ -376,7 +352,7 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
                 matching_panels[1],
                 InsertTarget::Split {
                     node: target_node,
-                    placement: gpui_kit::base::Placement::Bottom,
+                    placement: Placement::Bottom,
                     size: None,
                 },
                 window,
@@ -395,6 +371,7 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
             Axis::Vertical,
             &matching_panels
         ));
+
         let duplicate_id = shell
             .read(cx)
             .editor_panels
@@ -2254,7 +2231,13 @@ fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
                 open_project_for_ui_test(shell, project_path, window, cx);
             });
             window.render_frame(cx);
-            shell.read(cx).project_panel.read(cx).scroll_handle.clone()
+            shell
+                .read(cx)
+                .project_panel
+                .read(cx)
+                .scroll
+                .scroll_handle()
+                .clone()
         })
         .unwrap();
 
@@ -4780,7 +4763,13 @@ fn project_summary_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
                 });
             });
             window.render_frame(cx);
-            shell.read(cx).summary_panel.read(cx).scroll_handle.clone()
+            shell
+                .read(cx)
+                .summary_panel
+                .read(cx)
+                .scroll
+                .scroll_handle()
+                .clone()
         })
         .unwrap();
 

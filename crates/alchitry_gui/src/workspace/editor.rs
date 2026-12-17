@@ -32,7 +32,8 @@ use gpui_kit::{
 };
 
 use super::{
-    SharedWorkspace, SmoothScrollEditor, SmoothScrollState, WorkspaceShell,
+    EditorChrome, SharedWorkspace, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollHandle,
+    WorkspaceShell,
     actions::{FormatDocument, SplitEditorRight, ToggleEditorLineWrap},
     minimap::{Minimap, MinimapState},
     symbol_hover::{PanelHoverProvider, SymbolHover},
@@ -43,7 +44,8 @@ pub(crate) struct EditorTabPanel {
     pub(crate) file: FileId,
     pub(crate) editor: Entity<EditorState>,
     language_id: &'static str,
-    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    smooth_scroll: SmoothEditorScroll,
+    pub(crate) hover_scroll: SmoothScrollHandle,
     minimap_state: Rc<RefCell<MinimapState>>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
@@ -303,12 +305,14 @@ impl EditorTabPanel {
             this.update_bracket_highlights(cx);
         });
         let initial_revision = document.revision;
+        let smooth_scroll = SmoothEditorScroll::new(&editor);
         let mut panel = Self {
             shared,
             file,
             editor,
             language_id: language,
-            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            smooth_scroll,
+            hover_scroll: SmoothScrollHandle::default(),
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
             gutter_decorations,
             overview_decorations,
@@ -839,7 +843,6 @@ impl Render for EditorTabPanel {
             });
             let minimap = Minimap::new(
                 ("editor-minimap", entity_id),
-                &self.editor,
                 &self.smooth_scroll,
                 source,
                 char_advance,
@@ -861,7 +864,6 @@ impl Render for EditorTabPanel {
         let editor_for_bands = self.editor.clone();
         let editor_view = SmoothScrollEditor::new(
             ("smooth-scroll-inner", entity_id),
-            &self.editor,
             &self.smooth_scroll,
             Editor::new(&self.editor)
                 .gutter_style(code_gutter_style(cx))
@@ -892,46 +894,47 @@ impl Render for EditorTabPanel {
                             Box::new(ToggleEditorLineWrap),
                         )
                 }),
-        )
-        .editor_style(Rc::new(code_editor_style))
-        .on_scrollability(Rc::new(move |scrollable, window, cx| {
-            if can_scroll.replace(scrollable) == scrollable {
-                return;
-            }
-            let panel = panel.clone();
-            window.defer(cx, move |_, cx| {
-                let _ = panel.update(cx, |panel, cx| panel.sync_overview_ruler(cx));
-            });
-        }))
-        .line_bands(Rc::new(move |cx| {
-            let theme = cx.theme();
-            let diagnostic_colors = (
-                theme.danger.alpha(0.08),
-                theme.warning.alpha(0.08),
-                theme.info.alpha(0.06),
-            );
-            let mut bands = line_severities
-                .borrow()
-                .iter()
-                .map(|(&row, &severity)| {
-                    (
-                        row,
-                        severity_band_color(
-                            severity,
-                            diagnostic_colors.0,
-                            diagnostic_colors.1,
-                            diagnostic_colors.2,
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if let Some(color) = theme.highlight_theme.style.editor_active_line {
-                let state = editor_for_bands.read(cx);
-                let row = state.text().offset_to_position(state.cursor()).line as usize;
-                bands.push((row, color));
-            }
-            bands
-        }));
+        );
+        let editor_view = EditorChrome::new(&self.editor, &self.smooth_scroll, editor_view)
+            .editor_style(Rc::new(code_editor_style))
+            .on_scrollability(Rc::new(move |scrollable, window, cx| {
+                if can_scroll.replace(scrollable) == scrollable {
+                    return;
+                }
+                let panel = panel.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = panel.update(cx, |panel, cx| panel.sync_overview_ruler(cx));
+                });
+            }))
+            .line_bands(Rc::new(move |cx| {
+                let theme = cx.theme();
+                let diagnostic_colors = (
+                    theme.danger.alpha(0.08),
+                    theme.warning.alpha(0.08),
+                    theme.info.alpha(0.06),
+                );
+                let mut bands = line_severities
+                    .borrow()
+                    .iter()
+                    .map(|(&row, &severity)| {
+                        (
+                            row,
+                            severity_band_color(
+                                severity,
+                                diagnostic_colors.0,
+                                diagnostic_colors.1,
+                                diagnostic_colors.2,
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(color) = theme.highlight_theme.style.editor_active_line {
+                    let state = editor_for_bands.read(cx);
+                    let row = state.text().offset_to_position(state.cursor()).line as usize;
+                    bands.push((row, color));
+                }
+                bands
+            }));
         let mut editor_row = div()
             .flex()
             .size_full()

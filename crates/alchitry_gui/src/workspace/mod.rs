@@ -3,6 +3,7 @@ mod alchitry_dialog;
 mod dialogs;
 mod dock_skin;
 mod editor;
+mod editor_chrome;
 mod frame_rate;
 mod job_workflows;
 mod minimap;
@@ -28,11 +29,14 @@ pub(crate) use dock_skin::{AlchitryDockRenderer, sash_handle_appearance};
 #[cfg(test)]
 pub(crate) use editor::code_gutter_style;
 pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel};
+pub(crate) use editor_chrome::EditorChrome;
+#[cfg(test)]
+pub(crate) use editor_chrome::band_side_strips;
 pub(crate) use frame_rate::{FrameRateTracker, RenderTimeRecorder};
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;
 pub(crate) use shared::{BuildState, SharedWorkspace};
 pub(crate) use shell::{WorkspaceShell, run};
-#[cfg(test)]
-pub(crate) use smooth_scroll::band_side_strips;
-pub(crate) use smooth_scroll::{SmoothScrollArea, SmoothScrollEditor, SmoothScrollState};
+pub(crate) use smooth_scroll::{
+    SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
+};

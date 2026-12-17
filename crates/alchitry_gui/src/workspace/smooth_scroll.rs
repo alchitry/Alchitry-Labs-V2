@@ -1,10 +1,10 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EntityId,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    ScrollDelta, ScrollEvent, ScrollHandle, WeakEntity, Window, base::input::InputEditorStyle,
-    component::input::EditorState, fill, point, px, size,
+    AnyElement, App, Bounds, DispatchPhase, Div, Element, ElementId, Entity, GlobalElementId,
+    Hitbox, HitboxBehavior, IntoElement, LayoutId, Pixels, Point, ScrollDelta, ScrollEvent,
+    ScrollHandle, Stateful, StatefulInteractiveElement, WeakEntity, Window,
+    base::input::InputEditorStyle, component::input::EditorState, point, px,
 };
 
 const SMOOTH_SCROLL_TAU_SECS: f64 = 0.048;
@@ -12,9 +12,23 @@ const INITIAL_STEP_SECS: f64 = 1.0 / 60.0;
 const MAX_FRAME_DT_SECS: f64 = 0.05;
 const SETTLE_EPSILON_PX: f64 = 0.25;
 const EXTERNAL_SCROLL_EPSILON_PX: f64 = 0.75;
-pub(crate) type LineBands = Rc<dyn Fn(&App) -> Vec<(usize, Hsla)>>;
+
+pub(crate) type LineBands = Rc<dyn Fn(&App) -> Vec<(usize, gpui_kit::Hsla)>>;
 pub(crate) type ScrollabilityChanged = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 pub(crate) type EditorStyle = Rc<dyn Fn(&App) -> InputEditorStyle>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Step {
+    pub(crate) offset: Point<f64>,
+    pub(crate) animating: bool,
+    pub(crate) moved: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FrameStep {
+    applied: Option<Point<f64>>,
+    keep_going: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct SmoothScrollState {
@@ -22,12 +36,9 @@ pub(crate) struct SmoothScrollState {
     scheduled_next_frame: bool,
     pending_prepaint: bool,
     last_step_at: Option<Instant>,
-    current_x: f64,
-    current_y: f64,
-    target_x: f64,
-    target_y: f64,
-    last_applied_x: f64,
-    last_applied_y: f64,
+    current: Point<f64>,
+    target: Point<f64>,
+    last_applied: Point<f64>,
 }
 
 impl SmoothScrollState {
@@ -35,8 +46,8 @@ impl SmoothScrollState {
         self.animating
     }
 
-    pub(crate) fn last_applied_offset(&self) -> (f64, f64) {
-        (self.last_applied_x, self.last_applied_y)
+    pub(crate) fn last_applied_offset(&self) -> Point<f64> {
+        self.last_applied
     }
 
     pub(crate) fn reset(&mut self) {
@@ -45,96 +56,63 @@ impl SmoothScrollState {
         self.last_step_at = None;
     }
 
+    fn stop(&mut self) {
+        self.reset();
+    }
+
     pub(crate) fn clear_pending_prepaint(&mut self) {
         self.pending_prepaint = false;
     }
 
     fn has_remaining_distance(&self) -> bool {
-        (self.target_x - self.current_x).abs() >= SETTLE_EPSILON_PX
-            || (self.target_y - self.current_y).abs() >= SETTLE_EPSILON_PX
+        (self.target.x - self.current.x).abs() >= SETTLE_EPSILON_PX
+            || (self.target.y - self.current.y).abs() >= SETTLE_EPSILON_PX
     }
 
-    fn advance_by(&mut self, dt: f64) {
-        let alpha = 1.0 - (-dt / SMOOTH_SCROLL_TAU_SECS).exp();
-        self.current_x += (self.target_x - self.current_x) * alpha;
-        self.current_y += (self.target_y - self.current_y) * alpha;
-        if (self.target_x - self.current_x).abs() < SETTLE_EPSILON_PX {
-            self.current_x = self.target_x;
-        }
-        if (self.target_y - self.current_y).abs() < SETTLE_EPSILON_PX {
-            self.current_y = self.target_y;
-        }
-    }
-
-    fn sync_with_actual(&mut self, actual_x: f64, actual_y: f64) {
-        if !self.animating {
-            self.current_x = actual_x;
-            self.current_y = actual_y;
-            self.target_x = actual_x;
-            self.target_y = actual_y;
-        } else if !self.pending_prepaint {
-            if (actual_x - self.last_applied_x).abs() > EXTERNAL_SCROLL_EPSILON_PX {
-                self.current_x = actual_x;
-                self.target_x = actual_x;
-            }
-            if (actual_y - self.last_applied_y).abs() > EXTERNAL_SCROLL_EPSILON_PX {
-                self.current_y = actual_y;
-                self.target_y = actual_y;
-            }
-        }
-    }
-
-    pub(crate) fn animate_to_y(
-        &mut self,
-        target_y: f64,
-        actual_x: f64,
-        actual_y: f64,
-        min_y: f64,
-        now: Instant,
-    ) -> (f64, f64, bool) {
-        self.sync_with_actual(actual_x, actual_y);
-        let target_y = target_y.clamp(min_y, 0.0);
-        let dy = target_y - self.target_y;
-        self.accumulate_wheel_delta(0.0, dy, actual_x, actual_y, min_y, now)
-    }
-
-    pub(crate) fn accumulate_wheel_delta(
-        &mut self,
-        dx: f64,
-        dy: f64,
-        actual_x: f64,
-        actual_y: f64,
-        min_y: f64,
-        now: Instant,
-    ) -> (f64, f64, bool) {
-        self.accumulate_wheel_delta_clamped(
-            dx,
-            dy,
-            actual_x,
-            actual_y,
-            f64::NEG_INFINITY,
-            min_y,
-            now,
+    fn clamp(offset: Point<f64>, min_offset: Point<f64>) -> Point<f64> {
+        point(
+            offset.x.clamp(min_offset.x, 0.0),
+            offset.y.clamp(min_offset.y, 0.0),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn accumulate_wheel_delta_clamped(
-        &mut self,
-        dx: f64,
-        dy: f64,
-        actual_x: f64,
-        actual_y: f64,
-        min_x: f64,
-        min_y: f64,
-        now: Instant,
-    ) -> (f64, f64, bool) {
-        self.sync_with_actual(actual_x, actual_y);
+    fn sync_with_actual(&mut self, actual: Point<f64>) {
+        if !self.animating {
+            self.current = actual;
+            self.target = actual;
+        } else if !self.pending_prepaint {
+            if (actual.x - self.last_applied.x).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current.x = actual.x;
+                self.target.x = actual.x;
+            }
+            if (actual.y - self.last_applied.y).abs() > EXTERNAL_SCROLL_EPSILON_PX {
+                self.current.y = actual.y;
+                self.target.y = actual.y;
+            }
+        }
+    }
 
-        self.target_x = (self.target_x + dx).clamp(min_x, 0.0);
-        self.target_y = (self.target_y + dy).clamp(min_y, 0.0);
-        self.current_x = self.current_x.clamp(min_x, 0.0);
-        self.current_y = self.current_y.clamp(min_y, 0.0);
+    fn record_applied(&mut self, offset: Point<f64>) {
+        // Native offsets are quantized to f32 pixels; the external-scroll epsilon absorbs that.
+        self.last_applied = offset;
+        self.pending_prepaint = true;
+    }
+
+    pub(crate) fn scroll_by(
+        &mut self,
+        delta: Point<f64>,
+        actual: Point<f64>,
+        min_offset: Point<f64>,
+        now: Instant,
+    ) -> Step {
+        self.sync_with_actual(actual);
+        let previous_target = self.target;
+        self.target = Self::clamp(
+            point(self.target.x + delta.x, self.target.y + delta.y),
+            min_offset,
+        );
+        self.current = Self::clamp(self.current, min_offset);
+        let moved = self.target != previous_target;
 
         let dt = if !self.animating {
             INITIAL_STEP_SECS
@@ -145,57 +123,101 @@ impl SmoothScrollState {
                 .clamp(0.0, MAX_FRAME_DT_SECS)
         };
         self.last_step_at = Some(now);
-
-        if dt > 0.0 {
-            self.advance_by(dt);
-        }
-        self.current_x = self.current_x.clamp(min_x, 0.0);
-        self.current_y = self.current_y.clamp(min_y, 0.0);
-
+        self.advance_by(dt);
+        self.current = Self::clamp(self.current, min_offset);
         self.animating = self.has_remaining_distance();
         if !self.animating {
-            self.current_x = self.target_x;
-            self.current_y = self.target_y;
+            self.current = self.target;
             self.last_step_at = None;
         }
-
-        self.last_applied_x = f64::from(f32::from(px(self.current_x as f32)));
-        self.last_applied_y = self.current_y;
-        self.pending_prepaint = true;
-        (self.current_x, self.current_y, self.animating)
+        self.record_applied(self.current);
+        Step {
+            offset: self.current,
+            animating: self.animating,
+            moved,
+        }
     }
 
-    fn step_clamped(
+    pub(crate) fn scroll_to_y(
         &mut self,
-        actual_x: f64,
-        actual_y: f64,
-        min_x: f64,
-        min_y: f64,
+        target_y: f64,
+        actual: Point<f64>,
+        min_offset: Point<f64>,
         now: Instant,
-    ) -> (Option<(f64, f64)>, bool) {
+    ) -> Step {
+        self.sync_with_actual(actual);
+        let target_y = target_y.clamp(min_offset.y, 0.0);
+        self.scroll_by(
+            point(0.0, target_y - self.target.y),
+            actual,
+            min_offset,
+            now,
+        )
+    }
+
+    fn jump_by(&mut self, delta: Point<f64>, actual: Point<f64>, min_offset: Point<f64>) -> Step {
+        self.stop();
+        self.sync_with_actual(actual);
+        let previous_target = self.target;
+        self.target = Self::clamp(
+            point(self.target.x + delta.x, self.target.y + delta.y),
+            min_offset,
+        );
+        self.current = self.target;
+        self.animating = false;
+        self.last_step_at = None;
+        self.record_applied(self.current);
+        Step {
+            offset: self.current,
+            animating: false,
+            moved: self.target != previous_target,
+        }
+    }
+
+    fn jump_to_y(&mut self, target_y: f64, actual: Point<f64>, min_offset: Point<f64>) -> Step {
+        self.stop();
+        self.sync_with_actual(actual);
+        let target = Self::clamp(point(self.target.x, target_y), min_offset);
+        let moved = target != self.target;
+        self.target = target;
+        self.current = target;
+        self.last_step_at = None;
+        self.record_applied(target);
+        Step {
+            offset: target,
+            animating: false,
+            moved,
+        }
+    }
+
+    fn advance_by(&mut self, dt: f64) {
+        let alpha = 1.0 - (-dt / SMOOTH_SCROLL_TAU_SECS).exp();
+        self.current.x += (self.target.x - self.current.x) * alpha;
+        self.current.y += (self.target.y - self.current.y) * alpha;
+        if (self.target.x - self.current.x).abs() < SETTLE_EPSILON_PX {
+            self.current.x = self.target.x;
+        }
+        if (self.target.y - self.current.y).abs() < SETTLE_EPSILON_PX {
+            self.current.y = self.target.y;
+        }
+    }
+
+    fn step(&mut self, actual: Point<f64>, min_offset: Point<f64>, now: Instant) -> FrameStep {
         if !self.animating {
-            return (None, false);
+            return FrameStep {
+                applied: None,
+                keep_going: false,
+            };
         }
-
-        if !self.pending_prepaint {
-            if (actual_x - self.last_applied_x).abs() > EXTERNAL_SCROLL_EPSILON_PX {
-                self.current_x = actual_x;
-                self.target_x = actual_x;
-            }
-            if (actual_y - self.last_applied_y).abs() > EXTERNAL_SCROLL_EPSILON_PX {
-                self.current_y = actual_y;
-                self.target_y = actual_y;
-            }
-        }
-
-        self.target_x = self.target_x.clamp(min_x, 0.0);
-        self.target_y = self.target_y.clamp(min_y, 0.0);
-        self.current_x = self.current_x.clamp(min_x, 0.0);
-        self.current_y = self.current_y.clamp(min_y, 0.0);
-
+        self.sync_with_actual(actual);
+        self.target = Self::clamp(self.target, min_offset);
+        self.current = Self::clamp(self.current, min_offset);
         if !self.has_remaining_distance() {
             self.reset();
-            return (None, false);
+            return FrameStep {
+                applied: None,
+                keep_going: false,
+            };
         }
 
         let dt = self
@@ -204,73 +226,200 @@ impl SmoothScrollState {
             .unwrap_or(INITIAL_STEP_SECS)
             .clamp(0.0, MAX_FRAME_DT_SECS);
         self.last_step_at = Some(now);
-
-        let applied = if dt > 0.0 {
-            self.advance_by(dt);
-            self.current_x = self.current_x.clamp(min_x, 0.0);
-            self.current_y = self.current_y.clamp(min_y, 0.0);
-            self.last_applied_x = f64::from(f32::from(px(self.current_x as f32)));
-            self.last_applied_y = self.current_y;
-            self.pending_prepaint = true;
-            Some((self.current_x, self.current_y))
-        } else {
-            None
-        };
-
+        if dt <= 0.0 {
+            return FrameStep {
+                applied: None,
+                keep_going: true,
+            };
+        }
+        self.advance_by(dt);
+        self.current = Self::clamp(self.current, min_offset);
         let keep_going = self.has_remaining_distance();
         if !keep_going {
+            self.current = self.target;
             self.animating = false;
             self.last_step_at = None;
         }
-        (applied, keep_going)
-    }
-
-    pub(crate) fn step_editor(
-        &mut self,
-        state: &mut EditorState,
-        now: Instant,
-        cx: &mut Context<EditorState>,
-    ) -> bool {
-        let actual_x = f64::from(f32::from(state.scroll_offset().x));
-        let actual_y = state.scroll_y_f64();
-        let content_height = state.content_height_f64();
-        let viewport_height = f64::from(f32::from(state.input_bounds().size.height));
-        let min_y = -(content_height - viewport_height).max(0.0);
-
-        let (applied, keep_going) =
-            self.step_clamped(actual_x, actual_y, f64::NEG_INFINITY, min_y, now);
-        if let Some((next_x, next_y)) = applied {
-            state.set_scroll_offset(point(px(next_x as f32), px(next_y as f32)), cx);
-            state.set_scroll_y_f64(next_y, cx);
-        }
-        keep_going
-    }
-
-    pub(crate) fn step_scroll_handle(
-        &mut self,
-        scroll_handle: &ScrollHandle,
-        now: Instant,
-    ) -> (bool, bool) {
-        let current = scroll_handle.offset();
-        let max_offset = scroll_handle.max_offset();
-        let actual_x = f64::from(f32::from(current.x));
-        let actual_y = f64::from(f32::from(current.y));
-        let min_x = -f64::from(f32::from(max_offset.x));
-        let min_y = -f64::from(f32::from(max_offset.y));
-
-        let (applied, keep_going) = self.step_clamped(actual_x, actual_y, min_x, min_y, now);
-        if let Some((next_x, next_y)) = applied {
-            scroll_handle.set_offset(point(px(next_x as f32), px(next_y as f32)));
-            (true, keep_going)
-        } else {
-            (false, keep_going)
+        self.record_applied(self.current);
+        FrameStep {
+            applied: Some(self.current),
+            keep_going,
         }
     }
 }
 
-fn ensure_next_frame(
+#[derive(Clone)]
+pub(crate) struct SmoothScrollHandle {
+    handle: ScrollHandle,
+    state: Rc<RefCell<SmoothScrollState>>,
+}
+
+impl Default for SmoothScrollHandle {
+    fn default() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            state: Rc::new(RefCell::new(SmoothScrollState::default())),
+        }
+    }
+}
+
+impl SmoothScrollHandle {
+    pub(crate) fn scroll_handle(&self) -> &ScrollHandle {
+        &self.handle
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.borrow_mut().stop();
+    }
+
+    pub(crate) fn reset_to_origin(&self) {
+        self.stop();
+        self.handle.set_offset(point(px(0.), px(0.)));
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SmoothEditorScroll {
+    editor: Entity<EditorState>,
+    state: Rc<RefCell<SmoothScrollState>>,
+}
+
+impl SmoothEditorScroll {
+    pub(crate) fn new(editor: &Entity<EditorState>) -> Self {
+        Self {
+            editor: editor.clone(),
+            state: Rc::new(RefCell::new(SmoothScrollState::default())),
+        }
+    }
+
+    pub(crate) fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.borrow_mut().stop();
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        self.state.borrow().is_animating()
+    }
+
+    pub(crate) fn effective_offset(&self, actual: Point<f64>) -> Point<f64> {
+        let state = self.state.borrow();
+        if self.is_animating() {
+            state.last_applied_offset()
+        } else {
+            actual
+        }
+    }
+
+    pub(crate) fn clear_pending_prepaint(&self) {
+        self.state.borrow_mut().clear_pending_prepaint();
+    }
+
+    pub(crate) fn handle_wheel(
+        &self,
+        event: &ScrollEvent,
+        check_viewport: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        handle_wheel(
+            EditorTarget(self.editor.downgrade()),
+            &self.state,
+            event,
+            check_viewport,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn scroll_to_y(&self, target_y: f64, window: &mut Window, cx: &mut App) {
+        scroll_to_y(
+            EditorTarget(self.editor.downgrade()),
+            &self.state,
+            target_y,
+            window,
+            cx,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollMetrics {
+    offset: Point<f64>,
+    min_offset: Point<f64>,
+    overflow: Point<bool>,
+    viewport: Bounds<Pixels>,
+    line_height: Pixels,
+}
+
+trait ScrollTarget: Clone + 'static {
+    fn metrics(&self, window: &Window, cx: &App) -> Option<ScrollMetrics>;
+    fn apply(&self, offset: Point<f64>, cx: &mut App);
+}
+
+#[derive(Clone)]
+struct EditorTarget(WeakEntity<EditorState>);
+
+impl ScrollTarget for EditorTarget {
+    fn metrics(&self, window: &Window, cx: &App) -> Option<ScrollMetrics> {
+        let editor = self.0.upgrade()?;
+        let state = editor.read(cx);
+        let viewport = state.input_bounds();
+        let viewport_height = to_f64(viewport.size.height);
+        let content_height = state.content_height_f64();
+        let scroll = state.scroll_offset();
+        let min_y = -(content_height - viewport_height).max(0.0);
+        Some(ScrollMetrics {
+            offset: point(to_f64(scroll.x), state.scroll_y_f64()),
+            min_offset: point(f64::NEG_INFINITY, min_y),
+            overflow: point(true, can_scroll_vertically(content_height, viewport_height)),
+            viewport,
+            line_height: state.line_height().unwrap_or_else(|| window.line_height()),
+        })
+    }
+
+    fn apply(&self, offset: Point<f64>, cx: &mut App) {
+        if let Some(editor) = self.0.upgrade() {
+            editor.update(cx, |state, cx| {
+                state.set_scroll_offset(to_px_point(offset), cx);
+                state.set_scroll_y_f64(offset.y, cx);
+            });
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HandleTarget {
+    handle: ScrollHandle,
+    view_id: gpui_kit::EntityId,
+}
+
+impl ScrollTarget for HandleTarget {
+    fn metrics(&self, window: &Window, _: &App) -> Option<ScrollMetrics> {
+        let offset = self.handle.offset();
+        let max_offset = self.handle.max_offset();
+        let viewport = self.handle.bounds();
+        Some(ScrollMetrics {
+            offset: to_f64_point(offset),
+            min_offset: point(-to_f64(max_offset.x), -to_f64(max_offset.y)),
+            overflow: point(max_offset.x > px(0.5), max_offset.y > px(0.5)),
+            viewport,
+            line_height: window.line_height(),
+        })
+    }
+
+    fn apply(&self, offset: Point<f64>, cx: &mut App) {
+        self.handle.set_offset(to_px_point(offset));
+        cx.notify(self.view_id);
+    }
+}
+
+fn ensure_next_frame<T: ScrollTarget>(
+    target: T,
     smooth: Rc<RefCell<SmoothScrollState>>,
-    editor: WeakEntity<EditorState>,
     window: &Window,
 ) {
     {
@@ -290,115 +439,259 @@ fn ensure_next_frame(
                 return;
             }
         }
-        let Some(editor_entity) = editor.upgrade() else {
-            smooth_for_cb.borrow_mut().reset();
+        let Some(metrics) = target.metrics(window, cx) else {
+            smooth_for_cb.borrow_mut().stop();
             return;
         };
         if cx.reduce_motion() {
-            let (tx, ty) = {
+            let target_offset = {
                 let mut state = smooth_for_cb.borrow_mut();
-                let target = (state.target_x, state.target_y);
-                state.reset();
+                let target = SmoothScrollState::clamp(state.target, metrics.min_offset);
+                state.stop();
                 target
             };
-            editor_entity.update(cx, |state, cx| {
-                state.set_scroll_offset(point(px(tx as f32), px(ty as f32)), cx);
-                state.set_scroll_y_f64(ty, cx);
-            });
+            target.apply(target_offset, cx);
             return;
         }
 
         let now = cx.background_executor().now();
-        let keep_going = editor_entity.update(cx, |state, cx| {
-            smooth_for_cb.borrow_mut().step_editor(state, now, cx)
-        });
-        if keep_going {
-            ensure_next_frame(smooth_for_cb, editor, window);
+        let step = smooth_for_cb
+            .borrow_mut()
+            .step(metrics.offset, metrics.min_offset, now);
+        if let Some(offset) = step.applied {
+            target.apply(offset, cx);
+        }
+        if step.keep_going {
+            ensure_next_frame(target, smooth_for_cb, window);
         }
     });
 }
 
+fn handle_wheel<T: ScrollTarget>(
+    target: T,
+    smooth: &Rc<RefCell<SmoothScrollState>>,
+    event: &ScrollEvent,
+    check_viewport: bool,
+    map_vertical_to_horizontal: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // Trackpad pixel deltas intentionally retain native scrolling and momentum.
+    if matches!(event.delta, ScrollDelta::Pixels(_)) {
+        smooth.borrow_mut().stop();
+        return;
+    }
+
+    let Some(metrics) = target.metrics(window, cx) else {
+        smooth.borrow_mut().stop();
+        return;
+    };
+    if check_viewport
+        && metrics.viewport.size.width > px(0.)
+        && metrics.viewport.size.height > px(0.)
+        && !metrics.viewport.contains(&event.position)
+    {
+        return;
+    }
+
+    let raw_delta = event.delta.pixel_delta(metrics.line_height);
+    let (delta, overflow) = mapped_delta(
+        point(to_f64(raw_delta.x), to_f64(raw_delta.y)),
+        metrics.overflow,
+        map_vertical_to_horizontal,
+    );
+    let delta = point(
+        if overflow.x { delta.x } else { 0.0 },
+        if overflow.y { delta.y } else { 0.0 },
+    );
+    if delta.x == 0.0 && delta.y == 0.0 {
+        return;
+    }
+
+    let reduced_motion = cx.reduce_motion();
+    let now = cx.background_executor().now();
+    let step = if reduced_motion {
+        smooth
+            .borrow_mut()
+            .jump_by(delta, metrics.offset, metrics.min_offset)
+    } else {
+        smooth
+            .borrow_mut()
+            .scroll_by(delta, metrics.offset, metrics.min_offset, now)
+    };
+    if !step.moved {
+        return;
+    }
+    target.apply(step.offset, cx);
+    cx.stop_propagation();
+    if step.animating {
+        ensure_next_frame(target, smooth.clone(), window);
+    }
+}
+
+fn mapped_delta(
+    mut delta: Point<f64>,
+    overflow: Point<bool>,
+    map_vertical_to_horizontal: bool,
+) -> (Point<f64>, Point<bool>) {
+    let mut overflow = overflow;
+    if map_vertical_to_horizontal && delta.y.abs() >= delta.x.abs() && overflow.x {
+        delta.x = delta.y;
+        delta.y = 0.0;
+        overflow.y = false;
+    }
+    (delta, overflow)
+}
+
+fn scroll_to_y<T: ScrollTarget>(
+    target: T,
+    smooth: &Rc<RefCell<SmoothScrollState>>,
+    target_y: f64,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(metrics) = target.metrics(window, cx) else {
+        smooth.borrow_mut().stop();
+        return;
+    };
+    let step = if cx.reduce_motion() {
+        smooth
+            .borrow_mut()
+            .jump_to_y(target_y, metrics.offset, metrics.min_offset)
+    } else {
+        smooth.borrow_mut().scroll_to_y(
+            target_y,
+            metrics.offset,
+            metrics.min_offset,
+            cx.background_executor().now(),
+        )
+    };
+    target.apply(step.offset, cx);
+    if step.animating {
+        ensure_next_frame(target, smooth.clone(), window);
+    }
+}
+
+/// A tracked scrollable div gets its handle and wheel animation attached together.
+/// Keep this wrapper inside any `occlude()` container so its hitbox can receive scroll events.
+pub(crate) trait SmoothScrollExt {
+    fn smooth_scroll(self, handle: &SmoothScrollHandle) -> SmoothScrollArea;
+}
+
+impl SmoothScrollExt for Stateful<Div> {
+    fn smooth_scroll(self, handle: &SmoothScrollHandle) -> SmoothScrollArea {
+        SmoothScrollArea {
+            handle: handle.handle.clone(),
+            smooth: handle.state.clone(),
+            map_vertical_wheel_to_horizontal: false,
+            child: self.track_scroll(&handle.handle).into_any_element(),
+        }
+    }
+}
+
+pub(crate) struct SmoothScrollArea {
+    handle: ScrollHandle,
+    smooth: Rc<RefCell<SmoothScrollState>>,
+    map_vertical_wheel_to_horizontal: bool,
+    child: AnyElement,
+}
+
+impl SmoothScrollArea {
+    pub(crate) fn map_vertical_wheel_to_horizontal(mut self) -> Self {
+        self.map_vertical_wheel_to_horizontal = true;
+        self
+    }
+}
+
+impl Element for SmoothScrollArea {
+    type RequestLayoutState = ();
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.child.prepaint(window, cx);
+        self.smooth.borrow_mut().clear_pending_prepaint();
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let target = HandleTarget {
+            handle: self.handle.clone(),
+            view_id: window.current_view(),
+        };
+        let smooth = self.smooth.clone();
+        let map_vertical = self.map_vertical_wheel_to_horizontal;
+        let hitbox_id = hitbox.id;
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && hitbox_id.should_handle_scroll(window) {
+                handle_wheel(
+                    target.clone(),
+                    &smooth,
+                    event,
+                    true,
+                    map_vertical,
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.child.paint(window, cx);
+    }
+}
+
 pub(crate) struct SmoothScrollEditor {
     id: ElementId,
-    editor: Entity<EditorState>,
-    smooth: Rc<RefCell<SmoothScrollState>>,
-    line_bands: Option<LineBands>,
-    on_scrollability: Option<ScrollabilityChanged>,
-    editor_style: Option<EditorStyle>,
+    smooth: SmoothEditorScroll,
     child: AnyElement,
 }
 
 impl SmoothScrollEditor {
     pub(crate) fn new(
         id: impl Into<ElementId>,
-        editor: &Entity<EditorState>,
-        smooth: &Rc<RefCell<SmoothScrollState>>,
+        smooth: &SmoothEditorScroll,
         child: impl IntoElement,
     ) -> Self {
         Self {
             id: id.into(),
-            editor: editor.clone(),
             smooth: smooth.clone(),
-            line_bands: None,
-            on_scrollability: None,
-            editor_style: None,
             child: child.into_any_element(),
         }
     }
-
-    pub(crate) fn line_bands(mut self, line_bands: LineBands) -> Self {
-        self.line_bands = Some(line_bands);
-        self
-    }
-
-    pub(crate) fn on_scrollability(mut self, callback: ScrollabilityChanged) -> Self {
-        self.on_scrollability = Some(callback);
-        self
-    }
-
-    pub(crate) fn editor_style(mut self, editor_style: EditorStyle) -> Self {
-        self.editor_style = Some(editor_style);
-        self
-    }
-}
-
-pub(crate) fn can_scroll_vertically(content_height: f64, viewport_height: f64) -> bool {
-    viewport_height > 0.0 && content_height > viewport_height + 0.5
-}
-
-pub(crate) fn band_side_strips(
-    outer: Bounds<gpui_kit::Pixels>,
-    row_bounds: Bounds<gpui_kit::Pixels>,
-) -> Vec<Bounds<gpui_kit::Pixels>> {
-    let visible_top = row_bounds.top().max(outer.top());
-    let visible_bottom = row_bounds.bottom().min(outer.bottom());
-    if visible_bottom <= visible_top
-        || row_bounds.right() <= outer.left()
-        || row_bounds.left() >= outer.right()
-    {
-        return Vec::new();
-    }
-
-    let mut strips = Vec::with_capacity(2);
-    let left = outer.left();
-    let right = outer.right();
-    let row_left = row_bounds.left().clamp(left, right);
-    let row_right = row_bounds.right().clamp(left, right);
-    let height = visible_bottom - visible_top;
-
-    if row_left > left {
-        strips.push(Bounds::new(
-            point(left, visible_top),
-            size(row_left - left, height),
-        ));
-    }
-    if row_right < right {
-        strips.push(Bounds::new(
-            point(row_right, visible_top),
-            size(right - row_right, height),
-        ));
-    }
-    strips
 }
 
 impl Element for SmoothScrollEditor {
@@ -416,7 +709,7 @@ impl Element for SmoothScrollEditor {
     fn request_layout(
         &mut self,
         _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
@@ -426,379 +719,62 @@ impl Element for SmoothScrollEditor {
     fn prepaint(
         &mut self,
         _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-        _: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        if let Some(editor_style) = &self.editor_style {
-            let editor_style = editor_style(cx);
-            self.editor
-                .update(cx, |state, _| state.set_editor_style(editor_style));
-        }
-        self.child.prepaint(window, cx);
-        self.smooth.borrow_mut().clear_pending_prepaint();
-        if let Some(on_scrollability) = &self.on_scrollability {
-            let editor = self.editor.read(cx);
-            let input_bounds = editor.input_bounds();
-            let content_height = editor.content_height_f64();
-            let viewport_height = f64::from(f32::from(input_bounds.size.height));
-            on_scrollability(
-                can_scroll_vertically(content_height, viewport_height),
-                window,
-                cx,
-            );
-        }
-        hitbox
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<gpui_kit::Pixels>,
-        _: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let editor = self.editor.clone();
-        let smooth = self.smooth.clone();
-        let hitbox_id = hitbox.id;
-        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture || !hitbox_id.should_handle_scroll(window) {
-                return;
-            }
-            smooth_scroll_wheel(&editor, &smooth, event, true, window, cx);
-        });
-
-        if let Some(line_bands) = &self.line_bands {
-            let editor = self.editor.read(cx);
-            for (row, color) in line_bands(cx) {
-                if let Some(row_bounds) = editor.row_bounds(row) {
-                    for extension in band_side_strips(bounds, row_bounds) {
-                        window.paint_quad(fill(extension, color));
-                    }
-                }
-            }
-        }
-
-        self.child.paint(window, cx);
-    }
-}
-
-pub(crate) fn smooth_scroll_wheel(
-    editor: &Entity<EditorState>,
-    smooth: &Rc<RefCell<SmoothScrollState>>,
-    event: &ScrollEvent,
-    check_input_bounds: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if matches!(event.delta, ScrollDelta::Pixels(_)) || cx.reduce_motion() {
-        smooth.borrow_mut().reset();
-        return;
-    }
-
-    let (input_bounds, line_height, content_height, current_offset, current_y) = {
-        let state = editor.read(cx);
-        (
-            state.input_bounds(),
-            state.line_height().unwrap_or_else(|| window.line_height()),
-            state.content_height_f64(),
-            state.scroll_offset(),
-            state.scroll_y_f64(),
-        )
-    };
-    if check_input_bounds
-        && input_bounds.size.width > px(0.)
-        && input_bounds.size.height > px(0.)
-        && !input_bounds.contains(&event.position)
-    {
-        return;
-    }
-
-    let delta = event.delta.pixel_delta(line_height);
-    if delta.x == px(0.) && delta.y == px(0.) {
-        return;
-    }
-    let viewport_height = f64::from(f32::from(input_bounds.size.height));
-    let min_y = -(content_height - viewport_height).max(0.0);
-    let overflows_v = can_scroll_vertically(content_height, viewport_height);
-    if delta.y.abs() >= delta.x.abs() && !overflows_v {
-        return;
-    }
-
-    let now = cx.background_executor().now();
-    let current_x = f64::from(f32::from(current_offset.x));
-    let dx = f64::from(f32::from(delta.x));
-    let dy = f64::from(f32::from(delta.y));
-
-    let (next_x, next_y, needs_next_frame) = {
-        let mut state = smooth.borrow_mut();
-        state.accumulate_wheel_delta(dx, dy, current_x, current_y, min_y, now)
-    };
-
-    editor.update(cx, |state, cx| {
-        state.set_scroll_offset(point(px(next_x as f32), px(next_y as f32)), cx);
-        state.set_scroll_y_f64(next_y, cx);
-    });
-    cx.stop_propagation();
-
-    if needs_next_frame {
-        ensure_next_frame(smooth.clone(), editor.downgrade(), window);
-    }
-}
-
-pub(crate) fn smooth_scroll_editor_to_y(
-    editor: &Entity<EditorState>,
-    smooth: &Rc<RefCell<SmoothScrollState>>,
-    target_y: f64,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let (current_offset, current_y, content_height, viewport_height) = {
-        let state = editor.read(cx);
-        (
-            state.scroll_offset(),
-            state.scroll_y_f64(),
-            state.content_height_f64(),
-            f64::from(f32::from(state.input_bounds().size.height)),
-        )
-    };
-    let current_x = f64::from(f32::from(current_offset.x));
-    let min_y = -(content_height - viewport_height).max(0.0);
-    let target_y = target_y.clamp(min_y, 0.0);
-
-    if cx.reduce_motion() {
-        smooth.borrow_mut().reset();
-        editor.update(cx, |state, cx| {
-            let offset = state.scroll_offset();
-            state.set_scroll_offset(point(offset.x, px(target_y as f32)), cx);
-            state.set_scroll_y_f64(target_y, cx);
-        });
-        return;
-    }
-
-    let now = cx.background_executor().now();
-    let (next_x, next_y, needs_next_frame) = smooth
-        .borrow_mut()
-        .animate_to_y(target_y, current_x, current_y, min_y, now);
-    editor.update(cx, |state, cx| {
-        state.set_scroll_offset(point(px(next_x as f32), px(next_y as f32)), cx);
-        state.set_scroll_y_f64(next_y, cx);
-    });
-    if needs_next_frame {
-        ensure_next_frame(smooth.clone(), editor.downgrade(), window);
-    }
-}
-
-fn ensure_next_frame_scroll_handle(
-    smooth: Rc<RefCell<SmoothScrollState>>,
-    scroll_handle: ScrollHandle,
-    view_id: EntityId,
-    window: &Window,
-) {
-    {
-        let mut state = smooth.borrow_mut();
-        if !state.animating || state.scheduled_next_frame {
-            return;
-        }
-        state.scheduled_next_frame = true;
-    }
-
-    let smooth_for_cb = smooth.clone();
-    window.on_next_frame(move |window, cx| {
-        {
-            let mut state = smooth_for_cb.borrow_mut();
-            state.scheduled_next_frame = false;
-            if !state.animating {
-                return;
-            }
-        }
-        if cx.reduce_motion() {
-            let (tx, ty) = {
-                let mut state = smooth_for_cb.borrow_mut();
-                let target = (state.target_x, state.target_y);
-                state.reset();
-                target
-            };
-            let max_offset = scroll_handle.max_offset();
-            let min_x = -f64::from(f32::from(max_offset.x));
-            let min_y = -f64::from(f32::from(max_offset.y));
-            scroll_handle.set_offset(point(
-                px(tx.clamp(min_x, 0.0) as f32),
-                px(ty.clamp(min_y, 0.0) as f32),
-            ));
-            cx.notify(view_id);
-            return;
-        }
-
-        let now = cx.background_executor().now();
-        let (applied, keep_going) = smooth_for_cb
-            .borrow_mut()
-            .step_scroll_handle(&scroll_handle, now);
-        if applied {
-            cx.notify(view_id);
-        }
-        if keep_going {
-            ensure_next_frame_scroll_handle(smooth_for_cb, scroll_handle, view_id, window);
-        }
-    });
-}
-
-pub(crate) struct SmoothScrollArea {
-    id: ElementId,
-    scroll_handle: ScrollHandle,
-    smooth: Rc<RefCell<SmoothScrollState>>,
-    child: AnyElement,
-}
-
-impl SmoothScrollArea {
-    pub(crate) fn new(
-        id: impl Into<ElementId>,
-        scroll_handle: &ScrollHandle,
-        smooth: &Rc<RefCell<SmoothScrollState>>,
-        child: impl IntoElement,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            scroll_handle: scroll_handle.clone(),
-            smooth: smooth.clone(),
-            child: child.into_any_element(),
-        }
-    }
-}
-
-impl Element for SmoothScrollArea {
-    type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
-
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
-        self.smooth.borrow_mut().clear_pending_prepaint();
+        self.smooth.clear_pending_prepaint();
         hitbox
     }
 
     fn paint(
         &mut self,
         _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: gpui_kit::Bounds<gpui_kit::Pixels>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        _: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let scroll_handle = self.scroll_handle.clone();
         let smooth = self.smooth.clone();
         let hitbox_id = hitbox.id;
-        let view_id = window.current_view();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture || !hitbox_id.should_handle_scroll(window) {
-                return;
-            }
-            if matches!(event.delta, ScrollDelta::Pixels(_)) || cx.reduce_motion() {
-                smooth.borrow_mut().reset();
-                return;
-            }
-
-            let bounds = scroll_handle.bounds();
-            if bounds.size.width > px(0.)
-                && bounds.size.height > px(0.)
-                && !bounds.contains(&event.position)
-            {
-                return;
-            }
-
-            let delta = event.delta.pixel_delta(window.line_height());
-            if delta.x == px(0.) && delta.y == px(0.) {
-                return;
-            }
-            let max_offset = scroll_handle.max_offset();
-            let min_x = -f64::from(f32::from(max_offset.x));
-            let min_y = -f64::from(f32::from(max_offset.y));
-            let overflows_h = max_offset.x > px(0.5);
-            let overflows_v = max_offset.y > px(0.5);
-            let dx = if overflows_h {
-                f64::from(f32::from(delta.x))
-            } else {
-                0.0
-            };
-            let dy = if overflows_v {
-                f64::from(f32::from(delta.y))
-            } else {
-                0.0
-            };
-            if dx == 0.0 && dy == 0.0 {
-                return;
-            }
-
-            let now = cx.background_executor().now();
-            let current_offset = scroll_handle.offset();
-            let current_x = f64::from(f32::from(current_offset.x));
-            let current_y = f64::from(f32::from(current_offset.y));
-
-            let (next_x, next_y, needs_next_frame) = {
-                let mut state = smooth.borrow_mut();
-                state
-                    .accumulate_wheel_delta_clamped(dx, dy, current_x, current_y, min_x, min_y, now)
-            };
-
-            scroll_handle.set_offset(point(px(next_x as f32), px(next_y as f32)));
-            cx.notify(view_id);
-            cx.stop_propagation();
-
-            if needs_next_frame {
-                ensure_next_frame_scroll_handle(
-                    smooth.clone(),
-                    scroll_handle.clone(),
-                    view_id,
-                    window,
-                );
+            if phase == DispatchPhase::Capture && hitbox_id.should_handle_scroll(window) {
+                smooth.handle_wheel(event, true, window, cx);
             }
         });
-
         self.child.paint(window, cx);
     }
+}
+
+pub(crate) fn can_scroll_vertically(content_height: f64, viewport_height: f64) -> bool {
+    viewport_height > 0.0 && content_height > viewport_height + 0.5
+}
+
+fn to_f64(value: Pixels) -> f64 {
+    f64::from(f32::from(value))
+}
+
+fn to_f64_point(offset: Point<Pixels>) -> Point<f64> {
+    point(to_f64(offset.x), to_f64(offset.y))
+}
+
+fn to_px_point(offset: Point<f64>) -> Point<Pixels> {
+    point(px(offset.x as f32), px(offset.y as f32))
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use gpui_kit::{Bounds, point, px, size};
+    use gpui_kit::point;
 
-    use super::{SmoothScrollState, band_side_strips, can_scroll_vertically};
+    use super::{SmoothScrollState, can_scroll_vertically, mapped_delta};
 
     #[test]
     fn vertical_scrollability_requires_real_content_overflow_and_a_viewport() {
@@ -810,79 +786,51 @@ mod tests {
     }
 
     #[test]
-    fn line_band_side_strips_fill_editor_edges_without_top_extension() {
-        let outer = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(200.)));
-        let row = Bounds::new(point(px(40.), px(28.)), size(px(200.), px(18.)));
-
-        let strips = band_side_strips(outer, row);
-        assert_eq!(strips.len(), 2);
-        assert!(strips.iter().any(|bounds| {
-            bounds.left() == outer.left() && bounds.right() == px(40.) && bounds.top() == px(28.)
-        }));
-        assert!(strips.iter().any(|bounds| {
-            bounds.left() == px(240.) && bounds.right() == outer.right() && bounds.top() == px(28.)
-        }));
-        assert!(strips.iter().all(|bounds| bounds.top() >= row.top()));
-    }
-
-    #[test]
-    fn line_band_side_strips_skip_zero_width_and_out_of_bounds_rows() {
-        let outer = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(200.)));
-        let zero_width = Bounds::new(point(px(10.), px(48.)), size(px(0.), px(18.)));
-        let out_of_bounds = Bounds::new(point(px(40.), px(240.)), size(px(200.), px(18.)));
-
-        assert!(band_side_strips(outer, zero_width).is_empty());
-        assert!(band_side_strips(outer, out_of_bounds).is_empty());
-    }
-
-    #[test]
     fn wheel_delta_converges_smoothly_and_clamps_to_bounds() {
         let mut smooth = SmoothScrollState::default();
         let t0 = Instant::now();
 
-        let (_, first_y, active) = smooth.accumulate_wheel_delta(0.0, -60.0, 0.0, 0.0, -200.0, t0);
-        assert!(active);
-        assert!(first_y < 0.0 && first_y > -60.0);
+        let first = smooth.scroll_by(point(0.0, -60.0), point(0.0, 0.0), point(0.0, -200.0), t0);
+        assert!(first.animating);
+        assert!(first.offset.y < 0.0 && first.offset.y > -60.0);
 
-        let (_, second_y, active) = smooth.accumulate_wheel_delta(
-            0.0,
-            -60.0,
-            0.0,
-            first_y,
-            -200.0,
+        let second = smooth.scroll_by(
+            point(0.0, -60.0),
+            first.offset,
+            point(0.0, -200.0),
             t0 + Duration::from_millis(16),
         );
-        assert!(active);
-        assert!(second_y < first_y && second_y > -120.0);
+        assert!(second.animating);
+        assert!(second.offset.y < first.offset.y && second.offset.y > -120.0);
 
-        // Scrolling past the bottom clamps the target to min_y.
-        let (_, _, active) = smooth.accumulate_wheel_delta(
-            0.0,
-            -200.0,
-            0.0,
-            second_y,
-            -200.0,
+        smooth.scroll_by(
+            point(0.0, -200.0),
+            second.offset,
+            point(0.0, -200.0),
             t0 + Duration::from_millis(32),
         );
-        assert!(active);
-        assert_eq!(smooth.target_y, -200.0);
+        assert_eq!(smooth.target.y, -200.0);
     }
 
     #[test]
-    fn animate_to_y_eases_clamps_and_retargets_the_absolute_destination() {
+    fn scroll_to_y_eases_clamps_and_retargets_the_absolute_destination() {
         let mut smooth = SmoothScrollState::default();
         let t0 = Instant::now();
 
-        let (_, first_y, active) = smooth.animate_to_y(-500.0, 0.0, 0.0, -200.0, t0);
-        assert!(active);
-        assert!(first_y < 0.0 && first_y > -200.0);
-        assert_eq!(smooth.target_y, -200.0);
+        let first = smooth.scroll_to_y(-500.0, point(0.0, 0.0), point(0.0, -200.0), t0);
+        assert!(first.animating);
+        assert!(first.offset.y < 0.0 && first.offset.y > -200.0);
+        assert_eq!(smooth.target.y, -200.0);
 
-        let (_, second_y, active) =
-            smooth.animate_to_y(50.0, 0.0, first_y, -200.0, t0 + Duration::from_millis(16));
-        assert!(active);
-        assert!(second_y > first_y && second_y < 0.0);
-        assert_eq!(smooth.target_y, 0.0);
+        let second = smooth.scroll_to_y(
+            50.0,
+            first.offset,
+            point(0.0, -200.0),
+            t0 + Duration::from_millis(16),
+        );
+        assert!(second.animating);
+        assert!(second.offset.y > first.offset.y && second.offset.y < 0.0);
+        assert_eq!(smooth.target.y, 0.0);
     }
 
     #[test]
@@ -890,42 +838,42 @@ mod tests {
         let mut smooth = SmoothScrollState::default();
         let t0 = Instant::now();
 
-        let (_, first_y, active) = smooth.accumulate_wheel_delta(0.0, -60.0, 0.0, 0.0, -500.0, t0);
-        assert!(active);
+        let first = smooth.scroll_by(point(0.0, -60.0), point(0.0, 0.0), point(0.0, -500.0), t0);
+        assert!(first.animating);
         smooth.clear_pending_prepaint();
 
-        // Simulate user jumping via scrollbar or keyboard before another wheel event.
-        let (_, jumped_y, active) = smooth.accumulate_wheel_delta(
-            0.0,
-            -60.0,
-            0.0,
-            -300.0,
-            -500.0,
+        let jumped = smooth.scroll_by(
+            point(0.0, -60.0),
+            point(0.0, -300.0),
+            point(0.0, -500.0),
             t0 + Duration::from_millis(16),
         );
-        assert!(active);
-        assert!(jumped_y < -300.0 && jumped_y > -360.0);
-        assert!(first_y > -60.0);
+        assert!(jumped.animating);
+        assert!(jumped.offset.y < -300.0 && jumped.offset.y > -360.0);
+        assert!(first.offset.y > -60.0);
     }
 
     #[test]
-    fn step_clamped_respects_horizontal_bounds_and_cancels_on_external_scroll() {
+    fn mapping_vertical_wheel_to_horizontal_passes_events_at_the_edge() {
+        let (delta, overflow) = mapped_delta(point(0.0, -60.0), point(true, false), true);
+        assert_eq!(delta, point(-60.0, 0.0));
+        assert_eq!(overflow, point(true, false));
+
         let mut smooth = SmoothScrollState::default();
-        let t0 = Instant::now();
-
-        let (x0, y0, active) =
-            smooth.accumulate_wheel_delta_clamped(-80.0, -80.0, 0.0, 0.0, -40.0, -100.0, t0);
-        assert!(active);
-        assert_eq!(smooth.target_x, -40.0);
-        assert_eq!(smooth.target_y, -80.0);
-        assert!((-40.0..0.0).contains(&x0));
-        assert!(y0 < 0.0 && y0 > -80.0);
-
-        smooth.clear_pending_prepaint();
-        let (applied, keep_going) =
-            smooth.step_clamped(-200.0, -90.0, -40.0, -100.0, t0 + Duration::from_millis(16));
-        assert_eq!(applied, None);
-        assert!(!keep_going);
-        assert!(!smooth.is_animating());
+        let moved = smooth.scroll_by(
+            point(delta.x, 0.0),
+            point(0.0, 0.0),
+            point(-100.0, 0.0),
+            Instant::now(),
+        );
+        assert!(moved.moved);
+        let mut at_edge_scroll = SmoothScrollState::default();
+        let at_edge = at_edge_scroll.scroll_by(
+            point(-60.0, 0.0),
+            point(-100.0, 0.0),
+            point(-100.0, 0.0),
+            Instant::now(),
+        );
+        assert!(!at_edge.moved);
     }
 }

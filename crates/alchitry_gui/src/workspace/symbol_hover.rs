@@ -6,6 +6,7 @@
 use std::{ops::Range, rc::Rc};
 
 use gpui_kit::{
+    StatefulInteractiveElement,
     base::{
         TestSupportExt,
         input::{HoverProvider, Rope, RopeExt as _},
@@ -18,7 +19,7 @@ use gpui_kit::{
 };
 use lsp_types::{Hover, HoverContents, MarkedString};
 
-use super::EditorTabPanel;
+use super::{EditorTabPanel, SmoothScrollExt};
 
 /// Maximum tooltip size, in rems, matching the toolkit's hover popover.
 const MAX_WIDTH_REMS: f32 = 32.;
@@ -111,6 +112,7 @@ impl EditorTabPanel {
             return;
         }
         self.symbol_hover = hover;
+        self.hover_scroll.reset_to_origin();
         cx.notify();
     }
 
@@ -158,10 +160,12 @@ impl EditorTabPanel {
             .test_support()
             .relative()
             .flex_none()
+            .flex()
+            .flex_col()
             .occlude()
             .max_w(max_width)
             .max_h(max_height)
-            .overflow_y_scroll()
+            .overflow_hidden()
             .font_family(theme.font_family.clone())
             .text_sm()
             .bg(theme.popover)
@@ -172,7 +176,15 @@ impl EditorTabPanel {
             .shadow_md()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(dismiss_listener)
-            .child(div().p_2().child(markdown))
+            .child(
+                div()
+                    .id("symbol-hover-scroll-region")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(div().p_2().child(markdown))
+                    .smooth_scroll(&self.hover_scroll),
+            )
             .child(
                 canvas(
                     |_, _, _| {},

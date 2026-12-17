@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path},
     rc::Rc,
@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use super::{
-    SharedWorkspace, SmoothScrollArea, SmoothScrollState, WorkspaceShell,
+    SharedWorkspace, SmoothScrollExt, SmoothScrollHandle, WorkspaceShell,
     actions::{NewAcfFile, NewLucidFile, NewPythonTestbench, NewSystemVerilogFile},
     tree_view::{TreeItem, TreeView, TreeViewState},
 };
@@ -33,8 +33,7 @@ pub(crate) struct ProjectPanel {
     pub(super) focus_handle: FocusHandle,
     pub(super) shared: SharedWorkspace,
     pub(super) shell: WeakEntity<WorkspaceShell>,
-    pub(crate) scroll_handle: ScrollHandle,
-    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    pub(crate) scroll: SmoothScrollHandle,
     tree_state: TreeViewState,
     context_target_file: Rc<Cell<Option<FileId>>>,
     #[cfg(test)]
@@ -51,8 +50,7 @@ impl ProjectPanel {
             focus_handle,
             shared,
             shell,
-            scroll_handle: ScrollHandle::new(),
-            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            scroll: SmoothScrollHandle::default(),
             tree_state: TreeViewState::default(),
             context_target_file: Rc::new(Cell::new(None)),
             #[cfg(test)]
@@ -61,8 +59,7 @@ impl ProjectPanel {
     }
 
     pub(crate) fn reset_scroll(&self) {
-        self.smooth_scroll.borrow_mut().reset();
-        self.scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.scroll.reset_to_origin();
     }
 
     pub(crate) fn toggle_folder(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -394,28 +391,6 @@ fn collect_default_collapsed_keys(node: &TreeNode, keys: &mut HashSet<String>) {
     }
 }
 
-fn node_severity(node: &TreeNode, file_severities: &HashMap<FileId, Severity>) -> Option<Severity> {
-    match node {
-        TreeNode::File(file) => file_severities.get(&file.id).copied(),
-        TreeNode::Folder { children, .. } => {
-            let mut worst = None;
-            for child in children {
-                if let Some(severity) = node_severity(child, file_severities) {
-                    worst = Some(match (worst, severity) {
-                        (Some(Severity::Error), _) | (_, Severity::Error) => Severity::Error,
-                        (Some(Severity::Warning), _) | (_, Severity::Warning) => Severity::Warning,
-                        _ => severity,
-                    });
-                }
-            }
-            worst
-        }
-        TreeNode::IpCore { stub, .. } => stub
-            .as_ref()
-            .and_then(|file| file_severities.get(&file.id).copied()),
-    }
-}
-
 fn severity_color(severity: Option<Severity>, default: Hsla, cx: &App) -> Hsla {
     match severity {
         Some(Severity::Error) => cx.theme().danger,
@@ -462,9 +437,7 @@ impl ProjectPanel {
                 is_root,
                 children,
             } => {
-                let severity = node_severity(node, file_severities);
-                let default_color = cx.theme().foreground;
-                let text_color = severity_color(severity, default_color, cx);
+                let text_color = cx.theme().foreground;
                 let category_copy = *category;
                 let action_context = self.focus_handle.clone();
                 let toggle_key = key.clone();
@@ -554,8 +527,7 @@ impl ProjectPanel {
                 })
             }
             TreeNode::IpCore { key, name, stub } => {
-                let severity = node_severity(node, file_severities);
-                let text_color = severity_color(severity, cx.theme().muted_foreground, cx);
+                let text_color = cx.theme().foreground;
                 if let Some(stub_file) = stub {
                     let action_context = self.focus_handle.clone();
                     let toggle_key = key.clone();
@@ -640,16 +612,17 @@ impl Render for ProjectPanel {
             .flex_col()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
-            .track_scroll(&self.scroll_handle)
             .child(content.flex_none().w_full().h_auto().min_h_full());
         let scroll_area = if has_project {
-            scroll_area
+            div()
+                .size_full()
                 .context_menu(move |menu, _, _| {
                     build_new_file_menu(menu, None, action_context.clone())
                 })
+                .child(scroll_area.smooth_scroll(&self.scroll))
                 .into_any_element()
         } else {
-            scroll_area.into_any_element()
+            scroll_area.smooth_scroll(&self.scroll).into_any_element()
         };
         div()
             .id("project-region")
@@ -680,13 +653,8 @@ impl Render for ProjectPanel {
                     });
                 }
             }))
-            .child(SmoothScrollArea::new(
-                "smooth-scroll-project",
-                &self.scroll_handle,
-                &self.smooth_scroll,
-                scroll_area,
-            ))
-            .vertical_scrollbar(&self.scroll_handle)
+            .child(scroll_area)
+            .vertical_scrollbar(self.scroll.scroll_handle())
             .test_support()
     }
 }

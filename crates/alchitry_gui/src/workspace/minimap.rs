@@ -12,10 +12,7 @@ use gpui_kit::{
     base::input::EditorState, div, fill, point, px, relative, size,
 };
 
-use super::{
-    SmoothScrollState,
-    smooth_scroll::{smooth_scroll_editor_to_y, smooth_scroll_wheel},
-};
+use super::SmoothEditorScroll;
 
 pub(crate) const MINIMAP_SCALE: f64 = 0.08;
 const MINIMAP_INK_TOP: f64 = 0.2;
@@ -836,7 +833,7 @@ impl MinimapGeometry {
 pub(crate) struct Minimap {
     id: ElementId,
     editor: Entity<EditorState>,
-    smooth: Rc<RefCell<SmoothScrollState>>,
+    smooth: SmoothEditorScroll,
     source: Rc<MinimapSource>,
     char_advance: f64,
     markers: Vec<(usize, Hsla)>,
@@ -853,8 +850,7 @@ impl Minimap {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: impl Into<ElementId>,
-        editor: &Entity<EditorState>,
-        smooth: &Rc<RefCell<SmoothScrollState>>,
+        smooth: &SmoothEditorScroll,
         source: Rc<MinimapSource>,
         char_advance: f64,
         markers: Vec<(usize, Hsla)>,
@@ -867,7 +863,7 @@ impl Minimap {
     ) -> Self {
         Self {
             id: id.into(),
-            editor: editor.clone(),
+            editor: smooth.editor().clone(),
             smooth: smooth.clone(),
             source,
             char_advance,
@@ -1058,7 +1054,6 @@ impl Element for Minimap {
             ));
         }
 
-        let editor = self.editor.clone();
         let smooth = self.smooth.clone();
         let bounds_for_scroll = bounds;
         let hitbox_id = hitbox.id;
@@ -1066,7 +1061,7 @@ impl Element for Minimap {
             if phase != DispatchPhase::Capture || !hitbox_id.should_handle_scroll(window) {
                 return;
             }
-            smooth_scroll_wheel(&editor, &smooth, event, false, window, cx);
+            smooth.handle_wheel(event, false, window, cx);
         });
 
         let editor = self.editor.clone();
@@ -1089,13 +1084,7 @@ impl Element for Minimap {
             });
             state.borrow().drag_offset.set(grab_offset);
             state.borrow().dragging.set(true);
-            smooth_scroll_editor_to_y(
-                &editor,
-                &smooth,
-                geometry.scroll_for_y(local_y, grab_offset),
-                window,
-                cx,
-            );
+            smooth.scroll_to_y(geometry.scroll_for_y(local_y, grab_offset), window, cx);
             notify(cx);
             cx.stop_propagation();
         });
@@ -1115,12 +1104,7 @@ impl Element for Minimap {
                 let geometry = geometry_for_editor(&editor, geometry, window, cx);
                 let local_y = f64::from(f32::from(event.position.y - bounds_for_move.top()));
                 let target_y = geometry.scroll_for_y(local_y, state.borrow().drag_offset.get());
-                if smooth.borrow().is_animating() {
-                    smooth_scroll_editor_to_y(&editor, &smooth, target_y, window, cx);
-                } else {
-                    smooth.borrow_mut().reset();
-                    scroll_editor_to(&editor, target_y, cx);
-                }
+                smooth.scroll_to_y(target_y, window, cx);
                 cx.stop_propagation();
             }
             if changed {
@@ -1155,14 +1139,6 @@ fn geometry_for_editor(
         f64::from(f32::from(state.input_bounds().size.height)),
         state.scroll_y_f64(),
     )
-}
-
-fn scroll_editor_to(editor: &Entity<EditorState>, scroll_y: f64, cx: &mut App) {
-    editor.update(cx, |state, cx| {
-        let offset = state.scroll_offset();
-        state.set_scroll_offset(point(offset.x, px(scroll_y as f32)), cx);
-        state.set_scroll_y_f64(scroll_y, cx);
-    });
 }
 
 #[cfg(test)]

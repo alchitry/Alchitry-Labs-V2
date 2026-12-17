@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
-use super::shell::WorkspaceShell;
+use super::{SmoothScrollExt, shell::WorkspaceShell};
 
 impl WorkspaceShell {
     pub(super) fn with_unsaved_confirmation(
@@ -80,12 +80,20 @@ impl WorkspaceShell {
         self.rename_target_file?;
         Some(
             div()
-                .id("workspace-form-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
-                .child(self.render_rename_file_form(cx))
+                .relative()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("workspace-form-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .child(self.render_rename_file_form(cx))
+                        .smooth_scroll(&self.rename_scroll),
+                )
                 .into_any_element(),
         )
     }

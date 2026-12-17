@@ -1,4 +1,4 @@
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::path::Path;
 
 use alchitry_toolchain::InstallKind;
 use gpui_kit::{
@@ -26,7 +26,7 @@ use crate::toolchain_manager::{
 };
 
 use super::{
-    SmoothScrollArea, SmoothScrollState,
+    SmoothScrollExt, SmoothScrollHandle,
     shell::WorkspaceShell,
     tree_view::{TreeItem, TreeView, TreeViewState},
 };
@@ -61,8 +61,7 @@ impl SettingsGroup {
 pub(crate) struct SettingsWindow {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
-    content_scroll_handle: ScrollHandle,
-    content_smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    content_scroll: SmoothScrollHandle,
     base_settings: ToolSettings,
     selected_section: SettingsSection,
     tree_state: TreeViewState,
@@ -137,8 +136,7 @@ impl SettingsWindow {
         Self {
             shell,
             main_window,
-            content_scroll_handle: ScrollHandle::new(),
-            content_smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            content_scroll: SmoothScrollHandle::default(),
             base_settings: settings.clone(),
             selected_section: SettingsSection::Vivado,
             tree_state: TreeViewState::default(),
@@ -165,8 +163,7 @@ impl SettingsWindow {
 
     fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.selected_section = section;
-        self.content_smooth_scroll.borrow_mut().reset();
-        self.content_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.content_scroll.reset_to_origin();
         self.error = None;
         cx.notify();
     }
@@ -1205,19 +1202,16 @@ impl Render for SettingsWindow {
                                 .min_h_0()
                                 .relative()
                                 .overflow_hidden()
-                                .child(SmoothScrollArea::new(
-                                    "smooth-scroll-settings",
-                                    &self.content_scroll_handle,
-                                    &self.content_smooth_scroll,
+                                .child(
                                     div()
                                         .id("settings-form-scroll")
                                         .size_full()
                                         .overflow_y_scroll()
                                         .restrict_scroll_to_axis()
-                                        .track_scroll(&self.content_scroll_handle)
-                                        .child(self.render_settings_form(cx)),
-                                ))
-                                .vertical_scrollbar(&self.content_scroll_handle)
+                                        .child(self.render_settings_form(cx))
+                                        .smooth_scroll(&self.content_scroll),
+                                )
+                                .vertical_scrollbar(self.content_scroll.scroll_handle())
                                 .test_support(),
                         )
                         .child(

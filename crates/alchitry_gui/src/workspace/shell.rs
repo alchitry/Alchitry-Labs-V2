@@ -32,13 +32,21 @@ use gpui_kit::{
 use super::{
     AlchitryDockRenderer, BuildState, DocumentChanged, EditorTabPanel, EmptyEditorPanel,
     FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel, RenderTimeRecorder,
-    SharedWorkspace, SmoothScrollState,
+    SharedWorkspace, SmoothScrollHandle,
     actions::{register_keybindings, register_menus},
     sash_handle_appearance,
 };
 
 /// A dull red that flags the frame time indicator when a frame was dropped.
 const DROPPED_FRAME_COLOR: Hsla = hsla(0.0, 0.45, 0.45, 1.0);
+
+fn modal_blocker_tint(background: Hsla, is_dark: bool) -> Hsla {
+    if is_dark {
+        hsla(0.0, 0.0, 1.0, 0.14)
+    } else {
+        background.alpha(0.35)
+    }
+}
 
 pub(crate) struct EditorTabEntry {
     pub(crate) panel: Entity<EditorTabPanel>,
@@ -61,6 +69,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) templates: Vec<Template>,
     pub(crate) rename_target_file: Option<FileId>,
     pub(crate) rename_input: Entity<InputState>,
+    pub(crate) rename_scroll: SmoothScrollHandle,
     pub(crate) rename_error: Option<String>,
     pub(crate) settings_store: SettingsStore,
     pub(crate) dialog_window: Option<AnyWindowHandle>,
@@ -149,8 +158,7 @@ impl WorkspaceShell {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
             shell: shell_weak,
-            scroll_handle: ScrollHandle::new(),
-            smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
+            scroll: SmoothScrollHandle::default(),
         });
         let (dock_area, dock_skin) =
             AlchitryDockRenderer::dock_area("alchitry-editors", Some(1), window, cx);
@@ -204,6 +212,7 @@ impl WorkspaceShell {
             templates,
             rename_target_file: None,
             rename_input: cx.new(|cx| InputState::new(window, cx).placeholder("New file name")),
+            rename_scroll: SmoothScrollHandle::default(),
             rename_error: None,
             settings_store,
             dialog_window: None,
@@ -865,7 +874,14 @@ impl Render for WorkspaceShell {
                     .left_0()
                     .occlude()
                     .test_support()
-                    .bg(cx.theme().background.alpha(0.35))
+                    .rounded_tl(radii.top_left)
+                    .rounded_tr(radii.top_right)
+                    .rounded_bl(radii.bottom_left)
+                    .rounded_br(radii.bottom_right)
+                    .bg(modal_blocker_tint(
+                        cx.theme().background,
+                        cx.theme().is_dark(),
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -902,4 +918,24 @@ pub(crate) fn run() {
             })
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::modal_blocker_tint;
+    use gpui_kit::hsla;
+
+    #[gpui_kit::test]
+    fn modal_blocker_tint_varies_by_theme(_cx: &mut gpui_kit::TestAppContext) {
+        let background = hsla(0.0, 0.0, 0.1, 1.0);
+
+        assert_eq!(
+            modal_blocker_tint(background, true),
+            hsla(0.0, 0.0, 1.0, 0.14)
+        );
+        assert_eq!(
+            modal_blocker_tint(background, false),
+            background.alpha(0.35)
+        );
+    }
 }

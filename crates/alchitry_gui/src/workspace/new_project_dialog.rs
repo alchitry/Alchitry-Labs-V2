@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use rfd::AsyncFileDialog;
 
-use super::shell::WorkspaceShell;
+use super::{SmoothScrollExt, SmoothScrollHandle, shell::WorkspaceShell};
 
 pub(crate) struct NewProjectDialog {
     shell: WeakEntity<WorkspaceShell>,
@@ -22,6 +22,7 @@ pub(crate) struct NewProjectDialog {
     selected_template: usize,
     selected_board: usize,
     destination_parent: Option<PathBuf>,
+    scroll: SmoothScrollHandle,
     name_input: Entity<InputState>,
     error: Option<String>,
     browse_pending: bool,
@@ -48,6 +49,7 @@ impl NewProjectDialog {
             selected_template: 0,
             selected_board: 0,
             destination_parent: None,
+            scroll: SmoothScrollHandle::default(),
             name_input,
             error: None,
             browse_pending: false,
@@ -247,7 +249,24 @@ impl Render for NewProjectDialog {
             .size_full()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(form))
+            .child(
+                div()
+                    .id("new-project-scroll-region")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("new-project-form-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
+                            .child(form)
+                            .smooth_scroll(&self.scroll),
+                    )
+                    .vertical_scrollbar(self.scroll.scroll_handle()),
+            )
             .child(
                 div()
                     .flex()

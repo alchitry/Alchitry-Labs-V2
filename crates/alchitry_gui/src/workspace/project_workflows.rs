@@ -309,6 +309,7 @@ impl WorkspaceShell {
             .to_owned();
         self.rename_target_file = Some(file);
         self.rename_error = None;
+        self.rename_scroll.reset_to_origin();
         self.rename_input.update(cx, |input, cx| {
             input.set_value(current_name, window, cx);
         });

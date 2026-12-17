@@ -12,13 +12,12 @@ use gpui_kit::{
             DockSkin, DragPanel, DropIndicator, NodeId, PanelHandle, PanelState, TabGroupContext,
             TabGroupRenderer,
         },
-        scroll::ScrollableMask,
     },
     prelude::FluentBuilder,
     *,
 };
 
-use super::editor::EditorTabPanel;
+use super::{SmoothScrollExt, SmoothScrollHandle, editor::EditorTabPanel};
 
 const TAB_SELECTOR: &str = "dock-tab";
 
@@ -125,7 +124,7 @@ impl DockAreaRenderer for AlchitryDockRenderer {
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
         Rc::new(AlchitryTabGroupRenderer {
             inner: self.inner.tab_group_renderer(),
-            scroll_handle: ScrollHandle::default(),
+            scroll: SmoothScrollHandle::default(),
             last_active_ix: Rc::new(Cell::new(None)),
         })
     }
@@ -133,7 +132,7 @@ impl DockAreaRenderer for AlchitryDockRenderer {
 
 struct AlchitryTabGroupRenderer {
     inner: Rc<dyn TabGroupRenderer>,
-    scroll_handle: ScrollHandle,
+    scroll: SmoothScrollHandle,
     last_active_ix: Rc<Cell<Option<usize>>>,
 }
 
@@ -183,7 +182,7 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
         if self.last_active_ix.replace(Some(active_ix)) != Some(active_ix)
             && let Some(visible_ix) = visible.iter().position(|ix| *ix == active_ix)
         {
-            self.scroll_handle.scroll_to_item(visible_ix);
+            self.scroll.scroll_handle().scroll_to_item(visible_ix);
         }
 
         let theme = cx.theme();
@@ -216,7 +215,6 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                     .items_center()
                     .overflow_x_scroll()
                     .lock_scroll_axis()
-                    .track_scroll(&self.scroll_handle)
                     .children(visible.into_iter().map(|ix| {
                         let panel = &group.panels()[ix];
                         let handle = PanelHandle::of(panel);
@@ -365,9 +363,10 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                                     }
                                 })
                             }),
-                    ),
-            )
-            .child(ScrollableMask::vertical_wheel(&self.scroll_handle));
+                    )
+                    .smooth_scroll(&self.scroll)
+                    .map_vertical_wheel_to_horizontal(),
+            );
 
         div()
             .flex()
