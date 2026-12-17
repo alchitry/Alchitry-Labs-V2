@@ -22,6 +22,7 @@ alchitry_sim = { path = "../alchitry_sim" }
 alchitry_toolchain = { path = "../alchitry_toolchain" }
 dirs.workspace = true
 gpui-kit = "0.13.0"
+gpui-base = "0.13.0"
 lucid_syntax = { path = "../lucid_syntax" }
 rfd = "0.18"
 lsp-types.workspace = true

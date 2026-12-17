@@ -297,6 +297,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "dirs 6.0.0",
+ "gpui-base",
  "gpui-kit",
  "lsp-types",
  "lucid_syntax",

@@ -1,10 +1,10 @@
-use std::{collections::HashSet, path::Path};
+use std::path::Path;
 
 use alchitry_toolchain::InstallKind;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Icon, IconName, Sizable, TitleBar,
+        ActiveTheme, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, InputState},
@@ -25,6 +25,7 @@ use crate::toolchain_manager::{
     ToolchainProgress, ToolchainSnapshot,
 };
 
+use super::tree_view::{TreeItem, TreeView, TreeViewState};
 use super::{shell::WorkspaceShell, toolbar::titlebar_close_button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,12 +44,21 @@ enum SettingsGroup {
     Editor,
 }
 
+impl SettingsGroup {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Toolchains => "settings-group-toolchains",
+            Self::Editor => "settings-group-editor",
+        }
+    }
+}
+
 pub(crate) struct SettingsWindow {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
     base_settings: ToolSettings,
     selected_section: SettingsSection,
-    collapsed_groups: HashSet<SettingsGroup>,
+    tree_state: TreeViewState,
     vivado_path_input: Entity<InputState>,
     icecube_path_input: Entity<InputState>,
     icecube_license_input: Entity<InputState>,
@@ -138,7 +148,7 @@ impl SettingsWindow {
             main_window,
             base_settings: settings.clone(),
             selected_section: SettingsSection::Vivado,
-            collapsed_groups: HashSet::new(),
+            tree_state: TreeViewState::default(),
             vivado_path_input,
             icecube_path_input,
             icecube_license_input,
@@ -231,9 +241,7 @@ impl SettingsWindow {
     }
 
     fn toggle_group(&mut self, group: SettingsGroup, cx: &mut Context<Self>) {
-        if !self.collapsed_groups.remove(&group) {
-            self.collapsed_groups.insert(group);
-        }
+        self.tree_state.toggle(group.key());
         cx.notify();
     }
 
@@ -343,120 +351,76 @@ impl SettingsWindow {
         }
     }
 
-    fn render_section_row(
-        &self,
-        section: SettingsSection,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn section_tree_item(&self, section: SettingsSection, label: &'static str) -> TreeItem<Self> {
         let selected = self.selected_section == section;
-        div()
-            .id(match section {
-                SettingsSection::Vivado => "settings-section-vivado",
-                SettingsSection::IceCube => "settings-section-icecube",
-                SettingsSection::OpenSource => "settings-section-open-source",
-                SettingsSection::Tcl => "settings-section-tcl",
-                SettingsSection::LineWrap => "settings-section-line-wrap",
-                SettingsSection::Scrollbars => "settings-section-scrollbars",
-            })
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .w_full()
-            .pl(px(22.))
-            .pr_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .when(selected, |this| this.bg(cx.theme().selection.alpha(0.35)))
-            .hover(|style| style.bg(cx.theme().muted.alpha(0.5)))
-            .text_xs()
-            .text_color(if selected {
-                cx.theme().foreground
-            } else {
-                cx.theme().muted_foreground
-            })
-            .child(Icon::new(IconName::Settings).xsmall())
-            .child(div().truncate().child(label))
-            .test_support()
-            .on_click(cx.listener(move |this, _, _, cx| {
+        let id = match section {
+            SettingsSection::Vivado => "settings-section-vivado",
+            SettingsSection::IceCube => "settings-section-icecube",
+            SettingsSection::OpenSource => "settings-section-open-source",
+            SettingsSection::Tcl => "settings-section-tcl",
+            SettingsSection::LineWrap => "settings-section-line-wrap",
+            SettingsSection::Scrollbars => "settings-section-scrollbars",
+        };
+        TreeItem::leaf(id, id, label)
+            .no_icon()
+            .selected(selected)
+            .on_click(move |this: &mut SettingsWindow, _, _, cx| {
                 this.select_section(section, cx);
-            }))
+            })
     }
 
     fn render_tree_group(
         &self,
         group: SettingsGroup,
         title: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let collapsed = self.collapsed_groups.contains(&group);
-        let toggle_group = group;
-        let chevron = if collapsed {
-            IconName::ChevronRight
-        } else {
-            IconName::ChevronDown
-        };
-        div()
-            .id(match group {
-                SettingsGroup::Toolchains => "settings-group-toolchains",
-                SettingsGroup::Editor => "settings-group-editor",
-            })
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .w_full()
-            .pl(px(6.))
-            .pr_2()
-            .py_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(cx.theme().muted.alpha(0.5)))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(Icon::new(chevron).xsmall())
-            .child(
-                Icon::new(if collapsed {
-                    IconName::FolderClosed
-                } else {
-                    IconName::FolderOpen
-                })
-                .xsmall(),
-            )
-            .child(div().truncate().child(title))
-            .test_support()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_group(toggle_group, cx);
-            }))
+        children: Vec<TreeItem<Self>>,
+    ) -> TreeItem<Self> {
+        TreeItem::branch(group.key(), group.key(), title)
+            .no_icon()
+            .bold(true)
+            .on_click(move |this: &mut SettingsWindow, _, _, cx| this.toggle_group(group, cx))
+            .children(children)
     }
 
-    fn render_toolchains_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tree = div()
-            .id("settings-tree")
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .p_2()
-            .text_sm()
-            .child(self.render_tree_group(SettingsGroup::Toolchains, "Toolchains", cx));
-        if !self.collapsed_groups.contains(&SettingsGroup::Toolchains) {
-            tree = tree
-                .child(self.render_section_row(SettingsSection::Vivado, "Vivado", cx))
-                .child(self.render_section_row(SettingsSection::IceCube, "iCEcube2", cx))
-                .child(self.render_section_row(
-                    SettingsSection::OpenSource,
-                    "Open Source Toolchain",
-                    cx,
-                ))
-                .child(self.render_section_row(SettingsSection::Tcl, "Tcl", cx));
-        }
-        tree = tree.child(self.render_tree_group(SettingsGroup::Editor, "Editor", cx));
-        if !self.collapsed_groups.contains(&SettingsGroup::Editor) {
-            tree = tree
-                .child(self.render_section_row(SettingsSection::LineWrap, "Line Wrapping", cx))
-                .child(self.render_section_row(SettingsSection::Scrollbars, "Scroll Bars", cx));
-        }
-        tree
+    fn tree_state_mut(&mut self) -> &mut TreeViewState {
+        &mut self.tree_state
+    }
+
+    fn render_toolchains_tree(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tree = TreeView::new(
+            "settings-tree",
+            vec![
+                self.render_tree_group(
+                    SettingsGroup::Toolchains,
+                    "Toolchains",
+                    vec![
+                        self.section_tree_item(SettingsSection::Vivado, "Vivado"),
+                        self.section_tree_item(SettingsSection::IceCube, "iCEcube2"),
+                        self.section_tree_item(
+                            SettingsSection::OpenSource,
+                            "Open Source Toolchain",
+                        ),
+                        self.section_tree_item(SettingsSection::Tcl, "Tcl"),
+                    ],
+                ),
+                self.render_tree_group(
+                    SettingsGroup::Editor,
+                    "Editor",
+                    vec![
+                        self.section_tree_item(SettingsSection::LineWrap, "Line Wrapping"),
+                        self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
+                    ],
+                ),
+            ],
+            Self::tree_state_mut,
+        )
+        .indent_step(0.0)
+        .render(&self.tree_state, window, cx);
+        div().p_2().text_sm().child(tree)
     }
 
     fn render_component_card(
@@ -1261,7 +1225,7 @@ impl Render for SettingsWindow {
                             .border_r_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().tab_active)
-                            .child(self.render_toolchains_tree(cx)),
+                            .child(self.render_toolchains_tree(window, cx)),
                     )
                     .child(
                         div()

@@ -8,20 +8,20 @@ use std::{
 use alchitry_diagnostics::{FileId, Severity};
 use alchitry_project::{FileRole, Language, ProjectFileInfo};
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::TestSupportExt,
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
+        ActiveTheme, IconName,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         menu::ContextMenuExt,
         scroll::ScrollableElement,
     },
-    prelude::FluentBuilder as _,
     *,
 };
 
 use super::{
     SharedWorkspace, SmoothScrollArea, SmoothScrollState, WorkspaceShell,
     actions::{NewAcfFile, NewLucidFile, NewPythonTestbench, NewSystemVerilogFile},
+    tree_view::{TreeItem, TreeView, TreeViewState},
 };
 
 actions!(
@@ -35,10 +35,7 @@ pub(crate) struct ProjectPanel {
     pub(super) shell: WeakEntity<WorkspaceShell>,
     pub(crate) scroll_handle: ScrollHandle,
     smooth_scroll: Rc<RefCell<SmoothScrollState>>,
-    collapsed_folders: HashSet<String>,
-    /// Keys whose default-collapsed state has already been seeded, so user
-    /// toggles are not overwritten on subsequent renders.
-    default_collapsed_applied: HashSet<String>,
+    tree_state: TreeViewState,
     context_target_file: Rc<Cell<Option<FileId>>>,
     #[cfg(test)]
     render_count: Cell<usize>,
@@ -56,8 +53,7 @@ impl ProjectPanel {
             shell,
             scroll_handle: ScrollHandle::new(),
             smooth_scroll: Rc::new(RefCell::new(SmoothScrollState::default())),
-            collapsed_folders: HashSet::new(),
-            default_collapsed_applied: HashSet::new(),
+            tree_state: TreeViewState::default(),
             context_target_file: Rc::new(Cell::new(None)),
             #[cfg(test)]
             render_count: Cell::new(0),
@@ -70,15 +66,13 @@ impl ProjectPanel {
     }
 
     pub(crate) fn toggle_folder(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.collapsed_folders.remove(key) {
-            self.collapsed_folders.insert(key.to_owned());
-        }
+        self.tree_state.toggle(key);
         cx.notify();
     }
 
     #[cfg(test)]
     pub(crate) fn is_folder_collapsed(&self, key: &str) -> bool {
-        self.collapsed_folders.contains(key)
+        self.tree_state.is_collapsed(key)
     }
 
     #[cfg(test)]
@@ -379,7 +373,10 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
 fn collect_default_collapsed_keys(node: &TreeNode, keys: &mut HashSet<String>) {
     match node {
         TreeNode::Folder {
-            key, name, children, ..
+            key,
+            name,
+            children,
+            ..
         } => {
             if name == "Components" || key.contains("/Components/") {
                 keys.insert(key.clone());
@@ -388,7 +385,9 @@ fn collect_default_collapsed_keys(node: &TreeNode, keys: &mut HashSet<String>) {
                 collect_default_collapsed_keys(child, keys);
             }
         }
-        TreeNode::IpCore { key, stub: Some(_), .. } => {
+        TreeNode::IpCore {
+            key, stub: Some(_), ..
+        } => {
             keys.insert(key.clone());
         }
         TreeNode::File(_) | TreeNode::IpCore { stub: None, .. } => {}
@@ -448,15 +447,13 @@ fn build_new_file_menu(
 }
 
 impl ProjectPanel {
-    fn render_tree_node(
+    fn tree_item(
         &self,
         node: &TreeNode,
-        depth: usize,
         file_severities: &HashMap<FileId, Severity>,
         active_file: Option<FileId>,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let indent = px((depth as f32) * 14.0);
+    ) -> TreeItem<Self> {
         match node {
             TreeNode::Folder {
                 key,
@@ -465,70 +462,28 @@ impl ProjectPanel {
                 is_root,
                 children,
             } => {
-                let collapsed = self.collapsed_folders.contains(key);
                 let severity = node_severity(node, file_severities);
                 let default_color = cx.theme().foreground;
                 let text_color = severity_color(severity, default_color, cx);
-                let chevron = if collapsed {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                };
-                let folder_icon = if collapsed {
-                    IconName::FolderClosed
-                } else {
-                    IconName::FolderOpen
-                };
-                let toggle_key = key.clone();
                 let category_copy = *category;
                 let action_context = self.focus_handle.clone();
-
-                let mut row = div()
-                    .id(format!("project-folder-{key}"))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .w_full()
-                    .pl(indent + px(6.))
-                    .pr_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(cx.theme().muted.alpha(0.5)))
+                let toggle_key = key.clone();
+                TreeItem::branch(key.clone(), format!("project-folder-{key}"), name.clone())
+                    .icons(IconName::FolderClosed, IconName::FolderOpen)
                     .text_color(text_color)
-                    .when(*is_root, |this| this.font_semibold())
-                    .child(
-                        Icon::new(chevron)
-                            .xsmall()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(Icon::new(folder_icon).xsmall().text_color(text_color))
-                    .child(div().truncate().child(name.clone()))
-                    .test_support()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .large(*is_root)
+                    .emphasized(*is_root)
+                    .on_click(move |this: &mut ProjectPanel, _, _, cx| {
                         this.toggle_folder(&toggle_key, cx);
-                    }))
-                    .context_menu(move |menu, _, _| {
+                    })
+                    .children(
+                        children
+                            .iter()
+                            .map(|child| self.tree_item(child, file_severities, active_file, cx)),
+                    )
+                    .context_menu(move |menu| {
                         build_new_file_menu(menu, category_copy, action_context.clone())
-                    });
-
-                if !*is_root {
-                    row = row.text_xs();
-                }
-
-                let mut elements = vec![row.into_any_element()];
-                if !collapsed {
-                    for child in children {
-                        elements.extend(self.render_tree_node(
-                            child,
-                            depth + 1,
-                            file_severities,
-                            active_file,
-                            cx,
-                        ));
-                    }
-                }
-                elements
+                    })
             }
             TreeNode::File(file) => {
                 let id = file.id;
@@ -552,139 +507,89 @@ impl ProjectPanel {
                 let renamable = file.renamable;
                 let deletable = file.deletable;
                 let read_only = file.read_only;
-
-                let row = div()
-                    .id(format!("project-file-{}", id.0))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .w_full()
-                    .pl(indent + px(22.))
-                    .pr_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(is_active, |this| this.bg(cx.theme().selection.alpha(0.35)))
-                    .hover(|style| style.bg(cx.theme().muted.alpha(0.5)))
-                    .text_color(text_color)
-                    .child(Icon::new(IconName::File).xsmall().text_color(text_color))
-                    .child(div().truncate().child(label))
-                    .test_support()
-                    .aria_label(if is_active {
-                        "Active project file"
-                    } else {
-                        "Project file"
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        *this.shared.active_file.borrow_mut() = Some(id);
-                        let _ = this.shell.update(cx, |shell, cx| {
-                            shell.open_file(id, window, cx);
-                        });
-                    }))
-                    .context_menu(move |menu, _, _| {
-                        target_cell.set(Some(id));
-                        let delete_label = if read_only {
-                            "Remove from Project"
-                        } else {
-                            "Delete…"
-                        };
-                        let mut menu = menu
-                            .action_context(action_context.clone())
-                            .menu("Open", Box::new(OpenContextFile));
-                        if renamable || deletable {
-                            menu = menu.separator().menu_with_enable(
-                                "Rename…",
-                                Box::new(RenameContextFile),
-                                renamable,
-                            );
-                            if deletable {
-                                menu = menu.menu(delete_label, Box::new(DeleteContextFile));
-                            }
-                        }
-                        menu.separator()
-                            .menu("New Lucid File…", Box::new(NewLucidFile))
-                            .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
-                            .menu("New ACF File…", Box::new(NewAcfFile))
-                            .menu("New Python Testbench…", Box::new(NewPythonTestbench))
+                TreeItem::leaf(
+                    format!("project-file:{}", id.0),
+                    format!("project-file-{}", id.0),
+                    label,
+                )
+                .icon(IconName::File)
+                .text_color(text_color)
+                .selected(is_active)
+                .aria_label(if is_active {
+                    "Active project file"
+                } else {
+                    "Project file"
+                })
+                .on_click(move |this: &mut ProjectPanel, _, window, cx| {
+                    *this.shared.active_file.borrow_mut() = Some(id);
+                    let _ = this.shell.update(cx, |shell, cx| {
+                        shell.open_file(id, window, cx);
                     });
-
-                vec![row.into_any_element()]
+                })
+                .context_menu(move |menu| {
+                    target_cell.set(Some(id));
+                    let delete_label = if read_only {
+                        "Remove from Project"
+                    } else {
+                        "Delete…"
+                    };
+                    let mut menu = menu
+                        .action_context(action_context.clone())
+                        .menu("Open", Box::new(OpenContextFile));
+                    if renamable || deletable {
+                        menu = menu.separator().menu_with_enable(
+                            "Rename…",
+                            Box::new(RenameContextFile),
+                            renamable,
+                        );
+                        if deletable {
+                            menu = menu.menu(delete_label, Box::new(DeleteContextFile));
+                        }
+                    }
+                    menu.separator()
+                        .menu("New Lucid File…", Box::new(NewLucidFile))
+                        .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
+                        .menu("New ACF File…", Box::new(NewAcfFile))
+                        .menu("New Python Testbench…", Box::new(NewPythonTestbench))
+                })
             }
             TreeNode::IpCore { key, name, stub } => {
                 let severity = node_severity(node, file_severities);
                 let text_color = severity_color(severity, cx.theme().muted_foreground, cx);
                 if let Some(stub_file) = stub {
-                    let collapsed = self.collapsed_folders.contains(key);
-                    let chevron = if collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    };
-                    let toggle_key = key.clone();
                     let action_context = self.focus_handle.clone();
-                    let row = div()
-                        .id(format!("project-ip-core-{key}"))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .w_full()
-                        .pl(indent + px(6.))
-                        .pr_2()
-                        .py_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(cx.theme().muted.alpha(0.5)))
+                    let toggle_key = key.clone();
+                    TreeItem::branch(key.clone(), format!("project-ip-core-{key}"), name.clone())
+                        .icon(IconName::Cpu)
                         .text_color(text_color)
-                        .child(
-                            Icon::new(chevron)
-                                .xsmall()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(Icon::new(IconName::Cpu).xsmall().text_color(text_color))
-                        .child(div().truncate().child(name.clone()))
-                        .test_support()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(move |this: &mut ProjectPanel, _, _, cx| {
                             this.toggle_folder(&toggle_key, cx);
-                        }))
-                        .context_menu(move |menu, _, _| {
-                            build_new_file_menu(menu, None, action_context.clone())
-                        });
-                    let mut elements = vec![row.into_any_element()];
-                    if !collapsed {
-                        elements.extend(self.render_tree_node(
+                        })
+                        .children([self.tree_item(
                             &TreeNode::File(stub_file.clone()),
-                            depth + 1,
                             file_severities,
                             active_file,
                             cx,
-                        ));
-                    }
-                    elements
+                        )])
+                        .context_menu(move |menu| {
+                            build_new_file_menu(menu, None, action_context.clone())
+                        })
                 } else {
-                    let row = div()
-                        .id(format!("project-ip-core-{key}"))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .w_full()
-                        .pl(indent + px(22.))
-                        .pr_2()
-                        .py_1()
-                        .text_xs()
+                    TreeItem::leaf(key.clone(), format!("project-ip-core-{key}"), name.clone())
+                        .icon(IconName::Cpu)
                         .text_color(text_color)
-                        .child(Icon::new(IconName::Cpu).xsmall().text_color(text_color))
-                        .child(div().truncate().child(name.clone()))
-                        .test_support();
-                    vec![row.into_any_element()]
                 }
             }
         }
     }
+
+    fn tree_state_mut(&mut self) -> &mut TreeViewState {
+        &mut self.tree_state
+    }
 }
 
 impl Render for ProjectPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         self.render_count.set(self.render_count.get() + 1);
         let mut file_severities: HashMap<FileId, Severity> = HashMap::new();
@@ -709,14 +614,13 @@ impl Render for ProjectPanel {
             let tree = build_project_tree(session);
             let mut default_collapsed = HashSet::new();
             collect_default_collapsed_keys(&tree, &mut default_collapsed);
-            for key in default_collapsed {
-                if self.default_collapsed_applied.insert(key.clone()) {
-                    self.collapsed_folders.insert(key);
-                }
-            }
-            for element in self.render_tree_node(&tree, 0, &file_severities, active_file, cx) {
-                content = content.child(element);
-            }
+            self.tree_state.seed_collapsed(default_collapsed);
+            let item = self.tree_item(&tree, &file_severities, active_file, cx);
+            content = content.child(
+                TreeView::new("project-tree", vec![item], Self::tree_state_mut)
+                    .indent_step(14.0)
+                    .render(&self.tree_state, window, cx),
+            );
         } else {
             content = content.child(
                 div()

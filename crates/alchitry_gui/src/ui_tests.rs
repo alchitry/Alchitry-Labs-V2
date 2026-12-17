@@ -859,6 +859,7 @@ fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
                 .unwrap()
                 .id;
             window.render_frame(cx);
+            window.render_frame(cx);
             window.click(format!("project-file-{}", file.0), cx);
             let editor = shell
                 .read(cx)
@@ -2340,11 +2341,12 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
     )
     .unwrap();
     let (window_handle, shell) = workspace(cx);
-    let (top_id, helper_id) = cx
+    let (top_id, helper_id, expanded_height) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, project_path.clone(), window, cx);
             });
+            window.render_frame(cx);
             window.render_frame(cx);
 
             assert!(window.try_find("project-folder-root").is_some());
@@ -2415,6 +2417,11 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
                     .try_find(format!("project-file-{}", helper_id.0))
                     .is_some()
             );
+            let expanded_height = window
+                .find("tree-reveal-group:Sources")
+                .bounds()
+                .size
+                .height;
             window.click("project-folder-group:Sources", cx);
             window.render_frame(cx);
             assert!(
@@ -2427,26 +2434,81 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
             assert!(
                 window
                     .try_find(format!("project-file-{}", helper_id.0))
-                    .is_none()
+                    .is_some(),
+                "children should remain mounted during collapse"
             );
-
-            window.click("project-folder-group:Sources", cx);
-            window.render_frame(cx);
-            assert!(
-                !shell
-                    .read(cx)
-                    .project_panel
-                    .read(cx)
-                    .is_folder_collapsed("group:Sources")
-            );
-            assert!(
-                window
-                    .try_find(format!("project-file-{}", helper_id.0))
-                    .is_some()
-            );
-            (top_id, helper_id)
+            (top_id, helper_id, expanded_height)
         })
         .unwrap();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let reveal = window.find("tree-reveal-group:Sources").bounds();
+        let natural_content = window.find("tree-content-group:Sources").bounds();
+        assert!(
+            reveal.size.height > px(1.) && reveal.size.height < expanded_height - px(1.),
+            "expected an intermediate collapsed height, full={expanded_height:?}, current={:?}",
+            reveal.size.height
+        );
+        assert!(
+            (natural_content.bottom() - reveal.bottom()).abs() <= px(0.5),
+            "collapsing content should remain bottom-aligned: content={natural_content:?}, reveal={reveal:?}"
+        );
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_some(),
+            "children should remain mounted until the collapse settles"
+        );
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_none(),
+            "children should unmount after the collapse settles"
+        );
+        window.click("project-folder-group:Sources", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_some(),
+            "children should mount as soon as expansion starts"
+        );
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("project-folder-group:Sources", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_none(),
+            "reduced motion should collapse children immediately"
+        );
+    })
+    .unwrap();
 
     // Dirty both top and helper, then rename helper while preserving dirty edits.
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -2518,6 +2580,56 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
             .unwrap();
         assert!(top_doc.dirty);
         assert_eq!(top_doc.text, "// keep dirty top\n");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_tree_nested_expansion_keeps_parent_stationary_and_uses_full_width(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let (sources_y, sources_width) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let sources_y = window
+                .find("project-folder-group:Sources")
+                .bounds()
+                .origin
+                .y;
+            let sources_width = window.find("tree-reveal-group:Sources").bounds().size.width;
+            window.click("project-folder-group:Sources/Components", cx);
+            window.render_frame(cx);
+            (sources_y, sources_width)
+        })
+        .unwrap();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let sources = window
+            .find("project-folder-group:Sources")
+            .bounds();
+        let nested_reveal = window
+            .find("tree-reveal-group:Sources/Components")
+            .bounds();
+        assert_eq!(
+            sources.origin.y, sources_y,
+            "the Sources row should remain stationary while a nested folder expands"
+        );
+        assert!(
+            (nested_reveal.size.width - sources_width).abs() <= px(0.5),
+            "nested reveal should use the full Sources width: sources={sources_width:?}, nested={:?}",
+            nested_reveal.size.width
+        );
     })
     .unwrap();
 }
@@ -3574,11 +3686,12 @@ fn ip_core_stubs_appear_under_ip_cores_and_editor_has_gutter_margin(cx: &mut Tes
     );
 
     let (window_handle, shell) = workspace(cx);
-    let (stub_id, editor) = cx
+    let stub_id = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, alp_path, window, cx);
             });
+            window.render_frame(cx);
             window.render_frame(cx);
 
             let stub_id = shell
@@ -3593,39 +3706,140 @@ fn ip_core_stubs_appear_under_ip_cores_and_editor_has_gutter_margin(cx: &mut Tes
                 .stub
                 .expect("ip core stub id");
 
-            let constraints_top = window
-                .find("project-folder-group:Constraints")
-                .bounds()
-                .top();
-            let ip_group_top = window.find("project-folder-group:IpCores").bounds().top();
-            let ip_entry_top = window.find("project-ip-core-ip:0:clk_wiz_0").bounds().top();
             let stub_el_id = format!("project-file-{}", stub_id.0);
             // IP cores start collapsed, so their stub files are hidden initially.
             assert!(
                 window.try_find(stub_el_id.clone()).is_none(),
                 "stub file should be hidden while the IP core entry is collapsed"
             );
-
-            // Expanding the IP core entry shows its stub file under the entry; collapsing hides it again.
-            window.click("project-ip-core-ip:0:clk_wiz_0", cx);
-            window.render_frame(cx);
-            let stub_top = window.find(stub_el_id.clone()).bounds().top();
             assert!(
-                ip_group_top > constraints_top && ip_entry_top > ip_group_top && stub_top > ip_entry_top,
-                "expected stub row under IP Cores entry: constraints={constraints_top:?}, ip_group={ip_group_top:?}, ip_entry={ip_entry_top:?}, stub={stub_top:?}"
+                shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("ip:0:clk_wiz_0"),
+                "the IP-core branch should start collapsed"
             );
-            window.click("project-ip-core-ip:0:clk_wiz_0", cx);
-            assert!(window.try_find(stub_el_id.clone()).is_none());
-            window.click("project-ip-core-ip:0:clk_wiz_0", cx);
-            assert!(window.try_find(stub_el_id.clone()).is_some());
+            assert!(
+                !shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("group:IpCores"),
+                "the IP-core group should start expanded"
+            );
+            assert!(
+                window.try_find("project-ip-core-ip:0:clk_wiz_0").is_some(),
+                "the IP-core branch should be visible"
+            );
 
-            // Clicking the stub opens it in the editor.
-            window.click(stub_el_id, cx);
+            // Expanding mounts its stub immediately while the measured reveal animates.
+            window.click_with_options(
+                "project-ip-core-ip:0:clk_wiz_0",
+                gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(10.), px(15.))),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(
+                !shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("ip:0:clk_wiz_0"),
+                "the IP-core row click should expand its tree state"
+            );
+            assert!(
+                window.try_find(stub_el_id).is_some(),
+                "stub row should mount when its IP core expands"
+            );
+            stub_id
+        })
+        .unwrap();
+
+    let stub_el_id = format!("project-file-{}", stub_id.0);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let constraints_top = window
+            .find("project-folder-group:Constraints")
+            .bounds()
+            .top();
+        let ip_group_top = window.find("project-folder-group:IpCores").bounds().top();
+        let ip_entry_top = window.find("project-ip-core-ip:0:clk_wiz_0").bounds().top();
+        let stub_top = window.find(stub_el_id.clone()).bounds().top();
+        assert!(
+            ip_group_top > constraints_top && ip_entry_top > ip_group_top && stub_top > ip_entry_top,
+            "expected stub row under IP Cores entry: constraints={constraints_top:?}, ip_group={ip_group_top:?}, ip_entry={ip_entry_top:?}, stub={stub_top:?}"
+        );
+        window.click_with_options(
+            "project-ip-core-ip:0:clk_wiz_0",
+            gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(10.), px(15.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window.try_find(stub_el_id.clone()).is_some(),
+            "stub should remain mounted during collapse"
+        );
+        let panel = shell.read(cx).project_panel.read(cx);
+        let branch_collapsed = panel.is_folder_collapsed("ip:0:clk_wiz_0");
+        let group_collapsed = panel.is_folder_collapsed("group:IpCores");
+        let branch_bounds = window.find("project-ip-core-ip:0:clk_wiz_0").bounds();
+        let group_bounds = window.find("project-folder-group:IpCores").bounds();
+        let reveal_bounds = window.find("tree-reveal-group:IpCores").bounds();
+        let content_bounds = window.find("tree-content-group:IpCores").bounds();
+        let project_bounds = window.find("project-region").bounds();
+        assert!(
+            branch_collapsed && !group_collapsed,
+            "expected only the IP-core branch to collapse: branch={branch_collapsed}, group={group_collapsed}, branch_bounds={branch_bounds:?}, group_bounds={group_bounds:?}, reveal_bounds={reveal_bounds:?}, content_bounds={content_bounds:?}, project_bounds={project_bounds:?}"
+        );
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find(stub_el_id.clone()).is_none());
+        assert!(
+            !shell
+                .read(cx)
+                .project_panel
+                .read(cx)
+                .is_folder_collapsed("group:IpCores"),
+            "the IP-core group should remain expanded after its child settles"
+        );
+        window.click_with_options(
+            "project-ip-core-ip:0:clk_wiz_0",
+            gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(10.), px(15.))),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let editor = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.click_with_options(
+                stub_el_id,
+                gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(30.), px(15.))),
+                cx,
+            );
             let active = *shell.read(cx).shared.active_file.borrow();
             assert_eq!(active, Some(stub_id));
-
-            let editor = shell.read(cx).editor_panels[0].panel.read(cx).editor.clone();
-            (stub_id, editor)
+            shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .editor
+                .clone()
         })
         .unwrap();
 
