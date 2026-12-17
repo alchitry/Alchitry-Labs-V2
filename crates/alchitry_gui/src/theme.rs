@@ -5,7 +5,7 @@ use std::{borrow::Cow, cell::Cell, sync::Arc};
 
 use gpui_kit::{
     App, AssetSource, FontWeight, Global, HighlightStyle, Hsla, SharedString,
-    component::{Theme, ThemeMode},
+    component::{Colorize, Theme, ThemeMode},
     px, rgb,
 };
 
@@ -181,6 +181,11 @@ impl LabsTheme {
             colors.muted = rgb(self.surface_variant).into();
             colors.muted_foreground = rgb(self.muted_foreground).into();
             colors.primary = accent;
+            // Primary buttons (e.g. "Save" in dialogs) use the Alchitry accent.
+            colors.button_primary = accent;
+            colors.button_primary_hover = accent.lighten(0.12);
+            colors.button_primary_active = accent.darken(0.15);
+            colors.button_primary_foreground = foreground;
             colors.ring = accent;
             colors.drag_border = accent;
             colors.drop_target = accent.alpha(if self.mode.is_dark() { 0.25 } else { 0.28 });
