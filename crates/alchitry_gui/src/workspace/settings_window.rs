@@ -124,16 +124,6 @@ impl SettingsWindow {
         let toolchain_manager = ToolchainManager::new();
         let toolchain_snapshot = toolchain_manager.snapshot();
         let toolchain_events = toolchain_manager.events();
-        let shell_on_release = shell.clone();
-        cx.on_release(move |_, cx| {
-            let _ = shell_on_release.update(cx, |shell, cx| {
-                shell.settings_window = None;
-                shell.settings_window_pending = false;
-                cx.notify();
-            });
-            let _ = main_window.update(cx, |_, window, _| window.activate_window());
-        })
-        .detach();
         let settings_entity = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             while let Ok(event) = toolchain_events.recv().await {
@@ -1168,14 +1158,9 @@ impl SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let radii = gpui_kit::component::window_corner_radii(window, cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .absolute()
-            .top(px(0.))
-            .right(px(0.))
-            .bottom(px(0.))
-            .left(px(0.))
+            .size_full()
             .flex()
             .flex_col()
             .bg(cx.theme().background)

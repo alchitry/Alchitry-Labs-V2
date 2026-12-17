@@ -1,14 +1,19 @@
 use std::path::{Path, PathBuf};
 
 use crate::project::{DocumentOverlay, ProjectSession};
+use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
+use alchitry_library::Template;
 use alchitry_project::{
     NewFileKind, create_project_file, delete_project_file, rename_project_file, save_project_as,
 };
 use gpui_kit::{Context, Focusable as _, Window};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
-use super::shell::WorkspaceShell;
+use super::{
+    alchitry_dialog::AlchitryDialogOptions, new_file_dialog::NewFileDialog,
+    new_project_dialog::NewProjectDialog, shell::WorkspaceShell,
+};
 
 impl WorkspaceShell {
     pub(super) fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -55,7 +60,6 @@ impl WorkspaceShell {
                 self.set_session(session, window, cx);
                 *self.shared.status.borrow_mut() =
                     format!("Opened {name} · {file_count} files · {diagnostic_count} diagnostics");
-                self.show_create_project = false;
                 self.notify_panels(cx);
             }
             Err(error) => {
@@ -84,118 +88,73 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
-        self.selected_template = 0;
-        self.selected_board = 0;
-        self.destination_parent = None;
-        let default_name = self.templates[0].name.clone();
-        self.name_input.update(cx, |input, cx| {
-            input.set_value(default_name, window, cx);
-        });
-        self.show_create_project = true;
-        cx.notify();
-    }
-
-    pub(super) fn choose_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
-            return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let path = AsyncFileDialog::new()
-                .set_title("Choose project destination")
-                .pick_folder()
-                .await
-                .map(|folder| folder.path().to_path_buf());
-            let _ = this.update_in(cx, |shell, _, cx| {
-                if !shell.dialog_is_current(dialog_id, project_revision) {
-                    return;
-                }
-                shell.finish_dialog(dialog_id);
-                if let Some(path) = path {
-                    shell.destination_parent = Some(path);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn create_selected_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(template) = self.templates.get(self.selected_template) else {
-            *self.shared.status.borrow_mut() = "Select a project template.".to_owned();
-            cx.notify();
-            return;
-        };
-        let name = self.name_input.read(cx).value().to_string();
-        let Some(board) = template.compatible_boards.get(self.selected_board).copied() else {
-            *self.shared.status.borrow_mut() = "Select a compatible board.".to_owned();
-            cx.notify();
-            return;
-        };
-        let Some(parent) = self.destination_parent.as_ref() else {
-            *self.shared.status.borrow_mut() = "Choose a destination folder first.".to_owned();
-            cx.notify();
-            return;
-        };
-        let destination = parent.join(&name);
-        let template = template.clone();
-        self.with_unsaved_confirmation(
-            "create a new project".to_owned(),
-            true,
+        let templates = self.templates.clone();
+        let dialog_shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new("New Project"),
             window,
             cx,
-            move |shell, window, cx| {
-                match ProjectSession::create(&template, &name, board, destination) {
-                    Ok(session) => {
-                        let file_count = session.info.files.len();
-                        let diagnostic_count = session.diagnostic_count;
-                        shell.set_session(session, window, cx);
-                        *shell.shared.status.borrow_mut() = format!(
-                            "Created {name} · {file_count} files · {diagnostic_count} diagnostics"
-                        );
-                        shell.show_create_project = false;
-                        shell.notify_panels(cx);
-                    }
-                    Err(error) => {
-                        *shell.shared.status.borrow_mut() =
-                            format!("Could not create project: {error}");
-                        shell.notify_panels(cx);
-                    }
-                }
-                cx.notify();
+            move |window, cx| {
+                NewProjectDialog::new(dialog_shell, main_window, templates, window, cx)
             },
         );
     }
 
-    pub(super) fn select_template(
+    pub(crate) fn create_project_from_template(
         &mut self,
-        offset: isize,
+        template: Template,
+        name: String,
+        board: Board,
+        parent: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if self.templates.is_empty() {
-            return;
+    ) -> Result<(), String> {
+        let destination = parent.join(&name);
+        if self.shared.documents.borrow().has_unsaved_changes() {
+            self.with_unsaved_confirmation(
+                "create a new project".to_owned(),
+                true,
+                window,
+                cx,
+                move |shell, window, cx| {
+                    if let Err(error) = shell.create_project_from_template_now(
+                        template,
+                        name,
+                        board,
+                        destination,
+                        window,
+                        cx,
+                    ) {
+                        *shell.shared.status.borrow_mut() = error;
+                        cx.notify();
+                    }
+                },
+            );
+            return Ok(());
         }
-        let count = self.templates.len() as isize;
-        self.selected_template =
-            (self.selected_template as isize + offset).rem_euclid(count) as usize;
-        self.selected_board = 0;
-        let default_name = self.templates[self.selected_template].name.clone();
-        self.name_input.update(cx, |input, cx| {
-            input.set_value(default_name, window, cx);
-        });
-        cx.notify();
+        self.create_project_from_template_now(template, name, board, destination, window, cx)
     }
 
-    pub(super) fn cycle_board(&mut self, offset: isize, cx: &mut Context<Self>) {
-        let Some(template) = self.templates.get(self.selected_template) else {
-            return;
-        };
-        if template.compatible_boards.is_empty() {
-            return;
-        }
-        let count = template.compatible_boards.len() as isize;
-        self.selected_board = (self.selected_board as isize + offset).rem_euclid(count) as usize;
+    fn create_project_from_template_now(
+        &mut self,
+        template: Template,
+        name: String,
+        board: Board,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let session = ProjectSession::create(&template, &name, board, destination)
+            .map_err(|error| format!("Could not create project: {error}"))?;
+        let file_count = session.info.files.len();
+        let diagnostic_count = session.diagnostic_count;
+        self.set_session(session, window, cx);
+        *self.shared.status.borrow_mut() =
+            format!("Created {name} · {file_count} files · {diagnostic_count} diagnostics");
+        self.notify_panels(cx);
         cx.notify();
+        Ok(())
     }
 
     pub(super) fn save_project_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -268,7 +227,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(super) fn create_new_file(
+    pub(crate) fn create_new_file(
         &mut self,
         kind: NewFileKind,
         window: &mut Window,
@@ -279,32 +238,24 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
-        self.new_file_kind = Some(kind);
-        self.new_file_error = None;
-        let default_name = match kind {
-            NewFileKind::Lucid | NewFileKind::SystemVerilog => "new_module",
-            NewFileKind::Acf => "new_constraints",
-            NewFileKind::PythonTest => "new_test",
-        };
-        self.new_file_name_input.update(cx, |input, cx| {
-            input.set_value(default_name, window, cx);
-        });
-        cx.notify();
+        let dialog_shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new("New File"),
+            window,
+            cx,
+            move |window, cx| NewFileDialog::new(dialog_shell, main_window, kind, window, cx),
+        );
     }
 
-    pub(super) fn submit_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = self.new_file_kind else {
-            return;
-        };
-        let name = self.new_file_name_input.read(cx).value().to_string();
-        let name = match normalize_new_file_name(&name, kind) {
-            Ok(name) => name,
-            Err(error) => {
-                self.new_file_error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
+    pub(crate) fn create_named_project_file(
+        &mut self,
+        kind: NewFileKind,
+        file_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let name = normalize_new_file_name(file_name, kind)?;
         let Some(project_path) = self
             .shared
             .session
@@ -312,10 +263,7 @@ impl WorkspaceShell {
             .as_ref()
             .map(|session| session.info.path.clone())
         else {
-            self.new_file_kind = None;
-            *self.shared.status.borrow_mut() = "Open a project before adding files.".to_owned();
-            cx.notify();
-            return;
+            return Err("Open a project before adding files.".to_owned());
         };
         let relative = project_relative_file_path(kind, &name);
         let module_name = Path::new(&name)
@@ -330,24 +278,12 @@ impl WorkspaceShell {
                 "import cocotb\n\n\n@cocotb.test()\nasync def test_placeholder(dut):\n    assert dut is not None\n".to_owned()
             }
         };
-        match create_project_file(&project_path, relative, kind, &contents) {
-            Ok(path) => {
-                *self.shared.status.borrow_mut() = format!("Created {}", path.display());
-                self.new_file_kind = None;
-                self.new_file_error = None;
-                self.refresh_project_preserving_overlays(window, cx, Some(path));
-            }
-            Err(error) => {
-                self.new_file_error = Some(format!("Could not create project file: {error}"));
-            }
-        }
+        let path = create_project_file(&project_path, relative, kind, &contents)
+            .map_err(|error| format!("Could not create project file: {error}"))?;
+        *self.shared.status.borrow_mut() = format!("Created {}", path.display());
+        self.refresh_project_preserving_overlays(window, cx, Some(path));
         cx.notify();
-    }
-
-    pub(super) fn cancel_new_file(&mut self, cx: &mut Context<Self>) {
-        self.new_file_kind = None;
-        self.new_file_error = None;
-        cx.notify();
+        Ok(())
     }
 
     pub(crate) fn start_rename_file(
@@ -371,8 +307,6 @@ impl WorkspaceShell {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_owned();
-        self.show_create_project = false;
-        self.new_file_kind = None;
         self.rename_target_file = Some(file);
         self.rename_error = None;
         self.rename_input.update(cx, |input, cx| {

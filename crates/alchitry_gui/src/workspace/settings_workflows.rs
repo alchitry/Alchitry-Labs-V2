@@ -1,79 +1,93 @@
-use gpui_kit::{Context, Window, component::TitleBar, *};
+use gpui_kit::{Context, Render, Window, *};
 
 use crate::settings::LineWrapTarget;
 
-use super::{settings_window::SettingsWindow, shell::WorkspaceShell};
+use super::{
+    alchitry_dialog::{AlchitryDialogOptions, open_alchitry_dialog},
+    settings_window::SettingsWindow,
+    shell::WorkspaceShell,
+};
 
 impl WorkspaceShell {
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(settings_window) = self.settings_window {
-            if settings_window
+        let dialog_shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        let settings = self.settings_store.settings().clone();
+        self.open_dialog(
+            AlchitryDialogOptions::new("Settings")
+                .default_size(size(px(760.), px(520.)))
+                .min_size(size(px(480.), px(360.))),
+            window,
+            cx,
+            move |window, cx| SettingsWindow::new(dialog_shell, main_window, settings, window, cx),
+        );
+    }
+
+    pub(crate) fn open_dialog<V: Render + 'static>(
+        &mut self,
+        options: AlchitryDialogOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build_content: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+    ) {
+        if let Some(dialog_window) = self.dialog_window {
+            if dialog_window
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
             {
                 return;
             }
-            self.settings_window = None;
+            self.dialog_window = None;
         }
-        if self.settings_window_pending {
+        if self.dialog_window_pending {
             return;
         }
 
-        self.settings_window_pending = true;
+        self.dialog_window_pending = true;
         cx.notify();
-        let parent_bounds = window.bounds();
-        let settings_size = size(
-            parent_bounds.size.width.min(px(760.)),
-            parent_bounds.size.height.min(px(520.)),
-        );
-        let mut options = TitleBar::window_options();
-        options.kind = if cfg!(target_os = "linux") {
-            WindowKind::Floating
-        } else {
-            WindowKind::Dialog
-        };
-        options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered_at(
-            parent_bounds.center(),
-            settings_size,
-        )));
-        options.window_min_size = Some(Size::new(px(480.), px(360.)));
-        options.is_minimizable = false;
-
+        let error_message = format!("Could not open {}", options.title.to_lowercase());
         let shell_entity = cx.entity().downgrade();
         let main_window = window.window_handle();
-        let settings = self.settings_store.settings().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let open_task = this.update_in(cx, |_, _, cx| {
-                let dialog_shell = shell_entity.clone();
-                let dialog_main_window = main_window;
-                let dialog_settings = settings.clone();
-                gpui_kit::open_window(options, cx, move |window, cx| {
-                    cx.new(|cx| {
-                        SettingsWindow::new(
-                            dialog_shell,
-                            dialog_main_window,
-                            dialog_settings,
-                            window,
-                            cx,
-                        )
-                    })
-                })
+            let open_task = this.update_in(cx, |_, parent_window, cx| {
+                open_alchitry_dialog(
+                    options,
+                    parent_window,
+                    cx,
+                    build_content,
+                    move |handle, cx| {
+                        let is_current = shell_entity
+                            .update(cx, |shell, cx| {
+                                let is_current = shell.dialog_window.is_some_and(|dialog_window| {
+                                    dialog_window.window_id() == handle.window_id()
+                                });
+                                if is_current {
+                                    shell.dialog_window = None;
+                                    shell.dialog_window_pending = false;
+                                }
+                                cx.notify();
+                                is_current
+                            })
+                            .unwrap_or(false);
+                        if is_current {
+                            let _ = main_window.update(cx, |_, window, _| window.activate_window());
+                        }
+                    },
+                )
             });
             let result = match open_task {
-                Ok(open_task) => open_task.await.map(|(handle, _)| Some(handle)),
+                Ok(open_task) => open_task.await,
                 Err(error) => Err(error),
             };
             let _ = this.update_in(cx, |shell, window, cx| {
-                shell.settings_window_pending = false;
+                shell.dialog_window_pending = false;
                 match result {
-                    Ok(Some(handle)) => {
-                        shell.settings_window = Some(handle);
+                    Ok((handle, _)) => {
+                        shell.dialog_window = Some(handle);
                         window.blur(cx);
                     }
-                    Ok(None) => {}
                     Err(error) => {
-                        *shell.shared.status.borrow_mut() =
-                            format!("Could not open settings: {error}");
+                        *shell.shared.status.borrow_mut() = format!("{error_message}: {error}");
                     }
                 }
                 cx.notify();

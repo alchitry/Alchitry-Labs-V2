@@ -1,10 +1,13 @@
 mod actions;
+mod alchitry_dialog;
 mod dialogs;
 mod dock_skin;
 mod editor;
 mod frame_rate;
 mod job_workflows;
 mod minimap;
+mod new_file_dialog;
+mod new_project_dialog;
 mod panels;
 mod project_panel;
 mod project_workflows;

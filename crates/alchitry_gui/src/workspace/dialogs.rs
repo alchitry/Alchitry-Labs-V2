@@ -1,4 +1,3 @@
-use alchitry_project::NewFileKind;
 use gpui_kit::{
     base::StyledExt,
     component::{
@@ -78,15 +77,7 @@ impl WorkspaceShell {
     }
 
     pub(super) fn render_active_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let content = if self.rename_target_file.is_some() {
-            self.render_rename_file_form(cx).into_any_element()
-        } else if self.new_file_kind.is_some() {
-            self.render_new_file_form(cx).into_any_element()
-        } else if self.show_create_project {
-            self.render_create_form(cx).into_any_element()
-        } else {
-            return None;
-        };
+        self.rename_target_file?;
         Some(
             div()
                 .id("workspace-form-scroll")
@@ -94,7 +85,7 @@ impl WorkspaceShell {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
-                .child(content)
+                .child(self.render_rename_file_form(cx))
                 .into_any_element(),
         )
     }
@@ -152,172 +143,5 @@ impl WorkspaceShell {
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_rename_file(cx))),
                 ),
         )
-    }
-
-    fn render_new_file_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(kind) = self.new_file_kind else {
-            return div();
-        };
-        let (title, extension) = match kind {
-            NewFileKind::Lucid => ("New Lucid source", ".luc"),
-            NewFileKind::SystemVerilog => ("New SystemVerilog source", ".sv"),
-            NewFileKind::Acf => ("New constraint file", ".acf"),
-            NewFileKind::PythonTest => ("New Python testbench", ".py"),
-        };
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_8()
-            .max_w(px(560.))
-            .child(div().text_xl().font_semibold().child(title))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "The file will be created in its project folder with {extension}."
-                    )),
-            )
-            .child(Input::new(&self.new_file_name_input));
-        if let Some(error) = &self.new_file_error {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
-        }
-        form.child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    Button::new("create-project-file")
-                        .primary()
-                        .label("Create")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.submit_new_file(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("cancel-create-file")
-                        .outline()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_new_file(cx))),
-                ),
-        )
-    }
-
-    fn render_create_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let template = self.templates.get(self.selected_template);
-        let template_name = template
-            .map(|template| template.name.clone())
-            .unwrap_or_default();
-        let template_description = template
-            .map(|template| template.description.clone())
-            .unwrap_or_default();
-        let board = template
-            .and_then(|template| template.compatible_boards.get(self.selected_board))
-            .map(|board| board.name().to_owned())
-            .unwrap_or_else(|| "No compatible boards".to_owned());
-        let destination = self
-            .destination_parent
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "Choose a destination folder".to_owned());
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_8()
-            .max_w(px(720.))
-            .child(div().text_xl().font_semibold().child("Create a project"))
-            .child(div().text_sm().child("Template"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("previous-template")
-                            .outline()
-                            .label("‹")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_template(-1, window, cx)
-                            })),
-                    )
-                    .child(div().flex_1().child(template_name))
-                    .child(Button::new("next-template").outline().label("›").on_click(
-                        cx.listener(|this, _, window, cx| this.select_template(1, window, cx)),
-                    )),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(template_description),
-            )
-            .child(div().text_sm().child("Project name"))
-            .child(Input::new(&self.name_input))
-            .child(div().text_sm().child("Compatible board"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("previous-board")
-                            .outline()
-                            .label("‹")
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_board(-1, cx))),
-                    )
-                    .child(div().flex_1().child(board))
-                    .child(
-                        Button::new("next-board")
-                            .outline()
-                            .label("›")
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_board(1, cx))),
-                    ),
-            )
-            .child(div().text_sm().child("Destination"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("choose-destination")
-                            .outline()
-                            .label("Choose folder…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_destination(window, cx)
-                            })),
-                    )
-                    .child(div().flex_1().text_sm().child(destination)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("create-project")
-                            .primary()
-                            .label("Create")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_selected_project(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("cancel-create")
-                            .outline()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_create_project = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
     }
 }

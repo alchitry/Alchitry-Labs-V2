@@ -1,6 +1,5 @@
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -15,7 +14,6 @@ use crate::{
 use alchitry_build::read_build_reports;
 use alchitry_diagnostics::FileId;
 use alchitry_library::{Template, list_templates};
-use alchitry_project::NewFileKind;
 use gpui_kit::{
     base::Placement,
     component::{
@@ -58,20 +56,12 @@ pub(crate) struct WorkspaceShell {
     pub(crate) output_panel: Entity<OutputPanel>,
     pub(crate) shared: SharedWorkspace,
     pub(crate) templates: Vec<Template>,
-    pub(crate) selected_template: usize,
-    pub(crate) selected_board: usize,
-    pub(crate) name_input: Entity<InputState>,
-    pub(crate) new_file_name_input: Entity<InputState>,
-    pub(crate) destination_parent: Option<PathBuf>,
-    pub(crate) show_create_project: bool,
-    pub(crate) new_file_kind: Option<NewFileKind>,
-    pub(crate) new_file_error: Option<String>,
     pub(crate) rename_target_file: Option<FileId>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) rename_error: Option<String>,
     pub(crate) settings_store: SettingsStore,
-    pub(crate) settings_window: Option<AnyWindowHandle>,
-    pub(crate) settings_window_pending: bool,
+    pub(crate) dialog_window: Option<AnyWindowHandle>,
+    pub(crate) dialog_window_pending: bool,
     pub(crate) template_error: Option<String>,
     pub(crate) _dock_subscription: Subscription,
     _keystroke_interceptor: Subscription,
@@ -128,15 +118,15 @@ impl WorkspaceShell {
             if event_window.window_handle().window_id() != main_window_handle.window_id() {
                 return;
             }
-            let (blocked, settings_window) = shell_for_keystrokes
+            let (blocked, dialog_window) = shell_for_keystrokes
                 .update(cx, |shell, _| {
-                    (shell.settings_modal_blocked(), shell.settings_window)
+                    (shell.dialog_modal_blocked(), shell.dialog_window)
                 })
                 .unwrap_or_default();
             if blocked {
                 cx.stop_propagation();
-                if let Some(settings_window) = settings_window {
-                    let _ = settings_window.update(cx, |_, window, _| window.activate_window());
+                if let Some(dialog_window) = dialog_window {
+                    let _ = dialog_window.update(cx, |_, window, _| window.activate_window());
                 }
             }
         });
@@ -204,20 +194,12 @@ impl WorkspaceShell {
             output_panel,
             shared,
             templates,
-            selected_template: 0,
-            selected_board: 0,
-            name_input: cx.new(|cx| InputState::new(window, cx).placeholder("Project name")),
-            new_file_name_input: cx.new(|cx| InputState::new(window, cx).placeholder("File name")),
-            destination_parent: None,
-            show_create_project: false,
-            new_file_kind: None,
-            new_file_error: None,
             rename_target_file: None,
             rename_input: cx.new(|cx| InputState::new(window, cx).placeholder("New file name")),
             rename_error: None,
             settings_store,
-            settings_window: None,
-            settings_window_pending: false,
+            dialog_window: None,
+            dialog_window_pending: false,
             template_error,
             _dock_subscription: dock_subscription,
             _keystroke_interceptor: keystroke_interceptor,
@@ -257,8 +239,8 @@ impl WorkspaceShell {
         shell
     }
 
-    fn settings_modal_blocked(&self) -> bool {
-        self.settings_window.is_some() || self.settings_window_pending
+    fn dialog_modal_blocked(&self) -> bool {
+        self.dialog_window.is_some() || self.dialog_window_pending
     }
 
     pub(super) fn notify_panels(&self, cx: &mut Context<Self>) {
@@ -795,7 +777,7 @@ impl Render for WorkspaceShell {
             _ => (px(0.), px(0.), px(0.), px(0.)),
         };
         let radii = gpui_kit::component::window_corner_radii(window, cx);
-        let settings_modal_blocked = self.settings_modal_blocked();
+        let dialog_modal_blocked = self.dialog_modal_blocked();
         self.bind_actions(
             div()
                 .absolute()
@@ -851,10 +833,10 @@ impl Render for WorkspaceShell {
                         .child(format!("{} FPS", self.displayed_fps)),
                 ),
         )
-        .when(settings_modal_blocked, |this| {
+        .when(dialog_modal_blocked, |this| {
             this.child(
                 div()
-                    .id("settings-modal-blocker")
+                    .id("dialog-modal-blocker")
                     .absolute()
                     .top_0()
                     .right_0()
@@ -866,8 +848,8 @@ impl Render for WorkspaceShell {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(settings_window) = this.settings_window {
-                                let _ = settings_window
+                            if let Some(dialog_window) = this.dialog_window {
+                                let _ = dialog_window
                                     .update(cx, |_, window, _| window.activate_window());
                             }
                         }),

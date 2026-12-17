@@ -421,7 +421,7 @@ fn status_bar_keeps_long_multiline_status_within_its_bounds(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn settings_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
+fn dialog_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
     let (main_window, shell) = workspace(cx);
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -430,9 +430,14 @@ fn settings_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
 
-    let settings_window = cx
-        .update(|cx| shell.read(cx).settings_window)
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
         .expect("settings dialog should open");
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog-modal-blocker").is_some());
+    })
+    .unwrap();
     let (main_close_size, main_titlebar_height) = cx
         .update_window(main_window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -442,28 +447,28 @@ fn settings_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
             )
         })
         .unwrap();
-    let (settings_close_size, settings_titlebar_height) = cx
-        .update_window(settings_window, |_, window, cx| {
+    let (dialog_close_size, dialog_titlebar_height) = cx
+        .update_window(dialog_window, |_, window, cx| {
             window.render_frame(cx);
             (
                 window
                     .try_find("close-window")
-                    .expect("settings close button should be present")
+                    .expect("dialog close button should be present")
                     .bounds()
                     .size,
                 window.find("title-bar").bounds().size.height,
             )
         })
         .unwrap();
-    assert_eq!(settings_close_size, main_close_size);
-    assert_eq!(settings_titlebar_height, main_titlebar_height);
+    assert_eq!(dialog_close_size, main_close_size);
+    assert_eq!(dialog_titlebar_height, main_titlebar_height);
 
-    cx.update_window(settings_window, |_, window, cx| {
+    cx.update_window(dialog_window, |_, window, cx| {
         window.click("close-window", cx);
     })
     .unwrap();
     cx.run_until_parked();
-    assert_eq!(cx.update(|cx| shell.read(cx).settings_window), None);
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
 }
 
 #[gpui_kit::test]
@@ -673,26 +678,63 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
         })
         .unwrap();
     let dirty_text = format!("{original_text}\n// keep this unsaved edit\n");
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_file(source_file, window, cx);
+            assert!(
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(source_file, dirty_text.clone())
+            );
+            shell.create_new_file(NewFileKind::Lucid, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let file_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("new file dialog should open");
+    let parent_size = cx
+        .update_window(window_handle.into(), |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog-modal-blocker").is_some());
+    })
+    .unwrap();
+    cx.update_window(file_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("title-bar").is_some());
+        assert!(window.try_find("close-window").is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let fitted_dialog_size = cx
+        .update_window(file_dialog, |_, window, _| window.bounds().size)
+        .unwrap();
+    assert_ne!(fitted_dialog_size, size(px(480.), px(240.)));
+    assert!(fitted_dialog_size.width >= px(360.));
+    assert!(fitted_dialog_size.height >= px(240.));
+    assert!(fitted_dialog_size.height < parent_size.height);
+    cx.update_window(file_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-file-name-input", cx);
+        let mod_key = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window.press(&format!("{mod_key}-a"), cx);
+        window.input("created_module", cx);
+        window.click("create-project-file", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
     let (source_after, created_file, source_panel_id, created_panel_id) = cx
         .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                shell.open_file(source_file, window, cx);
-                assert!(
-                    shell
-                        .shared
-                        .documents
-                        .borrow_mut()
-                        .update_text(source_file, dirty_text.clone())
-                );
-                shell.new_file_kind = Some(NewFileKind::Lucid);
-                shell.new_file_name_input.update(cx, |input, cx| {
-                    input.set_value("created_module", window, cx);
-                });
-            });
-            window.render_frame(cx);
-            window.click("create-project-file", cx);
-            window.render_frame(cx);
-
             let project_directory = path.parent().unwrap();
             let created_path = project_directory.join("source/created_module.luc");
             assert!(created_path.exists());
@@ -753,7 +795,6 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
                     .find(format!("editor-tab-{}", created_file.0))
                     .visible()
             );
-
             window.click(format!("editor-tab-{}", source_after.0), cx);
             (
                 source_after,
@@ -815,28 +856,42 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
         assert_eq!(group_panels, vec![created_panel_id, source_panel_id]);
 
         shell.update(cx, |shell, cx| {
-            shell.new_file_kind = Some(NewFileKind::Lucid);
-            shell.new_file_name_input.update(cx, |input, cx| {
-                input.set_value("created_module", window, cx);
-            });
+            shell.create_new_file(NewFileKind::Lucid, window, cx);
         });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let duplicate_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("duplicate file dialog should open");
+    cx.update_window(duplicate_dialog, |_, window, cx| {
         window.render_frame(cx);
+        window.click("new-file-name-input", cx);
+        let mod_key = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window.press(&format!("{mod_key}-a"), cx);
+        window.input("created_module", cx);
         window.click("create-project-file", cx);
-        assert!(
-            shell
-                .read(cx)
-                .new_file_error
-                .as_deref()
-                .is_some_and(|error| error.contains("already registered")),
-            "duplicate creation error was {:?}",
-            shell.read(cx).new_file_error
-        );
+        window.render_frame(cx);
+        assert!(window.try_find("new-file-error").is_some());
+        assert!(window.try_find("title-bar").is_some());
+    })
+    .unwrap();
+    cx.update(|_| {
         assert_eq!(
             fs::read_to_string(path.parent().unwrap().join("source/created_module.luc")).unwrap(),
             "module created_module () {\n}\n"
         );
+    });
+    cx.update_window(duplicate_dialog, |_, window, cx| {
+        window.click("cancel-create-file", cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
 }
 
 #[gpui_kit::test]
@@ -1106,17 +1161,72 @@ fn closing_all_file_tabs_restores_placeholder_and_reopening_replaces_it(cx: &mut
 #[gpui_kit::test]
 fn project_creation_validation_and_theme_actions_are_visible(cx: &mut TestAppContext) {
     let (window_handle, shell) = workspace(cx);
+    cx.update(|cx| {
+        gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(18.));
+    });
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("new-project", cx);
-        assert!(shell.read(cx).show_create_project);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let project_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("new project dialog should open");
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog-modal-blocker").is_some());
+    })
+    .unwrap();
+    let parent_size = cx
+        .update_window(window_handle.into(), |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("title-bar").is_some());
+        assert!(window.try_find("close-window").is_some());
+        assert_eq!(window.find("title-bar").bounds().size.height, px(45.));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // The test platform records `Window::resize` without relaying out the window, so replay the
+    // requested size the way a real platform's resize event would.
+    let requested_size = cx
+        .update_window(project_dialog, |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.simulate_window_resize(project_dialog, requested_size);
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        let fitted_size = window.viewport_size();
+        // Platforms truncate fractional window sizes, so the fitted size must be whole pixels.
+        assert_eq!(f32::from(fitted_size.width).fract(), 0.);
+        assert_eq!(f32::from(fitted_size.height).fract(), 0.);
+        assert_ne!(fitted_size, size(px(480.), px(240.)));
+        assert!(fitted_size.width >= px(360.));
+        assert!(fitted_size.height >= px(240.));
+        assert!(fitted_size.height < parent_size.height);
+        let create_bounds = window.find("create-project").bounds();
+        assert!(create_bounds.bottom() <= px(0.) + fitted_size.height);
+        assert!(create_bounds.right() <= px(0.) + fitted_size.width);
+        // The whole form must fit above the footer without scrolling: the last form row plus
+        // the form's bottom padding has to end before the footer's top padding and border.
+        let destination_bounds = window.find("choose-destination").bounds();
+        let cancel_bounds = window.find("cancel-create").bounds();
+        assert!(destination_bounds.bottom() + px(24.) <= cancel_bounds.top() - px(12.));
         window.click("create-project", cx);
-        assert_eq!(
-            shell.read(cx).shared.status.borrow().as_str(),
-            "Choose a destination folder first."
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find_by_label("Choose a destination folder first.")
+                .is_some()
         );
         window.click("cancel-create", cx);
-        assert!(!shell.read(cx).show_create_project);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         window.click("application-menu", cx);
         let item = window.find_by_label("Light Theme");
         assert!(item.visible());
@@ -1518,20 +1628,20 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     .unwrap();
 
     cx.run_until_parked();
-    let settings_window = cx
-        .update(|cx| shell.read(cx).settings_window)
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
         .expect("settings dialog should open");
-    assert_ne!(settings_window.window_id(), main_window.window_id());
+    assert_ne!(dialog_window.window_id(), main_window.window_id());
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("settings-modal-blocker").is_some());
+        assert!(window.try_find("dialog-modal-blocker").is_some());
     })
     .unwrap();
     let main_bounds = cx
         .update_window(main_window.into(), |_, window, _| window.bounds())
         .unwrap();
     let dialog_bounds = cx
-        .update_window(settings_window, |_, window, cx| {
+        .update_window(dialog_window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("settings-form").is_some());
             window.bounds()
@@ -1540,7 +1650,7 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     assert_eq!(dialog_bounds.center(), main_bounds.center());
 
     // Category selection swaps the right-hand settings section.
-    cx.update_window(settings_window, |_, window, cx| {
+    cx.update_window(dialog_window, |_, window, cx| {
         window.click("settings-section-line-wrap", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-editor-line-wrap").is_some());
@@ -1581,14 +1691,14 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(cx.update(|cx| shell.read(cx).settings_window), None);
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("settings-modal-blocker").is_none());
+        assert!(window.try_find("dialog-modal-blocker").is_none());
     })
     .unwrap();
     assert!(
-        cx.update(|cx| settings_window.update(cx, |_, _, _| ()))
+        cx.update(|cx| dialog_window.update(cx, |_, _, _| ()))
             .is_err()
     );
     let reloaded = SettingsStore::load_from(settings_file.clone());
@@ -1613,7 +1723,7 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     .unwrap();
     cx.run_until_parked();
     let reopened_window = cx
-        .update(|cx| shell.read(cx).settings_window)
+        .update(|cx| shell.read(cx).dialog_window)
         .expect("settings dialog should reopen");
     cx.update_window(reopened_window, |_, window, cx| {
         window.render_frame(cx);
@@ -1634,10 +1744,10 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     })
     .unwrap();
     cx.run_until_parked();
-    assert_eq!(cx.update(|cx| shell.read(cx).settings_window), None);
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("settings-modal-blocker").is_none());
+        assert!(window.try_find("dialog-modal-blocker").is_none());
     })
     .unwrap();
     assert_eq!(
@@ -3074,10 +3184,10 @@ fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppC
     .unwrap();
     cx.run_until_parked();
 
-    let settings_window = cx
-        .update(|cx| shell.read(cx).settings_window)
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
         .expect("settings dialog should open");
-    cx.update_window(settings_window, |_, window, cx| {
+    cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-scrollbars", cx);
         window.render_frame(cx);
