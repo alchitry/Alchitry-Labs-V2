@@ -130,7 +130,7 @@ impl CategoryKind {
         match self {
             Self::Sources => "source",
             Self::Constraints => "constraint",
-            Self::Testbenches => "tests",
+            Self::Testbenches => "testbench",
         }
     }
 }
