@@ -4,7 +4,7 @@ use alchitry_toolchain::InstallKind;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Sizable, TitleBar,
+        ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, InputState},
@@ -26,7 +26,7 @@ use crate::toolchain_manager::{
 };
 
 use super::tree_view::{TreeItem, TreeView, TreeViewState};
-use super::{shell::WorkspaceShell, toolbar::titlebar_close_button};
+use super::shell::WorkspaceShell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingsSection {
@@ -383,7 +383,6 @@ impl SettingsWindow {
                             SettingsSection::OpenSource,
                             "Open Source Toolchain",
                         ),
-                        self.section_tree_item(SettingsSection::Tcl, "Tcl"),
                     ],
                 ),
                 self.render_tree_group(
@@ -1118,45 +1117,11 @@ impl SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .rounded_tl(radii.top_left)
-            .rounded_tr(radii.top_right)
-            .rounded_bl(radii.bottom_left)
-            .rounded_br(radii.bottom_right)
-            .child(
-                TitleBar::new()
-                    .h_10()
-                    .border_b_0()
-                    .pl_0()
-                    .bg(cx.theme().title_bar)
-                    .window_controls(false)
-                    .child(div().flex().items_center().flex_1().h_full().child({
-                        #[cfg(target_os = "macos")]
-                        let title_padding = div().pl(px(80.));
-                        #[cfg(not(target_os = "macos"))]
-                        let title_padding = div().px_3();
-                        title_padding
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .h_full()
-                            .text_sm()
-                            .font_medium()
-                            .child("Settings")
-                    }))
-                    .child(
-                        div().flex().items_center().justify_end().h_full().child(
-                            titlebar_close_button(cx, "close-window")
-                                .on_click(|_, window, _| window.remove_window()),
-                        ),
-                    ),
-            )
             .child(
                 div()
                     .flex()
