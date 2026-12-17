@@ -12,6 +12,13 @@ impl WorkspaceShell {
         });
     }
 
+    fn focus_summary_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let summary_id = PanelId::from(self.summary_panel.entity_id());
+        self.output_dock_area.update(cx, |area, cx| {
+            area.select_panel(summary_id, window, cx);
+        });
+    }
+
     pub(super) fn start_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_job.is_some() {
             *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
@@ -39,7 +46,12 @@ impl WorkspaceShell {
                 let config = shell.settings_store.settings().to_build_config();
                 shell.focus_output_panel(window, cx);
                 *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
-                shell.launch_job(JobHandle::build(project, config), "Building project", cx);
+                shell.launch_job(
+                    JobHandle::build(project, config),
+                    "Building project",
+                    window,
+                    cx,
+                );
             },
         );
     }
@@ -69,7 +81,12 @@ impl WorkspaceShell {
                     return;
                 };
                 shell.focus_output_panel(window, cx);
-                shell.launch_job(JobHandle::simulation(project), "Running simulations", cx);
+                shell.launch_job(
+                    JobHandle::simulation(project),
+                    "Running simulations",
+                    window,
+                    cx,
+                );
             },
         );
     }
@@ -113,25 +130,36 @@ impl WorkspaceShell {
                     LoadTarget::Flash => "Loading project to flash",
                     LoadTarget::Erase => "Erasing board flash",
                 };
-                shell.launch_job(JobHandle::load(project, target), title, cx);
+                shell.launch_job(JobHandle::load(project, target), title, window, cx);
             },
         );
     }
 
-    fn launch_job(&mut self, job: JobHandle, title: &str, cx: &mut Context<Self>) {
+    pub(crate) fn launch_job(
+        &mut self,
+        job: JobHandle,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         *self.shared.job_output.borrow_mut() = Vec::new();
         *self.shared.status.borrow_mut() = title.to_owned();
+        self.active_job_is_build = matches!(
+            self.shared.last_build.borrow().as_ref(),
+            Some(BuildState::Running)
+        );
         let id = job.control.id;
         self.active_job = Some(job.control);
         let events = job.events;
-        let shell = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
+        cx.spawn_in(window, async move |shell, cx| {
             while let Ok(event) = events.recv().await {
                 let finished = matches!(
                     event,
                     JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
                 );
-                let _ = shell.update(cx, |shell, cx| shell.handle_job_event(id, event, cx));
+                let _ = shell.update_in(cx, |shell, window, cx| {
+                    shell.handle_job_event(id, event, window, cx)
+                });
                 if finished {
                     break;
                 }
@@ -151,7 +179,13 @@ impl WorkspaceShell {
         }
     }
 
-    fn handle_job_event(&mut self, id: u64, event: JobEvent, cx: &mut Context<Self>) {
+    fn handle_job_event(
+        &mut self,
+        id: u64,
+        event: JobEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.active_job.as_ref().is_some_and(|job| job.id == id) {
             return;
         }
@@ -187,6 +221,7 @@ impl WorkspaceShell {
                 }
             }
             JobEvent::Finished { message, success } => {
+                let is_build = self.active_job_is_build;
                 if matches!(
                     self.shared.last_build.borrow().as_ref(),
                     Some(BuildState::Running)
@@ -206,7 +241,11 @@ impl WorkspaceShell {
                     *self.shared.status.borrow_mut() =
                         format!("Job finished with failures: {message}");
                 }
+                if success && is_build {
+                    self.focus_summary_panel(window, cx);
+                }
                 self.active_job = None;
+                self.active_job_is_build = false;
             }
             JobEvent::Failed(error) => {
                 if matches!(
@@ -218,6 +257,7 @@ impl WorkspaceShell {
                 *self.shared.status.borrow_mut() = format!("Job failed: {error}");
                 self.append_job_output(&error);
                 self.active_job = None;
+                self.active_job_is_build = false;
             }
             JobEvent::Cancelled => {
                 if matches!(
@@ -229,6 +269,7 @@ impl WorkspaceShell {
                 *self.shared.status.borrow_mut() = "Job cancelled.".to_owned();
                 self.append_job_output("Job cancelled.");
                 self.active_job = None;
+                self.active_job_is_build = false;
             }
         }
         self.notify_panels(cx);

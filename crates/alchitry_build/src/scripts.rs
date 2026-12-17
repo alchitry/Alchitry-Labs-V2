@@ -83,7 +83,16 @@ pub(super) fn icecube_project(
         .parent()
         .unwrap_or(constraint_directory);
     let mut project = String::from("#project files\n");
-    for source in source_files.iter().rev() {
+    // Packages must be compiled before the modules that import them.
+    let is_globals = |source: &&std::path::PathBuf| {
+        source.file_name().and_then(|name| name.to_str()) == Some("lucid_globals.sv")
+    };
+    let globals = source_files.iter().filter(is_globals);
+    let modules = source_files
+        .iter()
+        .rev()
+        .filter(|source| !is_globals(source));
+    for source in globals.chain(modules) {
         if matches!(
             source.extension().and_then(|extension| extension.to_str()),
             Some("v" | "sv")
@@ -149,17 +158,7 @@ pub(super) fn icecube_project(
     project
 }
 
-pub(super) fn icecube_script(
-    board: Board,
-    top: &str,
-    directory: &Path,
-    constraint_directory: &Path,
-) -> String {
-    let device = format!(
-        "{}-{}",
-        board.ice_device().unwrap_or("iCE40HX8K"),
-        board.ice_package().unwrap_or("CB132")
-    );
+pub(super) fn icecube_pcf_list(directory: &Path, constraint_directory: &Path) -> Option<String> {
     let mut pcf_files = constraint_files(constraint_directory, &["pcf"]);
     let alchitry_pcf = constraint_directory.join("alchitry.pcf");
     if alchitry_pcf.is_file() && !pcf_files.contains(&alchitry_pcf) {
@@ -170,28 +169,7 @@ pub(super) fn icecube_script(
         .map(|path| sanitize_path(&relative_or_full(path, directory)))
         .collect::<Vec<_>>()
         .join(" ");
-    let tool_options = if pcf_args.is_empty() {
-        String::new()
-    } else {
-        format!(":edifparser -y \\\"{pcf_args}\\\"")
-    };
-    format!(
-        "set device {device}\n\
-         set top_module {}\n\
-         set proj_dir \".\"\n\
-         set output_dir \"alchitry_imp\"\n\
-         set edif_file {}\n\
-         set tool_options \"{tool_options}\"\n\
-         set sbt_root $::env(SBT_DIR)\n\
-         append sbt_tcl $sbt_root \"/tcl/sbt_backend_synpl.tcl\"\n\
-         source $sbt_tcl\n\
-         if {{![run_sbt_backend_auto $device $top_module $proj_dir $output_dir $tool_options $edif_file]}} {{\n\
-             error \"iCEcube2 backend flow failed\"\n\
-         }}\n\
-         exit\n",
-        tcl_text(top),
-        tcl_text(top),
-    )
+    (!pcf_args.is_empty()).then_some(pcf_args)
 }
 
 fn relative_or_full(path: &Path, base: &Path) -> std::path::PathBuf {
@@ -246,7 +224,7 @@ mod tests {
 
     use alchitry_boards::Board;
 
-    use super::{icecube_project, icecube_script, vivado_script};
+    use super::{icecube_pcf_list, icecube_project, vivado_script};
 
     #[test]
     fn vendor_scripts_include_the_selected_part_top_sources_and_constraints() {
@@ -273,14 +251,35 @@ mod tests {
         assert!(prj.contains("set_option -technology SBTiCE40"));
         assert!(prj.contains("add_file -verilog -lib work \"source/M_top.sv\""));
         assert!(prj.contains("project -result_file ./alchitry_imp/M_top.edf"));
-        let tcl = icecube_script(
+        let pcf = icecube_pcf_list(Path::new("/build"), Path::new("/build/constraint"));
+        assert_eq!(pcf, None);
+    }
+
+    #[test]
+    fn icecube_project_adds_lucid_globals_before_modules_that_import_it() {
+        let sources = vec![
+            PathBuf::from("/build/source/alchitry_top.sv"),
+            PathBuf::from("/build/source/lucid_globals.sv"),
+            PathBuf::from("/build/source/uart_tx.sv"),
+        ];
+        let prj = icecube_project(
             Board::Cu,
-            "M_top",
-            Path::new("/build"),
+            "alchitry_top",
+            &sources,
             Path::new("/build/constraint"),
         );
-        assert!(tcl.contains("sbt_backend_synpl.tcl"));
-        assert!(tcl.contains("run_sbt_backend_auto"));
+        let files = prj
+            .lines()
+            .filter(|line| line.starts_with("add_file -verilog"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            files,
+            [
+                "add_file -verilog -lib work \"source/lucid_globals.sv\"",
+                "add_file -verilog -lib work \"source/uart_tx.sv\"",
+                "add_file -verilog -lib work \"source/alchitry_top.sv\"",
+            ]
+        );
     }
 
     #[test]
@@ -400,12 +399,12 @@ mod tests {
             &[],
         );
         let icecube_prj = icecube_project(Board::Cu, "M_top", &[], &constraint_directory);
-        let icecube_tcl = icecube_script(Board::Cu, "M_top", &directory, &constraint_directory);
+        let icecube_pcf = icecube_pcf_list(&directory, &constraint_directory);
 
         assert!(vivado.contains("read_xdc [list {/"));
         assert!(vivado.contains("user.xdc"));
         assert!(icecube_prj.contains("constraint/user.sdc"));
-        assert!(icecube_tcl.contains("constraint/user.pcf"));
+        assert_eq!(icecube_pcf.as_deref(), Some("constraint/user.pcf"));
         fs::remove_dir_all(directory).unwrap();
     }
 }

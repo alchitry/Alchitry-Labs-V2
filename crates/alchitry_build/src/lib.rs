@@ -1,3 +1,4 @@
+mod icecube;
 mod icestorm;
 pub mod process;
 mod runner;
@@ -28,7 +29,7 @@ pub use timing::{
 };
 pub use tools::{
     IceCubePaths, detect_icecube_dir, detect_vivado_dir, resolve_icecube_license,
-    resolve_icecube_paths, resolve_tclsh, resolve_vivado_executable,
+    resolve_icecube_paths, resolve_vivado_executable,
 };
 pub use utilization::{
     ResourceUsage, UtilizationSummary, parse_icecube_utilization, parse_vivado_utilization,
@@ -39,7 +40,6 @@ pub struct BuildConfig {
     pub vivado_path: Option<PathBuf>,
     pub icecube_path: Option<PathBuf>,
     pub icecube_license: Option<PathBuf>,
-    pub tclsh_path: PathBuf,
     pub ice40_backend: Ice40Backend,
     pub artix7_backend: Artix7Backend,
     pub jobs: usize,
@@ -51,7 +51,6 @@ impl Default for BuildConfig {
             vivado_path: None,
             icecube_path: None,
             icecube_license: None,
-            tclsh_path: PathBuf::from("tclsh"),
             ice40_backend: Ice40Backend::IceCube,
             artix7_backend: Artix7Backend::Vivado,
             jobs: std::thread::available_parallelism().map_or(1, usize::from),

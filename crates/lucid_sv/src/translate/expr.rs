@@ -13,8 +13,8 @@ use crate::{
 use super::{
     Translator, enum_member_name, strip_dff_suffix,
     types::{
-        literal_width, minimum_unsigned_width, product_width, symbolic_max, type_bit_count,
-        width_dimension_size,
+        literal_width, minimum_unsigned_width, product_width, sized_cast, symbolic_max,
+        type_bit_count, width_dimension_size,
     },
 };
 
@@ -392,7 +392,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         )
                     })
                     .unwrap_or_else(|| width.clone());
-                format!("{width}'({value})")
+                sized_cast(&width, value)
             }
             ("$width", [value]) => call
                 .args()
@@ -582,7 +582,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let Some(width) = self.expression_width(expression) else {
             return value.to_owned();
         };
-        format!("{width}'({value})")
+        sized_cast(&width, value)
     }
 
     fn expression_width(&mut self, expression: &ast::Expr) -> Option<String> {

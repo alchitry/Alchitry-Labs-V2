@@ -333,6 +333,41 @@ pub(super) fn symbolic_max(left: &str, right: &str) -> String {
     format!("((({left}) > ({right})) ? ({left}) : ({right}))")
 }
 
+/// Formats a SystemVerilog size cast. Widths that are not a plain number or identifier are
+/// parenthesized because some tools, such as Synplify, reject casts like `$unsigned(w)'(x)`.
+pub(super) fn sized_cast(width: &str, value: &str) -> String {
+    if width
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        || is_parenthesized(width)
+    {
+        format!("{width}'({value})")
+    } else {
+        format!("({width})'({value})")
+    }
+}
+
+/// Returns true when the whole text is enclosed by one matching pair of parentheses.
+fn is_parenthesized(text: &str) -> bool {
+    if !text.starts_with('(') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return index + 1 == text.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(super) fn minimum_unsigned_width(value: &str) -> String {
     format!("(({value}) == 0 ? 1 : $clog2(({value}) + 1))")
 }

@@ -11,7 +11,7 @@ use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
 use alchitry_sim::TyChecker;
 
-pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--tclsh path] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove|ty";
+pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove|ty";
 
 pub(crate) const SIM_USAGE: &str = "usage: alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>]";
 
@@ -385,8 +385,6 @@ mod tests {
             "/opt/icecube",
             "--icecube-license",
             "/opt/license.dat",
-            "--tclsh",
-            "/usr/bin/tclsh",
             "--jobs",
             "6",
             "--oss",
@@ -402,13 +400,13 @@ mod tests {
             build.config.icecube_license,
             Some(PathBuf::from("/opt/license.dat"))
         );
-        assert_eq!(build.config.tclsh_path, PathBuf::from("/usr/bin/tclsh"));
         assert_eq!(build.config.jobs, 6);
         assert_eq!(build.config.ice40_backend, Ice40Backend::OpenSource);
         assert_eq!(build.config.artix7_backend, Artix7Backend::OpenSource);
 
         assert!(parse_build_args(&os_args(&["proj.alp", "--jobs", "0"])).is_err());
         assert!(parse_build_args(&os_args(&["proj.luc"])).is_err());
+        assert!(parse_build_args(&os_args(&["proj.alp", "--tclsh", "/usr/bin/tclsh"])).is_err());
     }
 
     #[test]

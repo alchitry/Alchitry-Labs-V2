@@ -18,7 +18,7 @@ use rfd::AsyncFileDialog;
 
 use crate::settings::{
     ScrollbarStyle, ToolSettings, clean_input_path, icecube_license_status, icecube_status,
-    tclsh_status, vivado_status,
+    vivado_status,
 };
 use crate::toolchain_manager::{
     Component, ToolchainAction, ToolchainEvent, ToolchainInstall, ToolchainManager,
@@ -33,7 +33,6 @@ enum SettingsSection {
     Vivado,
     IceCube,
     OpenSource,
-    Tcl,
     LineWrap,
     Scrollbars,
 }
@@ -62,7 +61,6 @@ pub(crate) struct SettingsWindow {
     vivado_path_input: Entity<InputState>,
     icecube_path_input: Entity<InputState>,
     icecube_license_input: Entity<InputState>,
-    tclsh_path_input: Entity<InputState>,
     editor_line_wrap: bool,
     build_log_line_wrap: bool,
     editor_scrollbar: ScrollbarStyle,
@@ -115,12 +113,6 @@ impl SettingsWindow {
             window,
             cx,
         );
-        let tclsh_path_input = path_input(
-            settings.tclsh_path.as_deref(),
-            "tclsh (default from PATH)",
-            window,
-            cx,
-        );
         let toolchain_manager = ToolchainManager::new();
         let toolchain_snapshot = toolchain_manager.snapshot();
         let toolchain_events = toolchain_manager.events();
@@ -142,7 +134,6 @@ impl SettingsWindow {
             vivado_path_input,
             icecube_path_input,
             icecube_license_input,
-            tclsh_path_input,
             editor_line_wrap: settings.editor_line_wrap,
             build_log_line_wrap: settings.build_log_line_wrap,
             editor_scrollbar: settings.editor_scrollbar,
@@ -316,7 +307,6 @@ impl SettingsWindow {
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
             cu_open_source_build: self.cu_open_source_build,
             au_pt_open_source_build: self.au_pt_open_source_build,
-            tclsh_path: clean_input_path(&self.tclsh_path_input.read(cx).value()),
             editor_line_wrap: self.editor_line_wrap,
             build_log_line_wrap: self.build_log_line_wrap,
             editor_scrollbar: self.editor_scrollbar,
@@ -347,7 +337,6 @@ impl SettingsWindow {
             SettingsSection::Vivado => "settings-section-vivado",
             SettingsSection::IceCube => "settings-section-icecube",
             SettingsSection::OpenSource => "settings-section-open-source",
-            SettingsSection::Tcl => "settings-section-tcl",
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
         };
@@ -934,34 +923,6 @@ impl SettingsWindow {
             SettingsSection::OpenSource => {
                 form = form.child(self.render_open_source_toolchain(cx));
             }
-            SettingsSection::Tcl => {
-                let path = clean_input_path(&self.tclsh_path_input.read(cx).value());
-                let (ok, status) = tclsh_status(path.as_deref());
-                form = form
-                    .child(section_description(
-                        "Choose the Tcl interpreter used by the iCEcube2 backend. Leave blank to use tclsh from PATH.",
-                        cx,
-                    ))
-                    .child(self.render_path_setting_row(
-                        "Tcl interpreter",
-                        "settings-tclsh-input",
-                        &self.tclsh_path_input,
-                        "settings-tclsh-browse",
-                        "settings-tclsh-clear",
-                        ok,
-                        status,
-                        cx.listener(|this, _, window, cx| {
-                            this.browse_file(
-                                "Select Tcl Interpreter",
-                                None,
-                                this.tclsh_path_input.clone(),
-                                window,
-                                cx,
-                            )
-                        }),
-                        cx,
-                    ));
-            }
             SettingsSection::LineWrap => {
                 form = form
                     .child(section_description(
@@ -1096,7 +1057,6 @@ impl SettingsWindow {
             SettingsSection::Vivado => "Vivado",
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::OpenSource => "Open Source Toolchain",
-            SettingsSection::Tcl => "Tcl",
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
         }

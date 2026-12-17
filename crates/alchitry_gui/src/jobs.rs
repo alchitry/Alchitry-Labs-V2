@@ -68,6 +68,16 @@ pub(super) enum LoadTarget {
 }
 
 impl JobHandle {
+    #[cfg(test)]
+    pub(super) fn for_test() -> (async_channel::Sender<JobEvent>, Self) {
+        let (sender, events) = async_channel::unbounded();
+        let control = JobControl {
+            id: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        (sender, Self { control, events })
+    }
+
     pub fn build(project: PathBuf, config: BuildConfig) -> Self {
         Self::start(project, JobKind::Build(config))
     }

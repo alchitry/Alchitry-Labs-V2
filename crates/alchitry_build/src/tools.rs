@@ -32,7 +32,7 @@ pub(crate) fn icecube_synthesis_command(
     let mut synthesis = Command::new(&icecube.synpwrap);
     synthesis
         .arg("-prj")
-        .arg(prepared.directory.join("alchitry_syn.prj"))
+        .arg(&prepared.script)
         .current_dir(&prepared.directory)
         .env("SYNPLIFY_PATH", &icecube.synplify_path)
         .env("SBT_DIR", &icecube.sbt_dir);
@@ -52,23 +52,6 @@ pub(crate) fn icecube_synthesis_command(
         );
     }
     Ok(synthesis)
-}
-
-pub(crate) fn icecube_flow_command(
-    tclsh: &Path,
-    icecube: &IceCubePaths,
-    license: Option<&Path>,
-    prepared: &PreparedBuild,
-) -> Command {
-    let mut flow = Command::new(tclsh);
-    flow.arg(&prepared.script)
-        .current_dir(&prepared.directory)
-        .env("SYNPLIFY_PATH", &icecube.synplify_path)
-        .env("SBT_DIR", &icecube.sbt_dir);
-    if let Some(license) = license {
-        flow.env("LM_LICENSE_FILE", license);
-    }
-    flow
 }
 
 fn vivado_executable_name() -> &'static str {
@@ -293,34 +276,6 @@ pub fn resolve_icecube_license(configured: Option<&Path>) -> Result<Option<PathB
     Err(BuildError::MissingTool {
         tool: "iCEcube2 license".to_owned(),
         detail: "iCEcube2 license file is not configured. Set the iCEcube2 license file in Settings (or `LM_LICENSE_FILE` / `--icecube-license`).".to_owned(),
-    })
-}
-
-pub fn resolve_tclsh(configured: &Path) -> Result<PathBuf, BuildError> {
-    if configured.as_os_str().is_empty() {
-        return resolve_tclsh(Path::new("tclsh"));
-    }
-    if configured.components().count() > 1 || configured.is_absolute() {
-        if configured.is_file() {
-            return Ok(configured.to_path_buf());
-        }
-        return Err(BuildError::MissingTool {
-            tool: "tclsh".to_owned(),
-            detail: format!(
-                "Tcl interpreter `{}` was not found. Configure a valid `tclsh` path in Settings.",
-                configured.display()
-            ),
-        });
-    }
-    if let Some(found) = find_in_path(configured) {
-        return Ok(found);
-    }
-    Err(BuildError::MissingTool {
-        tool: "tclsh".to_owned(),
-        detail: format!(
-            "Tcl interpreter `{}` was not found in PATH. Install Tcl (`tclsh`) or configure its path in Settings.",
-            configured.display()
-        ),
     })
 }
 

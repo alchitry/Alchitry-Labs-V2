@@ -11,6 +11,13 @@ use alchitry_project::{Language, Workspace};
 
 use crate::{BuildError, PreparedBuild, StageTarget, StagedSources, scripts};
 
+fn reset_directory(directory: &Path) -> Result<(), std::io::Error> {
+    if directory.exists() {
+        fs::remove_dir_all(directory)?;
+    }
+    fs::create_dir_all(directory)
+}
+
 pub(crate) fn prepare(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
@@ -33,7 +40,7 @@ pub(crate) fn prepare(
         .unwrap_or_else(|| top.clone());
     let source_directory = staged.source_directory;
     let constraint_directory = directory.join("constraint");
-    fs::create_dir_all(&constraint_directory)?;
+    reset_directory(&constraint_directory)?;
     let mut source_list = staged.sources;
 
     let mut xci_files = Vec::new();
@@ -90,16 +97,12 @@ pub(crate) fn prepare(
         )?;
         script
     } else {
-        let script = directory.join("iCEcube2_flow.tcl");
+        let project = directory.join("alchitry_syn.prj");
         fs::write(
-            directory.join("alchitry_syn.prj"),
+            &project,
             scripts::icecube_project(board, &sv_top, &source_list, &constraint_directory),
         )?;
-        fs::write(
-            &script,
-            scripts::icecube_script(board, &sv_top, &directory, &constraint_directory),
-        )?;
-        script
+        project
     };
     Ok(PreparedBuild {
         directory,
@@ -154,7 +157,7 @@ pub fn stage_sources(
 
     let directory = directory.as_ref();
     let source_directory = directory.join("source");
-    fs::create_dir_all(&source_directory)?;
+    reset_directory(&source_directory)?;
     let mut sources = Vec::new();
     for file in &inputs.source_files {
         if file.language == Language::Lucid {
@@ -620,6 +623,72 @@ mod tests {
             "{xdc}"
         );
         assert!(prepared.script.is_file());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn icecube_staging_writes_the_synthesis_project_without_a_tcl_flow_script() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+        workspace.set_board(Some(Board::Cu));
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("build-icecube-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+
+        let prepared = prepare(&mut workspace, &directory).unwrap();
+
+        assert_eq!(prepared.script, directory.join("alchitry_syn.prj"));
+        assert!(prepared.script.is_file());
+        assert!(!directory.join("iCEcube2_flow.tcl").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn prepare_removes_stale_sources_and_constraints() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+        workspace.set_board(Some(Board::Cu));
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("build-stage-stale-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(directory.join("source")).unwrap();
+        std::fs::create_dir_all(directory.join("constraint")).unwrap();
+        std::fs::write(directory.join("source/old.v"), "module old; endmodule\n").unwrap();
+        std::fs::write(
+            directory.join("constraint/merged_constraints.pcf"),
+            "set_io old 1\n",
+        )
+        .unwrap();
+
+        let prepared = prepare(&mut workspace, &directory).unwrap();
+
+        assert!(!prepared.source_directory.join("old.v").exists());
+        assert!(prepared.source_directory.join("top.sv").is_file());
+        assert!(prepared.source_directory.join("name_map.json").is_file());
+        assert!(
+            !prepared
+                .constraint_directory
+                .join("merged_constraints.pcf")
+                .exists()
+        );
+        assert!(prepared.constraint_directory.join("alchitry.pcf").is_file());
+        assert!(prepared.constraint_directory.join("alchitry.sdc").is_file());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

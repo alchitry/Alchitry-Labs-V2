@@ -26,7 +26,7 @@ pub fn run(
 ) -> Result<ExitStatus, BuildError> {
     run_split(command, cancelled, &mut |stream, line| match stream {
         OutputStream::Stdout => output(line),
-        OutputStream::Stderr => output(&format!("stderr: {line}")),
+        OutputStream::Stderr => output(&line),
     })
 }
 
@@ -121,7 +121,7 @@ pub fn run_to_file(
 
     let status = loop {
         while let Ok((_, line)) = receiver.try_recv() {
-            output(&format!("stderr: {line}"));
+            output(&line);
         }
         if cancelled.load(Ordering::Relaxed) {
             terminate(
@@ -133,7 +133,7 @@ pub fn run_to_file(
             drop(job);
             join_readers(None, stderr_thread);
             while let Ok((_, line)) = receiver.try_recv() {
-                output(&format!("stderr: {line}"));
+                output(&line);
             }
             return Err(BuildError::Cancelled);
         }
@@ -141,14 +141,14 @@ pub fn run_to_file(
             break status;
         }
         if let Ok((_, line)) = receiver.recv_timeout(Duration::from_millis(10)) {
-            output(&format!("stderr: {line}"));
+            output(&line);
         }
     };
     #[cfg(windows)]
     drop(job);
     join_readers(None, stderr_thread);
     while let Ok((_, line)) = receiver.try_recv() {
-        output(&format!("stderr: {line}"));
+        output(&line);
     }
     Ok(status)
 }

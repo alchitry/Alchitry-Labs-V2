@@ -28,7 +28,7 @@ pub(crate) use dock_skin::{AlchitryDockRenderer, sash_handle_appearance};
 #[cfg(test)]
 pub(crate) use editor::code_gutter_style;
 pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel};
-pub(crate) use frame_rate::FrameRateTracker;
+pub(crate) use frame_rate::{FrameRateTracker, RenderTimeRecorder};
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;
 pub(crate) use shared::{BuildState, SharedWorkspace};

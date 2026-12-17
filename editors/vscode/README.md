@@ -27,7 +27,6 @@ If the server binary is elsewhere, set `alchitry.serverPath` to its absolute pat
 - `alchitry.vivadoPath`: optional Vivado installation directory or executable.
 - `alchitry.iceCubePath`: optional iCEcube2 installation directory.
 - `alchitry.iceCubeLicense`: optional iCEcube2 license file.
-- `alchitry.tclshPath`: Tcl interpreter used by the iCEcube2 flow (defaults to `tclsh`).
 - `alchitry.jobs`: parallel synthesis jobs for iCEcube2.
 
 Use the **Build** status item or **Alchitry: Build Project** to build the open project. Build logs appear in the **Alchitry Build** output channel; use **Alchitry: Cancel Build** to stop a running vendor process. The server stages translated SystemVerilog, XCI files, constraints, and `name_map.json` under the project's `build/` directory. Vendor toolchains are not bundled.

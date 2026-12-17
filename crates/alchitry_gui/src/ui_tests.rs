@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    jobs::{JobEvent, JobHandle},
     language,
     project::ProjectSession,
     settings::{ScrollbarStyle, SettingsStore},
@@ -102,6 +103,66 @@ fn open_project_for_ui_test(
     // thread. Other tests cover analysis events; these tests exercise the UI.
     drop(session.analysis.take_events());
     shell.set_session(session, window, cx);
+}
+
+fn finish_test_build(cx: &mut TestAppContext, success: bool) -> (bool, bool) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let (sender, job) = JobHandle::for_test();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
+            shell.launch_job(job, "Building project", window, cx);
+        });
+        let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+        let output_dock = shell.read(cx).output_dock_area.clone();
+        output_dock.update(cx, |area, cx| {
+            area.select_panel(output_id, window, cx);
+        });
+    })
+    .unwrap();
+    sender
+        .send_blocking(JobEvent::BuildReport {
+            timing: None,
+            utilization: None,
+        })
+        .unwrap();
+    sender
+        .send_blocking(JobEvent::Finished {
+            message: "Build complete".to_owned(),
+            success,
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        (
+            window
+                .try_find("project-summary-region")
+                .is_some_and(|element| element.visible()),
+            window
+                .try_find("output-region")
+                .is_some_and(|element| element.visible()),
+        )
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn successful_build_focuses_project_summary_tab(cx: &mut TestAppContext) {
+    let (summary_visible, output_visible) = finish_test_build(cx, true);
+
+    assert!(summary_visible);
+    assert!(!output_visible);
+}
+
+#[gpui_kit::test]
+fn failed_build_keeps_output_tab_focused(cx: &mut TestAppContext) {
+    let (summary_visible, output_visible) = finish_test_build(cx, false);
+
+    assert!(!summary_visible);
+    assert!(output_visible);
 }
 
 fn has_split_axis(node: &PaneNode, target: Axis, panels: &[PanelId]) -> bool {
@@ -360,18 +421,18 @@ fn project_tree_split_editing_and_save_use_real_controls(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn fps_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
+fn frame_time_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
     let (window_handle, _) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let status_bar = window.find("workspace-status-bar").bounds();
-        let fps = window.find("fps-indicator");
-        assert!(fps.visible());
-        assert!(fps.label().unwrap().ends_with(" FPS"));
+        let indicator = window.find("frame-time-indicator");
+        assert!(indicator.visible());
+        assert!(indicator.label().unwrap().ends_with(" ms"));
         assert!(status_bar.size.height > px(26.));
-        assert!(fps.bounds().top() >= status_bar.top());
-        assert!(fps.bounds().bottom() <= status_bar.bottom());
-        let right_gap = status_bar.right() - fps.bounds().right();
+        assert!(indicator.bounds().top() >= status_bar.top());
+        assert!(indicator.bounds().bottom() <= status_bar.bottom());
+        let right_gap = status_bar.right() - indicator.bounds().right();
         assert!(
             right_gap >= px(0.) && right_gap <= px(24.),
             "right gap: {right_gap:?}"
@@ -411,10 +472,10 @@ fn status_bar_keeps_long_multiline_status_within_its_bounds(cx: &mut TestAppCont
             message.top() >= status_bar.top() && message.bottom() <= status_bar.bottom(),
             "status text escaped the status bar: message={message:?}, bar={status_bar:?}"
         );
-        let fps = window.find("fps-indicator").bounds();
+        let indicator = window.find("frame-time-indicator").bounds();
         assert!(
-            fps.top() >= status_bar.top() && fps.bottom() <= status_bar.bottom(),
-            "fps indicator escaped the status bar: fps={fps:?}, bar={status_bar:?}"
+            indicator.top() >= status_bar.top() && indicator.bottom() <= status_bar.bottom(),
+            "frame time indicator escaped the status bar: indicator={indicator:?}, bar={status_bar:?}"
         );
     })
     .unwrap();

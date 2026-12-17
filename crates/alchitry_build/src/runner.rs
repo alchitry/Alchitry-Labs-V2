@@ -9,8 +9,9 @@ use alchitry_boards::{Board, FpgaFamily};
 
 use crate::{
     Artix7Backend, BuildConfig, BuildError, BuildResult, Ice40Backend, PreparedBuild,
-    TimingSummary, UtilizationSummary, icestorm, parse_icecube_timing, parse_icecube_utilization,
-    parse_nextpnr_report, parse_vivado_timing, parse_vivado_utilization, process, tools, xray,
+    TimingSummary, UtilizationSummary, icecube, icestorm, parse_icecube_timing,
+    parse_icecube_utilization, parse_nextpnr_report, parse_vivado_timing, parse_vivado_utilization,
+    process, tools, xray,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -105,16 +106,14 @@ pub(crate) fn run_prepared(
     } else {
         remove_if_exists(&prepared.directory.join("alchitry_nextpnr.json"))?;
         remove_if_exists(&board_bin_path(&prepared.directory, prepared.board))?;
-        let icecube = tools::resolve_icecube_paths(config.icecube_path.as_deref())?;
+        let icecube_paths = tools::resolve_icecube_paths(config.icecube_path.as_deref())?;
         let license = tools::resolve_icecube_license(config.icecube_license.as_deref())?;
-        let tclsh = tools::resolve_tclsh(&config.tclsh_path)?;
-
         let mut synthesis =
-            tools::icecube_synthesis_command(&icecube, license.as_deref(), &prepared)?;
+            tools::icecube_synthesis_command(&icecube_paths, license.as_deref(), &prepared)?;
         let synthesis_status = run_tool(
             &mut synthesis,
             "iCEcube2 synthesis",
-            &icecube.synpwrap,
+            &icecube_paths.synpwrap,
             cancelled,
             &mut capture_output,
         )?;
@@ -124,8 +123,13 @@ pub(crate) fn run_prepared(
                 status: synthesis_status,
             });
         }
-        let mut flow = tools::icecube_flow_command(&tclsh, &icecube, license.as_deref(), &prepared);
-        run_tool(&mut flow, "tclsh", &tclsh, cancelled, &mut capture_output)?
+        icecube::run_backend(
+            &icecube_paths,
+            license.as_deref(),
+            &prepared,
+            cancelled,
+            &mut capture_output,
+        )?
     };
     drop(capture_output);
     if !status.success() {
@@ -351,7 +355,7 @@ mod tests {
             board: Board::Cu,
             top: "alchitry_top".to_owned(),
             sv_top: "alchitry_top".to_owned(),
-            script: root.join("iCEcube2_flow.tcl"),
+            script: root.join("alchitry_syn.prj"),
             translation: lucid_sv::Translation {
                 files: Vec::new(),
                 name_map: lucid_sv::NameMap::default(),

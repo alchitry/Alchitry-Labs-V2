@@ -9,7 +9,7 @@ module widths #(
     parameter SHIFT = 2'd3
 ) (
     input logic [(BUS)-1:0] data,
-    output logic [($bits(BUS)'((BUS / 4'b1000)))-1:0] lanes,
+    output logic [(($bits(BUS))'((BUS / 4'b1000)))-1:0] lanes,
     output logic [(((ENTRIES > 1'b1) ? $unsigned((($clog2(ENTRIES)) == 0 ? 1 : $clog2(($clog2(ENTRIES)) + 1))'($clog2(ENTRIES))) : 1'b1))-1:0] index,
     output logic [({1'b1, {SHIFT{1'b0}}})-1:0] mask,
     output logic [((BUS + SHIFT))-1:0] shifted,
@@ -17,7 +17,7 @@ module widths #(
 );
     localparam HALF = 16'b0000000000101000;
     always_comb begin
-        lanes = data[(((($bits(BUS)) > (1)) ? ($bits(BUS)) : (1)) + 1)'(($bits(BUS)'((BUS / 4'b1000)) - 1'b1)):1'b0];
+        lanes = data[(((($bits(BUS)) > (1)) ? ($bits(BUS)) : (1)) + 1)'((($bits(BUS))'((BUS / 4'b1000)) - 1'b1)):1'b0];
         index = 1'b0;
         mask = ({1'b1, {SHIFT{1'b0}}} - 1'b1);
         shifted = ($bits(data) + (SHIFT))'((data << SHIFT));

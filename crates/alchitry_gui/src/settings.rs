@@ -5,7 +5,7 @@ use std::{
 
 use alchitry_build::{
     Artix7Backend, BuildConfig, Ice40Backend, resolve_icecube_license, resolve_icecube_paths,
-    resolve_tclsh, resolve_vivado_executable,
+    resolve_vivado_executable,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +19,6 @@ pub(crate) struct ToolSettings {
     pub cu_open_source_build: bool,
     #[serde(default)]
     pub au_pt_open_source_build: bool,
-    pub tclsh_path: Option<PathBuf>,
     pub last_project: Option<PathBuf>,
     pub editor_line_wrap: bool,
     pub build_log_line_wrap: bool,
@@ -35,7 +34,6 @@ impl Default for ToolSettings {
             icecube_license: None,
             cu_open_source_build: false,
             au_pt_open_source_build: false,
-            tclsh_path: None,
             last_project: None,
             editor_line_wrap: false,
             build_log_line_wrap: true,
@@ -65,8 +63,6 @@ impl ToolSettings {
             vivado_path: clean_path(self.vivado_path.as_deref()),
             icecube_path: clean_path(self.icecube_path.as_deref()),
             icecube_license: clean_path(self.icecube_license.as_deref()),
-            tclsh_path: clean_path(self.tclsh_path.as_deref())
-                .unwrap_or_else(|| PathBuf::from("tclsh")),
             ice40_backend: if self.cu_open_source_build {
                 Ice40Backend::OpenSource
             } else {
@@ -99,9 +95,6 @@ impl ToolSettings {
                     license.display()
                 ));
             }
-        }
-        if let Some(tclsh) = clean_path(self.tclsh_path.as_deref()) {
-            resolve_tclsh(&tclsh).map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -160,15 +153,6 @@ pub(crate) fn icecube_license_status(configured: Option<&Path>) -> (bool, String
     match resolve_icecube_license(configured.as_deref()) {
         Ok(Some(path)) => (true, format!("Found: {}", path.display())),
         Ok(None) => (true, "Using LM_LICENSE_FILE from environment.".to_owned()),
-        Err(error) => (false, error.to_string()),
-    }
-}
-
-pub(crate) fn tclsh_status(configured: Option<&Path>) -> (bool, String) {
-    let configured = clean_path(configured);
-    let target = configured.as_deref().unwrap_or_else(|| Path::new("tclsh"));
-    match resolve_tclsh(target) {
-        Ok(path) => (true, format!("Found: {}", path.display())),
         Err(error) => (false, error.to_string()),
     }
 }
@@ -330,7 +314,6 @@ mod tests {
             icecube_license: Some(license.clone()),
             cu_open_source_build: true,
             au_pt_open_source_build: true,
-            tclsh_path: None,
             last_project: Some(root.join("demo/demo.alp")),
             editor_line_wrap: true,
             build_log_line_wrap: false,
@@ -347,7 +330,6 @@ mod tests {
         assert_eq!(build_config.icecube_license, Some(license));
         assert_eq!(build_config.ice40_backend, Ice40Backend::OpenSource);
         assert_eq!(build_config.artix7_backend, Artix7Backend::OpenSource);
-        assert_eq!(build_config.tclsh_path, PathBuf::from("tclsh"));
 
         let invalid = ToolSettings {
             vivado_path: Some(root.join("does-not-exist")),
@@ -366,7 +348,11 @@ mod tests {
 
         // Older settings files without wrap fields keep their paths and use defaults.
         fs::create_dir_all(&root).unwrap();
-        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+        fs::write(
+            &settings_path,
+            r#"{"last_project":"/tmp/demo.alp","tclsh_path":"/usr/bin/tclsh"}"#,
+        )
+        .unwrap();
         let mut store = SettingsStore::load_from(settings_path.clone());
         assert_eq!(
             store.settings().last_project,

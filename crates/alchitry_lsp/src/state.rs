@@ -124,10 +124,6 @@ impl ServerState {
         if initial || options.get("iceCubeLicense").is_some() {
             self.build_config.icecube_license = option_path(options, "iceCubeLicense", &root);
         }
-        if initial || options.get("tclshPath").is_some() {
-            self.build_config.tclsh_path = option_command(options, "tclshPath", &root)
-                .unwrap_or_else(|| PathBuf::from("tclsh"));
-        }
         if let Some(jobs) = options.get("jobs").and_then(Value::as_u64) {
             self.build_config.jobs = usize::try_from(jobs).unwrap_or(1).max(1);
         }
@@ -448,24 +444,6 @@ fn option_path(options: &Value, key: &str, root: &Path) -> Option<PathBuf> {
         root.join(path)
     };
     Some(normalize_path(&path))
-}
-
-fn option_command(options: &Value, key: &str, root: &Path) -> Option<PathBuf> {
-    let value = options.get(key)?.as_str()?.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(value);
-    if path.is_absolute() || path.components().count() > 1 {
-        let path = if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
-        };
-        Some(normalize_path(&path))
-    } else {
-        Some(path)
-    }
 }
 
 pub(crate) fn uri_to_path(uri: &Uri) -> Result<PathBuf, String> {

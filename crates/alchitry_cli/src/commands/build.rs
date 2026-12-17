@@ -64,9 +64,6 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> Result<BuildArgs, Box<dyn E
                 config.ice40_backend = Ice40Backend::OpenSource;
                 config.artix7_backend = Artix7Backend::OpenSource;
             }
-            Some("--tclsh") => {
-                config.tclsh_path = next_arg_path(args, &mut index, usage_error)?;
-            }
             Some("--jobs") => {
                 let value = next_arg_str(args, &mut index, usage_error)?;
                 config.jobs = parse_jobs(value, "--jobs must be positive")?;

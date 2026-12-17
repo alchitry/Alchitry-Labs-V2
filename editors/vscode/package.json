@@ -219,11 +219,6 @@
           "default": "",
           "description": "Optional iCEcube2 license file path."
         },
-        "alchitry.tclshPath": {
-          "type": "string",
-          "default": "tclsh",
-          "description": "Tcl interpreter used for the iCEcube2 flow."
-        },
         "alchitry.jobs": {
           "type": "number",
           "default": 1,

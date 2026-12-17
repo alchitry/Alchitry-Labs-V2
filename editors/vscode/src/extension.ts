@@ -303,7 +303,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             vivadoPath: configuration.get<string>('vivadoPath', '') || null,
             iceCubePath: configuration.get<string>('iceCubePath', '') || null,
             iceCubeLicense: configuration.get<string>('iceCubeLicense', '') || null,
-            tclshPath: configuration.get<string>('tclshPath', 'tclsh'),
             jobs: configuration.get<number>('jobs', 1)
         }
     };

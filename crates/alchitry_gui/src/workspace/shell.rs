@@ -31,11 +31,14 @@ use gpui_kit::{
 
 use super::{
     AlchitryDockRenderer, BuildState, DocumentChanged, EditorTabPanel, EmptyEditorPanel,
-    FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel, SharedWorkspace,
-    SmoothScrollState,
+    FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel, RenderTimeRecorder,
+    SharedWorkspace, SmoothScrollState,
     actions::{register_keybindings, register_menus},
     sash_handle_appearance,
 };
+
+/// A dull red that flags the frame time indicator when a frame was dropped.
+const DROPPED_FRAME_COLOR: Hsla = hsla(0.0, 0.45, 0.45, 1.0);
 
 pub(crate) struct EditorTabEntry {
     pub(crate) panel: Entity<EditorTabPanel>,
@@ -66,12 +69,13 @@ pub(crate) struct WorkspaceShell {
     pub(crate) _dock_subscription: Subscription,
     _keystroke_interceptor: Subscription,
     pub(crate) active_job: Option<JobControl>,
+    pub(crate) active_job_is_build: bool,
     pub(crate) pending_dialog: Option<u64>,
     pub(crate) next_dialog_id: u64,
     pub(crate) project_revision: u64,
-    frame_rate: FrameRateTracker,
-    displayed_fps: u32,
-    ignore_next_fps_frame: bool,
+    frame_rate: Rc<RefCell<FrameRateTracker>>,
+    displayed_frame_time: Duration,
+    displayed_frame_dropped: bool,
     project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
 }
 
@@ -204,12 +208,13 @@ impl WorkspaceShell {
             _dock_subscription: dock_subscription,
             _keystroke_interceptor: keystroke_interceptor,
             active_job: None,
+            active_job_is_build: false,
             pending_dialog: None,
             next_dialog_id: 0,
             project_revision: 0,
-            frame_rate: FrameRateTracker::default(),
-            displayed_fps: 0,
-            ignore_next_fps_frame: false,
+            frame_rate: Rc::new(RefCell::new(FrameRateTracker::default())),
+            displayed_frame_time: Duration::ZERO,
+            displayed_frame_dropped: false,
             project_panel_cache_key: None,
         };
         let weak_shell = cx.entity().downgrade();
@@ -219,10 +224,14 @@ impl WorkspaceShell {
                     .timer(Duration::from_millis(250))
                     .await;
                 let updated = weak_shell.update(cx, |shell, cx| {
-                    let fps = shell.frame_rate.fps(Instant::now());
-                    if fps != shell.displayed_fps {
-                        shell.displayed_fps = fps;
-                        shell.ignore_next_fps_frame = true;
+                    let now = Instant::now();
+                    let frame_time = shell.frame_rate.borrow_mut().longest_render_time(now);
+                    let dropped = shell.frame_rate.borrow_mut().dropped_frame(now);
+                    if frame_time != shell.displayed_frame_time
+                        || dropped != shell.displayed_frame_dropped
+                    {
+                        shell.displayed_frame_time = frame_time;
+                        shell.displayed_frame_dropped = dropped;
                         cx.notify();
                     }
                 });
@@ -709,11 +718,7 @@ impl WorkspaceShell {
 
 impl Render for WorkspaceShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.ignore_next_fps_frame {
-            self.ignore_next_fps_frame = false;
-        } else {
-            self.frame_rate.record_frame(Instant::now());
-        }
+        let render_start = Instant::now();
         let cache_key = (
             *self.shared.active_file.borrow(),
             self.shared.generation.get(),
@@ -823,16 +828,25 @@ impl Render for WorkspaceShell {
                         .whitespace_nowrap()
                         .child(self.shared.status.borrow().replace(['\n', '\r'], " ")),
                 )
-                .child(
+                .child({
+                    let frame_time = format!(
+                        "{:.1} ms",
+                        self.displayed_frame_time.as_secs_f64() * 1_000.0
+                    );
                     div()
-                        .id("fps-indicator")
+                        .id("frame-time-indicator")
                         .test_support()
                         .flex_none()
-                        .text_color(cx.theme().muted_foreground)
-                        .aria_label(format!("{} FPS", self.displayed_fps))
-                        .child(format!("{} FPS", self.displayed_fps)),
-                ),
+                        .text_color(if self.displayed_frame_dropped {
+                            DROPPED_FRAME_COLOR
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .aria_label(frame_time.clone())
+                        .child(frame_time)
+                }),
         )
+        .child(RenderTimeRecorder::new(self.frame_rate.clone(), render_start))
         .when(dialog_modal_blocked, |this| {
             this.child(
                 div()
