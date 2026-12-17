@@ -4852,6 +4852,95 @@ fn project_summary_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
+    let (main_window, shell) = workspace(cx);
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("application-menu", cx);
+        let settings = window.find_by_label("Settings…");
+        window.click(settings.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should open");
+    let (initial_top, target_scroll) = cx
+        .update_window(settings_window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("settings-section-open-source", cx);
+            window.render_frame(cx);
+
+            let region = window.find("settings-scroll-region").bounds();
+            let form = window.find("settings-form").bounds();
+            let max_scroll = f64::from(f32::from(form.size.height - region.size.height));
+            assert!(
+                max_scroll > 100.0,
+                "expected Open Source settings to overflow vertically, max scroll was {max_scroll}"
+            );
+            let initial_top = f64::from(f32::from(form.top()));
+            let line_height = f64::from(f32::from(window.line_height()));
+            let target_scroll = (3.0 * line_height).min(max_scroll);
+
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                    position: region.center(),
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+
+            let first_top = f64::from(f32::from(window.find("settings-form").bounds().top()));
+            let first_scroll = initial_top - first_top;
+            assert!(
+                first_scroll > 0.0 && first_scroll < target_scroll - 1.0,
+                "settings: expected a smooth partial first step toward {target_scroll}, got {first_scroll}"
+            );
+            (initial_top, target_scroll)
+        })
+        .unwrap();
+
+    let mut previous_scroll = 0.0;
+    let mut saw_intermediate = false;
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let current_scroll = cx
+            .update_window(settings_window, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+                let form_top = f64::from(f32::from(window.find("settings-form").bounds().top()));
+                initial_top - form_top
+            })
+            .unwrap();
+        assert!(
+            current_scroll + 0.01 >= previous_scroll,
+            "settings: scroll moved backwards ({current_scroll} < {previous_scroll})"
+        );
+        if current_scroll > previous_scroll + 0.5 && current_scroll < target_scroll - 0.5 {
+            saw_intermediate = true;
+        }
+        previous_scroll = current_scroll;
+        if (current_scroll - target_scroll).abs() < 0.3 {
+            break;
+        }
+    }
+
+    assert!(
+        saw_intermediate,
+        "settings: expected multiple smooth animation steps"
+    );
+    assert!(
+        (previous_scroll - target_scroll).abs() < 0.5,
+        "settings: expected smooth scroll to settle near {target_scroll}, got {previous_scroll}"
+    );
+}
+
+#[gpui_kit::test]
 fn line_wrap_toggles_for_editor_and_build_log_and_persists(cx: &mut TestAppContext) {
     use crate::{
         settings::LineWrapTarget,
