@@ -2,7 +2,7 @@ use std::{collections::HashSet, path::Path};
 
 use alchitry_toolchain::InstallKind;
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::{Disableable, StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Icon, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
@@ -21,7 +21,7 @@ use crate::settings::{
     tclsh_status, vivado_status,
 };
 use crate::toolchain_manager::{
-    InstallRelease, ToolchainAction, ToolchainEvent, ToolchainInstall, ToolchainManager,
+    Component, ToolchainAction, ToolchainEvent, ToolchainInstall, ToolchainManager,
     ToolchainProgress, ToolchainSnapshot,
 };
 
@@ -67,6 +67,16 @@ pub(crate) struct SettingsWindow {
     toolchain_error: Option<String>,
     error: Option<String>,
     browse_pending: bool,
+}
+
+struct ComponentCard {
+    id: &'static str,
+    title: &'static str,
+    status: String,
+    component: Component,
+    supported: bool,
+    installed: bool,
+    update_available: bool,
 }
 
 impl SettingsWindow {
@@ -449,6 +459,72 @@ impl SettingsWindow {
         tree
     }
 
+    fn render_component_card(
+        &self,
+        card: ComponentCard,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let disabled = self.toolchain_busy;
+        let mut buttons = div().flex().flex_wrap().gap_2().child(
+            Button::new(format!("settings-toolchain-{}-install", card.id))
+                .outline()
+                .small()
+                .label("Install")
+                .disabled(disabled || !card.supported || card.installed)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_toolchain_action(ToolchainAction::Install(card.component), cx)
+                })),
+        );
+        buttons = buttons.child(
+            Button::new(format!("settings-toolchain-{}-check-updates", card.id))
+                .outline()
+                .small()
+                .label("Check for updates")
+                .disabled(disabled || !card.supported)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_toolchain_action(ToolchainAction::CheckUpdates(card.component), cx)
+                })),
+        );
+        buttons = buttons.child(
+            Button::new(format!("settings-toolchain-{}-update", card.id))
+                .outline()
+                .small()
+                .label("Update")
+                .disabled(disabled || !card.supported || !card.update_available)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_toolchain_action(ToolchainAction::Update(card.component), cx)
+                })),
+        );
+        if card.component == Component::Base {
+            buttons = buttons.child(
+                Button::new("settings-toolchain-install-latest")
+                    .outline()
+                    .small()
+                    .label("Install latest")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_toolchain_action(ToolchainAction::InstallLatest, cx)
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(div().text_sm().font_medium().child(card.title))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(card.status),
+            )
+            .child(buttons)
+    }
+
     fn render_open_source_toolchain(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_description = self.toolchain_snapshot.active.as_ref().map_or_else(
             || "No active open source toolchain was found.".to_owned(),
@@ -515,6 +591,7 @@ impl SettingsWindow {
                         .outline()
                         .small()
                         .label("Use")
+                        .disabled(self.toolchain_busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_toolchain_action(ToolchainAction::Use(id.clone()), cx)
                         })),
@@ -525,6 +602,7 @@ impl SettingsWindow {
                         .ghost()
                         .small()
                         .label("Remove")
+                        .disabled(self.toolchain_busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_toolchain_action(ToolchainAction::Remove(id.clone()), cx)
                         })),
@@ -563,45 +641,168 @@ impl SettingsWindow {
                 "Toolchain operations take effect immediately. Cu and Au/Pt backend choices are saved with Save.",
                 cx,
             ))
-            .child(div().text_sm().child(format!("Active toolchain: {active_description}")))
-            .child(div().text_sm().font_medium().child("Installed toolchains"))
-            .child(rows)
+            .child(self.render_component_card(
+                ComponentCard {
+                    id: "base",
+                    title: "Base OSS tools",
+                    status: self.toolchain_snapshot.active.as_ref().map_or_else(
+                        || "No active base OSS toolchain is installed.".to_owned(),
+                        |active| {
+                            let update = self
+                                .toolchain_snapshot
+                                .base_update
+                                .as_ref()
+                                .map_or_else(String::new, |date| {
+                                    format!(" · update available: {date}")
+                                });
+                            format!(
+                                "{} ({}){update}",
+                                active.date,
+                                install_kind_label(active.kind)
+                            )
+                        },
+                    ),
+                    component: Component::Base,
+                    supported: true,
+                    installed: self.toolchain_snapshot.active.is_some(),
+                    update_available: self.toolchain_snapshot.base_update.is_some(),
+                },
+                cx,
+            ))
+            .child(self.render_component_card(
+                ComponentCard {
+                    id: "artix7",
+                    title: "Artix-7 (openXC7)",
+                    status: if !self.toolchain_snapshot.artix7.supported {
+                        "Not supported on this platform.".to_owned()
+                    } else if let Some(installed) = &self.toolchain_snapshot.artix7.installed {
+                        let update = self
+                            .toolchain_snapshot
+                            .artix7
+                            .pinned
+                            .as_ref()
+                            .filter(|pinned| *pinned != installed)
+                            .map_or_else(String::new, |pinned| {
+                                format!(" · update available: {pinned}")
+                            });
+                        format!("Installed openXC7 {installed}{update}")
+                    } else {
+                        format!(
+                            "Not installed · pinned openXC7 {}",
+                            self.toolchain_snapshot
+                                .artix7
+                                .pinned
+                                .as_deref()
+                                .unwrap_or("unknown")
+                        )
+                    },
+                    component: Component::Artix7,
+                    supported: self.toolchain_snapshot.artix7.supported,
+                    installed: self.toolchain_snapshot.artix7.installed.is_some(),
+                    update_available: self.toolchain_snapshot.artix7.update_available,
+                },
+                cx,
+            ))
+            .child(self.render_component_card(
+                ComponentCard {
+                    id: "ty",
+                    title: "Ty (Python diagnostics)",
+                    status: self.toolchain_snapshot.ty.path.as_ref().map_or_else(
+                        || {
+                            format!(
+                                "Not installed · pinned version {}",
+                                self.toolchain_snapshot.ty.pinned.as_deref().unwrap_or("unknown")
+                            )
+                        },
+                        |path| {
+                            let version = self
+                                .toolchain_snapshot
+                                .ty
+                                .version
+                                .as_deref()
+                                .map_or_else(String::new, |version| {
+                                    format!(" · version {version}")
+                                });
+                            let update = if self.toolchain_snapshot.ty.update_available {
+                                format!(
+                                    " · update available: {}",
+                                    self.toolchain_snapshot
+                                        .ty
+                                        .pinned
+                                        .as_deref()
+                                        .unwrap_or("")
+                                )
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "{} · {}{}{}",
+                                self.toolchain_snapshot
+                                    .ty
+                                    .source
+                                    .as_deref()
+                                    .unwrap_or("Unknown source"),
+                                path.display(),
+                                version,
+                                update
+                            )
+                        },
+                    ),
+                    component: Component::Ty,
+                    supported: true,
+                    installed: self.toolchain_snapshot.ty.path.is_some(),
+                    update_available: self.toolchain_snapshot.ty.update_available,
+                },
+                cx,
+            ))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("settings-toolchain-install-pinned")
+                        Button::new("settings-toolchain-install-all")
                             .outline()
-                            .label("Install pinned")
+                            .label("Install all")
+                            .disabled(
+                                self.toolchain_busy
+                                    || (self.toolchain_snapshot.active.is_some()
+                                        && (!self.toolchain_snapshot.artix7.supported
+                                            || self.toolchain_snapshot.artix7.installed.is_some())
+                                        && self.toolchain_snapshot.ty.path.is_some()),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_toolchain_action(
-                                    ToolchainAction::Install(InstallRelease::Pinned),
-                                    cx,
-                                )
+                                this.start_toolchain_action(ToolchainAction::InstallAll, cx)
                             })),
                     )
                     .child(
-                        Button::new("settings-toolchain-check-updates")
+                        Button::new("settings-toolchain-check-all")
                             .outline()
-                            .label("Check for updates")
+                            .label("Check all for updates")
+                            .disabled(self.toolchain_busy)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_toolchain_action(ToolchainAction::CheckUpdates, cx)
+                                this.start_toolchain_action(ToolchainAction::CheckAll, cx)
                             })),
                     )
                     .child(
-                        Button::new("settings-toolchain-install-latest")
+                        Button::new("settings-toolchain-update-all")
                             .outline()
-                            .label("Install latest")
+                            .label("Update all")
+                            .disabled(
+                                self.toolchain_busy
+                                    || (self.toolchain_snapshot.base_update.is_none()
+                                        && !self.toolchain_snapshot.artix7.update_available
+                                        && !self.toolchain_snapshot.ty.update_available),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_toolchain_action(
-                                    ToolchainAction::Install(InstallRelease::Latest),
-                                    cx,
-                                )
+                                this.start_toolchain_action(ToolchainAction::UpdateAll, cx)
                             })),
                     ),
-            );
+            )
+            .child(div().text_sm().child(format!("Active toolchain: {active_description}")))
+            .child(div().text_sm().font_medium().child("Installed toolchains"))
+            .child(rows)
+            ;
 
         if let Some(progress) = &self.toolchain_progress {
             let stage = progress.stage.as_deref().unwrap_or("Working");

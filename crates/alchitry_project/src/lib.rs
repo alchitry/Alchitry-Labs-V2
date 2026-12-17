@@ -5,6 +5,7 @@ mod hover;
 #[cfg(feature = "lsp")]
 pub mod lsp_convert;
 mod project_ops;
+mod python;
 mod symbols;
 mod workspace;
 mod xci;
@@ -16,5 +17,6 @@ pub use project_ops::{
     NewFileKind, create_project_file, delete_project_file, register_project_file,
     rename_project_file, save_project_as,
 };
+pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use workspace::{BuildInputs, FileRole, Language, SimInterface, Workspace, WorkspaceFile};

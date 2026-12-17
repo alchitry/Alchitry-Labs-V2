@@ -341,6 +341,7 @@ dependencies = [
  "alchitry_diagnostics",
  "alchitry_library",
  "alchitry_project",
+ "alchitry_sim",
  "lsp-server",
  "lsp-types",
  "serde",
@@ -388,6 +389,7 @@ dependencies = [
  "sha2 0.10.9",
  "sv_adapter",
  "text-size",
+ "url",
 ]
 
 [[package]]

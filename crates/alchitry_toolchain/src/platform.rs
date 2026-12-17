@@ -128,6 +128,7 @@ struct Config {
     openxc7: OpenXc7Config,
     platforms: BTreeMap<String, RawPlatform>,
     python: PythonConfig,
+    ty: Option<TyConfig>,
     profiles: BTreeMap<String, RawProfile>,
     default_profiles: Vec<Profile>,
 }
@@ -161,6 +162,12 @@ struct RawPlatform {
 #[derive(Deserialize)]
 struct PythonConfig {
     standalone: BTreeMap<String, RawPython>,
+}
+
+#[derive(Deserialize)]
+struct TyConfig {
+    version: String,
+    platforms: BTreeMap<String, RawArtifact>,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +210,32 @@ pub fn openxc7_release() -> Result<String, ToolchainError> {
 
 pub fn openxc7_keep_globs() -> Result<Vec<String>, ToolchainError> {
     Ok(config()?.openxc7.keep_globs)
+}
+
+pub fn ty_version() -> Result<String, ToolchainError> {
+    config()?
+        .ty
+        .map(|ty| ty.version)
+        .ok_or_else(|| ToolchainError::InvalidConfig("missing `[ty]` configuration".to_owned()))
+}
+
+pub fn ty_artifact(platform: Platform) -> Result<Artifact, ToolchainError> {
+    let ty = config()?
+        .ty
+        .ok_or_else(|| ToolchainError::InvalidConfig("missing `[ty]` configuration".to_owned()))?;
+    let raw = ty.platforms.get(platform.key()).ok_or_else(|| {
+        ToolchainError::InvalidConfig(format!("missing ty platform table `{}`", platform.key()))
+    })?;
+    Ok(Artifact {
+        name: if raw.name.is_empty() {
+            raw.url.rsplit('/').next().unwrap_or("ty.tar.gz").to_owned()
+        } else {
+            raw.name.clone()
+        },
+        url: raw.url.clone(),
+        sha256: raw.sha256.clone(),
+        size: raw.size,
+    })
 }
 
 pub fn default_profiles() -> Result<Vec<Profile>, ToolchainError> {
@@ -434,5 +467,21 @@ mod tests {
         assert!(globs.iter().any(|glob| glob.contains("xc7a35tftg256-1")));
         assert!(globs.iter().any(|glob| glob.contains("xc7a200tfbg484-2")));
         assert!(!globs.iter().any(|glob| glob.contains("xc7k")));
+    }
+
+    #[test]
+    fn ty_release_manifest_resolves_all_supported_platforms() {
+        for platform in [
+            Platform::LinuxX64,
+            Platform::LinuxArm64,
+            Platform::DarwinArm64,
+            Platform::WindowsX64,
+        ] {
+            let artifact = super::ty_artifact(platform).unwrap();
+            assert_eq!(artifact.sha256.len(), 64);
+            assert!(artifact.url.contains("/1.5.0/"));
+            assert!(artifact.size.is_some_and(|size| size > 0));
+        }
+        assert_eq!(super::ty_version().unwrap(), "1.5.0");
     }
 }

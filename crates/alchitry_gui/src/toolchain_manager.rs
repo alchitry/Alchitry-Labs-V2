@@ -2,7 +2,8 @@ use std::{path::PathBuf, thread};
 
 use alchitry_toolchain::{
     CancelToken, InstallKind, InstallStage, Installed, Installer, OssCadLatest, Pinned, Platform,
-    Profile, Progress, ReleaseSource, Store, Toolchain, check_updates, supported_profiles,
+    Profile, Progress, Release, ReleaseSource, Store, Toolchain, TySource, check_updates,
+    install_ty, locate_ty, openxc7_release, supported_profiles, ty_version, ty_version_of,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,18 +21,45 @@ pub(crate) struct ToolchainInstall {
 pub(crate) struct ToolchainSnapshot {
     pub active: Option<ToolchainInstall>,
     pub installs: Vec<ToolchainInstall>,
+    pub artix7: Artix7Info,
+    pub ty: TyInfo,
+    pub base_update: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Artix7Info {
+    pub supported: bool,
+    pub pinned: Option<String>,
+    pub installed: Option<String>,
+    pub update_available: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TyInfo {
+    pub path: Option<PathBuf>,
+    pub source: Option<String>,
+    pub version: Option<String>,
+    pub pinned: Option<String>,
+    pub managed: bool,
+    pub update_available: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InstallRelease {
-    Pinned,
-    Latest,
+pub(crate) enum Component {
+    Base,
+    Artix7,
+    Ty,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ToolchainAction {
-    Install(InstallRelease),
-    CheckUpdates,
+    Install(Component),
+    CheckUpdates(Component),
+    Update(Component),
+    InstallLatest,
+    InstallAll,
+    CheckAll,
+    UpdateAll,
     Use(String),
     Remove(String),
 }
@@ -99,7 +127,12 @@ impl ToolchainManager {
     }
 
     pub fn snapshot(&self) -> ToolchainSnapshot {
-        snapshot()
+        snapshot_for_stores(
+            &self.stores,
+            Toolchain::locate()
+                .ok()
+                .map(|toolchain| toolchain.installed),
+        )
     }
 
     pub fn events(&self) -> async_channel::Receiver<ToolchainEvent> {
@@ -147,9 +180,19 @@ impl ToolchainManager {
             thread::Builder::new()
                 .name("alchitry-toolchain-manager".to_owned())
                 .spawn(move || {
+                    let mut last_base_candidate = None;
                     while let Ok(request) = request_receiver.recv_blocking() {
-                        let result = run_action(&stores, &request, &event_sender);
-                        let snapshot = snapshot();
+                        let result =
+                            run_action(&stores, &request, &event_sender, &mut last_base_candidate);
+                        let mut snapshot = snapshot_for_stores(
+                            &stores,
+                            Toolchain::locate()
+                                .ok()
+                                .map(|toolchain| toolchain.installed),
+                        );
+                        snapshot.base_update = last_base_candidate
+                            .as_ref()
+                            .map(|release: &Release| release.date.clone());
                         let event = match result {
                             Ok(message) => ToolchainEvent::Completed { message, snapshot },
                             Err(error) => ToolchainEvent::Failed {
@@ -180,63 +223,147 @@ fn run_action(
     stores: &Stores,
     request: &Request,
     events: &async_channel::Sender<ToolchainEvent>,
+    last_base_candidate: &mut Option<Release>,
 ) -> Result<String, String> {
     let progress = EventProgress(events.clone());
     match &request.action {
-        ToolchainAction::Install(source) => {
-            let release = match source {
-                InstallRelease::Pinned => Pinned.latest(),
-                InstallRelease::Latest => OssCadLatest::default().latest(),
-            }
-            .map_err(|error| error.to_string())?;
-            drop(stores.user.try_lock().map_err(|error| error.to_string())?);
-            let installer = Installer {
-                store: &stores.user,
-                activate: true,
-                force: false,
-            };
-            let installed = installer
-                .install(&release, &managed_profiles()?, &progress, &request.cancel)
-                .map_err(|error| error.to_string())?;
+        ToolchainAction::Install(Component::Base) => {
+            let release = Pinned.latest().map_err(|error| error.to_string())?;
+            let installed = install_release(
+                stores,
+                &release,
+                &base_profiles(stores),
+                &progress,
+                &request.cancel,
+            )?;
+            *last_base_candidate = None;
             Ok(format!(
                 "Installed and activated {} ({})",
                 installed.id, installed.release.date
             ))
         }
-        ToolchainAction::CheckUpdates => {
-            let mut candidate =
-                check_updates(&Pinned, &stores.user).map_err(|error| error.to_string())?;
-            match check_updates(&OssCadLatest::default(), &stores.user) {
-                Ok(Some(latest))
-                    if candidate
-                        .as_ref()
-                        .is_none_or(|pinned| latest.date > pinned.date) =>
-                {
-                    candidate = Some(latest);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    progress.log(&format!("Could not check OSS CAD Suite releases: {error}"))
-                }
+        ToolchainAction::Install(Component::Artix7) => {
+            install_artix7(stores, &progress, &request.cancel)
+        }
+        ToolchainAction::Install(Component::Ty) => {
+            install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
+            Ok("Installed Ty. Open projects will use it on the next Python edit.".to_owned())
+        }
+        ToolchainAction::CheckUpdates(Component::Base) => {
+            check_base_updates(stores, last_base_candidate, &progress)
+        }
+        ToolchainAction::CheckUpdates(Component::Artix7) => Ok(check_artix7_updates(stores)),
+        ToolchainAction::CheckUpdates(Component::Ty) => Ok(check_ty_updates()),
+        ToolchainAction::Update(Component::Base) => {
+            if last_base_candidate.is_none() {
+                check_base_updates(stores, last_base_candidate, &progress)?;
             }
-            let newest_installed = all_installs(stores)
-                .into_iter()
-                .map(|install| install.release.date)
-                .max();
-            let candidate = candidate.filter(|release| {
-                newest_installed
-                    .as_ref()
-                    .is_none_or(|installed| release.date > *installed)
-            });
-            Ok(candidate.map_or_else(
-                || "The open source toolchain is up to date.".to_owned(),
-                |release| {
-                    format!(
-                        "Update available: open source toolchain {}. Use Install latest to install it.",
-                        release.date
-                    )
-                },
+            let Some(release) = last_base_candidate.clone() else {
+                return Ok("The base open source toolchain is up to date.".to_owned());
+            };
+            let installed = install_release(
+                stores,
+                &release,
+                &base_profiles(stores),
+                &progress,
+                &request.cancel,
+            )?;
+            *last_base_candidate = None;
+            Ok(format!(
+                "Updated and activated {} ({}).",
+                installed.id, installed.release.date
             ))
+        }
+        ToolchainAction::Update(Component::Artix7) => {
+            if !artix7_info(stores).update_available {
+                return Ok("The Artix-7 open source tools are up to date.".to_owned());
+            }
+            install_artix7(stores, &progress, &request.cancel)
+        }
+        ToolchainAction::Update(Component::Ty) => {
+            if !ty_info().update_available {
+                return Ok("Ty is up to date or externally managed.".to_owned());
+            }
+            install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
+            Ok("Updated Ty. Open projects will use it on the next Python edit.".to_owned())
+        }
+        ToolchainAction::InstallLatest => {
+            let release = OssCadLatest::default()
+                .latest()
+                .map_err(|error| error.to_string())?;
+            let installed = install_release(
+                stores,
+                &release,
+                &base_profiles(stores),
+                &progress,
+                &request.cancel,
+            )?;
+            *last_base_candidate = None;
+            Ok(format!(
+                "Installed and activated latest {} ({})",
+                installed.id, installed.release.date
+            ))
+        }
+        ToolchainAction::InstallAll => {
+            let mut messages = Vec::new();
+            if active_for_stores(stores).is_none() {
+                let release = Pinned.latest().map_err(|error| error.to_string())?;
+                let installed = install_release(
+                    stores,
+                    &release,
+                    &[Profile::Ice40],
+                    &progress,
+                    &request.cancel,
+                )?;
+                messages.push(format!("base {}", installed.release.date));
+            }
+            let artix = artix7_info(stores);
+            if artix.supported && artix.installed.is_none() {
+                messages.push(install_artix7(stores, &progress, &request.cancel)?);
+            }
+            if locate_ty().is_none() {
+                install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
+                messages.push("Ty".to_owned());
+            }
+            if messages.is_empty() {
+                Ok(
+                    "All supported open source toolchain components are already installed."
+                        .to_owned(),
+                )
+            } else {
+                Ok(format!("Installed {}.", messages.join(", ")))
+            }
+        }
+        ToolchainAction::CheckAll => {
+            let base = check_base_updates(stores, last_base_candidate, &progress)?;
+            let artix = check_artix7_updates(stores);
+            let ty = check_ty_updates();
+            Ok(format!("{base} {artix} {ty}"))
+        }
+        ToolchainAction::UpdateAll => {
+            let mut messages = Vec::new();
+            if let Some(release) = last_base_candidate.clone() {
+                let installed = install_release(
+                    stores,
+                    &release,
+                    &base_profiles(stores),
+                    &progress,
+                    &request.cancel,
+                )?;
+                messages.push(format!("base {}", installed.release.date));
+                *last_base_candidate = None;
+            } else if artix7_info(stores).update_available {
+                messages.push(install_artix7(stores, &progress, &request.cancel)?);
+            }
+            if ty_info().update_available {
+                install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
+                messages.push("Ty".to_owned());
+            }
+            if messages.is_empty() {
+                Ok("No component updates are available.".to_owned())
+            } else {
+                Ok(format!("Updated {}.", messages.join(", ")))
+            }
         }
         ToolchainAction::Use(id) => {
             stores
@@ -249,6 +376,133 @@ fn run_action(
             stores.user.remove(id).map_err(|error| error.to_string())?;
             Ok(format!("Removed toolchain {id}."))
         }
+    }
+}
+
+fn install_release(
+    stores: &Stores,
+    release: &Release,
+    profiles: &[Profile],
+    progress: &dyn Progress,
+    cancel: &CancelToken,
+) -> Result<Installed, String> {
+    drop(stores.user.try_lock().map_err(|error| error.to_string())?);
+    Installer {
+        store: &stores.user,
+        activate: true,
+        force: false,
+    }
+    .install(release, profiles, progress, cancel)
+    .map_err(|error| error.to_string())
+}
+
+fn base_profiles(stores: &Stores) -> Vec<Profile> {
+    active_for_stores(stores)
+        .map(|installed| installed.profiles)
+        .unwrap_or_else(|| vec![Profile::Ice40])
+}
+
+fn active_for_stores(stores: &Stores) -> Option<Installed> {
+    if std::env::var_os("ALCHITRY_TOOLCHAIN").is_some() {
+        return Toolchain::locate()
+            .ok()
+            .map(|toolchain| toolchain.installed);
+    }
+    stores
+        .user
+        .active()
+        .or_else(|| {
+            stores
+                .bundled
+                .as_ref()
+                .and_then(|store| store.list().into_iter().next())
+        })
+        .or_else(|| stores.dev.list().into_iter().next())
+}
+
+fn install_artix7(
+    stores: &Stores,
+    progress: &dyn Progress,
+    cancel: &CancelToken,
+) -> Result<String, String> {
+    let active = active_for_stores(stores);
+    let release = active
+        .as_ref()
+        .filter(|installed| matches!(installed.kind, InstallKind::User | InstallKind::Bundled))
+        .map(|installed| Ok(installed.release.clone()))
+        .unwrap_or_else(|| Pinned.latest())
+        .map_err(|error| error.to_string())?;
+    let mut profiles = active
+        .map(|installed| installed.profiles)
+        .unwrap_or_else(|| vec![Profile::Ice40]);
+    if !profiles.contains(&Profile::Artix7) {
+        profiles.push(Profile::Artix7);
+    }
+    let installed = install_release(stores, &release, &profiles, progress, cancel)?;
+    Ok(format!(
+        "Artix-7 tools installed with {} ({})",
+        installed.id, installed.release.date
+    ))
+}
+
+fn check_base_updates(
+    stores: &Stores,
+    last_base_candidate: &mut Option<Release>,
+    progress: &dyn Progress,
+) -> Result<String, String> {
+    let mut candidate = check_updates(&Pinned, &stores.user).map_err(|error| error.to_string())?;
+    match check_updates(&OssCadLatest::default(), &stores.user) {
+        Ok(Some(latest))
+            if candidate
+                .as_ref()
+                .is_none_or(|pinned| latest.date > pinned.date) =>
+        {
+            candidate = Some(latest);
+        }
+        Ok(_) => {}
+        Err(error) => progress.log(&format!("Could not check OSS CAD Suite releases: {error}")),
+    }
+    let newest_installed = all_installs(stores)
+        .into_iter()
+        .map(|install| install.release.date)
+        .max();
+    *last_base_candidate = candidate.filter(|release| {
+        newest_installed
+            .as_ref()
+            .is_none_or(|installed| release.date > *installed)
+    });
+    Ok(last_base_candidate.as_ref().map_or_else(
+        || "The base open source tools are up to date.".to_owned(),
+        |release| format!("Base open source tools update available: {}.", release.date),
+    ))
+}
+
+fn check_artix7_updates(stores: &Stores) -> String {
+    let info = artix7_info(stores);
+    if !info.supported {
+        "Artix-7 tools are not supported on this platform.".to_owned()
+    } else if info.update_available {
+        format!(
+            "Artix-7 tools update available: {}.",
+            info.pinned.unwrap_or_default()
+        )
+    } else if info.installed.is_none() {
+        "Artix-7 tools are not installed.".to_owned()
+    } else {
+        "Artix-7 tools are up to date.".to_owned()
+    }
+}
+
+fn check_ty_updates() -> String {
+    let info = ty_info();
+    if info.update_available {
+        format!("Ty update available: {}.", info.pinned.unwrap_or_default())
+    } else if info.path.is_none() {
+        "Ty is not installed.".to_owned()
+    } else if info.managed {
+        "Ty is up to date.".to_owned()
+    } else {
+        "Ty is externally managed and cannot be updated here.".to_owned()
     }
 }
 
@@ -299,22 +553,10 @@ impl Progress for EventProgress {
     }
 }
 
-fn snapshot() -> ToolchainSnapshot {
-    let stores = Stores {
-        user: Store::user(),
-        bundled: Store::bundled(),
-        dev: Store::dev(),
-    };
-    snapshot_for_stores(
-        &stores,
-        Toolchain::locate()
-            .ok()
-            .map(|toolchain| toolchain.installed),
-    )
-}
-
 fn snapshot_for_stores(stores: &Stores, located: Option<Installed>) -> ToolchainSnapshot {
-    let active = located.map(|installed| installed_info(&installed, true));
+    let active = located
+        .as_ref()
+        .map(|installed| installed_info(installed, true));
     let active_key = active
         .as_ref()
         .map(|installed| (installed.kind, installed.root.clone()));
@@ -333,7 +575,13 @@ fn snapshot_for_stores(stores: &Stores, located: Option<Installed>) -> Toolchain
             .cmp(&left.date)
             .then_with(|| left.id.cmp(&right.id))
     });
-    ToolchainSnapshot { active, installs }
+    ToolchainSnapshot {
+        active,
+        installs,
+        artix7: artix7_info_for_active(located.as_ref()),
+        ty: ty_info(),
+        base_update: None,
+    }
 }
 
 fn all_installs(stores: &Stores) -> Vec<Installed> {
@@ -357,23 +605,79 @@ fn installed_info(installed: &Installed, active: bool) -> ToolchainInstall {
     }
 }
 
-fn managed_profiles() -> Result<Vec<Profile>, String> {
-    let mut profiles = vec![Profile::Ice40];
-    let platform = Platform::host().map_err(|error| error.to_string())?;
-    if supported_profiles(platform)
-        .map_err(|error| error.to_string())?
-        .contains(&Profile::Artix7)
-    {
-        profiles.push(Profile::Artix7);
+fn artix7_info(stores: &Stores) -> Artix7Info {
+    artix7_info_for_active(active_for_stores(stores).as_ref())
+}
+
+fn artix7_info_for_active(active: Option<&Installed>) -> Artix7Info {
+    let supported = Platform::host()
+        .ok()
+        .and_then(|platform| supported_profiles(platform).ok())
+        .is_some_and(|profiles| profiles.contains(&Profile::Artix7));
+    let pinned = supported.then(|| openxc7_release().ok()).flatten();
+    let installed = active
+        .filter(|toolchain| toolchain.profiles.contains(&Profile::Artix7))
+        .and_then(|toolchain| toolchain.openxc7.clone());
+    let update_available = installed
+        .as_ref()
+        .zip(pinned.as_ref())
+        .is_some_and(|(installed, pinned)| installed != pinned);
+    Artix7Info {
+        supported,
+        pinned,
+        installed,
+        update_available,
     }
-    Ok(profiles)
+}
+
+fn ty_info() -> TyInfo {
+    let pinned = ty_version().ok();
+    let binary = locate_ty();
+    let path = binary.as_ref().map(|binary| binary.path.clone());
+    let managed = binary
+        .as_ref()
+        .is_some_and(|binary| binary.source == TySource::Managed);
+    let source = binary.as_ref().map(|binary| {
+        match binary.source {
+            TySource::Env => "ALCHITRY_TY environment override",
+            TySource::User => "PATH",
+            TySource::Managed => "managed installation",
+        }
+        .to_owned()
+    });
+    let version = path.as_deref().and_then(ty_version_of);
+    let update_available = managed
+        && version
+            .as_ref()
+            .zip(pinned.as_ref())
+            .is_some_and(|(version, pinned)| version_is_older(version, pinned));
+    TyInfo {
+        path,
+        source,
+        version,
+        pinned,
+        managed,
+        update_available,
+    }
+}
+
+fn version_is_older(version: &str, pinned: &str) -> bool {
+    let parts = |version: &str| {
+        version
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    parts(version) < parts(pinned)
 }
 
 #[cfg(test)]
 mod tests {
     use std::{fs, path::PathBuf};
 
-    use alchitry_toolchain::{InstallKind, Profile, Release, SmokeReport, Store};
+    use alchitry_toolchain::{
+        InstallKind, Platform, Profile, Release, SmokeReport, Store, supported_profiles,
+    };
 
     use super::{Stores, ToolchainAction, ToolchainEvent, ToolchainManager, snapshot_for_stores};
 
@@ -387,6 +691,16 @@ mod tests {
     }
 
     fn install(store: &Store, id: &str, date: &str) {
+        install_with_profiles(store, id, date, vec![Profile::Ice40], None);
+    }
+
+    fn install_with_profiles(
+        store: &Store,
+        id: &str,
+        date: &str,
+        profiles: Vec<Profile>,
+        openxc7: Option<&str>,
+    ) {
         let root = store.root().join(id);
         fs::create_dir_all(&root).unwrap();
         let installed = alchitry_toolchain::Installed {
@@ -401,8 +715,8 @@ mod tests {
                 sha256: String::new(),
                 size: 0,
             },
-            profiles: vec![Profile::Ice40],
-            openxc7: None,
+            profiles,
+            openxc7: openxc7.map(str::to_owned),
             size_bytes: 0,
             smoke: SmokeReport::default(),
             installed_at: "0".to_owned(),
@@ -442,6 +756,37 @@ mod tests {
         assert_eq!(snapshot.installs.len(), 2);
         assert!(snapshot.installs[0].active);
         assert_eq!(snapshot.installs[0].profiles, [Profile::Ice40]);
+        assert!(snapshot.artix7.installed.is_none());
+        let _ = fs::remove_dir_all(user.root());
+    }
+
+    #[test]
+    fn snapshot_reports_artix7_update_when_active_openxc7_is_old() {
+        let platform = Platform::host().unwrap();
+        if !supported_profiles(platform)
+            .unwrap()
+            .contains(&Profile::Artix7)
+        {
+            return;
+        }
+        let user = temp_store("artix7-snapshot");
+        install_with_profiles(
+            &user,
+            "artix7",
+            "2026-12-01",
+            vec![Profile::Ice40, Profile::Artix7],
+            Some("1900-01-01"),
+        );
+        user.set_active("artix7").unwrap();
+        let stores = Stores {
+            user: user.clone(),
+            bundled: None,
+            dev: Store::at("/not-a-real-dev-store", InstallKind::Dev),
+        };
+
+        let snapshot = snapshot_for_stores(&stores, user.active());
+        assert_eq!(snapshot.artix7.installed.as_deref(), Some("1900-01-01"));
+        assert!(snapshot.artix7.update_available);
         let _ = fs::remove_dir_all(user.root());
     }
 

@@ -9,6 +9,7 @@ mod sim_runner;
 mod simulator;
 mod stage;
 mod sv_bench;
+mod ty_checker;
 
 pub use error::SimError;
 pub use harness::{BuiltHarness, build_harness, generate_harness_sv};
@@ -31,3 +32,4 @@ pub use run::{
 pub use simulator::{SimOptions, parse_simulator, require, resolve_simulator};
 pub use stage::{StagedDesign, stage};
 pub use sv_bench::{detect_sv_bench_top, run_sv_bench, run_sv_bench_with_cancel};
+pub use ty_checker::TyChecker;

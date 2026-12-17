@@ -58,6 +58,7 @@ impl Workspace {
         diagnostics.extend(self.project_load_diagnostics.iter().cloned());
         diagnostics.extend(self.ip_core_part_diagnostics());
         diagnostics.extend(self.constraint_diagnostics());
+        diagnostics.extend(self.python_diagnostics());
         sort_and_dedup(&mut diagnostics, |file| {
             self.file(file)
                 .map(|file| file.path.as_path())

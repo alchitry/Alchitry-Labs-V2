@@ -137,6 +137,29 @@ sha256 = "723a8cfe6fed255a1f58b53c62ed556fb340ec0d456e9863ebc01a5cc047607d"
 [cocotb]
 version = "2.1.0.dev0"
 
+[ty]
+version = "1.5.0"
+
+[ty.platforms."linux-x64"]
+url = "https://github.com/astral-sh/ty/releases/download/1.5.0/ty-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "de0fbbcdecc1de7c6afc6f27719e342786113836ee1dc493c998b5a311e95e2e"
+size = 17659351
+
+[ty.platforms."linux-arm64"]
+url = "https://github.com/astral-sh/ty/releases/download/1.5.0/ty-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "c36bc9968dcc9dd8788bd220eef0b3d988e9e160cb4326ef43fb2796466eddd2"
+size = 15333801
+
+[ty.platforms."darwin-arm64"]
+url = "https://github.com/astral-sh/ty/releases/download/1.5.0/ty-aarch64-apple-darwin.tar.gz"
+sha256 = "96d7d389ffea673a1e5e2c4123a47eb59ea5726af0ffa120f9f7e3925afc2d0b"
+size = 14851018
+
+[ty.platforms."windows-x64"]
+url = "https://github.com/astral-sh/ty/releases/download/1.5.0/ty-x86_64-pc-windows-msvc.zip"
+sha256 = "6178f2e7631fff8021a6cdcb89a0720ea5139c73a90c765988e75d6fbba5da41"
+size = 15869431
+
 # Budgets are summed over the installed profiles. Measured on linux-x64 (2026-12-08):
 # sim + ice40 = 624.3 MiB (libexec 356 MiB, lib 216 MiB, share 61 MiB); nextpnr-ice40 alone is 237 MiB.
 # The other platforms are refined from the CI size reports.

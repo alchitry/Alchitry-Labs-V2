@@ -9,12 +9,13 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
+use alchitry_sim::TyChecker;
 
-pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--tclsh path] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove";
+pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--tclsh path] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove|ty";
 
 pub(crate) const SIM_USAGE: &str = "usage: alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>]";
 
-pub(crate) const TOOLCHAIN_USAGE: &str = "usage: alchitry toolchain status [--json]\n       alchitry toolchain install [--release <date>|latest] [--profile sim,ice40,artix7] [--force]\n       alchitry toolchain update [--check]\n       alchitry toolchain use <id>\n       alchitry toolchain remove <id>";
+pub(crate) const TOOLCHAIN_USAGE: &str = "usage: alchitry toolchain status [--json]\n       alchitry toolchain install [--release <date>|latest] [--profile sim,ice40,artix7] [--force]\n       alchitry toolchain update [--check]\n       alchitry toolchain use <id>\n       alchitry toolchain remove <id>\n       alchitry toolchain ty <status|install>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
@@ -110,7 +111,11 @@ pub(crate) fn load_project_workspace(
     component_library: &ComponentLibrary,
 ) -> Result<ProjectInfo, Box<dyn Error>> {
     let text = fs::read_to_string(project_path)?;
-    Ok(workspace.load_project(project_path, text, component_library))
+    let info = workspace.load_project(project_path, text, component_library);
+    if let Some(checker) = TyChecker::from_environment() {
+        workspace.set_python_checker(checker);
+    }
+    Ok(info)
 }
 
 pub(crate) fn apply_workspace_overrides(

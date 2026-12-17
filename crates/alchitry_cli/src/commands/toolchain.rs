@@ -7,8 +7,8 @@ use std::{
 
 use alchitry_toolchain::{
     CancelToken, CxxStatus, InstallStage, Installed, Installer, OssCadLatest, Pinned, Platform,
-    Profile, Progress, Release, ReleaseSource, Store, Toolchain, check_updates,
-    default_profiles_for_host, detect_cxx,
+    Profile, Progress, Release, ReleaseSource, Store, Toolchain, TySource, check_updates,
+    default_profiles_for_host, detect_cxx, install_ty, locate_ty,
 };
 use serde::Serialize;
 
@@ -36,7 +36,52 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         Some("update") => update(&args[1..]),
         Some("use") => use_install(&args[1..]),
         Some("remove") => remove(&args[1..]),
+        Some("ty") => ty(&args[1..]),
         _ => Err(toolchain_usage_error().into()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TyAction {
+    Status,
+    Install,
+}
+
+fn parse_ty_action(args: &[String]) -> Result<TyAction, Box<dyn Error>> {
+    match args {
+        [action] if action == "status" => Ok(TyAction::Status),
+        [action] if action == "install" => Ok(TyAction::Install),
+        _ => Err(toolchain_usage_error().into()),
+    }
+}
+
+fn ty(args: &[String]) -> Result<i32, Box<dyn Error>> {
+    match parse_ty_action(args)? {
+        TyAction::Status => {
+            match locate_ty() {
+                Some(binary) => {
+                    let source = match binary.source {
+                        TySource::Env => "ALCHITRY_TY",
+                        TySource::User => "PATH",
+                        TySource::Managed => "managed store",
+                    };
+                    println!("ty found at {} ({source})", binary.path.display());
+                }
+                None => println!("ty is not installed; run `alchitry toolchain ty install`"),
+            }
+            Ok(0)
+        }
+        TyAction::Install => {
+            let cancel = CancelToken::default();
+            let handler = cancel.clone();
+            let _ = ctrlc::set_handler(move || handler.cancel());
+            let progress = LineProgress::default();
+            let result = install_ty(&progress, &cancel);
+            progress.finish();
+            let binary = result?;
+            println!("Installed ty at {}", binary.path.display());
+            Ok(0)
+        }
     }
 }
 
@@ -457,5 +502,25 @@ impl Progress for LineProgress {
 
     fn log(&self, line: &str) {
         eprintln!("  {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TyAction, parse_ty_action};
+
+    #[test]
+    fn ty_command_accepts_only_status_and_install() {
+        assert_eq!(
+            parse_ty_action(&["status".to_owned()]).unwrap(),
+            TyAction::Status
+        );
+        assert_eq!(
+            parse_ty_action(&["install".to_owned()]).unwrap(),
+            TyAction::Install
+        );
+        assert!(parse_ty_action(&[]).is_err());
+        assert!(parse_ty_action(&["remove".to_owned()]).is_err());
+        assert!(parse_ty_action(&["install".to_owned(), "--force".to_owned()]).is_err());
     }
 }

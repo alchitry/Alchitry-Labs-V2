@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alchitry_diagnostics::FileId;
 use text_size::TextSize;
 
 use crate::{Language, SymbolKey, Workspace};
+
+const MAX_PYTHON_COMPLETIONS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionKind {
@@ -69,6 +71,30 @@ impl Workspace {
                 insert_text: None,
             })
             .collect();
+        }
+        if source.language == Language::Python {
+            let mut candidates = crate::python::python_completions(self, file, offset);
+            candidates.extend(self.python_checker_completions(file, offset));
+            let prefix = completion_prefix(&source.text, offset);
+            let mut seen = HashSet::new();
+            let mut completions = candidates
+                .into_iter()
+                .filter(|completion| {
+                    prefix.is_empty()
+                        || lucid_analysis::completion_match_score(&completion.label, prefix)
+                            .is_some()
+                })
+                .filter(|completion| seen.insert(completion.label.clone()))
+                .map(|completion| WorkspaceCompletion {
+                    label: completion.label,
+                    kind: completion.kind,
+                    detail: completion.detail,
+                    insert_text: completion.insert_text,
+                })
+                .collect::<Vec<_>>();
+            completions.sort_by_key(|completion| python_completion_tier(&completion.label, prefix));
+            completions.truncate(MAX_PYTHON_COMPLETIONS);
+            return completions;
         }
         let cursor = (u32::from(offset) as usize).min(source.text.len());
         let Some(before_cursor) = source.text.get(..cursor) else {
@@ -194,6 +220,34 @@ impl Workspace {
             .into_iter()
             .map(|(_, completion)| completion)
             .collect()
+    }
+}
+
+fn completion_prefix(text: &str, offset: TextSize) -> &str {
+    let cursor = (u32::from(offset) as usize).min(text.len());
+    let Some(before_cursor) = text.get(..cursor) else {
+        return "";
+    };
+    let start = before_cursor
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| is_identifier_continue(*character))
+        .last()
+        .map(|(offset, _)| offset)
+        .unwrap_or(before_cursor.len());
+    &before_cursor[start..]
+}
+
+fn python_completion_tier(label: &str, prefix: &str) -> u8 {
+    if prefix.is_empty() || label.starts_with(prefix) {
+        0
+    } else if label
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    {
+        1
+    } else {
+        2
     }
 }
 

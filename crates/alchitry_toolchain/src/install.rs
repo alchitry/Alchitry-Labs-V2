@@ -281,7 +281,7 @@ fn install_id(release: &Release, profiles: &[Profile], openxc7_date: Option<&str
     }
 }
 
-fn cached_archive_valid(path: &Path, expected: &str) -> Result<bool, ToolchainError> {
+pub(crate) fn cached_archive_valid(path: &Path, expected: &str) -> Result<bool, ToolchainError> {
     if !path.is_file() {
         return Ok(false);
     }
@@ -294,7 +294,7 @@ fn cached_archive_valid(path: &Path, expected: &str) -> Result<bool, ToolchainEr
     }
 }
 
-fn download(
+pub(crate) fn download(
     release: &Release,
     destination: &Path,
     progress: &dyn Progress,
@@ -368,7 +368,7 @@ fn download(
     Ok(())
 }
 
-fn hash_file(path: &Path) -> Result<String, ToolchainError> {
+pub(crate) fn hash_file(path: &Path) -> Result<String, ToolchainError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 128 * 1024];

@@ -9,3 +9,5 @@ Pure-Python Lucid helpers and test runner on top of [cocotb](https://www.cocotb.
 - `alchitry.clock(signal, "100MHz")` starts a cocotb `Clock`.
 - `await alchitry.reset(signal, cycles=4, active_low=True, clock=clk)` pulses reset.
 - `alchitry.manifest()` returns the parsed `sim_manifest.json` for the active run.
+
+The editor and CLI report ty syntax/type diagnostics and Alchitry-specific testbench errors when Python test files are open or checked.

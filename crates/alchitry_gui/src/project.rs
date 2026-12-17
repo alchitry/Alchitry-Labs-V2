@@ -11,6 +11,7 @@ use alchitry_library::{ComponentLibrary, Template, create_project};
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
 #[cfg(test)]
 use alchitry_project::{Language, ProjectFileInfo};
+use alchitry_sim::TyChecker;
 
 use crate::{analysis::AnalysisController, document::DocumentStore};
 
@@ -156,6 +157,7 @@ pub fn load_saved_workspace(path: impl AsRef<Path>) -> Result<(Workspace, Projec
     let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let mut workspace = Workspace::new();
     let info = workspace.load_project(path, text, &ComponentLibrary::default());
+    workspace.set_python_checker(TyChecker::new());
     Ok((workspace, info))
 }
 

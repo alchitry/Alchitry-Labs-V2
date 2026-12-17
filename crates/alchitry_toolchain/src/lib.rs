@@ -8,6 +8,7 @@ mod shims;
 mod smoke;
 mod store;
 mod trim;
+mod ty;
 mod update;
 
 pub use catalog::{OssCadLatest, Pinned, Release, ReleaseSource};
@@ -16,10 +17,12 @@ pub use install::{CancelToken, InstallStage, Installer, NoopProgress, Progress};
 pub use locate::{Missing, Tool, Toolchain, require};
 pub use platform::{
     Artifact, BinaryFormat, Platform, PlatformSpec, Profile, default_profiles,
-    default_profiles_for_host, openxc7_release, profile_specs, supported_profiles,
+    default_profiles_for_host, openxc7_release, profile_specs, supported_profiles, ty_artifact,
+    ty_version,
 };
 pub use smoke::{SmokeReport, SmokeResult};
 pub use store::{InstallKind, InstallLock, Installed, Store};
+pub use ty::{TyBinary, TySource, TyStore, install_ty, locate_ty, ty_version_of};
 pub use update::check_updates;
 
 use std::{error::Error, fmt};

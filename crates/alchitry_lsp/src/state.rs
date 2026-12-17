@@ -13,6 +13,7 @@ use alchitry_build::BuildConfig;
 use alchitry_diagnostics::FileId;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
+use alchitry_sim::TyChecker;
 use lsp_types::{InitializeParams, Uri};
 use serde_json::Value;
 
@@ -67,8 +68,10 @@ impl ServerState {
         roots.sort();
         roots.dedup();
 
+        let mut workspace = Workspace::new();
+        workspace.set_python_checker(TyChecker::new());
         let mut state = Self {
-            workspace: Workspace::new(),
+            workspace,
             roots,
             project_setting: None,
             project_path: None,
@@ -310,6 +313,7 @@ impl ServerState {
             })
             .collect::<Vec<_>>();
         self.workspace = Workspace::new();
+        self.workspace.set_python_checker(TyChecker::new());
         self.workspace.set_lint_enabled(self.lint_enabled);
         self.file_ids.clear();
         for (path, text) in open_texts {

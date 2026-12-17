@@ -19,8 +19,11 @@ use sv_adapter::{SvAnalysis, SvDirection, SvModule, SvOptions, SvSource, SvType,
 use text_size::{TextRange, TextSize};
 
 use crate::alp::ProjectInfo;
-use crate::diagnostics::ConstraintCache;
 use crate::symbols::{self, SymbolOccurrence};
+use crate::{
+    diagnostics::ConstraintCache,
+    python::{PythonChecker, PythonSource},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -96,6 +99,9 @@ pub struct Workspace {
     pub(crate) project_load_diagnostics: Vec<Diagnostic>,
     pub(crate) component_library: ComponentLibrary,
     pub(crate) constraint_cache: Option<ConstraintCache>,
+    python_checker: Option<Box<dyn PythonChecker>>,
+    cached_python_key: Option<Vec<(FileId, PathBuf, String)>>,
+    cached_python_diagnostics: Vec<Diagnostic>,
 }
 
 impl Default for Workspace {
@@ -126,6 +132,9 @@ impl Workspace {
             project_load_diagnostics: Vec::new(),
             component_library: ComponentLibrary::default(),
             constraint_cache: None,
+            python_checker: None,
+            cached_python_key: None,
+            cached_python_diagnostics: Vec::new(),
         };
         workspace.sync_primitive_stubs();
         workspace
@@ -308,6 +317,58 @@ impl Workspace {
 
     pub fn set_lint_enabled(&mut self, enabled: bool) {
         self.lint = enabled;
+    }
+
+    pub fn set_python_checker(&mut self, checker: impl PythonChecker + 'static) {
+        self.python_checker = Some(Box::new(checker));
+        self.cached_python_key = None;
+        self.cached_python_diagnostics.clear();
+    }
+
+    pub(crate) fn python_diagnostics(&mut self) -> Vec<Diagnostic> {
+        let files = self.python_sources();
+        let key = files
+            .iter()
+            .map(|file| (file.id, file.path.clone(), file.text.clone()))
+            .collect::<Vec<_>>();
+
+        let mut diagnostics = crate::python::check_static(self, &files);
+        if self.cached_python_key.as_ref() != Some(&key) {
+            if let Some(checker) = self.python_checker.as_mut() {
+                self.cached_python_diagnostics = checker.check(&files);
+                self.cached_python_key = checker.cache_results().then_some(key);
+            } else {
+                self.cached_python_diagnostics.clear();
+                self.cached_python_key = Some(key);
+            }
+        }
+        diagnostics.extend(self.cached_python_diagnostics.iter().cloned());
+        diagnostics
+    }
+
+    pub(crate) fn python_checker_completions(
+        &mut self,
+        file: FileId,
+        offset: TextSize,
+    ) -> Vec<crate::python::PythonCompletion> {
+        let files = self.python_sources();
+        self.python_checker
+            .as_mut()
+            .map(|checker| checker.completions(&files, file, offset))
+            .unwrap_or_default()
+    }
+
+    fn python_sources(&self) -> Vec<PythonSource> {
+        self.files
+            .values()
+            .filter(|file| file.language == Language::Python)
+            .map(|file| PythonSource {
+                id: file.id,
+                path: file.path.clone(),
+                text: file.text.clone(),
+                role: file.role,
+            })
+            .collect()
     }
 
     pub fn file(&self, id: FileId) -> Option<&WorkspaceFile> {

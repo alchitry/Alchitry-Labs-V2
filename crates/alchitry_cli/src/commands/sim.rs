@@ -179,6 +179,14 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         PathBuf::from(".")
     };
 
+    if !has_alp_arg && let Some(checker) = alchitry_sim::TyChecker::from_environment() {
+        workspace.set_python_checker(checker);
+    }
+    for path in &explicit_py_tests {
+        let text = fs::read_to_string(path)?;
+        workspace.upsert_file(path, text, FileRole::Test)?;
+    }
+
     apply_workspace_overrides(&mut workspace, parsed.board, parsed.top);
 
     let diagnostics = workspace.diagnostics();

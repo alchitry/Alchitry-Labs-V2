@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 pub use translate::{translate, translate_with};
 
+pub fn sv_signal_name(lucid: &str) -> String {
+    names::legal_name(lucid.to_owned())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TranslateOptions {
     pub simulation: bool,
