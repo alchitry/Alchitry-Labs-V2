@@ -2,11 +2,11 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
     base::StyledExt,
-    component::{ActiveTheme, TitleBar},
+    component::{ActiveTheme, Colorize, Icon, TitleBar, button::Button},
     *,
 };
 
-use super::toolbar::titlebar_close_button;
+use super::toolbar::toolbar_icon_button_with_colors;
 
 const TITLE_BAR_HEIGHT: Rems = rems(2.5);
 const DEFAULT_MIN_CONTENT_SIZE: Size<Pixels> = Size {
@@ -17,6 +17,20 @@ const ESTIMATED_FIT_SIZE: Size<Pixels> = Size {
     width: px(480.),
     height: px(240.),
 };
+
+pub(super) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> Button {
+    toolbar_icon_button_with_colors(
+        cx,
+        id,
+        Icon::default().path("alchitry/icons/close.svg"),
+        0.5,
+        "Close",
+        cx.theme().danger,
+        cx.theme().danger.mix(cx.theme().foreground, 0.8),
+        cx.theme().foreground,
+    )
+    .text_color(cx.theme().muted_foreground.alpha(0.5))
+}
 
 pub(crate) struct AlchitryDialogOptions {
     pub(crate) title: String,
