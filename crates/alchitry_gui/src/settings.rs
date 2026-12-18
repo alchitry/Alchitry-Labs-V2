@@ -22,6 +22,7 @@ pub(crate) struct ToolSettings {
     #[serde(default)]
     pub au_pt_open_source_build: bool,
     pub last_project: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
     pub editor_line_wrap: bool,
     pub build_log_line_wrap: bool,
     pub editor_scrollbar: ScrollbarStyle,
@@ -38,6 +39,7 @@ impl Default for ToolSettings {
             cu_open_source_build: false,
             au_pt_open_source_build: false,
             last_project: None,
+            workspace: None,
             editor_line_wrap: false,
             build_log_line_wrap: true,
             editor_scrollbar: ScrollbarStyle::Minimap,
@@ -219,11 +221,53 @@ impl SettingsStore {
     }
 
     pub fn set_last_project(&mut self, path: Option<PathBuf>) {
-        if self.settings.last_project == path {
+        let workspace = path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        if self.settings.last_project == path
+            && workspace
+                .as_ref()
+                .is_none_or(|workspace| self.settings.workspace.as_ref() == Some(workspace))
+        {
             return;
         }
         let mut updated = self.settings.clone();
         updated.last_project = path;
+        if let Some(workspace) = workspace {
+            updated.workspace = Some(workspace);
+        }
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn default_workspace(&self) -> PathBuf {
+        self.settings
+            .workspace
+            .clone()
+            .or_else(|| {
+                self.settings
+                    .last_project
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("alchitry")
+            })
+    }
+
+    pub fn set_workspace(&mut self, workspace: PathBuf) {
+        if self.settings.workspace.as_ref() == Some(&workspace) {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.workspace = Some(workspace);
         if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
             self.settings = updated;
         }
@@ -328,6 +372,7 @@ mod tests {
             cu_open_source_build: true,
             au_pt_open_source_build: true,
             last_project: Some(root.join("demo/demo.alp")),
+            workspace: None,
             editor_line_wrap: true,
             build_log_line_wrap: false,
             editor_scrollbar: ScrollbarStyle::Minimal,
@@ -396,6 +441,41 @@ mod tests {
             Some(PathBuf::from("/tmp/demo.alp"))
         );
         assert_eq!(reloaded.settings().theme, ThemeMode::Dark);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_tracks_last_project_and_defaults_for_older_settings() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-workspace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        let workspace = root.join("projects");
+        let project_file = workspace.join("Demo").join("Demo.alp");
+
+        store.set_last_project(Some(project_file.clone()));
+        assert_eq!(store.settings().workspace, Some(workspace.clone()));
+        assert_eq!(store.default_workspace(), workspace);
+        assert_eq!(
+            SettingsStore::load_from(settings_path.clone())
+                .settings()
+                .workspace,
+            Some(root.join("projects"))
+        );
+
+        store.set_workspace(root.join("saved-workspace"));
+        assert_eq!(store.default_workspace(), root.join("saved-workspace"));
+
+        fs::write(
+            &settings_path,
+            r#"{"last_project":"/tmp/projects/Demo/Demo.alp"}"#,
+        )
+        .unwrap();
+        let legacy = SettingsStore::load_from(settings_path);
+        assert_eq!(legacy.default_workspace(), PathBuf::from("/tmp/projects"));
 
         let _ = fs::remove_dir_all(root);
     }

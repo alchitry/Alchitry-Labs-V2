@@ -306,9 +306,8 @@ pub fn list_templates() -> Result<Vec<Template>, TemplateError> {
         .map(|(id, bytes)| parse_template(&id, bytes))
         .collect::<Result<Vec<_>, _>>()?;
     templates.sort_by(|left, right| {
-        right
-            .priority
-            .cmp(&left.priority)
+        left.priority
+            .cmp(&right.priority)
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.id.cmp(&right.id))
     });
@@ -927,5 +926,20 @@ fn join_relative(prefix: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{prefix}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_templates;
+
+    #[test]
+    fn templates_are_sorted_by_non_decreasing_priority() {
+        let templates = list_templates().unwrap();
+        assert!(
+            templates
+                .windows(2)
+                .all(|pair| pair[0].priority <= pair[1].priority)
+        );
     }
 }

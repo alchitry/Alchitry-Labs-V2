@@ -25,6 +25,7 @@ use crate::{
     svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
     workspace::{BuildState, SplitEditorRight, WorkspaceShell, code_gutter_style},
 };
+use alchitry_boards::BOARD_DISPLAY_ORDER;
 use alchitry_build::{ResourceUsage, TimingSummary, UtilizationSummary};
 use alchitry_library::list_templates;
 use alchitry_project::{Language, NewFileKind, create_project_file, set_project_board};
@@ -1391,6 +1392,8 @@ fn closing_all_file_tabs_restores_placeholder_and_reopening_replaces_it(cx: &mut
 
 #[gpui_kit::test]
 fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppContext) {
+    let validation_workspace = TestDirectory::new();
+    fs::create_dir(validation_workspace.0.join("Existing Project")).unwrap();
     let (window_handle, shell) = workspace(cx);
     cx.update(|cx| {
         gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(18.));
@@ -1438,6 +1441,56 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
         assert!(fitted_size.width >= px(360.));
         assert!(fitted_size.height >= px(240.));
         assert!(fitted_size.height < parent_size.height);
+
+        let board_positions = (0..BOARD_DISPLAY_ORDER.len())
+            .map(|index| {
+                let bounds = window.find(format!("new-project-board-{index}")).bounds();
+                (bounds.top(), bounds.left())
+            })
+            .collect::<Vec<_>>();
+        assert!(board_positions.windows(2).all(|pair| {
+            pair[0].0 < pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 < pair[1].1)
+        }));
+        // The fitted dialog is wide enough to show the boards as two rows of four.
+        assert!(
+            board_positions[..4]
+                .iter()
+                .all(|position| position.0 == board_positions[0].0)
+        );
+        assert!(
+            board_positions[4..]
+                .iter()
+                .all(|position| position.0 == board_positions[4].0)
+        );
+        assert!(board_positions[4].0 > board_positions[0].0);
+
+        let templates = shell.read(cx).templates.clone();
+        for (board_index, board) in BOARD_DISPLAY_ORDER.into_iter().enumerate() {
+            window.click(format!("new-project-board-{board_index}"), cx);
+            window.render_frame(cx);
+            for (template_index, template) in templates.iter().enumerate() {
+                assert_eq!(
+                    window
+                        .try_find(format!("new-project-template-{template_index}"))
+                        .is_some(),
+                    template.compatible_boards.contains(&board),
+                    "template filtering did not match {board} for {}",
+                    template.id
+                );
+            }
+        }
+        // Changing the selected board must not change button widths and reflow the rows.
+        let first_row_top = window.find("new-project-board-0").bounds().top();
+        for index in 1..4 {
+            assert_eq!(
+                window
+                    .find(format!("new-project-board-{index}"))
+                    .bounds()
+                    .top(),
+                first_row_top
+            );
+        }
+
         let create_bounds = window.find("create-project").bounds();
         assert!(create_bounds.bottom() <= px(0.) + fitted_size.height);
         assert!(create_bounds.right() <= px(0.) + fitted_size.width);
@@ -1446,13 +1499,134 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
         let destination_bounds = window.find("choose-destination").bounds();
         let cancel_bounds = window.find("cancel-create").bounds();
         assert!(destination_bounds.bottom() + px(24.) <= cancel_bounds.top() - px(12.));
+        let mod_key = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window.click("new-project-workspace-input", cx);
+        window.press(&format!("{mod_key}-a"), cx);
+        let workspace_text = validation_workspace.0.display().to_string();
+        window.input(&workspace_text, cx);
+        window.click("new-project-name-input", cx);
+        window.press(&format!("{mod_key}-a"), cx);
+        window.press("backspace", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Enter a project name.").is_some());
+        assert_eq!(window.find("create-project").disabled(), Some(true));
+        window.click("create-project", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("new-project-name-error").is_some());
+        assert!(window.try_find("new-project-error").is_none());
+    })
+    .unwrap();
+    cx.update_window(project_dialog, |_, window, cx| {
+        let mod_key = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window.click("new-project-name-input", cx);
+        window.press(&format!("{mod_key}-a"), cx);
+        window.input("Existing Project", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find_by_label(
+                    "A folder named 'Existing Project' already exists in this workspace."
+                )
+                .is_some()
+        );
+    })
+    .unwrap();
+    cx.update_window(project_dialog, |_, window, cx| {
+        let mod_key = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window.click("new-project-name-input", cx);
+        window.press(&format!("{mod_key}-a"), cx);
+        window.input("Sample Project", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-project-name-error").is_none());
+        assert_ne!(window.find("create-project").disabled(), Some(true));
+        window.click("new-project-workspace-input", cx);
+        let mod_key = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        window.press(&format!("{mod_key}-a"), cx);
+        window.press("backspace", cx);
         window.click("create-project", cx);
         window.render_frame(cx);
         assert!(
             window
-                .try_find_by_label("Choose a destination folder first.")
+                .try_find_by_label("Choose a workspace folder first.")
                 .is_some()
         );
+    })
+    .unwrap();
+    let fitted_template_height = cx
+        .update_window(project_dialog, |_, window, cx| {
+            window.render_frame(cx);
+            let height = window
+                .find("new-project-template-region")
+                .bounds()
+                .size
+                .height;
+            assert!(height >= px(140.));
+            height
+        })
+        .unwrap();
+    let taller_size = size(requested_size.width, requested_size.height + px(200.));
+    cx.simulate_window_resize(project_dialog, taller_size);
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        // The template list absorbs the extra height so the dialog has no empty gap.
+        let template_height = window
+            .find("new-project-template-region")
+            .bounds()
+            .size
+            .height;
+        assert!(
+            template_height >= fitted_template_height + px(190.),
+            "template list grew from {fitted_template_height:?} to only {template_height:?}"
+        );
+        let create_bounds = window.find("create-project").bounds();
+        assert!(create_bounds.bottom() <= px(0.) + window.viewport_size().height);
+    })
+    .unwrap();
+    // At the minimum window width the board buttons wrap instead of being clipped.
+    let narrow_size = size(px(360.), taller_size.height);
+    cx.simulate_window_resize(project_dialog, narrow_size);
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport_width = px(0.) + window.viewport_size().width;
+        for index in 0..BOARD_DISPLAY_ORDER.len() {
+            let bounds = window.find(format!("new-project-board-{index}")).bounds();
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= viewport_width,
+                "board {index} at {bounds:?} is clipped by a {viewport_width:?} wide window"
+            );
+        }
+        for id in ["choose-destination", "cancel-create", "create-project"] {
+            assert!(window.find(id).bounds().right() <= viewport_width);
+        }
         window.click("cancel-create", cx);
     })
     .unwrap();

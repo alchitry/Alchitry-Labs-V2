@@ -122,6 +122,17 @@ pub const BOARDS: [Board; 8] = [
     Board::PtV2T200,
 ];
 
+pub const BOARD_DISPLAY_ORDER: [Board; 8] = [
+    Board::CuV2,
+    Board::AuV2T35,
+    Board::AuV2T50,
+    Board::PtV2T100,
+    Board::PtV2T200,
+    Board::Au,
+    Board::AuPlus,
+    Board::Cu,
+];
+
 impl Board {
     pub const fn name(self) -> &'static str {
         match self {

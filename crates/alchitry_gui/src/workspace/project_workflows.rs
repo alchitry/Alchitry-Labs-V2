@@ -8,7 +8,7 @@ use alchitry_project::{
     Language, NewFileKind, add_project_components, create_project_file, delete_project_file,
     rename_project_file, save_project_as,
 };
-use gpui_kit::{Context, Focusable as _, Window};
+use gpui_kit::{Context, Focusable as _, Size, Window, px};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use super::{
@@ -90,14 +90,18 @@ impl WorkspaceShell {
             return;
         }
         let templates = self.templates.clone();
+        let workspace = self.settings_store.default_workspace();
         let dialog_shell = cx.entity().downgrade();
         let main_window = window.window_handle();
         self.open_dialog(
-            AlchitryDialogOptions::new("New Project"),
+            AlchitryDialogOptions::new("New Project").min_size(Size {
+                width: px(500.),
+                height: px(400.),
+            }),
             window,
             cx,
             move |window, cx| {
-                NewProjectDialog::new(dialog_shell, main_window, templates, window, cx)
+                NewProjectDialog::new(dialog_shell, main_window, templates, workspace, window, cx)
             },
         );
     }
@@ -146,11 +150,16 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let workspace = destination
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         let session = ProjectSession::create(&template, &name, board, destination)
             .map_err(|error| format!("Could not create project: {error}"))?;
         let file_count = session.info.files.len();
         let diagnostic_count = session.diagnostic_count;
         self.set_session(session, window, cx);
+        self.settings_store.set_workspace(workspace);
         *self.shared.status.borrow_mut() =
             format!("Created {name} · {file_count} files · {diagnostic_count} diagnostics");
         self.notify_panels(cx);
