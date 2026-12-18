@@ -293,7 +293,6 @@ pub(crate) struct SerialTerminalPanel {
     status: String,
     tab_group: Option<WeakEntity<TabGroup>>,
     pub(crate) title_hovered: Rc<Cell<bool>>,
-    pulse: bool,
 }
 
 impl EventEmitter<PanelEvent> for SerialTerminalPanel {}
@@ -337,12 +336,20 @@ impl Panel for SerialTerminalPanel {
             .gap(rems(0.5))
             .when(connected, |this| {
                 this.child(
-                    div().opacity(if self.pulse { 1.0 } else { 0.35 }).child(
-                        Icon::default()
-                            .path("alchitry/icons/link.svg")
-                            .size_4()
-                            .text_color(theme.primary),
-                    ),
+                    div()
+                        .child(
+                            Icon::default()
+                                .path("alchitry/icons/link.svg")
+                                .size_4()
+                                .text_color(theme.primary),
+                        )
+                        .with_animation(
+                            ("serial-link-pulse", entity_id),
+                            Animation::new(Duration::from_millis(1800))
+                                .repeat()
+                                .with_easing(|t| (1.0 - (t * std::f32::consts::TAU).cos()) / 2.0),
+                            |icon, t| icon.opacity(0.35 + 0.65 * t),
+                        ),
                 )
             })
             .child("Serial Terminal")
@@ -417,7 +424,6 @@ impl SerialTerminalPanel {
             status: "Searching for attached boards…".to_owned(),
             tab_group: None,
             title_hovered: Rc::new(Cell::new(false)),
-            pulse: false,
         };
         panel.refresh_devices(cx);
         panel
@@ -490,10 +496,8 @@ impl SerialTerminalPanel {
         let (events, receiver) = async_channel::unbounded();
         thread::spawn(move || serial_worker(board, index, baud, thread_stop, writes, events));
         self.connection = Some(SerialConnection { stop, tx: writer });
-        self.status = format!("Connecting to {}…", board.name());
-        self.pulse = true;
+        self.status = "Connected".to_owned();
         self.listen_for_serial_events(receiver, cx);
-        self.start_pulse(cx);
         self.notify_tab_group(cx);
         cx.notify();
     }
@@ -502,7 +506,6 @@ impl SerialTerminalPanel {
         if let Some(connection) = self.connection.take() {
             connection.stop.store(true, Ordering::Relaxed);
         }
-        self.pulse = false;
         self.status = "Disconnected".to_owned();
         self.notify_tab_group(cx);
         cx.notify();
@@ -522,7 +525,6 @@ impl SerialTerminalPanel {
                         SerialEvent::Data(bytes) => panel.feed_bytes(&bytes),
                         SerialEvent::Closed => {
                             panel.connection = None;
-                            panel.pulse = false;
                             panel.status = "Disconnected".to_owned();
                             panel.notify_tab_group(cx);
                         }
@@ -530,7 +532,6 @@ impl SerialTerminalPanel {
                             if let Some(connection) = panel.connection.take() {
                                 connection.stop.store(true, Ordering::Relaxed);
                             }
-                            panel.pulse = false;
                             panel.status = format!("Serial connection failed: {error}");
                             panel.notify_tab_group(cx);
                         }
@@ -538,33 +539,6 @@ impl SerialTerminalPanel {
                     cx.notify();
                 });
                 if result.is_err() || closed {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn start_pulse(&self, cx: &mut Context<Self>) {
-        let panel = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(450))
-                    .await;
-                let Ok(connected) = panel.update(cx, |panel, cx| {
-                    if panel.connection.is_none() {
-                        false
-                    } else {
-                        panel.pulse = !panel.pulse;
-                        panel.notify_tab_group(cx);
-                        cx.notify();
-                        true
-                    }
-                }) else {
-                    break;
-                };
-                if !connected {
                     break;
                 }
             }

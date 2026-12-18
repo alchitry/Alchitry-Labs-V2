@@ -107,6 +107,61 @@ fn open_project_for_ui_test(
     shell.set_session(session, window, cx);
 }
 
+#[gpui_kit::test]
+fn build_toolbar_button_is_replaced_by_cancel_while_a_job_runs(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let (sender, job) = JobHandle::for_test();
+    let initial_buttons = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            (
+                window.try_find("build-project").is_some(),
+                window.try_find("cancel-job").is_some(),
+            )
+        })
+        .unwrap();
+    assert!(initial_buttons.0);
+    assert!(!initial_buttons.1);
+
+    let running_buttons = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.launch_job(job, "Test job", window, cx);
+            });
+            window.render_frame(cx);
+            (
+                window.try_find("build-project").is_some(),
+                window.try_find("cancel-job").is_some(),
+            )
+        })
+        .unwrap();
+    assert!(!running_buttons.0);
+    assert!(running_buttons.1);
+
+    sender
+        .send_blocking(JobEvent::Finished {
+            message: "Test job complete".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let finished_buttons = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.try_find("build-project").is_some(),
+                window.try_find("cancel-job").is_some(),
+            )
+        })
+        .unwrap();
+    assert!(finished_buttons.0);
+    assert!(!finished_buttons.1);
+}
+
 fn ram_button_visible_for_board(cx: &mut TestAppContext, board: Board) -> bool {
     let (_directory, path) = project();
     set_project_board(&path, board).unwrap();

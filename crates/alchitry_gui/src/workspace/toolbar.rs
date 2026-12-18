@@ -267,7 +267,16 @@ impl WorkspaceShell {
                                 ),
                             )
                             .child(component_library_button)
-                            .child(
+                            .child(if job_running {
+                                toolbar_action_button(
+                                    cx,
+                                    "cancel-job",
+                                    Icon::default().path("alchitry/icons/cancel.svg"),
+                                    "Cancel",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))
+                                .into_any_element()
+                            } else {
                                 toolbar_action_button(
                                     cx,
                                     "build-project",
@@ -276,17 +285,9 @@ impl WorkspaceShell {
                                 )
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.start_build(window, cx)),
-                                ),
-                            )
-                            .child(
-                                toolbar_action_button(
-                                    cx,
-                                    "cancel-job",
-                                    Icon::default().path("alchitry/icons/cancel.svg"),
-                                    "Cancel",
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
-                            )
+                                .into_any_element()
+                            })
                             .child(
                                 toolbar_action_button(
                                     cx,
