@@ -229,8 +229,6 @@ impl WorkspaceShell {
                                                 Box::new(NewPythonTestbench),
                                             )
                                             .separator()
-                                            .menu("Settings…", Box::new(OpenSettings))
-                                            .separator()
                                             .submenu(
                                                 "Board",
                                                 window,
@@ -240,28 +238,30 @@ impl WorkspaceShell {
                                                         submenu,
                                                         |submenu, board| {
                                                             submenu.item(
-                                                            PopupMenuItem::new(board.name())
-                                                                .checked(
-                                                                    current_board == Some(board),
-                                                                )
-                                                                .disabled(
-                                                                    !project_open
-                                                                        || !compatible_boards
+                                                                PopupMenuItem::new(board.name())
+                                                                    .checked(
+                                                                        current_board == Some(board),
+                                                                    )
+                                                                    .disabled(
+                                                                        !project_open
+                                                                            || !compatible_boards
                                                                             .contains(&board),
-                                                                )
-                                                                .on_click(window.listener_for(
-                                                                    &view,
-                                                                    move |this, _, window, cx| {
-                                                                        this.request_board_change(
-                                                                            board, window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
+                                                                    )
+                                                                    .on_click(window.listener_for(
+                                                                        &view,
+                                                                        move |this, _, window, cx| {
+                                                                            this.request_board_change(
+                                                                                board, window, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
                                                         },
                                                     )
                                                 },
                                             )
+                                            .separator()
+                                            .menu("Settings…", Box::new(OpenSettings))
                                     },
                                 ),
                             )
