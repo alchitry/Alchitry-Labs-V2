@@ -9,6 +9,10 @@ use flate2::read::GzDecoder;
 use include_dir::{Dir, DirEntry, include_dir};
 use serde::Deserialize;
 
+mod catalog;
+
+pub use catalog::LibraryComponent;
+
 include!(concat!(env!("OUT_DIR"), "/primitive_models.rs"));
 
 static COMPONENTS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/library/components");

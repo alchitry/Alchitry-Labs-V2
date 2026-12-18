@@ -329,6 +329,7 @@ dependencies = [
  "alchitry_boards",
  "flate2",
  "include_dir",
+ "lucid_syntax",
  "serde",
  "serde_json",
 ]
