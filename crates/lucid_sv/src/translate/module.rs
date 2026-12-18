@@ -415,11 +415,19 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .value()
                     .map(|value| self.expression(&value))
                     .unwrap_or_else(|| "'x".to_owned());
-                let ty = constant
-                    .value()
-                    .and_then(|value| self.expression_info(&value))
-                    .map(|info| info.info.width())
-                    .and_then(|width| self.localparam_type(&width))
+                let ty = self
+                    .state
+                    .struct_array_widths
+                    .get(&name)
+                    .filter(|_| self.state.flattened_signals.contains(&name))
+                    .map(|width| format!("logic [({width})-1:0] "))
+                    .or_else(|| {
+                        constant
+                            .value()
+                            .and_then(|value| self.expression_info(&value))
+                            .map(|info| info.info.width())
+                            .and_then(|width| self.localparam_type(&width))
+                    })
                     .unwrap_or_default();
                 push_localparam(
                     &mut sections.declarations,

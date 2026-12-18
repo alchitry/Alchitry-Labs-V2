@@ -555,6 +555,66 @@ mod tests {
     }
 
     #[test]
+    fn translates_flattened_module_constant_arrays() {
+        let db = AnalysisDatabase::default();
+        let global = SourceFile::new(
+            &db,
+            FileId(81),
+            PathBuf::from("src/bus.luc"),
+            "global Bus {\n    struct word { x[8], y[8] }\n}\n".to_owned(),
+        );
+        let source = SourceFile::new(
+            &db,
+            FileId(82),
+            PathBuf::from("src/constants.luc"),
+            "module text_rom (input address[2], output letter[8]) {\n    const TEXT = $reverse(\"ABCD\")\n    always {\n        letter = TEXT[address]\n    }\n}\nmodule point_rom (input address[1], output value<Bus.word>) {\n    const POINTS = {<Bus.word>(.x(8h12), .y(8h34)), <Bus.word>(.x(8h56), .y(8h78))}\n    always {\n        value = POINTS[address]\n    }\n}\n"
+                .to_owned(),
+        );
+        let project = Project::new(&db, vec![global, source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let text_rom = translated
+            .files
+            .iter()
+            .find(|file| file.name == "text_rom.sv")
+            .unwrap();
+        assert!(
+            text_rom.text.contains("localparam logic [(32)-1:0] TEXT ="),
+            "{}",
+            text_rom.text
+        );
+        assert!(
+            text_rom.text.contains("TEXT[(address) * (8) +: (8)]"),
+            "{}",
+            text_rom.text
+        );
+
+        let point_rom = translated
+            .files
+            .iter()
+            .find(|file| file.name == "point_rom.sv")
+            .unwrap();
+        assert!(
+            point_rom
+                .text
+                .contains("localparam logic [(32)-1:0] POINTS ="),
+            "{}",
+            point_rom.text
+        );
+        assert!(
+            point_rom.text.contains("POINTS[(address) * (16) +: (16)]"),
+            "{}",
+            point_rom.text
+        );
+    }
+
+    #[test]
     fn emits_shared_global_package_and_qualified_global_constants() {
         let db = AnalysisDatabase::default();
         let global = SourceFile::new(
