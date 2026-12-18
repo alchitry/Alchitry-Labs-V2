@@ -19,17 +19,24 @@ const ESTIMATED_FIT_SIZE: Size<Pixels> = Size {
 };
 
 pub(super) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> Button {
+    let danger = cx.theme().danger;
+    let foreground = cx.theme().foreground;
+    let (hover, active) = titlebar_close_button_colors(danger, foreground);
     toolbar_icon_button_with_colors(
         cx,
         id,
         Icon::default().path("alchitry/icons/close.svg"),
         0.5,
         "Close",
-        cx.theme().danger,
-        cx.theme().danger.mix(cx.theme().foreground, 0.8),
-        cx.theme().foreground,
+        hover,
+        active,
+        foreground,
     )
     .text_color(cx.theme().muted_foreground.alpha(0.5))
+}
+
+fn titlebar_close_button_colors(danger: Hsla, foreground: Hsla) -> (Hsla, Hsla) {
+    (danger, danger.mix(foreground, 0.2))
 }
 
 pub(crate) struct AlchitryDialogOptions {
@@ -299,8 +306,22 @@ fn snap_size_up(size: Size<Pixels>, scale_factor: f32) -> Size<Pixels> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_dialog_size, snap_size_up};
-    use gpui_kit::{Pixels, Size, px, size};
+    use super::{fit_dialog_size, snap_size_up, titlebar_close_button_colors};
+    use gpui_kit::{Hsla, Pixels, Size, component::Colorize, px, rgb, size};
+
+    #[test]
+    fn titlebar_close_button_keeps_its_red_active_color() {
+        let danger: Hsla = rgb(0xce1111).into();
+        let dark_foreground: Hsla = rgb(0xffffff).into();
+        let light_foreground: Hsla = rgb(0x000000).into();
+
+        let (hover, active) = titlebar_close_button_colors(danger, dark_foreground);
+        assert_eq!(hover, danger);
+        assert_eq!(active, danger.mix(dark_foreground, 0.2));
+
+        let (_, active) = titlebar_close_button_colors(danger, light_foreground);
+        assert_eq!(active, danger.mix(light_foreground, 0.2));
+    }
 
     #[test]
     fn fit_dialog_size_clamps_to_minimum_and_maximum() {

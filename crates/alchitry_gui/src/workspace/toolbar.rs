@@ -30,14 +30,15 @@ fn toolbar_icon_button(
 ) -> Button {
     let theme = cx.theme();
     let foreground = theme.foreground;
+    let (hover, active) = toolbar_button_colors(theme.title_bar, foreground);
     toolbar_icon_button_with_colors(
         cx,
         id,
         Icon::default().path(icon_path),
         0.5,
         tooltip,
-        theme.title_bar.mix(foreground, 0.95),
-        theme.title_bar.mix(foreground, 0.9),
+        hover,
+        active,
         foreground,
     )
     .text_color(theme.muted_foreground.alpha(0.5))
@@ -51,15 +52,14 @@ fn toolbar_action_button(
 ) -> Button {
     let theme = cx.theme();
     let foreground = theme.foreground;
-    toolbar_icon_button_with_colors(
-        cx,
-        id,
-        icon,
-        0.7,
-        tooltip,
-        theme.title_bar.mix(foreground, 0.95),
-        theme.title_bar.mix(foreground, 0.9),
-        foreground,
+    let (hover, active) = toolbar_button_colors(theme.title_bar, foreground);
+    toolbar_icon_button_with_colors(cx, id, icon, 0.7, tooltip, hover, active, foreground)
+}
+
+fn toolbar_button_colors(title_bar: Hsla, foreground: Hsla) -> (Hsla, Hsla) {
+    (
+        title_bar.mix(foreground, 0.05),
+        title_bar.mix(foreground, 0.1),
     )
 }
 
@@ -282,5 +282,35 @@ impl WorkspaceShell {
                             )),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toolbar_button_colors;
+    use gpui_kit::{Hsla, component::Colorize, rgb};
+
+    #[test]
+    fn toolbar_colors_are_subtle_in_the_dark_theme() {
+        let title_bar: Hsla = rgb(0x232323).into();
+        let foreground: Hsla = rgb(0xffffff).into();
+        let (hover, active) = toolbar_button_colors(title_bar, foreground);
+
+        assert_eq!(hover, title_bar.mix(foreground, 0.05));
+        assert_eq!(active, title_bar.mix(foreground, 0.1));
+        assert!(hover.l > title_bar.l);
+        assert!(active.l > hover.l);
+    }
+
+    #[test]
+    fn toolbar_colors_are_subtle_in_the_light_theme() {
+        let title_bar: Hsla = rgb(0xf0f0f0).into();
+        let foreground: Hsla = rgb(0x000000).into();
+        let (hover, active) = toolbar_button_colors(title_bar, foreground);
+
+        assert_eq!(hover, title_bar.mix(foreground, 0.05));
+        assert_eq!(active, title_bar.mix(foreground, 0.1));
+        assert!(hover.l < title_bar.l);
+        assert!(active.l < hover.l);
     }
 }
