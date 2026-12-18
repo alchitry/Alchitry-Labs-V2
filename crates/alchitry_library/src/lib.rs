@@ -43,6 +43,16 @@ pub struct Component {
     pub origin: ComponentOrigin,
 }
 
+impl Component {
+    pub fn supports_board(&self, board: Board) -> bool {
+        self.supported_boards.is_empty()
+            || self
+                .supported_boards
+                .iter()
+                .any(|scope| resolve_board_names(std::slice::from_ref(scope)).contains(&board))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentLibrary {
     sources: Vec<ComponentSource>,
@@ -463,6 +473,21 @@ fn template_boards(scope: &str) -> Option<Vec<Board>> {
         _ => vec![Board::from_name(scope)?],
     };
     Some(boards)
+}
+
+pub fn resolve_board_names(names: &[String]) -> Vec<Board> {
+    let mut boards = Vec::new();
+    for name in names {
+        let Some(scope) = template_boards(name) else {
+            continue;
+        };
+        for board in scope {
+            if !boards.contains(&board) {
+                boards.push(board);
+            }
+        }
+    }
+    boards
 }
 
 fn materialize_template(

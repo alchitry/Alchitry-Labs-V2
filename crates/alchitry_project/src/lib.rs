@@ -15,7 +15,7 @@ pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use project_ops::{
     NewFileKind, add_project_components, create_project_file, delete_project_file,
-    register_project_file, rename_project_file, save_project_as,
+    register_project_file, rename_project_file, save_project_as, set_project_board,
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use symbols::{SymbolKey, SymbolOccurrence};

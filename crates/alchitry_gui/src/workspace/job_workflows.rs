@@ -5,7 +5,7 @@ use super::shared::BuildState;
 use super::shell::WorkspaceShell;
 
 impl WorkspaceShell {
-    fn focus_output_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_output_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let output_id = PanelId::from(self.output_panel.entity_id());
         self.output_dock_area.update(cx, |area, cx| {
             area.select_panel(output_id, window, cx);
@@ -189,6 +189,10 @@ impl WorkspaceShell {
         if !self.active_job.as_ref().is_some_and(|job| job.id == id) {
             return;
         }
+        let terminal = matches!(
+            event,
+            JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
+        );
         match event {
             JobEvent::Output(output) => self.append_job_output(&output),
             JobEvent::TestReport(report) => {
@@ -270,6 +274,19 @@ impl WorkspaceShell {
                 self.append_job_output("Job cancelled.");
                 self.active_job = None;
                 self.active_job_is_build = false;
+            }
+        }
+        if terminal && self.refresh_project_after_job {
+            self.refresh_project_after_job = false;
+            let status = self.shared.status.borrow().clone();
+            self.refresh_project_preserving_overlays(window, cx, None);
+            if !self
+                .shared
+                .status
+                .borrow()
+                .starts_with("Could not refresh project:")
+            {
+                *self.shared.status.borrow_mut() = status;
             }
         }
         self.notify_panels(cx);

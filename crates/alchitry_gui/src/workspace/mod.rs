@@ -1,5 +1,6 @@
 mod actions;
 mod alchitry_dialog;
+mod board_workflows;
 mod component_library_window;
 mod dialogs;
 mod dock_skin;

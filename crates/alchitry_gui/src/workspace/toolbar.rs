@@ -8,13 +8,15 @@ use super::{
 };
 use crate::jobs::LoadTarget;
 use crate::svg_image::svg_image;
+use alchitry_boards::{BOARDS, Board, FpgaFamily};
 use gpui_kit::{
     App,
     component::{
         ActiveTheme, Colorize, Icon, TitleBar,
         button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
-        menu::DropdownMenu,
+        menu::{DropdownMenu, PopupMenuItem},
     },
+    prelude::FluentBuilder as _,
     px, *,
 };
 
@@ -63,6 +65,16 @@ fn toolbar_button_colors(title_bar: Hsla, foreground: Hsla) -> (Hsla, Hsla) {
     )
 }
 
+trait BoardHardwareExt {
+    fn supports_ram_loading(self) -> bool;
+}
+
+impl BoardHardwareExt for Board {
+    fn supports_ram_loading(self) -> bool {
+        self.family() != FpgaFamily::Ice40
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn toolbar_icon_button_with_colors(
     cx: &App,
@@ -96,6 +108,12 @@ pub(super) fn toolbar_icon_button_with_colors(
 
 impl WorkspaceShell {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.shared.session.borrow();
+        let project_open = session.is_some();
+        let current_board = session.as_ref().and_then(|session| session.info.board);
+        drop(session);
+        let compatible_boards = self.compatible_boards();
+        let view = cx.entity();
         TitleBar::new()
             .h_10()
             .border_b_0()
@@ -147,22 +165,61 @@ impl WorkspaceShell {
                                 )
                                 .h_10()
                                 .w_10()
-                                .dropdown_menu(|menu, _, _| {
-                                    menu.menu("New Project", Box::new(NewProject))
-                                        .menu("Open Project", Box::new(OpenProject))
-                                        .menu("Save Files", Box::new(SaveFiles))
-                                        .menu("Save Project As", Box::new(SaveProjectCopy))
-                                        .separator()
-                                        .menu("New Lucid File", Box::new(NewLucidFile))
-                                        .menu(
-                                            "New SystemVerilog File",
-                                            Box::new(NewSystemVerilogFile),
-                                        )
-                                        .menu("New ACF File", Box::new(NewAcfFile))
-                                        .menu("New Python Testbench", Box::new(NewPythonTestbench))
-                                        .separator()
-                                        .menu("Settings…", Box::new(OpenSettings))
-                                }),
+                                .dropdown_menu(
+                                    move |menu, window, cx| {
+                                        let compatible_boards = compatible_boards.clone();
+                                        let view = view.clone();
+                                        menu.menu("New Project", Box::new(NewProject))
+                                            .menu("Open Project", Box::new(OpenProject))
+                                            .menu("Save Files", Box::new(SaveFiles))
+                                            .menu("Save Project As", Box::new(SaveProjectCopy))
+                                            .separator()
+                                            .menu("New Lucid File", Box::new(NewLucidFile))
+                                            .menu(
+                                                "New SystemVerilog File",
+                                                Box::new(NewSystemVerilogFile),
+                                            )
+                                            .menu("New ACF File", Box::new(NewAcfFile))
+                                            .menu(
+                                                "New Python Testbench",
+                                                Box::new(NewPythonTestbench),
+                                            )
+                                            .separator()
+                                            .menu("Settings…", Box::new(OpenSettings))
+                                            .separator()
+                                            .submenu(
+                                                "Board",
+                                                window,
+                                                cx,
+                                                move |submenu, window, _cx| {
+                                                    BOARDS.into_iter().fold(
+                                                        submenu,
+                                                        |submenu, board| {
+                                                            submenu.item(
+                                                            PopupMenuItem::new(board.name())
+                                                                .checked(
+                                                                    current_board == Some(board),
+                                                                )
+                                                                .disabled(
+                                                                    !project_open
+                                                                        || !compatible_boards
+                                                                            .contains(&board),
+                                                                )
+                                                                .on_click(window.listener_for(
+                                                                    &view,
+                                                                    move |this, _, window, cx| {
+                                                                        this.request_board_change(
+                                                                            board, window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                    },
+                                ),
                             )
                             .child(
                                 toolbar_action_button(
@@ -208,19 +265,24 @@ impl WorkspaceShell {
                                     },
                                 )),
                             )
-                            .child(
-                                toolbar_action_button(
-                                    cx,
-                                    "load-ram",
-                                    Icon::default().path("alchitry/icons/load_temp.svg"),
-                                    "Load to RAM (Temporary)",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.start_load(LoadTarget::Ram, window, cx)
-                                    },
-                                )),
-                            )
+                            .child(div().when(
+                                current_board.is_none_or(BoardHardwareExt::supports_ram_loading),
+                                |container| {
+                                    container.child(
+                                        toolbar_action_button(
+                                            cx,
+                                            "load-ram",
+                                            Icon::default().path("alchitry/icons/load_temp.svg"),
+                                            "Load to RAM (Temporary)",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.start_load(LoadTarget::Ram, window, cx)
+                                            }),
+                                        ),
+                                    )
+                                },
+                            ))
                             .child(
                                 toolbar_action_button(
                                     cx,

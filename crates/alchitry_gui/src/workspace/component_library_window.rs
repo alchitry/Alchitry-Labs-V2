@@ -4,6 +4,7 @@ use std::{
 };
 
 use alchitry_library::{ComponentLibrary, LibraryComponent};
+use alchitry_project::ProjectInfo;
 use gpui_kit::{
     base::{Disableable, StyledExt},
     component::{
@@ -45,7 +46,7 @@ struct ComponentTreeNode {
 pub(crate) struct ComponentLibraryWindow {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
-    catalog: &'static [LibraryComponent],
+    catalog: Vec<&'static LibraryComponent>,
     installed: HashSet<String>,
     project_open: bool,
     tree_state: TreeViewState,
@@ -59,7 +60,7 @@ impl ComponentLibraryWindow {
     fn new(
         shell: WeakEntity<WorkspaceShell>,
         main_window: AnyWindowHandle,
-        catalog: &'static [LibraryComponent],
+        catalog: Vec<&'static LibraryComponent>,
         installed: HashSet<String>,
         project_open: bool,
     ) -> Self {
@@ -87,7 +88,7 @@ impl ComponentLibraryWindow {
 
     fn tree_items(&self, collapsed: &mut Vec<String>) -> Vec<TreeItem<Self>> {
         let mut root = ComponentTreeNode::default();
-        for component in self.catalog {
+        for component in &self.catalog {
             let mut node = &mut root;
             for category in &component.categories {
                 node = node.categories.entry(category.clone()).or_default();
@@ -353,25 +354,25 @@ impl Render for ComponentLibraryWindow {
 
 impl WorkspaceShell {
     pub(crate) fn open_component_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let catalog = component_catalog();
-        let project_files = self.shared.session.borrow().as_ref().map(|session| {
-            session
-                .info
-                .files
-                .iter()
-                .map(|file| file.path.to_string_lossy().into_owned())
-                .collect::<HashSet<_>>()
-        });
-        let project_open = project_files.is_some();
-        let installed = catalog
+        let session = self.shared.session.borrow();
+        let project_open = session.is_some();
+        let installed_components = session
+            .as_ref()
+            .map(|session| installed_catalog_components(&session.info))
+            .unwrap_or_default();
+        let installed = installed_components
             .iter()
-            .filter(|component| {
-                project_files
-                    .as_ref()
-                    .is_some_and(|files| files.contains(&component.component.path))
-            })
             .map(|component| component.file.clone())
             .collect::<HashSet<_>>();
+        let board = session.as_ref().and_then(|session| session.info.board);
+        let catalog = component_catalog()
+            .iter()
+            .filter(|component| {
+                board.is_none_or(|board| component.component.supports_board(board))
+                    || installed.contains(&component.file)
+            })
+            .collect::<Vec<_>>();
+        drop(session);
         if !project_open {
             *self.shared.status.borrow_mut() =
                 "Open a project before adding components.".to_owned();
@@ -391,4 +392,18 @@ impl WorkspaceShell {
         );
         cx.notify();
     }
+}
+
+pub(super) fn installed_catalog_components(
+    project: &ProjectInfo,
+) -> Vec<&'static LibraryComponent> {
+    let project_files = project
+        .files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect::<HashSet<_>>();
+    component_catalog()
+        .iter()
+        .filter(|component| project_files.contains(&component.component.path))
+        .collect()
 }

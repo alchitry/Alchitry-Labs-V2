@@ -7,8 +7,10 @@ use std::{
     thread,
 };
 
-use alchitry_boards::FpgaFamily;
-use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary, board_bin_path, build};
+use alchitry_boards::{Board, FpgaFamily};
+use alchitry_build::{
+    BuildConfig, TimingSummary, UtilizationSummary, board_bin_path, build, regenerate_ip_cores,
+};
 use alchitry_interface::{
     LogListener, ProgressBarHandle, UsbUtil, erase, load_file, set_log_listener,
 };
@@ -58,6 +60,12 @@ enum JobKind {
     Build(BuildConfig),
     Load(LoadTarget),
     Simulation,
+    RegenerateIpCores {
+        board: Board,
+        cores_dir: PathBuf,
+        xci_files: Vec<PathBuf>,
+        vivado_path: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +98,23 @@ impl JobHandle {
         Self::start(project, JobKind::Load(target))
     }
 
+    pub fn regenerate_ip_cores(
+        board: Board,
+        cores_dir: PathBuf,
+        xci_files: Vec<PathBuf>,
+        vivado_path: Option<PathBuf>,
+    ) -> Self {
+        Self::start(
+            cores_dir.clone(),
+            JobKind::RegenerateIpCores {
+                board,
+                cores_dir,
+                xci_files,
+                vivado_path,
+            },
+        )
+    }
+
     fn start(project: PathBuf, kind: JobKind) -> Self {
         static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
         let control = JobControl {
@@ -115,6 +140,19 @@ impl JobHandle {
                     JobKind::Simulation => {
                         run_simulation(&project, &worker_control.cancelled, &sender)
                     }
+                    JobKind::RegenerateIpCores {
+                        board,
+                        cores_dir,
+                        xci_files,
+                        vivado_path,
+                    } => run_ip_regeneration(
+                        board,
+                        &cores_dir,
+                        &xci_files,
+                        vivado_path.as_deref(),
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
                 }
             })
             .expect("start project job worker");
@@ -342,6 +380,29 @@ fn run_build(
         }
         Ok::<_, String>(message)
     })();
+    finish_job(result, cancelled, events);
+}
+
+fn run_ip_regeneration(
+    board: Board,
+    cores_dir: &Path,
+    xci_files: &[PathBuf],
+    vivado_path: Option<&Path>,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) {
+    let result = regenerate_ip_cores(
+        board,
+        cores_dir,
+        xci_files,
+        vivado_path,
+        cancelled,
+        |line| {
+            let _ = events.send_blocking(JobEvent::Output(line.to_owned()));
+        },
+    )
+    .map(|_| format!("IP cores regenerated for {board}."))
+    .map_err(|error| error.to_string());
     finish_job(result, cancelled, events);
 }
 

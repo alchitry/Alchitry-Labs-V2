@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use alchitry_boards::{Board, FpgaFamily};
+use alchitry_boards::{BOARDS, Board, FpgaFamily};
 use alchitry_library::{
-    ComponentLibrary, ComponentOrigin, create_project, list_templates, validate_project_name,
+    ComponentLibrary, ComponentOrigin, create_project, list_templates, resolve_board_names,
+    validate_project_name,
 };
 
 struct TestDirectory(PathBuf);
@@ -80,6 +81,30 @@ fn all_builtin_component_descriptions_and_names_are_read() {
 
     let fifo = library.find("Memory/fifo.luc").unwrap();
     assert_eq!(fifo.name, "Synchronous FIFO");
+}
+
+#[test]
+fn component_board_compatibility_resolves_scopes_and_defaults_to_all_boards() {
+    let library = ComponentLibrary::default();
+    let xilinx_probe = library.find("Internal/xilinx_probe.luc").unwrap();
+    assert!(xilinx_probe.supports_board(Board::Au));
+    assert!(!xilinx_probe.supports_board(Board::Cu));
+
+    let fifo = library.find("Memory/fifo.luc").unwrap();
+    assert!(BOARDS.into_iter().all(|board| fifo.supports_board(board)));
+
+    assert_eq!(
+        resolve_board_names(&["V2".to_owned(), "Alchitry Cu".to_owned()]),
+        vec![
+            Board::AuV2T35,
+            Board::AuV2T50,
+            Board::CuV2,
+            Board::PtV2T100,
+            Board::PtV2T200,
+            Board::Cu,
+        ]
+    );
+    assert!(resolve_board_names(&["not-a-board".to_owned()]).is_empty());
 }
 
 #[test]

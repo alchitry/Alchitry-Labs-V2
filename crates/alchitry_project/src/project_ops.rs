@@ -6,6 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use alchitry_boards::Board;
 use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +157,13 @@ pub fn add_project_components(
             }
         }));
     }
+    write_project_json(&project_path, &json)
+}
+
+pub fn set_project_board(project_path: impl AsRef<Path>, board: Board) -> io::Result<()> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let mut json = read_project_json(&project_path)?;
+    project_data_mut(&mut json)?.insert("board".to_owned(), Value::String(board.name().to_owned()));
     write_project_json(&project_path, &json)
 }
 

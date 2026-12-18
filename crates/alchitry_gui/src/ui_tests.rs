@@ -4,6 +4,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use alchitry_boards::Board;
 use gpui_kit::{
     AppContext, Axis, Context, Entity, Focusable, Keystroke, MouseButton, TestAppContext,
     VisualTestContext, WindowHandle,
@@ -26,7 +27,7 @@ use crate::{
 };
 use alchitry_build::{ResourceUsage, TimingSummary, UtilizationSummary};
 use alchitry_library::list_templates;
-use alchitry_project::{Language, NewFileKind, create_project_file};
+use alchitry_project::{Language, NewFileKind, create_project_file, set_project_board};
 use lsp_types::{Position, Range, ShowDocumentParams};
 
 struct TestDirectory(PathBuf);
@@ -103,6 +104,26 @@ fn open_project_for_ui_test(
     // thread. Other tests cover analysis events; these tests exercise the UI.
     drop(session.analysis.take_events());
     shell.set_session(session, window, cx);
+}
+
+fn ram_button_visible_for_board(cx: &mut TestAppContext, board: Board) -> bool {
+    let (_directory, path) = project();
+    set_project_board(&path, board).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path, window, cx)
+        });
+        window.render_frame(cx);
+        !window.find_all("load-ram").is_empty()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn ram_toolbar_button_is_hidden_only_on_boards_without_ram_loading(cx: &mut TestAppContext) {
+    assert!(ram_button_visible_for_board(cx, Board::Au));
+    assert!(!ram_button_visible_for_board(cx, Board::Cu));
 }
 
 fn finish_test_build(cx: &mut TestAppContext, success: bool) -> (bool, bool) {

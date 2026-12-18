@@ -1,5 +1,6 @@
 mod icecube;
 mod icestorm;
+mod ip;
 pub mod process;
 mod runner;
 mod scripts;
@@ -22,6 +23,7 @@ use alchitry_diagnostics::Severity;
 use alchitry_project::Workspace;
 use lucid_sv::Translation;
 
+pub use ip::{ip_regeneration_script, regenerate_ip_cores};
 pub use runner::{BuildReports, board_bin_path, read_build_reports};
 pub use stage::stage_sources;
 pub use timing::{

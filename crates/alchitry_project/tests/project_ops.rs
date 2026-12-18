@@ -4,10 +4,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{
     FileRole, NewFileKind, Workspace, add_project_components, create_project_file,
     delete_project_file, register_project_file, rename_project_file, save_project_as,
+    set_project_board,
 };
 use serde_json::{Value, json};
 
@@ -183,6 +185,30 @@ fn adding_components_registers_sources_and_constraints_idempotently() {
         project["constraintFiles"][0],
         json!({"file": {"type": "Component", "path": "Constraints/alchitry.acf"}})
     );
+}
+
+#[test]
+fn setting_project_board_persists_the_board_name_for_project_reload() {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("board.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({"project": {"board": "Alchitry Au", "sourceFiles": []}}))
+            .unwrap(),
+    )
+    .unwrap();
+
+    set_project_board(&alp, Board::CuV2).unwrap();
+
+    let json = project_json(&alp);
+    assert_eq!(json["project"]["board"], Board::CuV2.name());
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(
+        alp.clone(),
+        fs::read_to_string(&alp).unwrap(),
+        &ComponentLibrary::default(),
+    );
+    assert_eq!(info.board, Some(Board::CuV2));
 }
 
 #[test]
