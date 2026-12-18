@@ -28,6 +28,8 @@ use super::{WorkspaceShell, editor::minimal_text_edit};
 
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;
 
+actions!(alchitry_serial_terminal, [ClearSerialTerminal]);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TerminalBuffer {
     lines: Vec<String>,
@@ -53,6 +55,10 @@ impl TerminalBuffer {
 
     pub(crate) fn text(&self) -> String {
         self.lines.join("\n")
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
     }
 
     pub(crate) fn cursor_offset(&self) -> usize {
@@ -571,6 +577,13 @@ impl SerialTerminalPanel {
         feed_utf8_bytes(&mut self.pending_bytes, &mut self.buffer, bytes);
     }
 
+    fn clear_terminal(&mut self, cx: &mut Context<Self>) {
+        self.buffer.clear();
+        self.pending_bytes.clear();
+        self.needs_sync = true;
+        cx.notify();
+    }
+
     fn synchronize_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.needs_sync {
             return;
@@ -676,9 +689,14 @@ impl Render for SerialTerminalPanel {
             .context_menu(move |menu, _, cx| {
                 let capabilities = editor_state.read(cx).context_menu_capabilities();
                 default_context_menu(menu, capabilities)
+                    .separator()
+                    .menu("Clear All", Box::new(ClearSerialTerminal))
             });
         div()
             .id("serial-terminal-panel")
+            .on_action(cx.listener(|panel, _: &ClearSerialTerminal, _, cx| {
+                panel.clear_terminal(cx);
+            }))
             .size_full()
             .min_h_0()
             .flex()
@@ -839,6 +857,18 @@ mod tests {
         terminal.feed("\rY");
         assert_eq!(terminal.text(), "Yello");
         assert_eq!(terminal.cursor_offset(), 1);
+    }
+
+    #[test]
+    fn clear_resets_text_cursor_and_parser() {
+        let mut terminal = TerminalBuffer::default();
+        terminal.feed("hello\nworld\x1b[");
+        terminal.clear();
+        assert_eq!(terminal.text(), "");
+        assert_eq!(terminal.cursor_offset(), 0);
+        terminal.feed("2Jok");
+        assert_eq!(terminal.text(), "2Jok");
+        assert_eq!(terminal.cursor_offset(), 4);
     }
 
     #[test]
