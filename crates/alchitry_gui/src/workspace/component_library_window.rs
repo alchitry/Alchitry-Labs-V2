@@ -174,6 +174,7 @@ impl ComponentLibraryWindow {
                         .child("None"),
                 );
             } else {
+                let mut dependencies = div().flex().flex_col().gap_1();
                 for dependency in &component.dependencies {
                     let name = self
                         .catalog
@@ -181,8 +182,9 @@ impl ComponentLibraryWindow {
                         .find(|entry| entry.file == *dependency)
                         .map(|entry| entry.component.name.as_str())
                         .unwrap_or(dependency);
-                    content = content.child(div().text_sm().child(format!("• {name}")));
+                    dependencies = dependencies.child(div().text_sm().child(format!("• {name}")));
                 }
+                content = content.child(dependencies);
             }
         } else {
             content = content.child(
