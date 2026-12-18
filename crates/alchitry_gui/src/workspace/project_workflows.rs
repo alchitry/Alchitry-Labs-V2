@@ -5,8 +5,8 @@ use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
-    Language, NewFileKind, create_project_file, delete_project_file, rename_project_file,
-    save_project_as,
+    Language, NewFileKind, add_project_components, create_project_file, delete_project_file,
+    rename_project_file, save_project_as,
 };
 use gpui_kit::{Context, Focusable as _, Window};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
@@ -287,6 +287,29 @@ impl WorkspaceShell {
         Ok(())
     }
 
+    pub(crate) fn add_library_components(
+        &mut self,
+        component_paths: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return Err("Open a project before adding components.".to_owned());
+        };
+        add_project_components(&project_path, component_paths)
+            .map_err(|error| format!("Could not add components: {error}"))?;
+        *self.shared.status.borrow_mut() = format!("Added {} components.", component_paths.len());
+        self.refresh_project_preserving_overlays(window, cx, None);
+        cx.notify();
+        Ok(())
+    }
+
     pub(crate) fn validate_new_file_name(
         &self,
         kind: NewFileKind,
@@ -489,7 +512,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    fn refresh_project_preserving_overlays(
+    pub(super) fn refresh_project_preserving_overlays(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

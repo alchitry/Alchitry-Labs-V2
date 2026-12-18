@@ -14,8 +14,8 @@ pub use alp::{IpCoreInfo, ProjectFileInfo, ProjectInfo};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use project_ops::{
-    NewFileKind, create_project_file, delete_project_file, register_project_file,
-    rename_project_file, save_project_as,
+    NewFileKind, add_project_components, create_project_file, delete_project_file,
+    register_project_file, rename_project_file, save_project_as,
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use symbols::{SymbolKey, SymbolOccurrence};

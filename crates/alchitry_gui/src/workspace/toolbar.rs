@@ -171,9 +171,9 @@ impl WorkspaceShell {
                                     Icon::default().path("alchitry/icons/component.svg"),
                                     "Component Library",
                                 )
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| { /* TODO: Launch component library GUI */ }),
-                                    ),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.open_component_library(window, cx),
+                                )),
                             )
                             .child(
                                 toolbar_action_button(

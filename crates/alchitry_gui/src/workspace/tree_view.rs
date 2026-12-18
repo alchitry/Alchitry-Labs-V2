@@ -159,6 +159,23 @@ impl TreeViewState {
         self.collapsed.contains(key)
     }
 
+    pub(crate) fn is_checked(&self, key: &str) -> bool {
+        self.checked_leaves.contains(key)
+    }
+
+    pub(crate) fn checked_leaves(&self) -> impl Iterator<Item = &str> {
+        self.checked_leaves.iter().map(String::as_str)
+    }
+
+    pub(crate) fn set_checked_leaf(&mut self, key: impl Into<String>, checked: bool) {
+        let key = key.into();
+        if checked {
+            self.checked_leaves.insert(key);
+        } else {
+            self.checked_leaves.remove(&key);
+        }
+    }
+
     pub(crate) fn seed_collapsed(&mut self, keys: impl IntoIterator<Item = String>) {
         for key in keys {
             if self.default_collapsed_applied.insert(key.clone()) {
@@ -205,6 +222,15 @@ impl TreeViewState {
             }
         }
     }
+
+    fn toggle_leaf_keys(&mut self, keys: &[String], locked: bool) -> Option<bool> {
+        if locked {
+            return None;
+        }
+        let checked = !matches!(self.check_state_for_keys(keys), CheckState::Checked);
+        self.set_leaf_keys_checked(keys, checked);
+        Some(checked)
+    }
 }
 
 type RowClick<V> = Rc<dyn Fn(&mut V, &ClickEvent, &mut Window, &mut Context<V>)>;
@@ -222,6 +248,8 @@ pub(crate) struct TreeItem<V> {
     show_icon: bool,
     text_color: Option<Hsla>,
     selected: bool,
+    checkbox: bool,
+    check_locked: bool,
     emphasized: bool,
     bold: bool,
     large: bool,
@@ -266,6 +294,8 @@ impl<V: 'static> TreeItem<V> {
             show_icon: true,
             text_color: None,
             selected: false,
+            checkbox: false,
+            check_locked: false,
             emphasized: false,
             bold: false,
             large: false,
@@ -312,6 +342,16 @@ impl<V: 'static> TreeItem<V> {
 
     pub(crate) fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    pub(crate) fn checkbox(mut self, checkbox: bool) -> Self {
+        self.checkbox = checkbox;
+        self
+    }
+
+    pub(crate) fn check_locked(mut self, locked: bool) -> Self {
+        self.check_locked = locked;
         self
     }
 
@@ -499,8 +539,12 @@ impl<V: 'static> TreeView<V> {
         if let Some(icon) = row_icon {
             row = row.child(Icon::new(icon).xsmall().text_color(label_color));
         }
-        if self.checkable {
-            let check_state = state.check_state(item);
+        if self.checkable || (item.checkbox && !has_children) {
+            let check_state = if item.check_locked {
+                CheckState::Checked
+            } else {
+                state.check_state(item)
+            };
             let check_icon = match check_state {
                 CheckState::Checked => Some(IconName::Check),
                 CheckState::Indeterminate => Some(IconName::Minus),
@@ -514,36 +558,44 @@ impl<V: 'static> TreeView<V> {
             };
             let check_callback = self.on_check_change.clone();
             let check_key_id = item.key.clone();
-            row = row.child(
-                div()
-                    .id((self.id.clone(), format!("tree-check-{check_key_id}")))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size_3()
-                    .rounded_xs()
-                    .border_1()
-                    .border_color(cx.theme().muted_foreground)
-                    .when(check_state != CheckState::Unchecked, |this| {
-                        this.bg(cx.theme().accent).border_color(cx.theme().accent)
-                    })
-                    .when_some(check_icon, |this, icon| {
-                        this.child(Icon::new(icon).xsmall().text_color(cx.theme().foreground))
-                    })
-                    .test_support()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        cx.stop_propagation();
-                        let checked = !matches!(
-                            state_mut(view).check_state_for_keys(&leaf_keys),
-                            CheckState::Checked
-                        );
-                        state_mut(view).set_leaf_keys_checked(&leaf_keys, checked);
-                        if let Some(callback) = &check_callback {
-                            callback(view, &check_key, checked, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
+            let mut checkbox = div()
+                .id((self.id.clone(), format!("tree-check-{check_key_id}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size_3()
+                .rounded_xs()
+                .border_1()
+                .border_color(cx.theme().muted_foreground)
+                .when(check_state != CheckState::Unchecked, |this| {
+                    this.bg(cx.theme().accent).border_color(cx.theme().accent)
+                })
+                .when(item.check_locked, |this| {
+                    this.bg(cx.theme().muted_foreground)
+                        .border_color(cx.theme().muted_foreground)
+                })
+                .when_some(check_icon, |this, icon| {
+                    this.child(Icon::new(icon).xsmall().text_color(if item.check_locked {
+                        cx.theme().background
+                    } else {
+                        cx.theme().foreground
+                    }))
+                })
+                .when(item.check_locked, |this| this.opacity(0.7))
+                .test_support();
+            if !item.check_locked {
+                checkbox = checkbox.on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    let Some(checked) = state_mut(view).toggle_leaf_keys(&leaf_keys, false) else {
+                        return;
+                    };
+                    if let Some(callback) = &check_callback {
+                        callback(view, &check_key, checked, cx);
+                    }
+                    cx.notify();
+                }));
+            }
+            row = row.child(checkbox);
         }
         let has_secondary = item.secondary_label.is_some();
         let label_div = div().child(item.label.clone());
@@ -655,6 +707,19 @@ mod tests {
         assert_eq!(state.check_state(&branch), CheckState::Indeterminate);
         state.set_checked(&branch, false);
         assert_eq!(state.check_state(&branch), CheckState::Unchecked);
+    }
+
+    #[test]
+    fn locked_leaf_stays_checked_when_toggled() {
+        let mut state = TreeViewState::default();
+        state.set_checked_leaf("installed", true);
+
+        assert_eq!(
+            state.toggle_leaf_keys(&["installed".to_owned()], true),
+            None
+        );
+        assert!(state.is_checked("installed"));
+        assert_eq!(state.checked_leaves().collect::<Vec<_>>(), ["installed"]);
     }
 
     #[test]

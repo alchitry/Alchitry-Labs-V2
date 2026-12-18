@@ -6,8 +6,8 @@ use std::{
 
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{
-    FileRole, NewFileKind, Workspace, create_project_file, delete_project_file,
-    register_project_file, rename_project_file, save_project_as,
+    FileRole, NewFileKind, Workspace, add_project_components, create_project_file,
+    delete_project_file, register_project_file, rename_project_file, save_project_as,
 };
 use serde_json::{Value, json};
 
@@ -146,6 +146,42 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
             .unwrap()
             .iter()
             .any(|entry| entry["file"]["path"] == "source/renamed_module.luc")
+    );
+}
+
+#[test]
+fn adding_components_registers_sources_and_constraints_idempotently() {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("components.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({
+            "project": {
+                "sourceFiles": [],
+                "constraintFiles": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let paths = [
+        "Memory/ddr_arbiter.luc".to_owned(),
+        "Constraints/alchitry.acf".to_owned(),
+    ];
+
+    add_project_components(&alp, &paths).unwrap();
+    add_project_components(&alp, &paths).unwrap();
+
+    let project = project_json(&alp)["project"].clone();
+    assert_eq!(project["sourceFiles"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        project["sourceFiles"][0],
+        json!({"file": {"type": "Component", "path": "Memory/ddr_arbiter.luc"}})
+    );
+    assert_eq!(project["constraintFiles"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        project["constraintFiles"][0],
+        json!({"file": {"type": "Component", "path": "Constraints/alchitry.acf"}})
     );
 }
 

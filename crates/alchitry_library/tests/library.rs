@@ -65,6 +65,24 @@ fn metadata_is_read_and_library_header_is_stripped_from_component_text() {
 }
 
 #[test]
+fn all_builtin_component_descriptions_and_names_are_read() {
+    let library = ComponentLibrary::default();
+    let components = library.list();
+    let missing_descriptions = components
+        .iter()
+        .filter(|component| component.description.trim().is_empty())
+        .map(|component| component.path.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        missing_descriptions.is_empty(),
+        "components without descriptions: {missing_descriptions:?}"
+    );
+
+    let fifo = library.find("Memory/fifo.luc").unwrap();
+    assert_eq!(fifo.name, "Synchronous FIFO");
+}
+
+#[test]
 fn catalog_resolves_direct_and_transitive_component_dependencies() {
     let catalog = ComponentLibrary::default().catalog();
     let component = |path: &str| {
@@ -75,16 +93,30 @@ fn catalog_resolves_direct_and_transitive_component_dependencies() {
     };
 
     let ddr_arbiter = component("Memory/ddr_arbiter.luc");
-    assert!(ddr_arbiter.dependencies.contains(&"Memory/fifo.luc".to_owned()));
+    assert!(
+        ddr_arbiter
+            .dependencies
+            .contains(&"Memory/fifo.luc".to_owned())
+    );
     assert!(!ddr_arbiter.dependencies.contains(&ddr_arbiter.file));
 
     let tmds_decoder = component("Video/TMDS/tmds_decoder.luc");
-    assert!(tmds_decoder.dependencies.contains(&"Video/DVI/dvi_globals.luc".to_owned()));
-    assert!(component("Pulses/edge_detector.luc").dependencies.is_empty());
+    assert!(
+        tmds_decoder
+            .dependencies
+            .contains(&"Video/DVI/dvi_globals.luc".to_owned())
+    );
+    assert!(
+        component("Pulses/edge_detector.luc")
+            .dependencies
+            .is_empty()
+    );
 
-    assert!(catalog.iter().all(|entry| {
-        !entry.dependencies.contains(&entry.file)
-    }));
+    assert!(
+        catalog
+            .iter()
+            .all(|entry| { !entry.dependencies.contains(&entry.file) })
+    );
 }
 
 #[test]

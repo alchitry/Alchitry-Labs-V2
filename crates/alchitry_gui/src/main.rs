@@ -9,6 +9,7 @@ mod toolchain_manager;
 mod workspace;
 
 fn main() {
+    workspace::warm_component_catalog();
     workspace::run();
 }
 

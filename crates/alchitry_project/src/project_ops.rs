@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -94,6 +95,92 @@ pub fn create_project_file(
         return Err(error);
     }
     Ok(target)
+}
+
+pub fn add_project_components(
+    project_path: impl AsRef<Path>,
+    component_paths: &[String],
+) -> io::Result<()> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let mut json = read_project_json(&project_path)?;
+    let project = project_data_mut(&mut json)?;
+    let mut registered = HashSet::new();
+    for key in ["sourceFiles", "constraintFiles"] {
+        if let Some(files) = project.get(key).and_then(Value::as_array) {
+            for reference in files {
+                let file = reference.get("file").unwrap_or(reference);
+                if file.get("type").and_then(Value::as_str) == Some("Component")
+                    && let Some(path) = file.get("path").and_then(Value::as_str)
+                {
+                    registered.insert(normalize_component_path(path)?);
+                }
+            }
+        }
+    }
+
+    let mut additions = Vec::new();
+    for path in component_paths {
+        let path = normalize_component_path(path)?;
+        if registered.insert(path.clone()) {
+            let list_key = if Path::new(&path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("acf")
+            {
+                "constraintFiles"
+            } else {
+                "sourceFiles"
+            };
+            additions.push((list_key, path));
+        }
+    }
+    if additions.is_empty() {
+        return Ok(());
+    }
+
+    for (list_key, path) in additions {
+        let files = project
+            .entry(list_key.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Project field {list_key} must be an array."),
+                )
+            })?;
+        files.push(serde_json::json!({
+            "file": {
+                "type": "Component",
+                "path": path
+            }
+        }));
+    }
+    write_project_json(&project_path, &json)
+}
+
+fn normalize_component_path(path: &str) -> io::Result<String> {
+    let path = path
+        .strip_prefix("alchitry-component:/")
+        .unwrap_or(path)
+        .replace('\\', "/");
+    let parsed = Path::new(&path);
+    if path.is_empty()
+        || parsed.is_absolute()
+        || parsed
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || !matches!(
+            parsed.extension().and_then(|extension| extension.to_str()),
+            Some("luc" | "v" | "sv" | "acf")
+        )
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Component path must be a safe relative library file path.",
+        ));
+    }
+    Ok(path)
 }
 
 pub fn rename_project_file(

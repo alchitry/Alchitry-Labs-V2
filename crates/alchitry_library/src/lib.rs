@@ -727,7 +727,56 @@ fn split_component_header(text: &str) -> Option<(&str, &str)> {
 
 fn parse_metadata_header(header: &str) -> Metadata {
     let json = format!("{{{}}}", header.trim());
-    serde_json::from_str(&json).unwrap_or_default()
+    if let Ok(metadata) = serde_json::from_str(&json) {
+        return metadata;
+    }
+
+    let mut fields = serde_json::Map::new();
+    let mut offset = 0;
+    loop {
+        offset = skip_metadata_whitespace(header, offset);
+        while header.as_bytes().get(offset) == Some(&b',') {
+            offset += 1;
+            offset = skip_metadata_whitespace(header, offset);
+        }
+        if offset == header.len() {
+            break;
+        }
+
+        let mut key_stream =
+            serde_json::Deserializer::from_str(&header[offset..]).into_iter::<String>();
+        let Some(Ok(key)) = key_stream.next() else {
+            break;
+        };
+        offset += key_stream.byte_offset();
+        offset = skip_metadata_whitespace(header, offset);
+        if header.as_bytes().get(offset) != Some(&b':') {
+            break;
+        }
+        offset += 1;
+        offset = skip_metadata_whitespace(header, offset);
+
+        let mut value_stream =
+            serde_json::Deserializer::from_str(&header[offset..]).into_iter::<serde_json::Value>();
+        let Some(Ok(value)) = value_stream.next() else {
+            break;
+        };
+        offset += value_stream.byte_offset();
+        fields.insert(key, value);
+    }
+
+    serde_json::from_value(serde_json::Value::Object(fields)).unwrap_or_default()
+}
+
+fn skip_metadata_whitespace(header: &str, mut offset: usize) -> usize {
+    while header
+        .as_bytes()
+        .get(offset)
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        offset += 1;
+    }
+    offset
 }
 
 fn normalize_requested_path(path: &str) -> Option<String> {
