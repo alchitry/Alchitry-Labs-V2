@@ -4,6 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::{
+    AlchitryDockRenderer, BuildState, DocumentChanged, DocumentFocusLost, EditorTabPanel,
+    EmptyEditorPanel, FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel,
+    RenderTimeRecorder, SerialTerminalPanel, SharedWorkspace, SmoothScrollHandle,
+    actions::{register_keybindings, register_menus},
+    sash_handle_appearance,
+};
 use crate::{
     document::DocumentStore,
     jobs::JobControl,
@@ -32,20 +39,16 @@ use gpui_kit::{
     *,
 };
 
-use super::{
-    AlchitryDockRenderer, BuildState, DocumentChanged, EditorTabPanel, EmptyEditorPanel,
-    FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel, RenderTimeRecorder,
-    SerialTerminalPanel, SharedWorkspace, SmoothScrollHandle,
-    actions::{register_keybindings, register_menus},
-    sash_handle_appearance,
-};
-
 /// A dull red that flags the frame time indicator when a frame was dropped.
 const DROPPED_FRAME_COLOR: Hsla = hsla(0.0, 0.45, 0.45, 1.0);
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
+const RELOAD_FROM_DISK: &str = "Reload from Disk";
+const KEEP_EDITOR_CHANGES: &str = "Keep Editor Changes";
 
 pub(crate) struct EditorTabEntry {
     pub(crate) panel: Entity<EditorTabPanel>,
-    _subscription: Subscription,
+    _document_changed_subscription: Subscription,
+    _document_focus_lost_subscription: Subscription,
 }
 
 pub(crate) struct WorkspaceShell {
@@ -82,6 +85,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) pending_dialog: Option<u64>,
     pub(crate) next_dialog_id: u64,
     pub(crate) project_revision: u64,
+    autosave_task: Option<Task<()>>,
+    _activation_subscription: Subscription,
     frame_rate: Rc<RefCell<FrameRateTracker>>,
     displayed_frame_time: Duration,
     displayed_frame_dropped: bool,
@@ -219,6 +224,9 @@ impl WorkspaceShell {
                     });
                 }
             });
+        let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
+            shell.observe_window_activation(window, cx);
+        });
 
         #[cfg_attr(test, allow(unused_mut))]
         let mut shell = Self {
@@ -253,6 +261,8 @@ impl WorkspaceShell {
             pending_dialog: None,
             next_dialog_id: 0,
             project_revision: 0,
+            autosave_task: None,
+            _activation_subscription: activation_subscription,
             frame_rate: Rc::new(RefCell::new(FrameRateTracker::default())),
             displayed_frame_time: Duration::ZERO,
             displayed_frame_dropped: false,
@@ -284,6 +294,25 @@ impl WorkspaceShell {
             }
         })
         .detach();
+        #[cfg(not(test))]
+        {
+            let weak_shell = cx.entity().downgrade();
+            let window_handle = window.window_handle();
+            cx.spawn(async move |_, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let updated = window_handle.update(cx, |_, window, cx| {
+                        weak_shell.update(cx, |shell, cx| {
+                            shell.check_external_changes(window, cx);
+                        })
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         #[cfg(not(test))]
         if let Some(last_project) = shell.settings_store.settings().last_project.clone() {
             shell.open_project_path(last_project, window, cx);
@@ -678,17 +707,26 @@ impl WorkspaceShell {
             window,
             cx,
         )?;
-        let subscription = cx.subscribe_in(
+        let document_changed_subscription = cx.subscribe_in(
             &panel,
             window,
             |this, _, event: &DocumentChanged, window, cx| {
+                this.schedule_autosave(window, cx);
                 this.sync_document_views(event.file, window, cx);
                 this.notify_panels(cx);
             },
         );
+        let document_focus_lost_subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &DocumentFocusLost, window, cx| {
+                this.focus_lost(event.file, window, cx);
+            },
+        );
         self.editor_panels.push(EditorTabEntry {
             panel: panel.clone(),
-            _subscription: subscription,
+            _document_changed_subscription: document_changed_subscription,
+            _document_focus_lost_subscription: document_focus_lost_subscription,
         });
         Some(panel)
     }
@@ -833,7 +871,12 @@ impl WorkspaceShell {
         }
     }
 
-    pub(super) fn save_all(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all_documents(cx);
+        self.check_external_changes(window, cx);
+    }
+
+    pub(super) fn save_all_documents(&mut self, cx: &mut Context<Self>) {
         match self.shared.documents.borrow_mut().save_all() {
             Ok(saved) => {
                 *self.shared.status.borrow_mut() = if saved == 0 {
@@ -844,6 +887,141 @@ impl WorkspaceShell {
             }
             Err(error) => {
                 *self.shared.status.borrow_mut() = format!("Could not save files: {error}");
+            }
+        }
+        self.notify_panels(cx);
+        cx.notify();
+    }
+
+    fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.autosave_task.take();
+        self.autosave_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            let _ = this.update_in(cx, |shell, window, cx| shell.autosave(window, cx));
+        }));
+    }
+
+    fn autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.shared.documents.borrow_mut().save_all() {
+            *self.shared.status.borrow_mut() = format!("Could not save files: {error}");
+        }
+        self.notify_panels(cx);
+        cx.notify();
+        self.check_external_changes(window, cx);
+    }
+
+    fn focus_lost(&mut self, file: FileId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.shared.documents.borrow_mut().save(file) {
+            *self.shared.status.borrow_mut() = format!("Could not save file: {error}");
+        }
+        self.notify_panels(cx);
+        cx.notify();
+        self.check_external_changes(window, cx);
+    }
+
+    fn observe_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.check_external_changes(window, cx);
+        } else {
+            self.autosave(window, cx);
+        }
+    }
+
+    pub(crate) fn check_external_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active()
+            || self.pending_dialog.is_some()
+            || self.dialog_modal_blocked()
+        {
+            return;
+        }
+        let (ids, paths) = {
+            let documents = self.shared.documents.borrow();
+            let ids = documents.external_changes();
+            let paths = ids
+                .iter()
+                .filter_map(|id| documents.get(*id).map(|document| document.path.clone()))
+                .collect::<Vec<_>>();
+            (ids, paths)
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let project_revision = self.project_revision;
+        let message = format!(
+            "The following files changed outside the editor:\n\n{}\n\nReload from disk or keep your editor changes?",
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        self.open_confirmation_dialog(
+            "File changed on disk",
+            super::confirmation_dialog::ConfirmationPrompt::new(
+                message,
+                KEEP_EDITOR_CHANGES,
+                RELOAD_FROM_DISK,
+            ),
+            window,
+            cx,
+            move |shell, keep_changes, window, cx| {
+                if shell.project_revision == project_revision {
+                    shell.resolve_external_changes(&ids, !keep_changes, window, cx);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn resolve_external_changes(
+        &mut self,
+        ids: &[FileId],
+        reload: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut resolved = 0;
+        for id in ids {
+            let result = if reload {
+                self.shared.documents.borrow_mut().reload_from_disk(*id)
+            } else {
+                self.shared
+                    .documents
+                    .borrow_mut()
+                    .overwrite_disk(*id)
+                    .map(|()| true)
+            };
+            match result {
+                Ok(true) => {
+                    resolved += 1;
+                    if reload {
+                        if let Some(document) = self.shared.documents.borrow().get(*id).cloned()
+                            && let Some(session) = self.shared.session.borrow_mut().as_mut()
+                        {
+                            let _ = session.analysis.update_document(
+                                document.id,
+                                document.path.clone(),
+                                document.text,
+                                document.role,
+                                document.revision,
+                            );
+                        }
+                        self.sync_document_views(*id, window, cx);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    *self.shared.status.borrow_mut() =
+                        format!("Could not resolve file change: {error}");
+                }
+            }
+        }
+        if resolved > 0 {
+            if reload {
+                *self.shared.status.borrow_mut() =
+                    format!("Reloaded {resolved} file(s) from disk.");
+            } else {
+                *self.shared.status.borrow_mut() =
+                    format!("Kept editor changes for {resolved} file(s).");
             }
         }
         self.notify_panels(cx);
@@ -894,6 +1072,7 @@ impl WorkspaceShell {
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_workspace_state(window, cx);
         self.pending_dialog = None;
+        self.save_all_documents(cx);
         if !self.shared.documents.borrow().has_unsaved_changes() {
             return true;
         }

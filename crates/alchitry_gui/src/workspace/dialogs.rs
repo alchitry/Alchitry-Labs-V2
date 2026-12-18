@@ -7,9 +7,13 @@ use gpui_kit::{
     },
     *,
 };
-use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
-use super::{SmoothScrollExt, shell::WorkspaceShell};
+use super::{
+    SmoothScrollExt,
+    alchitry_dialog::AlchitryDialogOptions,
+    confirmation_dialog::{ConfirmationDialog, ConfirmationPrompt},
+    shell::WorkspaceShell,
+};
 
 impl WorkspaceShell {
     pub(super) fn with_unsaved_confirmation(
@@ -20,40 +24,54 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
         continuation: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.save_all_documents(cx);
         if !self.shared.documents.borrow().has_unsaved_changes() {
             continuation(self, window, cx);
             return;
         }
-        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
+        if !allow_discard {
+            *self.shared.status.borrow_mut() =
+                format!("Could not save changes before you {operation}; operation cancelled.");
+            cx.notify();
             return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let result = AsyncMessageDialog::new()
-                .set_level(MessageLevel::Warning)
-                .set_title("Unsaved changes")
-                .set_description(format!("Save your changes before you {operation}?"))
-                .set_buttons(MessageButtons::YesNoCancel)
-                .show()
-                .await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                if !shell.dialog_is_current(dialog_id, project_revision) {
-                    return;
-                }
-                shell.finish_dialog(dialog_id);
-                let proceed = match result {
-                    MessageDialogResult::Yes => {
-                        shell.save_all(cx);
-                        !shell.shared.documents.borrow().has_unsaved_changes()
-                    }
-                    MessageDialogResult::No => allow_discard,
-                    _ => false,
-                };
-                if proceed {
+        }
+        let project_revision = self.project_revision;
+        self.open_confirmation_dialog(
+            "Could not save changes",
+            ConfirmationPrompt::new(
+                format!("Could not save your changes before you {operation}. Continue anyway?"),
+                "Continue Anyway",
+                "Cancel",
+            ),
+            window,
+            cx,
+            move |shell, confirmed, window, cx| {
+                if shell.project_revision == project_revision && confirmed {
                     continuation(shell, window, cx);
                 }
-            });
-        })
-        .detach();
+            },
+        );
+    }
+
+    pub(super) fn open_confirmation_dialog(
+        &mut self,
+        title: impl Into<String>,
+        prompt: ConfirmationPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_choice: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let title = title.into();
+        let shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new(title),
+            window,
+            cx,
+            move |window, cx| {
+                ConfirmationDialog::new(shell, main_window, prompt, on_choice, window, cx)
+            },
+        );
     }
 
     pub(super) fn begin_dialog(&mut self) -> Option<(u64, u64)> {

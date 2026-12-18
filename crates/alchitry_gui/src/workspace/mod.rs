@@ -2,6 +2,7 @@ mod actions;
 mod alchitry_dialog;
 mod board_workflows;
 mod component_library_window;
+mod confirmation_dialog;
 mod dialogs;
 mod dock_skin;
 mod editor;
@@ -33,7 +34,7 @@ pub(crate) use component_library_window::warm_component_catalog;
 pub(crate) use dock_skin::{AlchitryDockRenderer, sash_handle_appearance};
 #[cfg(test)]
 pub(crate) use editor::code_gutter_style;
-pub(crate) use editor::{DocumentChanged, EditorTabPanel, EmptyEditorPanel};
+pub(crate) use editor::{DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel};
 pub(crate) use editor_chrome::EditorChrome;
 #[cfg(test)]
 pub(crate) use editor_chrome::band_side_strips;

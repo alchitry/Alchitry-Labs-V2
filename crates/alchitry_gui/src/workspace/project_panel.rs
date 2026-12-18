@@ -478,17 +478,7 @@ impl ProjectPanel {
             }
             TreeNode::File(file) => {
                 let id = file.id;
-                let is_dirty = self
-                    .shared
-                    .documents
-                    .borrow()
-                    .get(id)
-                    .is_some_and(|document| document.dirty);
-                let label = if is_dirty {
-                    format!("{} *", file.name)
-                } else {
-                    file.name.clone()
-                };
+                let label = file.name.clone();
                 let is_active = active_file == Some(id);
                 let severity = file_severities.get(&id).copied();
                 let default_color = cx.theme().foreground;

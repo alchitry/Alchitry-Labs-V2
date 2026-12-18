@@ -69,15 +69,22 @@ pub(crate) struct EditorTabPanel {
     pub(crate) title_hovered: Rc<Cell<bool>>,
     _subscription: Subscription,
     _cursor_observer: Subscription,
+    _focus_out_subscription: Subscription,
     #[cfg(test)]
     render_count: std::cell::Cell<usize>,
 }
 
 impl EventEmitter<PanelEvent> for EditorTabPanel {}
 impl EventEmitter<DocumentChanged> for EditorTabPanel {}
+impl EventEmitter<DocumentFocusLost> for EditorTabPanel {}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DocumentChanged {
+    pub(crate) file: FileId,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DocumentFocusLost {
     pub(crate) file: FileId,
 }
 
@@ -132,15 +139,12 @@ impl Panel for EditorTabPanel {
             .borrow()
             .get(self.file)
             .map(|document| {
-                format!(
-                    "{}{}",
-                    document
-                        .path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                    if document.dirty { " *" } else { "" }
-                )
+                document
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
             })
             .unwrap_or_else(|| "Untitled".to_owned());
         let entity_id = cx.entity_id();
@@ -314,6 +318,11 @@ impl EditorTabPanel {
         let cursor_observer = cx.observe(&editor, move |this, _, cx| {
             this.update_bracket_highlights(cx);
         });
+        let editor_focus_handle = editor.focus_handle(cx);
+        let focus_out_subscription =
+            cx.on_focus_out(&editor_focus_handle, window, |this, _, _, cx| {
+                cx.emit(DocumentFocusLost { file: this.file })
+            });
         let initial_revision = document.revision;
         let smooth_scroll = SmoothEditorScroll::new(&editor);
         let mut panel = Self {
@@ -341,6 +350,7 @@ impl EditorTabPanel {
             title_hovered: Rc::new(Cell::new(false)),
             _subscription: subscription,
             _cursor_observer: cursor_observer,
+            _focus_out_subscription: focus_out_subscription,
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
         };

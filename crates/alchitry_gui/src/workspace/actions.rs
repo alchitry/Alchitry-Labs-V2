@@ -92,8 +92,8 @@ impl WorkspaceShell {
         self.begin_create_project(window, cx);
     }
 
-    fn on_save_files(&mut self, _: &SaveFiles, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_all(cx);
+    fn on_save_files(&mut self, _: &SaveFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_all(window, cx);
     }
 
     fn on_save_project_copy(
