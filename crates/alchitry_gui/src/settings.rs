@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -9,7 +10,7 @@ use alchitry_build::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ToolSettings {
     #[serde(default)]
@@ -27,6 +28,10 @@ pub(crate) struct ToolSettings {
     pub build_log_line_wrap: bool,
     pub editor_scrollbar: ScrollbarStyle,
     pub build_log_scrollbar: ScrollbarStyle,
+    #[serde(default)]
+    pub layout: WorkspaceLayout,
+    #[serde(default)]
+    pub editor_layouts: BTreeMap<PathBuf, EditorLayout>,
 }
 
 impl Default for ToolSettings {
@@ -44,8 +49,116 @@ impl Default for ToolSettings {
             build_log_line_wrap: true,
             editor_scrollbar: ScrollbarStyle::Minimap,
             build_log_scrollbar: ScrollbarStyle::Minimap,
+            layout: WorkspaceLayout::default(),
+            editor_layouts: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SavedWindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedWindowBounds {
+    pub mode: SavedWindowMode,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for SavedWindowBounds {
+    fn default() -> Self {
+        Self {
+            mode: SavedWindowMode::Windowed,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct WorkspaceLayout {
+    pub window: Option<SavedWindowBounds>,
+    pub project_panel_width: Option<f32>,
+    pub output_panel_height: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SavedPaneAxis {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SavedPane {
+    Split {
+        #[serde(default)]
+        axis: SavedPaneAxis,
+        #[serde(default)]
+        children: Vec<SavedPaneChild>,
+    },
+    Tabs {
+        #[serde(default)]
+        tabs: Vec<SavedTab>,
+        #[serde(default)]
+        active: usize,
+    },
+}
+
+impl Default for SavedPane {
+    fn default() -> Self {
+        Self::Tabs {
+            tabs: Vec::new(),
+            active: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedPaneChild {
+    pub pane: SavedPane,
+    pub size: Option<f32>,
+}
+
+impl Default for SavedPaneChild {
+    fn default() -> Self {
+        Self {
+            pane: SavedPane::default(),
+            size: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SavedTab {
+    File {
+        #[serde(default)]
+        path: PathBuf,
+    },
+    SerialTerminal,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct EditorLayout {
+    pub center: SavedPane,
+    pub active_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +356,36 @@ impl SettingsStore {
         }
     }
 
+    pub fn set_workspace_layout(&mut self, layout: WorkspaceLayout) {
+        if self.settings.layout == layout {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.layout = layout;
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn set_editor_layout(&mut self, project: PathBuf, layout: Option<EditorLayout>) {
+        if self.settings.editor_layouts.get(&project) == layout.as_ref() {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        if let Some(layout) = layout {
+            updated.editor_layouts.insert(project, layout);
+        } else {
+            updated.editor_layouts.remove(&project);
+        }
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn editor_layout(&self, project: &Path) -> Option<&EditorLayout> {
+        self.settings.editor_layouts.get(project)
+    }
+
     pub fn default_workspace(&self) -> PathBuf {
         self.settings
             .workspace
@@ -328,11 +471,12 @@ impl SettingsStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{collections::BTreeMap, fs, path::PathBuf};
 
     use super::{
-        Artix7Backend, Ice40Backend, LineWrapTarget, ScrollbarStyle, SettingsStore, ThemeMode,
-        ToolSettings,
+        Artix7Backend, EditorLayout, Ice40Backend, LineWrapTarget, SavedPane, SavedPaneAxis,
+        SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle,
+        SettingsStore, ThemeMode, ToolSettings, WorkspaceLayout,
     };
 
     #[test]
@@ -377,6 +521,44 @@ mod tests {
             build_log_line_wrap: false,
             editor_scrollbar: ScrollbarStyle::Minimal,
             build_log_scrollbar: ScrollbarStyle::Minimap,
+            layout: WorkspaceLayout {
+                window: Some(SavedWindowBounds {
+                    mode: SavedWindowMode::Maximized,
+                    x: 50.0,
+                    y: 75.0,
+                    width: 1200.0,
+                    height: 800.0,
+                }),
+                project_panel_width: Some(300.0),
+                output_panel_height: Some(240.0),
+            },
+            editor_layouts: BTreeMap::from([(
+                root.join("demo/demo.alp"),
+                EditorLayout {
+                    center: SavedPane::Split {
+                        axis: SavedPaneAxis::Horizontal,
+                        children: vec![
+                            SavedPaneChild {
+                                pane: SavedPane::Tabs {
+                                    tabs: vec![SavedTab::File {
+                                        path: root.join("demo/source/top.luc"),
+                                    }],
+                                    active: 0,
+                                },
+                                size: Some(500.0),
+                            },
+                            SavedPaneChild {
+                                pane: SavedPane::Tabs {
+                                    tabs: vec![SavedTab::SerialTerminal],
+                                    active: 0,
+                                },
+                                size: Some(700.0),
+                            },
+                        ],
+                    },
+                    active_file: Some(root.join("demo/source/top.luc")),
+                },
+            )]),
         };
         store.update(saved.clone()).unwrap();
 
@@ -420,6 +602,8 @@ mod tests {
         assert!(store.line_wrap(LineWrapTarget::BuildLog));
         assert!(!store.settings().cu_open_source_build);
         assert!(!store.settings().au_pt_open_source_build);
+        assert_eq!(store.settings().layout, WorkspaceLayout::default());
+        assert!(store.settings().editor_layouts.is_empty());
         assert_eq!(
             store.settings().to_build_config().ice40_backend,
             Ice40Backend::IceCube
@@ -442,6 +626,50 @@ mod tests {
         );
         assert_eq!(reloaded.settings().theme, ThemeMode::Dark);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_and_editor_layout_setters_persist() {
+        let root = std::env::temp_dir().join(format!("alchitry-gui-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+        let project = root.join("Demo").join("Demo.alp");
+        let layout = WorkspaceLayout {
+            window: Some(SavedWindowBounds {
+                mode: SavedWindowMode::Windowed,
+                x: 25.0,
+                y: 40.0,
+                width: 1100.0,
+                height: 750.0,
+            }),
+            project_panel_width: Some(280.0),
+            output_panel_height: Some(210.0),
+        };
+        let editor_layout = EditorLayout {
+            center: SavedPane::Tabs {
+                tabs: vec![SavedTab::File {
+                    path: root.join("Demo").join("top.luc"),
+                }],
+                active: 0,
+            },
+            active_file: Some(root.join("Demo").join("top.luc")),
+        };
+
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        store.set_workspace_layout(layout.clone());
+        store.set_editor_layout(project.clone(), Some(editor_layout.clone()));
+        let reloaded = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(reloaded.settings().layout, layout);
+        assert_eq!(reloaded.editor_layout(&project), Some(&editor_layout));
+
+        store.set_editor_layout(project.clone(), None);
+        assert!(
+            SettingsStore::load_from(settings_path)
+                .editor_layout(&project)
+                .is_none()
+        );
         let _ = fs::remove_dir_all(root);
     }
 

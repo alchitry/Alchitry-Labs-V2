@@ -14,6 +14,7 @@ use alchitry_project::Language;
 use gpui_kit::{
     base::{
         Scrollbar, ScrollbarAxis, TestSupportExt,
+        dock::PanelInfo,
         input::{
             EditorScrollbarContext, EditorScrollbarRenderer, GutterDecoration,
             GutterDecorationCollection, InputEditorStyle, LineDecoration, LineDecorationCollection,
@@ -25,7 +26,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
-        dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
+        dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, TabGroup},
         input::{Editor, EditorState, GutterStyle, InputEvent, TabSize, default_context_menu},
     },
     *,
@@ -106,6 +107,14 @@ impl BasePanel for EditorTabPanel {
 
     fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
         self.tab_group = Some(group);
+    }
+
+    fn dump(&self, _: &App) -> PanelState {
+        let mut state = PanelState::new(self.panel_name());
+        if let Some(document) = self.shared.documents.borrow().get(self.file) {
+            state.info = PanelInfo::panel(serde_json::json!({"path": document.path}));
+        }
+        state
     }
 }
 

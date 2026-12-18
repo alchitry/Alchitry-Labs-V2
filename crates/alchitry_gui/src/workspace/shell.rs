@@ -9,18 +9,21 @@ use crate::{
     jobs::JobControl,
     language,
     project::ProjectSession,
-    settings::{LineWrapTarget, SettingsStore, ThemeMode},
+    settings::{
+        EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
+        SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode,
+    },
 };
 use alchitry_build::read_build_reports;
 use alchitry_diagnostics::FileId;
 use alchitry_library::{Template, list_templates};
 use gpui_kit::{
-    base::Placement,
+    base::{Placement, dock::PanelInfo},
     component::{
-        ActiveTheme, TitleBar,
+        ActiveTheme, ResizablePanelEvent, TitleBar,
         dock::{
             DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
-            PanelId, PanelStyle, panel_handle,
+            PanelId, PanelState, PanelStyle, panel_handle,
         },
         input::InputState,
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
@@ -69,6 +72,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) dialog_window_pending: bool,
     pub(crate) template_error: Option<String>,
     pub(crate) _dock_subscription: Subscription,
+    _horizontal_resize_subscription: Subscription,
+    _vertical_resize_subscription: Subscription,
     _keystroke_interceptor: Subscription,
     pub(crate) active_job: Option<JobControl>,
     pub(crate) active_job_is_build: bool,
@@ -178,6 +183,30 @@ impl WorkspaceShell {
         });
         let horizontal_resizable = cx.new(|_| ResizableState::default());
         let vertical_resizable = cx.new(|_| ResizableState::default());
+        let horizontal_resize_subscription = cx.subscribe_in(
+            &horizontal_resizable,
+            window,
+            |_, _, event: &ResizablePanelEvent, window, cx| {
+                if matches!(event, ResizablePanelEvent::Resized) {
+                    let shell = cx.entity().downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.save_panel_sizes(cx));
+                    });
+                }
+            },
+        );
+        let vertical_resize_subscription = cx.subscribe_in(
+            &vertical_resizable,
+            window,
+            |_, _, event: &ResizablePanelEvent, window, cx| {
+                if matches!(event, ResizablePanelEvent::Resized) {
+                    let shell = cx.entity().downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.save_panel_sizes(cx));
+                    });
+                }
+            },
+        );
         let dock_subscription =
             cx.subscribe_in(&dock_area, window, |_, _, event: &DockEvent, window, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
@@ -185,6 +214,7 @@ impl WorkspaceShell {
                     window.defer(cx, move |window, cx| {
                         let _ = shell.update(cx, |shell, cx| {
                             shell.reconcile_dock_layout(window, cx);
+                            shell.save_editor_layout(cx);
                         });
                     });
                 }
@@ -227,6 +257,8 @@ impl WorkspaceShell {
             displayed_frame_time: Duration::ZERO,
             displayed_frame_dropped: false,
             project_panel_cache_key: None,
+            _horizontal_resize_subscription: horizontal_resize_subscription,
+            _vertical_resize_subscription: vertical_resize_subscription,
         };
         let weak_shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -322,6 +354,194 @@ impl WorkspaceShell {
                 cx,
             );
         });
+    }
+
+    pub(crate) fn capture_editor_layout(&self, cx: &App) -> Option<EditorLayout> {
+        let center = capture_saved_pane(&self.dock_area.read(cx).dump(cx).center)?;
+        let active_file = self.shared.active_file.borrow().and_then(|file| {
+            self.shared
+                .documents
+                .borrow()
+                .get(file)
+                .map(|document| document.path.clone())
+        });
+        Some(EditorLayout {
+            center,
+            active_file,
+        })
+    }
+
+    fn save_editor_layout(&mut self, cx: &App) {
+        let project_path = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone());
+        if let Some(project_path) = project_path {
+            let layout = self.capture_editor_layout(cx);
+            self.settings_store.set_editor_layout(project_path, layout);
+        }
+    }
+
+    fn save_panel_sizes(&mut self, cx: &App) {
+        let mut layout = self.settings_store.settings().layout.clone();
+        if let Some(width) = self.horizontal_resizable.read(cx).sizes().first() {
+            layout.project_panel_width = Some(f32::from(*width));
+        }
+        if let Some(height) = self.vertical_resizable.read(cx).sizes().get(1) {
+            layout.output_panel_height = Some(f32::from(*height));
+        }
+        self.settings_store.set_workspace_layout(layout);
+    }
+
+    fn save_workspace_state(&mut self, window: &Window, cx: &App) {
+        let mut layout = self.settings_store.settings().layout.clone();
+        layout.window = Some(saved_window_bounds(window.window_bounds()));
+        if let Some(width) = self.horizontal_resizable.read(cx).sizes().first() {
+            layout.project_panel_width = Some(f32::from(*width));
+        }
+        if let Some(height) = self.vertical_resizable.read(cx).sizes().get(1) {
+            layout.output_panel_height = Some(f32::from(*height));
+        }
+        self.settings_store.set_workspace_layout(layout);
+        self.save_editor_layout(cx);
+    }
+
+    fn restore_saved_pane(
+        &mut self,
+        saved: &SavedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DockLayout> {
+        match saved {
+            SavedPane::Split { axis, children } => {
+                let mut restored = Vec::new();
+                for child in children {
+                    if let Some(pane) = self.restore_saved_pane(&child.pane, window, cx) {
+                        let size = child
+                            .size
+                            .filter(|size| size.is_finite() && *size > 0.0)
+                            .map(px);
+                        restored.push((pane, size));
+                    }
+                }
+                if restored.is_empty() {
+                    return None;
+                }
+                if restored.len() == 1 {
+                    return restored.pop().map(|(pane, _)| pane);
+                }
+                let mut split = match axis {
+                    SavedPaneAxis::Horizontal => DockLayout::h_split(),
+                    SavedPaneAxis::Vertical => DockLayout::v_split(),
+                };
+                for (pane, size) in restored {
+                    split = split.child(pane, size);
+                }
+                Some(split)
+            }
+            SavedPane::Tabs { tabs, active } => {
+                let mut panels = Vec::new();
+                let mut restored_active = None;
+                for (index, tab) in tabs.iter().enumerate() {
+                    let panel = match tab {
+                        SavedTab::File { path } => {
+                            let file = self
+                                .shared
+                                .documents
+                                .borrow()
+                                .iter()
+                                .find(|document| document.path.as_path() == path.as_path())
+                                .map(|document| document.id);
+                            file.and_then(|file| self.create_editor_panel(file, window, cx))
+                                .map(|panel| panel_handle(panel))
+                        }
+                        SavedTab::SerialTerminal => {
+                            let shell = cx.entity().downgrade();
+                            let panel = cx.new(|cx| SerialTerminalPanel::new(shell, window, cx));
+                            self.serial_terminals.push(panel.clone());
+                            Some(panel_handle(panel))
+                        }
+                    };
+                    if let Some(panel) = panel {
+                        if index == *active {
+                            restored_active = Some(panels.len());
+                        }
+                        panels.push(panel);
+                    }
+                }
+                if panels.is_empty() {
+                    return None;
+                }
+                let active = restored_active.unwrap_or_else(|| (*active).min(panels.len() - 1));
+                let mut group = DockLayout::tabs();
+                for panel in panels {
+                    group = group.panel_view(panel, cx);
+                }
+                Some(group.active_index(active))
+            }
+        }
+    }
+
+    pub(crate) fn restore_editor_layout(
+        &mut self,
+        layout: &EditorLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(center) = self.restore_saved_pane(&layout.center, window, cx) else {
+            self.reset_editor_tabs(window, cx);
+            return false;
+        };
+        let empty_panel = self.empty_editor_panel.clone();
+        self.dock_area.update(cx, |area, cx| {
+            area.set_center(center, window, cx);
+            let empty_id = PanelId::from(empty_panel.entity_id());
+            if area.panel(empty_id).is_some() {
+                area.remove_panel(empty_panel, window, cx);
+            }
+        });
+        self.prune_closed_editor_panels(cx);
+
+        let active = layout
+            .active_file
+            .as_deref()
+            .and_then(|path| {
+                self.shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|document| document.path.as_path() == path)
+                    .map(|document| document.id)
+            })
+            .filter(|file| {
+                self.editor_panels
+                    .iter()
+                    .any(|entry| entry.panel.read(cx).file == *file)
+            })
+            .or_else(|| {
+                self.editor_panels
+                    .first()
+                    .map(|entry| entry.panel.read(cx).file)
+            });
+        *self.shared.active_file.borrow_mut() = active;
+        if let Some(file) = active
+            && let Some(panel) = self
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == file)
+                .map(|entry| entry.panel.clone())
+        {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self.serial_terminals.first() {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn close_editor_panel(
@@ -445,6 +665,34 @@ impl WorkspaceShell {
         tree.find_panel_node(PanelId::from(self.empty_editor_panel.entity_id()))
     }
 
+    fn create_editor_panel(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorTabPanel>> {
+        let panel = EditorTabPanel::create(
+            self.shared.clone(),
+            file,
+            cx.entity().downgrade(),
+            window,
+            cx,
+        )?;
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &DocumentChanged, window, cx| {
+                this.sync_document_views(event.file, window, cx);
+                this.notify_panels(cx);
+            },
+        );
+        self.editor_panels.push(EditorTabEntry {
+            panel: panel.clone(),
+            _subscription: subscription,
+        });
+        Some(panel)
+    }
+
     pub(crate) fn open_file(
         &mut self,
         file: FileId,
@@ -481,22 +729,8 @@ impl WorkspaceShell {
             return Some(existing);
         }
 
-        let panel = EditorTabPanel::create(
-            self.shared.clone(),
-            file,
-            cx.entity().downgrade(),
-            window,
-            cx,
-        )?;
-        let subscription = cx.subscribe_in(
-            &panel,
-            window,
-            |this, _, event: &DocumentChanged, window, cx| {
-                this.sync_document_views(event.file, window, cx);
-                this.notify_panels(cx);
-            },
-        );
         let target_group = self.find_editor_target_group(window, cx);
+        let panel = self.create_editor_panel(file, window, cx)?;
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
         let panel_id = PanelId::from(panel.entity_id());
@@ -529,10 +763,6 @@ impl WorkspaceShell {
                     cx,
                 );
             }
-        });
-        self.editor_panels.push(EditorTabEntry {
-            panel: panel.clone(),
-            _subscription: subscription,
         });
         panel.read(cx).editor.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -633,23 +863,9 @@ impl WorkspaceShell {
         let Some(source_node) = source_node else {
             return;
         };
-        let Some(panel) = EditorTabPanel::create(
-            self.shared.clone(),
-            file,
-            cx.entity().downgrade(),
-            window,
-            cx,
-        ) else {
+        let Some(panel) = self.create_editor_panel(file, window, cx) else {
             return;
         };
-        let subscription = cx.subscribe_in(
-            &panel,
-            window,
-            |this, _, event: &DocumentChanged, window, cx| {
-                this.sync_document_views(event.file, window, cx);
-                this.notify_panels(cx);
-            },
-        );
         let panel_id = PanelId::from(panel.entity_id());
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(
@@ -670,16 +886,13 @@ impl WorkspaceShell {
                 cx,
             );
         });
-        self.editor_panels.push(EditorTabEntry {
-            panel: panel.clone(),
-            _subscription: subscription,
-        });
         *self.shared.active_file.borrow_mut() = Some(file);
         panel.read(cx).editor.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
     pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_workspace_state(window, cx);
         self.pending_dialog = None;
         if !self.shared.documents.borrow().has_unsaved_changes() {
             return true;
@@ -710,6 +923,9 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.shared.session.borrow().is_some() {
+            self.save_workspace_state(window, cx);
+        }
         self.project_revision = self.project_revision.wrapping_add(1);
         self.pending_dialog = None;
         let documents = std::mem::take(&mut session.documents);
@@ -751,11 +967,18 @@ impl WorkspaceShell {
         *self.shared.session.borrow_mut() = Some(session);
         self.reset_editor_tabs(window, cx);
         if open_initial_file {
-            self.settings_store.set_last_project(Some(project_path));
+            self.settings_store
+                .set_last_project(Some(project_path.clone()));
             self.project_panel
                 .update(cx, |panel, _| panel.reset_scroll());
         }
-        if let Some(file) = active_file {
+        let restored_layout = open_initial_file
+            && self
+                .settings_store
+                .editor_layout(&project_path)
+                .cloned()
+                .is_some_and(|layout| self.restore_editor_layout(&layout, window, cx));
+        if !restored_layout && let Some(file) = active_file {
             self.open_file(file, window, cx);
         }
         #[cfg(not(test))]
@@ -864,14 +1087,28 @@ impl Render for WorkspaceShell {
                                     .with_handle_appearance(sash_handle_appearance())
                                     .child(
                                         resizable_panel()
-                                            .size(px(260.))
+                                            .size(px(self
+                                                .settings_store
+                                                .settings()
+                                                .layout
+                                                .project_panel_width
+                                                .unwrap_or(260.)))
                                             .fixed()
                                             .child(project_panel),
                                     )
                                     .child(resizable_panel().child(dock_area)),
                             ),
                         )
-                        .child(resizable_panel().size(px(220.)).child(output_dock_area)),
+                        .child(
+                            resizable_panel()
+                                .size(px(self
+                                    .settings_store
+                                    .settings()
+                                    .layout
+                                    .output_panel_height
+                                    .unwrap_or(220.)))
+                                .child(output_dock_area),
+                        ),
                 )
                 .into_any_element()
         });
@@ -984,6 +1221,87 @@ impl Render for WorkspaceShell {
     }
 }
 
+fn capture_saved_pane(state: &PanelState) -> Option<SavedPane> {
+    match state.panel_name.as_str() {
+        "StackPanel" => {
+            let axis = match state.info.axis()? {
+                Axis::Horizontal => SavedPaneAxis::Horizontal,
+                Axis::Vertical => SavedPaneAxis::Vertical,
+            };
+            let mut children = state
+                .children
+                .iter()
+                .enumerate()
+                .filter_map(|(index, child)| {
+                    let pane = capture_saved_pane(child)?;
+                    let size = state
+                        .info
+                        .sizes()
+                        .and_then(|sizes| sizes.get(index))
+                        .map(|size| f32::from(*size))
+                        .filter(|size| size.is_finite() && *size > 0.0);
+                    Some(SavedPaneChild { pane, size })
+                })
+                .collect::<Vec<_>>();
+            match children.len() {
+                0 => None,
+                1 => children.pop().map(|child| child.pane),
+                _ => Some(SavedPane::Split { axis, children }),
+            }
+        }
+        "TabPanel" => {
+            let active_index = state.info.active_index().unwrap_or_default();
+            let tabs = state
+                .children
+                .iter()
+                .enumerate()
+                .filter_map(|(index, child)| Some((index, capture_saved_tab(child)?)))
+                .collect::<Vec<_>>();
+            if tabs.is_empty() {
+                return None;
+            }
+            let active = tabs
+                .iter()
+                .position(|(index, _)| *index == active_index)
+                .unwrap_or_else(|| active_index.min(tabs.len() - 1));
+            Some(SavedPane::Tabs {
+                tabs: tabs.into_iter().map(|(_, tab)| tab).collect(),
+                active,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn capture_saved_tab(state: &PanelState) -> Option<SavedTab> {
+    match state.panel_name.as_str() {
+        "EditorTabPanel" => {
+            let PanelInfo::Panel(info) = &state.info else {
+                return None;
+            };
+            let path = info.get("path")?.as_str()?;
+            Some(SavedTab::File { path: path.into() })
+        }
+        "SerialTerminalPanel" => Some(SavedTab::SerialTerminal),
+        _ => None,
+    }
+}
+
+fn saved_window_bounds(bounds: WindowBounds) -> SavedWindowBounds {
+    let (mode, bounds) = match bounds {
+        WindowBounds::Windowed(bounds) => (SavedWindowMode::Windowed, bounds),
+        WindowBounds::Maximized(bounds) => (SavedWindowMode::Maximized, bounds),
+        WindowBounds::Fullscreen(bounds) => (SavedWindowMode::Fullscreen, bounds),
+    };
+    SavedWindowBounds {
+        mode,
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
+}
+
 pub(crate) fn run() {
     application()
         .with_assets(language::theme::LabsAssets)
@@ -994,6 +1312,28 @@ pub(crate) fn run() {
             register_menus(cx);
             let mut window_options = TitleBar::window_options();
             window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
+            if let Some(saved) = SettingsStore::load_default()
+                .settings()
+                .layout
+                .window
+                .clone()
+            {
+                let bounds = Bounds::new(
+                    point(px(saved.x), px(saved.y)),
+                    Size::new(px(saved.width), px(saved.height)),
+                );
+                let visible = cx.displays().iter().any(|display| {
+                    let intersection = bounds.intersect(&display.bounds());
+                    intersection.size.width > px(0.) && intersection.size.height > px(0.)
+                });
+                if saved.width >= 800. && saved.height >= 600. && visible {
+                    window_options.window_bounds = Some(match saved.mode {
+                        SavedWindowMode::Windowed => WindowBounds::Windowed(bounds),
+                        SavedWindowMode::Maximized => WindowBounds::Maximized(bounds),
+                        SavedWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
+                    });
+                }
+            }
             open_window(window_options, cx, |window, cx| {
                 let shell = cx.new(|cx| WorkspaceShell::new(window, cx));
                 let weak_shell = shell.downgrade();

@@ -21,7 +21,7 @@ use crate::{
     jobs::{JobEvent, JobHandle},
     language,
     project::ProjectSession,
-    settings::{ScrollbarStyle, SettingsStore, ThemeMode},
+    settings::{EditorLayout, SavedPane, SavedTab, ScrollbarStyle, SettingsStore, ThemeMode},
     svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
     workspace::{BuildState, SplitEditorRight, WorkspaceShell, code_gutter_style},
 };
@@ -333,6 +333,137 @@ fn tab_group_panels(node: &PaneNode, target: PanelId) -> Option<Vec<PanelId>> {
             .iter()
             .find_map(|child| tab_group_panels(child, target)),
     }
+}
+
+fn saved_tab_groups(pane: &SavedPane) -> Vec<Vec<PathBuf>> {
+    match pane {
+        SavedPane::Split { children, .. } => children
+            .iter()
+            .flat_map(|child| saved_tab_groups(&child.pane))
+            .collect(),
+        SavedPane::Tabs { tabs, .. } => vec![
+            tabs.iter()
+                .filter_map(|tab| match tab {
+                    SavedTab::File { path } => Some(path.clone()),
+                    SavedTab::SerialTerminal => None,
+                })
+                .collect(),
+        ],
+    }
+}
+
+#[gpui_kit::test]
+fn editor_layout_capture_and_restore_preserves_split_tabs_and_active_file(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let file = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx)
+            });
+            shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .filter(|document| document.language == Language::Lucid && !document.read_only)
+                .map(|document| (document.id, document.path.clone()))
+                .next()
+        })
+        .unwrap();
+    let file = file.expect("project should contain an editable Lucid file");
+
+    let saved = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_file(file.0, window, cx);
+                shell.on_split_editor_right(&SplitEditorRight, window, cx);
+            });
+            window.render_frame(cx);
+            shell
+                .read(cx)
+                .capture_editor_layout(cx)
+                .expect("editor layout should contain the open files")
+        })
+        .unwrap();
+    let saved_groups = saved_tab_groups(&saved.center);
+    assert_eq!(saved_groups.len(), 2, "saved layout: {:?}", saved.center);
+    assert_eq!(saved.active_file.as_deref(), Some(file.1.as_path()));
+
+    let restored = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.reset_editor_tabs(window, cx);
+                assert!(shell.restore_editor_layout(&saved, window, cx));
+            });
+            window.render_frame(cx);
+            shell
+                .read(cx)
+                .capture_editor_layout(cx)
+                .expect("restored editor layout should contain the open files")
+        })
+        .unwrap();
+    let restored_groups = saved_tab_groups(&restored.center);
+    assert_eq!(restored_groups.len(), 2);
+    assert_eq!(restored_groups, saved_groups);
+    assert_eq!(restored.active_file, saved.active_file);
+}
+
+#[gpui_kit::test]
+fn editor_layout_restore_skips_missing_files(cx: &mut TestAppContext) {
+    let (directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let existing = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx)
+            });
+            shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|document| document.language == Language::Lucid && !document.read_only)
+                .map(|document| document.path.clone())
+                .unwrap()
+        })
+        .unwrap();
+    let missing = directory.0.join("removed.luc");
+    let layout = EditorLayout {
+        center: SavedPane::Tabs {
+            tabs: vec![
+                SavedTab::File {
+                    path: missing.clone(),
+                },
+                SavedTab::File {
+                    path: existing.clone(),
+                },
+            ],
+            active: 0,
+        },
+        active_file: Some(missing),
+    };
+
+    let restored = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.reset_editor_tabs(window, cx);
+                assert!(shell.restore_editor_layout(&layout, window, cx));
+            });
+            window.render_frame(cx);
+            shell
+                .read(cx)
+                .capture_editor_layout(cx)
+                .expect("remaining file should be restored")
+        })
+        .unwrap();
+    assert_eq!(
+        saved_tab_groups(&restored.center),
+        vec![vec![existing.clone()]]
+    );
+    assert_eq!(restored.active_file, Some(existing));
 }
 
 #[gpui_kit::test]
