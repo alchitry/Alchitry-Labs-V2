@@ -17,7 +17,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{SmoothScrollExt, SmoothScrollHandle, editor::EditorTabPanel};
+use super::{SerialTerminalPanel, SmoothScrollExt, SmoothScrollHandle, editor::EditorTabPanel};
 
 const TAB_SELECTOR: &str = "dock-tab";
 
@@ -261,14 +261,24 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                             .on_hover({
                                 let panel = panel.clone();
                                 move |is_hovered, window, cx| {
-                                    let Some(tab) = PanelHandle::of(&panel).and_then(|handle| {
-                                        handle.view().downcast::<EditorTabPanel>().ok()
-                                    }) else {
+                                    let changed = if let Some(tab) = PanelHandle::of(&panel)
+                                        .and_then(|handle| {
+                                            handle.view().downcast::<EditorTabPanel>().ok()
+                                        }) {
+                                        tab.update(cx, |tab, _| {
+                                            tab.title_hovered.replace(*is_hovered)
+                                        }) != *is_hovered
+                                    } else if let Some(tab) =
+                                        PanelHandle::of(&panel).and_then(|handle| {
+                                            handle.view().downcast::<SerialTerminalPanel>().ok()
+                                        })
+                                    {
+                                        tab.update(cx, |tab, _| {
+                                            tab.title_hovered.replace(*is_hovered)
+                                        }) != *is_hovered
+                                    } else {
                                         return;
                                     };
-                                    let changed = tab.update(cx, |tab, _| {
-                                        tab.title_hovered.replace(*is_hovered)
-                                    }) != *is_hovered;
                                     if changed {
                                         window.refresh();
                                     }

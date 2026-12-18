@@ -331,19 +331,19 @@ impl WorkspaceShell {
                                     },
                                 )),
                             )
-                        .child(
-                            toolbar_action_button(
-                                cx,
-                                "serial-terminal",
-                                Icon::default().path("alchitry/icons/terminal.svg"),
-                                "Serial Terminal",
-                            )
+                            .child(
+                                toolbar_action_button(
+                                    cx,
+                                    "serial-terminal",
+                                    Icon::default().path("alchitry/icons/terminal.svg"),
+                                    "Serial Terminal",
+                                )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        // TODO: Launch serial terminal
+                                        this.open_serial_terminal(window, cx);
                                     },
                                 )),
-                        ),
+                            ),
                     )
                     .child(
                         div()

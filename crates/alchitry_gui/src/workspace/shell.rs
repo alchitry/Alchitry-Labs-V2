@@ -32,7 +32,7 @@ use gpui_kit::{
 use super::{
     AlchitryDockRenderer, BuildState, DocumentChanged, EditorTabPanel, EmptyEditorPanel,
     FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel, RenderTimeRecorder,
-    SharedWorkspace, SmoothScrollHandle,
+    SerialTerminalPanel, SharedWorkspace, SmoothScrollHandle,
     actions::{register_keybindings, register_menus},
     sash_handle_appearance,
 };
@@ -55,6 +55,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) project_panel: Entity<ProjectPanel>,
     pub(crate) empty_editor_panel: Entity<EmptyEditorPanel>,
     pub(crate) editor_panels: Vec<EditorTabEntry>,
+    pub(crate) serial_terminals: Vec<Entity<SerialTerminalPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
     pub(crate) shared: SharedWorkspace,
@@ -200,6 +201,7 @@ impl WorkspaceShell {
             project_panel,
             empty_editor_panel,
             editor_panels: Vec::new(),
+            serial_terminals: Vec::new(),
             summary_panel,
             output_panel,
             shared,
@@ -272,12 +274,17 @@ impl WorkspaceShell {
         self.empty_editor_panel.update(cx, |_, cx| cx.notify());
         self.summary_panel.update(cx, |_, cx| cx.notify());
         self.output_panel.update(cx, |_, cx| cx.notify());
+        for panel in &self.serial_terminals {
+            panel.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub(crate) fn prune_closed_editor_panels(&mut self, cx: &App) {
         let area = self.dock_area.read(cx);
         self.editor_panels
             .retain(|entry| area.panel(PanelId::from(entry.panel.entity_id())).is_some());
+        self.serial_terminals
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
     }
 
     fn reconcile_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -293,13 +300,16 @@ impl WorkspaceShell {
                 .last()
                 .map(|entry| entry.panel.read(cx).file);
         }
-        if self.editor_panels.is_empty() {
+        if self.editor_panels.is_empty() && self.serial_terminals.is_empty() {
             self.ensure_editor_placeholder(window, cx);
         }
         cx.notify();
     }
 
     fn ensure_editor_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor_panels.is_empty() || !self.serial_terminals.is_empty() {
+            return;
+        }
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         if self.dock_area.read(cx).panel(empty_id).is_some() {
             return;
@@ -325,6 +335,26 @@ impl WorkspaceShell {
             .iter()
             .find(|entry| entry.panel.entity_id() == panel_id)
             .map(|entry| entry.panel.clone())
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_serial_terminal(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .serial_terminals
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
         else {
             return;
         };
@@ -396,6 +426,19 @@ impl WorkspaceShell {
         }
         if let Some(entry) = self.editor_panels.last()
             && let Some(node) = tree.find_panel_node(PanelId::from(entry.panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(focused) = self
+            .serial_terminals
+            .iter()
+            .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+            && let Some(node) = tree.find_panel_node(PanelId::from(focused.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(panel) = self.serial_terminals.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
         {
             return Some(node);
         }
@@ -494,6 +537,58 @@ impl WorkspaceShell {
         panel.read(cx).editor.focus_handle(cx).focus(window, cx);
         cx.notify();
         Some(panel)
+    }
+
+    pub(crate) fn open_serial_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_closed_editor_panels(cx);
+        if let Some(panel) = self.serial_terminals.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let shell = cx.entity().downgrade();
+        let panel = cx.new(|cx| SerialTerminalPanel::new(shell, window, cx));
+        let target_group = self.find_editor_target_group(window, cx);
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.serial_terminals.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     fn sync_document_views(&mut self, file: FileId, window: &mut Window, cx: &mut Context<Self>) {
