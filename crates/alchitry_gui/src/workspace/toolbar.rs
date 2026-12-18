@@ -300,10 +300,10 @@ impl WorkspaceShell {
                                     },
                                 )),
                             )
-                            .child(div().when(
+                            .when(
                                 current_board.is_none_or(BoardHardwareExt::supports_ram_loading),
-                                |container| {
-                                    container.child(
+                                |toolbar| {
+                                    toolbar.child(
                                         toolbar_action_button(
                                             cx,
                                             "load-ram",
@@ -317,7 +317,7 @@ impl WorkspaceShell {
                                         ),
                                     )
                                 },
-                            ))
+                            )
                             .child(
                                 toolbar_action_button(
                                     cx,

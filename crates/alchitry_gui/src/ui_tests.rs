@@ -115,7 +115,10 @@ fn ram_button_visible_for_board(cx: &mut TestAppContext, board: Board) -> bool {
             open_project_for_ui_test(shell, path, window, cx)
         });
         window.render_frame(cx);
-        !window.find_all("load-ram").is_empty()
+        window.try_find("load-ram").is_some_and(|button| {
+            let size = button.bounds().size;
+            size.width > px(0.) && size.height > px(0.)
+        })
     })
     .unwrap()
 }
