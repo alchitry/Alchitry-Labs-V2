@@ -350,7 +350,7 @@ impl WorkspaceShell {
                 matches!(document.language, Language::Lucid | Language::SystemVerilog)
                     && declared_module_names(&document.text)
                         .iter()
-                        .any(|name| name == &module_name)
+                        .any(|name| name == module_name)
             })
         {
             return Err(format!(

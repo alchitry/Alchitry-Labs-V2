@@ -159,6 +159,7 @@ impl TreeViewState {
         self.collapsed.contains(key)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_checked(&self, key: &str) -> bool {
         self.checked_leaves.contains(key)
     }

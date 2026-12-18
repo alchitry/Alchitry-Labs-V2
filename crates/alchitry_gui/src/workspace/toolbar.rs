@@ -128,7 +128,6 @@ impl WorkspaceShell {
             current_board.filter(|board| board.family() == FpgaFamily::Artix7)
         {
             let view = view.clone();
-            let project_open = project_open;
             component_library_button
                 .dropdown_menu(move |menu, window, _cx| {
                     menu.item(PopupMenuItem::new("Component Library").on_click(

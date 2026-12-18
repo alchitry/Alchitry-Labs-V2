@@ -26,7 +26,7 @@ pub fn run(
 ) -> Result<ExitStatus, BuildError> {
     run_split(command, cancelled, &mut |stream, line| match stream {
         OutputStream::Stdout => output(line),
-        OutputStream::Stderr => output(&line),
+        OutputStream::Stderr => output(line),
     })
 }
 
