@@ -7,6 +7,7 @@ mod dock_skin;
 mod editor;
 mod editor_chrome;
 mod frame_rate;
+mod ip_workflows;
 mod job_workflows;
 mod minimap;
 mod new_file_dialog;

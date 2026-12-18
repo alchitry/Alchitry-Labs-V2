@@ -276,6 +276,10 @@ impl WorkspaceShell {
                 self.active_job_is_build = false;
             }
         }
+        if terminal && self.external_tool_running {
+            self.external_tool_running = false;
+            window.activate_window();
+        }
         if terminal && self.refresh_project_after_job {
             self.refresh_project_after_job = false;
             let status = self.shared.status.borrow().clone();

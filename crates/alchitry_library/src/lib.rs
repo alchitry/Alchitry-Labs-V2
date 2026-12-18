@@ -490,6 +490,18 @@ pub fn resolve_board_names(names: &[String]) -> Vec<Board> {
     boards
 }
 
+pub fn mig_project(board: Board) -> Option<&'static str> {
+    match board {
+        Board::Au => Some(include_str!("../library/cores/mig.prj")),
+        Board::AuPlus => Some(include_str!("../library/cores/mig_plus.prj")),
+        Board::AuV2T35 => Some(include_str!("../library/cores/mig_au_v2_35t.prj")),
+        Board::AuV2T50 => Some(include_str!("../library/cores/mig_au_v2_50t.prj")),
+        Board::PtV2T100 => Some(include_str!("../library/cores/mig_pt_v2_100t.prj")),
+        Board::PtV2T200 => Some(include_str!("../library/cores/mig_pt_v2_200t.prj")),
+        Board::Cu | Board::CuV2 => None,
+    }
+}
+
 fn materialize_template(
     template: &Template,
     name: &str,

@@ -72,6 +72,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) active_job: Option<JobControl>,
     pub(crate) active_job_is_build: bool,
     pub(crate) refresh_project_after_job: bool,
+    pub(crate) external_tool_running: bool,
     pub(crate) pending_dialog: Option<u64>,
     pub(crate) next_dialog_id: u64,
     pub(crate) project_revision: u64,
@@ -216,6 +217,7 @@ impl WorkspaceShell {
             active_job: None,
             active_job_is_build: false,
             refresh_project_after_job: false,
+            external_tool_running: false,
             pending_dialog: None,
             next_dialog_id: 0,
             project_revision: 0,
@@ -256,7 +258,7 @@ impl WorkspaceShell {
     }
 
     fn dialog_modal_blocked(&self) -> bool {
-        self.dialog_window.is_some() || self.dialog_window_pending
+        self.dialog_window.is_some() || self.dialog_window_pending || self.external_tool_running
     }
 
     pub(super) fn notify_panels(&self, cx: &mut Context<Self>) {

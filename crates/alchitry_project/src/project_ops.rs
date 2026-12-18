@@ -17,6 +17,13 @@ pub enum NewFileKind {
     PythonTest,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IpCoreScan {
+    pub found: Vec<String>,
+    pub missing_stub: Vec<String>,
+    pub missing_xci: Vec<String>,
+}
+
 impl NewFileKind {
     fn extension(self) -> &'static str {
         match self {
@@ -165,6 +172,113 @@ pub fn set_project_board(project_path: impl AsRef<Path>, board: Board) -> io::Re
     let mut json = read_project_json(&project_path)?;
     project_data_mut(&mut json)?.insert("board".to_owned(), Value::String(board.name().to_owned()));
     write_project_json(&project_path, &json)
+}
+
+pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCoreScan> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?;
+    let cores_dir = project_root.join("cores");
+    let mut json = read_project_json(&project_path)?;
+    let mut scan = IpCoreScan::default();
+    let mut cores = Vec::new();
+
+    let core_entries = match fs::read_dir(&cores_dir) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(core_entries) = core_entries {
+        let mut core_directories = Vec::new();
+        for entry in core_entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(
+                name.as_str(),
+                "managed_ip_project" | ".Xil" | "ip_user_files"
+            ) || !entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            core_directories.push((name, entry.path()));
+        }
+        core_directories.sort_by(|left, right| left.0.cmp(&right.0));
+
+        for (name, directory) in core_directories {
+            let mut files = Vec::new();
+            collect_core_files(&directory, &mut files)?;
+            files.sort();
+            let xci = files.iter().find(|path| {
+                path.extension().and_then(|extension| extension.to_str()) == Some("xci")
+            });
+            let Some(xci) = xci else {
+                scan.missing_xci.push(name);
+                continue;
+            };
+            let expected_stub = format!("{name}_stub.v");
+            let stub = files
+                .iter()
+                .find(|path| {
+                    path.file_name().and_then(|file| file.to_str()) == Some(&expected_stub)
+                })
+                .or_else(|| {
+                    files.iter().find(|path| {
+                        path.file_name()
+                            .and_then(|file| file.to_str())
+                            .is_some_and(|file| file.ends_with("_stub.v"))
+                    })
+                });
+            let relative_path = |path: &Path| -> io::Result<String> {
+                let relative = path.strip_prefix(project_root).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "IP core file is outside the project directory.",
+                    )
+                })?;
+                Ok(relative.to_string_lossy().replace('\\', "/"))
+            };
+            let xci_path = relative_path(xci)?;
+            let stub_reference = match stub {
+                Some(stub) => serde_json::json!({
+                    "type": "DiskFile",
+                    "path": relative_path(stub)?
+                }),
+                None => {
+                    scan.missing_stub.push(name.clone());
+                    Value::Null
+                }
+            };
+            scan.found.push(name.clone());
+            cores.push(serde_json::json!({
+                "name": name,
+                "stub": stub_reference,
+                "files": [{"type": "DiskFile", "path": xci_path}]
+            }));
+        }
+    }
+
+    project_data_mut(&mut json)?.insert("ipCores".to_owned(), Value::Array(cores));
+    write_project_json(&project_path, &json)?;
+    Ok(scan)
+}
+
+fn collect_core_files(directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_core_files(&path, files)?;
+        } else if file_type.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn normalize_component_path(path: &str) -> io::Result<String> {

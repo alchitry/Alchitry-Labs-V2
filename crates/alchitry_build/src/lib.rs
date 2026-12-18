@@ -23,7 +23,10 @@ use alchitry_diagnostics::Severity;
 use alchitry_project::Workspace;
 use lucid_sv::Translation;
 
-pub use ip::{ip_regeneration_script, regenerate_ip_cores};
+pub use ip::{
+    create_ip_project_script, generate_mig_core, ip_project_file, ip_regeneration_script,
+    mig_core_script, open_ip_catalog, regenerate_ip_cores,
+};
 pub use runner::{BuildReports, board_bin_path, read_build_reports};
 pub use stage::stage_sources;
 pub use timing::{

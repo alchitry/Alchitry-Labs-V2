@@ -9,6 +9,7 @@ use super::{
 use crate::jobs::LoadTarget;
 use crate::svg_image::svg_image;
 use alchitry_boards::{BOARDS, Board, FpgaFamily};
+use alchitry_library::mig_project;
 use gpui_kit::{
     App,
     component::{
@@ -113,7 +114,51 @@ impl WorkspaceShell {
         let current_board = session.as_ref().and_then(|session| session.info.board);
         drop(session);
         let compatible_boards = self.compatible_boards();
+        let job_running = self.active_job.is_some();
         let view = cx.entity();
+        let component_library_button = toolbar_action_button(
+            cx,
+            "component-library",
+            Icon::default().path("alchitry/icons/component.svg"),
+            "Component Library",
+        )
+        .h_10()
+        .w_10();
+        let component_library_button = if let Some(board) =
+            current_board.filter(|board| board.family() == FpgaFamily::Artix7)
+        {
+            let view = view.clone();
+            let project_open = project_open;
+            component_library_button
+                .dropdown_menu(move |menu, window, _cx| {
+                    menu.item(PopupMenuItem::new("Component Library").on_click(
+                        window.listener_for(&view, |this, _, window, cx| {
+                            this.open_component_library(window, cx);
+                        }),
+                    ))
+                    .item(
+                        PopupMenuItem::new("Vivado IP Catalog")
+                            .disabled(!project_open || job_running)
+                            .on_click(window.listener_for(&view, |this, _, window, cx| {
+                                this.open_vivado_ip_catalog(window, cx);
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new("Generate MIG Core (DDR)")
+                            .disabled(!project_open || job_running || mig_project(board).is_none())
+                            .on_click(window.listener_for(&view, |this, _, window, cx| {
+                                this.request_mig_core(window, cx);
+                            })),
+                    )
+                })
+                .into_any_element()
+        } else {
+            component_library_button
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_component_library(window, cx)),
+                )
+                .into_any_element()
+        };
         TitleBar::new()
             .h_10()
             .border_b_0()
@@ -221,17 +266,7 @@ impl WorkspaceShell {
                                     },
                                 ),
                             )
-                            .child(
-                                toolbar_action_button(
-                                    cx,
-                                    "component-library",
-                                    Icon::default().path("alchitry/icons/component.svg"),
-                                    "Component Library",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.open_component_library(window, cx),
-                                )),
-                            )
+                            .child(component_library_button)
                             .child(
                                 toolbar_action_button(
                                     cx,

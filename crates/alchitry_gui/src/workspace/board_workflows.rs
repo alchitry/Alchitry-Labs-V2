@@ -133,7 +133,7 @@ impl WorkspaceShell {
 
         self.refresh_project_preserving_overlays(window, cx, None);
         if regenerate_ip {
-            let Some(cores_dir) = info.path.parent().map(|parent| parent.join("ip")) else {
+            let Some(cores_dir) = info.path.parent().map(|parent| parent.join("cores")) else {
                 *self.shared.status.borrow_mut() =
                     "Could not locate project IP directory.".to_owned();
                 cx.notify();

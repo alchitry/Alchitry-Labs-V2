@@ -126,6 +126,62 @@ fn ram_toolbar_button_is_hidden_only_on_boards_without_ram_loading(cx: &mut Test
     assert!(!ram_button_visible_for_board(cx, Board::Cu));
 }
 
+#[gpui_kit::test]
+fn component_library_toolbar_shows_vivado_options_only_for_artix_boards(cx: &mut TestAppContext) {
+    let (_directory, au_project) = project();
+    set_project_board(&au_project, Board::Au).unwrap();
+    let (au_window, au_shell) = workspace(cx);
+    let vivado_options_visible = cx
+        .update_window(au_window.into(), |_, window, cx| {
+            au_shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, au_project, window, cx)
+            });
+            window.render_frame(cx);
+            window.click("component-library", cx);
+            window.render_frame(cx);
+            window.find_all_by_label("Component Library").len() >= 2
+                && window.try_find_by_label("Vivado IP Catalog").is_some()
+                && window
+                    .try_find_by_label("Generate MIG Core (DDR)")
+                    .is_some()
+        })
+        .unwrap();
+    assert!(vivado_options_visible);
+
+    let (_directory, cu_project) = project();
+    set_project_board(&cu_project, Board::Cu).unwrap();
+    let (cu_window, cu_shell) = workspace(cx);
+    let library_opened_directly = cx
+        .update_window(cu_window.into(), |_, window, cx| {
+            cu_shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, cu_project, window, cx)
+            });
+            window.render_frame(cx);
+            window.click("component-library", cx);
+            cu_shell.read(cx).dialog_window_pending
+        })
+        .unwrap();
+    assert!(library_opened_directly);
+}
+
+#[gpui_kit::test]
+fn external_vivado_tool_blocks_the_main_window_like_a_dialog(cx: &mut TestAppContext) {
+    let (window_handle, shell) = workspace(cx);
+    shell.update(cx, |shell, _| shell.external_tool_running = true);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog-modal-blocker").is_some());
+    })
+    .unwrap();
+
+    shell.update(cx, |shell, _| shell.external_tool_running = false);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dialog-modal-blocker").is_none());
+    })
+    .unwrap();
+}
+
 fn finish_test_build(cx: &mut TestAppContext, success: bool) -> (bool, bool) {
     let (_directory, project_path) = project();
     let (window_handle, shell) = workspace(cx);

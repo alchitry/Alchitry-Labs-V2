@@ -9,7 +9,7 @@ use alchitry_library::ComponentLibrary;
 use alchitry_project::{
     FileRole, NewFileKind, Workspace, add_project_components, create_project_file,
     delete_project_file, register_project_file, rename_project_file, save_project_as,
-    set_project_board,
+    set_project_board, sync_project_ip_cores,
 };
 use serde_json::{Value, json};
 
@@ -209,6 +209,55 @@ fn setting_project_board_persists_the_board_name_for_project_reload() {
         &ComponentLibrary::default(),
     );
     assert_eq!(info.board, Some(Board::CuV2));
+}
+
+#[test]
+fn syncing_project_ip_cores_scans_xci_and_stub_files_and_ignores_managed_project() {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("ip_scan.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({"project": {"board": "Alchitry Au", "sourceFiles": []}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let cores = temp.0.join("cores");
+    let clock = cores.join("clk_wiz_0");
+    fs::create_dir_all(clock.join("nested")).unwrap();
+    fs::write(clock.join("clk_wiz_0.xci"), "{}").unwrap();
+    fs::write(
+        clock.join("nested").join("clk_wiz_0_stub.v"),
+        "module clk_wiz_0; endmodule\n",
+    )
+    .unwrap();
+    fs::create_dir_all(cores.join("managed_ip_project")).unwrap();
+    fs::write(cores.join("managed_ip_project").join("ignored.xci"), "{}").unwrap();
+
+    let scan = sync_project_ip_cores(&alp).unwrap();
+
+    assert_eq!(scan.found, ["clk_wiz_0"]);
+    assert!(scan.missing_stub.is_empty());
+    assert!(scan.missing_xci.is_empty());
+    let project = project_json(&alp)["project"].clone();
+    assert_eq!(project["ipCores"].as_array().unwrap().len(), 1);
+    assert_eq!(project["ipCores"][0]["name"], "clk_wiz_0");
+    assert_eq!(
+        project["ipCores"][0]["stub"]["path"],
+        "cores/clk_wiz_0/nested/clk_wiz_0_stub.v"
+    );
+    assert_eq!(
+        project["ipCores"][0]["files"][0]["path"],
+        "cores/clk_wiz_0/clk_wiz_0.xci"
+    );
+
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(
+        alp.clone(),
+        fs::read_to_string(&alp).unwrap(),
+        &ComponentLibrary::default(),
+    );
+    assert_eq!(info.ip_cores.len(), 1);
+    assert_eq!(info.ip_cores[0].name, "clk_wiz_0");
 }
 
 #[test]

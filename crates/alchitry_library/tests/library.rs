@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use alchitry_boards::{BOARDS, Board, FpgaFamily};
 use alchitry_library::{
-    ComponentLibrary, ComponentOrigin, create_project, list_templates, resolve_board_names,
-    validate_project_name,
+    ComponentLibrary, ComponentOrigin, create_project, list_templates, mig_project,
+    resolve_board_names, validate_project_name,
 };
 
 struct TestDirectory(PathBuf);
@@ -105,6 +105,22 @@ fn component_board_compatibility_resolves_scopes_and_defaults_to_all_boards() {
         ]
     );
     assert!(resolve_board_names(&["not-a-board".to_owned()]).is_empty());
+}
+
+#[test]
+fn mig_projects_exist_for_artix_boards_but_not_cu() {
+    for board in BOARDS
+        .into_iter()
+        .filter(|board| board.family() == FpgaFamily::Artix7)
+    {
+        assert!(
+            mig_project(board)
+                .is_some_and(|project| project.contains("<ModuleName>mig_7series_0</ModuleName>")),
+            "missing MIG project for {board}"
+        );
+    }
+    assert!(mig_project(Board::Cu).is_none());
+    assert!(mig_project(Board::CuV2).is_none());
 }
 
 #[test]
