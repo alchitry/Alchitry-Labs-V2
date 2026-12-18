@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fs4::fs_std::FileExt;
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 
 use crate::{Release, SmokeReport, ToolchainError, platform::Profile};
@@ -135,7 +135,7 @@ impl Store {
             .read(true)
             .write(true)
             .open(self.root.join(".install.lock"))?;
-        file.lock_exclusive()?;
+        FileExt::lock(&file)?;
         Ok(InstallLock { _file: file })
     }
 
@@ -151,13 +151,10 @@ impl Store {
             .read(true)
             .write(true)
             .open(self.root.join(".install.lock"))?;
-        match file.try_lock_exclusive() {
-            Ok(true) => Ok(InstallLock { _file: file }),
-            Ok(false) => Err(ToolchainError::Busy),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                Err(ToolchainError::Busy)
-            }
-            Err(error) => Err(error.into()),
+        match FileExt::try_lock(&file) {
+            Ok(()) => Ok(InstallLock { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(ToolchainError::Busy),
+            Err(TryLockError::Error(error)) => Err(error.into()),
         }
     }
 

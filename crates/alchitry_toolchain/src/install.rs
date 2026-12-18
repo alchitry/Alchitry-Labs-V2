@@ -310,17 +310,22 @@ pub(crate) fn download(
         file.seek(SeekFrom::Start(offset))?;
         Box::new(file)
     } else {
-        let request = ureq::get(&release.url).timeout(std::time::Duration::from_secs(30));
-        let response = if offset == 0 {
-            request.call()
+        let request = ureq::get(&release.url)
+            .config()
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .build();
+        let request = if offset == 0 {
+            request
         } else {
-            request.set("Range", &format!("bytes={offset}-")).call()
-        }
-        .map_err(|error| ToolchainError::Http(error.to_string()))?;
+            request.header("Range", &format!("bytes={offset}-"))
+        };
+        let response = request
+            .call()
+            .map_err(|error| ToolchainError::Http(error.to_string()))?;
         if offset > 0 && response.status() != 206 {
             offset = 0;
         }
-        Box::new(response.into_reader())
+        Box::new(response.into_body().into_reader())
     };
     let mut output = OpenOptions::new()
         .create(true)
@@ -356,7 +361,8 @@ pub(crate) fn download(
     }
     output.sync_all()?;
     drop(output);
-    let actual = format!("{:x}", hasher.finalize());
+    let digest = hasher.finalize();
+    let actual = crate::digest_hex(&digest[..]);
     if !actual.eq_ignore_ascii_case(&release.sha256) {
         let _ = fs::remove_file(&partial);
         return Err(ToolchainError::Checksum {
@@ -379,7 +385,8 @@ pub(crate) fn hash_file(path: &Path) -> Result<String, ToolchainError> {
         }
         hasher.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let digest = hasher.finalize();
+    Ok(crate::digest_hex(&digest[..]))
 }
 
 pub(crate) fn extract_tgz_strip(
@@ -661,7 +668,7 @@ mod tests {
             date: "2026-01-02".to_owned(),
             platform: Platform::host().unwrap().key().to_owned(),
             url: format!("file://{}", archive.display()),
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: crate::digest_hex(&Sha256::digest(bytes)[..]),
             size: 0,
         };
         let result = Installer {

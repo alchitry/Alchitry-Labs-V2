@@ -238,7 +238,14 @@ fn extract_binary(
             let mut entry = archive
                 .by_index(index)
                 .map_err(|error| ToolchainError::InvalidArchive(error.to_string()))?;
-            if entry.is_file() && entry.name().rsplit('/').next() == Some("ty.exe") {
+            if entry.is_file()
+                && entry
+                    .name()
+                    .map_err(|error| ToolchainError::InvalidArchive(error.to_string()))?
+                    .rsplit('/')
+                    .next()
+                    == Some("ty.exe")
+            {
                 let mut output = File::create(destination)?;
                 io::copy(&mut entry, &mut output)?;
                 return Ok(());

@@ -25,7 +25,7 @@ enum RawKind {
     Newline,
     #[token("/*", priority = 5)]
     BlockCommentStart,
-    #[regex(r"//[^\r\n]*")]
+    #[regex(r"//[^\r\n]*", allow_greedy = true)]
     Comment,
     #[regex(r"[ \t]+")]
     Whitespace,

@@ -184,8 +184,12 @@ impl Asset for SvgLoader {
                 SvgSource::Bytes(bytes) => bytes.to_vec(),
             };
 
-            let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default())
-                .map_err(|error| SharedString::from(format!("Could not parse SVG: {error}")))?;
+            let tree = usvg::Tree::from_data(
+                &bytes,
+                &usvg::Options::default(),
+                &usvg::Resolvers::default(),
+            )
+            .map_err(|error| SharedString::from(format!("Could not parse SVG: {error}")))?;
             let size = tree.size();
             let natural_size = Size::new(
                 DevicePixels(size.width().round().max(1.0) as i32),

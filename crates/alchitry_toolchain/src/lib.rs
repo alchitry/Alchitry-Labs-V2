@@ -27,6 +27,16 @@ pub use update::check_updates;
 
 use std::{error::Error, fmt};
 
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 #[derive(Debug)]
 pub enum ToolchainError {
     Io(std::io::Error),

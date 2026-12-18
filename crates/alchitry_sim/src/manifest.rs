@@ -362,7 +362,8 @@ fn hash_sources(sources: &[PathBuf]) -> Result<String, SimError> {
         hash.update(name.as_bytes());
         hash.update(fs::read(source)?);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    let digest = hash.finalize();
+    Ok(crate::digest_hex(&digest[..]))
 }
 
 fn build_id(
@@ -377,7 +378,8 @@ fn build_id(
     hash.update(module.as_bytes());
     hash.update(serde_json::to_vec(parameters).unwrap_or_default());
     hash.update([simulator as u8, trace as u8]);
-    format!("{:x}", hash.finalize())
+    let digest = hash.finalize();
+    crate::digest_hex(&digest[..])
 }
 
 #[cfg(test)]

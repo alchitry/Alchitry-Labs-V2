@@ -6,9 +6,9 @@ rust-version.workspace = true
 
 [dependencies]
 alchitry_boards = { path = "../alchitry_boards" }
-base64 = "0.22"
-libloading = "0.8"
-rand = "0.9"
-rusb = { version = "0.9", features = ["vendored"] }
-serialport = { version = "4.10", default-features = false }
-thiserror = "2"
+base64 = "0.23.1"
+libloading = "0.9.1"
+rand = "0.10.5"
+rusb = { version = "0.9.4", features = ["vendored"] }
+serialport = { version = "4.10.1", default-features = false }
+thiserror = "2.0.21"

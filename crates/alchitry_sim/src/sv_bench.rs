@@ -572,7 +572,8 @@ fn bench_hash(
     hash.update(bench.to_string_lossy().as_bytes());
     hash.update(bench_text.as_bytes());
     hash.update([simulator as u8, trace as u8]);
-    format!("{:x}", hash.finalize())
+    let digest = hash.finalize();
+    crate::digest_hex(&digest[..])
 }
 
 fn errored(bench: &Path, name: &str, message: String, output: String) -> TestReport {

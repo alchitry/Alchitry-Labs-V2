@@ -80,8 +80,8 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
         }),
     );
     let initialized = response(&client, 1);
-    assert!(initialized.error.is_none(), "{initialized:#?}");
-    assert!(initialized.result.unwrap()["capabilities"]["renameProvider"].is_object());
+    assert!(initialized.response_result.is_ok(), "{initialized:#?}");
+    assert!(initialized.response_result.unwrap()["capabilities"]["renameProvider"].is_object());
 
     send_notification(&client, "initialized", json!({}));
     send_notification(
@@ -102,14 +102,18 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
 
     send_request(&client, 7, "alchitry/build", Value::Null);
     let build = response(&client, 7);
-    assert!(build.error.is_some());
+    assert!(build.response_result.is_err());
     assert!(
-        build.error.unwrap().message.contains("error(s)"),
+        build
+            .response_result
+            .unwrap_err()
+            .message
+            .contains("error(s)"),
         "build should refuse semantic errors before trying to launch a vendor tool"
     );
     send_request(&client, 8, "alchitry/cancelBuild", Value::Null);
     let cancel = response(&client, 8);
-    assert_eq!(cancel.result.unwrap()["cancelled"], false);
+    assert_eq!(cancel.response_result.unwrap()["cancelled"], false);
 
     send_request(
         &client,
@@ -121,8 +125,8 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
         }),
     );
     let formatted = response(&client, 2);
-    assert!(formatted.error.is_none(), "{formatted:#?}");
-    let edits = formatted.result.unwrap();
+    assert!(formatted.response_result.is_ok(), "{formatted:#?}");
+    let edits = formatted.response_result.unwrap();
     assert_eq!(
         edits[0]["newText"],
         "module top () {\n    sig total = unknown_signal\n}\n"
@@ -139,8 +143,8 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
         }),
     );
     let renamed = response(&client, 3);
-    assert!(renamed.error.is_none(), "{renamed:#?}");
-    let edit = &renamed.result.unwrap()["changes"][uri.as_str()][0];
+    assert!(renamed.response_result.is_ok(), "{renamed:#?}");
+    let edit = &renamed.response_result.unwrap()["changes"][uri.as_str()][0];
     assert_eq!(edit["newText"], "result");
     assert_eq!(edit["range"]["start"]["line"], 1);
     assert_eq!(edit["range"]["start"]["character"], 4);
@@ -189,7 +193,7 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
 
     send_request(&client, 4, "shutdown", Value::Null);
     let shutdown = response(&client, 4);
-    assert!(shutdown.error.is_none(), "{shutdown:#?}");
+    assert!(shutdown.response_result.is_ok(), "{shutdown:#?}");
     send_notification(&client, "exit", Value::Null);
     server_thread.join().unwrap().unwrap();
 }
@@ -217,8 +221,8 @@ fn completion_and_hover_use_shared_workspace_results() {
         }),
     );
     let initialized = response(&client, 1);
-    assert!(initialized.error.is_none(), "{initialized:#?}");
-    let capabilities = initialized.result.unwrap()["capabilities"].clone();
+    assert!(initialized.response_result.is_ok(), "{initialized:#?}");
+    let capabilities = initialized.response_result.unwrap()["capabilities"].clone();
     assert!(capabilities["completionProvider"].is_object());
     assert_eq!(capabilities["hoverProvider"], true);
 
@@ -255,10 +259,10 @@ fn completion_and_hover_use_shared_workspace_results() {
     );
 
     let completion = response(&client, 2);
-    assert!(completion.error.is_none(), "{completion:#?}");
+    assert!(completion.response_result.is_ok(), "{completion:#?}");
     assert!(
         completion
-            .result
+            .response_result
             .unwrap()
             .as_array()
             .unwrap()
@@ -266,9 +270,9 @@ fn completion_and_hover_use_shared_workspace_results() {
             .any(|item| item["label"] == "always")
     );
     let hover = response(&client, 3);
-    assert!(hover.error.is_none(), "{hover:#?}");
+    assert!(hover.response_result.is_ok(), "{hover:#?}");
     assert_eq!(
-        hover.result.unwrap()["contents"]["value"],
+        hover.response_result.unwrap()["contents"]["value"],
         "```lucid\nsig ready\n```"
     );
 
@@ -282,8 +286,11 @@ fn completion_and_hover_use_shared_workspace_results() {
         }),
     );
     let function_hover = response(&client, 4);
-    assert!(function_hover.error.is_none(), "{function_hover:#?}");
-    let value = function_hover.result.unwrap()["contents"]["value"]
+    assert!(
+        function_hover.response_result.is_ok(),
+        "{function_hover:#?}"
+    );
+    let value = function_hover.response_result.unwrap()["contents"]["value"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -292,7 +299,7 @@ fn completion_and_hover_use_shared_workspace_results() {
     assert!(value.contains("Arguments: expr"), "{value}");
 
     send_request(&client, 5, "shutdown", Value::Null);
-    assert!(response(&client, 5).error.is_none());
+    assert!(response(&client, 5).response_result.is_ok());
     send_notification(&client, "exit", Value::Null);
     assert!(server_thread.join().unwrap().is_ok());
 }
@@ -327,24 +334,24 @@ fn project_info_component_sources_and_acf_formatting_work_over_memory_connection
         }),
     );
     let initialized = response(&client, 1);
-    assert!(initialized.error.is_none(), "{initialized:#?}");
+    assert!(initialized.response_result.is_ok(), "{initialized:#?}");
     send_notification(&client, "initialized", json!({}));
 
     send_request(&client, 2, "alchitry/projectInfo", Value::Null);
     let project_info = response(&client, 2);
-    assert!(project_info.error.is_none(), "{project_info:#?}");
+    assert!(project_info.response_result.is_ok(), "{project_info:#?}");
     assert_eq!(
-        project_info.result.as_ref().unwrap()["board"],
+        project_info.response_result.as_ref().unwrap()["board"],
         "Alchitry Au"
     );
     assert!(
-        project_info.result.as_ref().unwrap()["files"]
+        project_info.response_result.as_ref().unwrap()["files"]
             .as_array()
             .unwrap()
             .iter()
             .any(|file| file["language"] == "Acf")
     );
-    let ip_core = &project_info.result.as_ref().unwrap()["ipCores"][0];
+    let ip_core = &project_info.response_result.as_ref().unwrap()["ipCores"][0];
     assert_eq!(ip_core["name"], "clk_wiz_0");
     assert_eq!(ip_core["vlnv"], "xilinx.com:ip:clk_wiz:6.0");
     assert!(
@@ -379,9 +386,9 @@ fn project_info_component_sources_and_acf_formatting_work_over_memory_connection
         json!({ "uri": "alchitry-component:/Conditioning/reset_conditioner.luc" }),
     );
     let component = response(&client, 3);
-    assert!(component.error.is_none(), "{component:#?}");
+    assert!(component.response_result.is_ok(), "{component:#?}");
     assert!(
-        component.result.unwrap()["text"]
+        component.response_result.unwrap()["text"]
             .as_str()
             .unwrap()
             .contains("module reset_conditioner")
@@ -418,11 +425,18 @@ fn project_info_component_sources_and_acf_formatting_work_over_memory_connection
         }),
     );
     let formatted = response(&client, 4);
-    assert!(formatted.error.is_none(), "{formatted:#?}");
-    assert!(!formatted.result.unwrap().as_array().unwrap().is_empty());
+    assert!(formatted.response_result.is_ok(), "{formatted:#?}");
+    assert!(
+        !formatted
+            .response_result
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     send_request(&client, 5, "shutdown", Value::Null);
-    assert!(response(&client, 5).error.is_none());
+    assert!(response(&client, 5).response_result.is_ok());
     send_notification(&client, "exit", Value::Null);
     server_thread.join().unwrap().unwrap();
 }

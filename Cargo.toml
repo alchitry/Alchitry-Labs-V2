@@ -3,35 +3,35 @@ members = ["crates/*", "xtask"]
 resolver = "3"
 
 [workspace.package]
-edition = "2024"
-rust-version = "1.92"
 version = "2.1.0"
+edition = "2024"
+rust-version = "1.95"
 
 [workspace.dependencies]
-astli = "0.10"
-ctrlc = "3.4"
-dirs = "6"
-flate2 = "1"
-fs4 = "0.13"
-globset = "0.4"
-goblin = "0.10"
-include_dir = "0.7"
-libc = "0.2"
-insta = "1.43"
-logos = "0.15"
-lsp-server = "0.7"
-lsp-types = "0.97"
-num-bigint = "0.4"
-num-traits = "0.2"
-rowan = "0.16"
-salsa = "0.28"
-sha2 = "0.10"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tar = "0.4"
-text-size = "1.1"
-toml = "0.8"
-ureq = { version = "2.12", features = ["json"] }
-url = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+astli = "0.10.1"
+ctrlc = "3.5.4"
+dirs = "7.0.0"
+flate2 = "1.1.11"
+fs4 = "1.1.1"
+globset = "0.4.22"
+goblin = "0.10.7"
+include_dir = "0.7.4"
+libc = "0.2.191"
+insta = "1.49.0"
+logos = "0.16.2"
+lsp-server = "0.10.0"
+lsp-types = "0.97.0"
+num-bigint = "0.5.1"
+num-traits = "0.2.19"
+rowan = "0.17.0"
+salsa = "0.29.0"
+sha2 = "0.11.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tar = "0.4.47"
+text-size = "1.1.1"
+toml = "1.2.3"
+ureq = { version = "3.6.0", features = ["json"] }
+url = "2.5.9"
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }

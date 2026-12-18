@@ -11,6 +11,16 @@ mod stage;
 mod sv_bench;
 mod ty_checker;
 
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 pub use error::SimError;
 pub use harness::{BuiltHarness, build_harness, generate_harness_sv};
 pub use interactive::{

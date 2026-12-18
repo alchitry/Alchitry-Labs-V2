@@ -19,7 +19,7 @@ enum RawKind {
     String,
     #[regex(r"\$[a-z][a-zA-Z0-9_]*")]
     FunctionId,
-    #[regex(r"//[^\r\n]*")]
+    #[regex(r"//[^\r\n]*", allow_greedy = true)]
     Comment,
     #[regex(r"[ \t]+")]
     Whitespace,

@@ -1,7 +1,7 @@
 use alchitry_boards::Board;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rand::Rng;
+use rand::RngExt;
 
 use crate::board::BoardHardwareExt;
 
@@ -11,7 +11,7 @@ pub fn generate_random_serial(length: usize) -> String {
     generate_random_serial_with_rng(length, &mut rng)
 }
 
-pub fn generate_random_serial_with_rng<R: Rng + ?Sized>(length: usize, rng: &mut R) -> String {
+pub fn generate_random_serial_with_rng<R: RngExt + ?Sized>(length: usize, rng: &mut R) -> String {
     const CHAR_POOL: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     (0..length)
         .map(|_| {

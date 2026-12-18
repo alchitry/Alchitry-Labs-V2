@@ -9,8 +9,8 @@ name = "alchitry-labs"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
-async-channel = "2"
+anyhow = "1.0.105"
+async-channel = "2.5.0"
 acf_syntax = { path = "../acf_syntax" }
 alchitry_boards = { path = "../alchitry_boards" }
 alchitry_build = { path = "../alchitry_build" }
@@ -21,16 +21,16 @@ alchitry_project = { path = "../alchitry_project", features = ["lsp"] }
 alchitry_sim = { path = "../alchitry_sim" }
 alchitry_toolchain = { path = "../alchitry_toolchain" }
 dirs.workspace = true
-gpui-kit = "0.13.0"
-gpui-base = "0.13.0"
+gpui-kit = "1.0.0"
+gpui-base = "1.0.0"
 lucid_syntax = { path = "../lucid_syntax" }
-rfd = "0.18"
+rfd = "0.18.0"
 lsp-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 text-size.workspace = true
-usvg = "0.49"
+usvg = "0.51.0"
 url.workspace = true
 
 [dev-dependencies]
-gpui-kit = { version = "0.13.0", features = ["test-support"] }
+gpui-kit = { version = "1.0.0", features = ["test-support"] }

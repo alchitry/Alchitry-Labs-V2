@@ -82,13 +82,16 @@ impl Default for OssCadLatest {
 impl OssCadLatest {
     fn fetch(&self, url: &str) -> Result<Release, ToolchainError> {
         let response = ureq::get(url)
-            .set("User-Agent", "alchitry-toolchain")
-            .set("Accept", "application/vnd.github+json")
-            .timeout(std::time::Duration::from_secs(30))
+            .header("User-Agent", "alchitry-toolchain")
+            .header("Accept", "application/vnd.github+json")
+            .config()
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .build()
             .call()
             .map_err(|error| ToolchainError::Http(error.to_string()))?;
         let text = response
-            .into_string()
+            .into_body()
+            .read_to_string()
             .map_err(|error| ToolchainError::Http(error.to_string()))?;
         release_from_github(&text, Platform::host()?)
     }

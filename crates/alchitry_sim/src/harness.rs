@@ -394,5 +394,6 @@ fn harness_hash(sources: &[PathBuf], harness_sv: &str, simulator: Simulator) -> 
     }
     hash.update(harness_sv.as_bytes());
     hash.update([simulator as u8]);
-    format!("{:x}", hash.finalize())
+    let digest = hash.finalize();
+    crate::digest_hex(&digest[..])
 }

@@ -133,6 +133,7 @@ fn fetch(
             ureq::get(&artifact.url)
                 .call()
                 .map_err(|error| ToolchainError::Http(error.to_string()))?
+                .into_body()
                 .into_reader(),
         )
     };
@@ -153,7 +154,8 @@ fn fetch(
     }
     output.sync_all()?;
     drop(output);
-    let actual = format!("{:x}", hash.finalize());
+    let digest = hash.finalize();
+    let actual = crate::digest_hex(&digest[..]);
     if !actual.eq_ignore_ascii_case(&artifact.sha256) {
         let _ = fs::remove_file(partial);
         return Err(ToolchainError::Checksum {
@@ -176,7 +178,8 @@ fn hash_file(path: &Path) -> Result<String, ToolchainError> {
         }
         hash.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    let digest = hash.finalize();
+    Ok(crate::digest_hex(&digest[..]))
 }
 
 fn unpack_wheel(archive: &Path, destination: &Path) -> Result<(), ToolchainError> {
@@ -288,7 +291,7 @@ mod tests {
         let artifact = crate::Artifact {
             name: "openxc7.tgz".to_owned(),
             url: format!("file://{}", archive_path.display()),
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: crate::digest_hex(&Sha256::digest(&bytes)[..]),
             size: Some(bytes.len() as u64),
         };
         let store_cache = root.join("cache");
