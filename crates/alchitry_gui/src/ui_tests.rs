@@ -1215,6 +1215,45 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
 }
 
 #[gpui_kit::test]
+fn module_testbench_creation_uses_the_module_name_and_generated_template(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/unique_module.luc",
+        NewFileKind::Lucid,
+        "module unique_module #(WIDTH=8) (input clk, input rst_n, input in, output out) {}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path.clone(), window, cx);
+            shell.create_module_testbench("unique_module", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("module testbench dialog should open");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("create-project-file", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|_| {
+        let testbench = path.parent().unwrap().join("tests/test_unique_module.py");
+        let contents = fs::read_to_string(testbench).unwrap();
+        assert!(contents.contains("@alchitry.target(\"unique_module\", WIDTH=8)"));
+        assert!(contents.contains("async def test_unique_module(dut):"));
+        assert!(contents.contains("io.in_.value = 0"));
+    });
+}
+
+#[gpui_kit::test]
 fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     let (_directory, path) = project();
     // Register a Lucid file whose module name differs from its file name.

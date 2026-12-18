@@ -35,8 +35,9 @@ use gpui_kit::{
 use super::{
     EditorChrome, SharedWorkspace, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollHandle,
     WorkspaceShell,
-    actions::{FormatDocument, SplitEditorRight, ToggleEditorLineWrap},
+    actions::{CreateModuleTestbench, FormatDocument, SplitEditorRight, ToggleEditorLineWrap},
     minimap::{Minimap, MinimapState},
+    project_workflows::find_module_declaration,
     symbol_hover::{PanelHoverProvider, SymbolHover},
 };
 
@@ -869,6 +870,7 @@ impl Render for EditorTabPanel {
         };
         let line_severities = self.line_severities.clone();
         let can_scroll = self.can_scroll.clone();
+        let shared_for_context_menu = self.shared.clone();
         let panel = cx.weak_entity();
         let editor_for_bands = self.editor.clone();
         let editor_view = SmoothScrollEditor::new(
@@ -883,6 +885,17 @@ impl Render for EditorTabPanel {
                 .appearance(false)
                 .readonly(read_only)
                 .context_menu(move |menu, _, cx| {
+                    let module = menu_editor.upgrade().and_then(|editor| {
+                        let editor = editor.read(cx);
+                        let text = editor.value().to_string();
+                        let offset = editor
+                            .context_menu_offset()
+                            .unwrap_or_else(|| editor.cursor());
+                        word_at_offset(&text, offset).map(str::to_owned)
+                    });
+                    let module = module.filter(|name| {
+                        find_module_declaration(&shared_for_context_menu, name).is_some()
+                    });
                     let menu = match menu_editor.upgrade() {
                         Some(editor) => {
                             default_context_menu(menu, editor.read(cx).context_menu_capabilities())
@@ -894,6 +907,16 @@ impl Render for EditorTabPanel {
                         menu
                     } else {
                         menu.menu("Format Code", Box::new(FormatDocument))
+                    };
+                    let menu = if let Some(module) = module {
+                        menu.menu(
+                            format!("Create Testbench for {module}…"),
+                            Box::new(CreateModuleTestbench {
+                                module: module.into(),
+                            }),
+                        )
+                    } else {
+                        menu
                     };
                     menu.menu("Split", Box::new(SplitEditorRight))
                         .separator()
@@ -1131,9 +1154,48 @@ fn editor_language(language: Language) -> &'static str {
     }
 }
 
+fn word_at_offset(text: &str, offset: usize) -> Option<&str> {
+    let offset = floor_char_boundary(text, offset.min(text.len()));
+    let bytes = text.as_bytes();
+    if offset == bytes.len() || !is_module_name_byte(bytes[offset]) {
+        return None;
+    }
+    let mut start = offset;
+    while start > 0 && is_module_name_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset;
+    while end < bytes.len() && is_module_name_byte(bytes[end]) {
+        end += 1;
+    }
+    Some(&text[start..end])
+}
+
+fn is_module_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{map_offset_across_format, minimal_text_edit};
+    use super::{map_offset_across_format, minimal_text_edit, word_at_offset};
+
+    #[test]
+    fn editor_context_word_is_taken_at_the_requested_offset() {
+        let text = "module counter {}\nmodule other {}";
+
+        assert_eq!(
+            word_at_offset(text, text.find("counter").unwrap() + 3),
+            Some("counter")
+        );
+        assert_eq!(
+            word_at_offset(text, text.find("module").unwrap() + 2),
+            Some("module")
+        );
+        assert_eq!(
+            word_at_offset(text, text.find("counter").unwrap() - 1),
+            None
+        );
+    }
 
     #[test]
     fn formatted_offsets_follow_identifiers_across_indentation() {

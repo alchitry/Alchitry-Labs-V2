@@ -7,6 +7,7 @@ pub mod lsp_convert;
 mod project_ops;
 mod python;
 mod symbols;
+mod testbench;
 mod workspace;
 mod xci;
 
@@ -20,4 +21,8 @@ pub use project_ops::{
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use symbols::{SymbolKey, SymbolOccurrence};
+pub use testbench::{
+    ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, module_declarations,
+    python_testbench_template,
+};
 pub use workspace::{BuildInputs, FileRole, Language, SimInterface, Workspace, WorkspaceFile};

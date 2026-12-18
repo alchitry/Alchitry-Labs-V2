@@ -32,6 +32,14 @@ actions!(
     ]
 );
 
+#[derive(
+    Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
+)]
+#[action(namespace = alchitry_gui)]
+pub struct CreateModuleTestbench {
+    pub module: SharedString,
+}
+
 impl WorkspaceShell {
     pub(super) fn bind_actions(&self, element: Div, cx: &mut Context<Self>) -> Div {
         element
@@ -44,6 +52,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_new_system_verilog_file))
             .on_action(cx.listener(Self::on_new_acf_file))
             .on_action(cx.listener(Self::on_new_python_testbench))
+            .on_action(cx.listener(Self::on_create_module_testbench))
             .on_action(cx.listener(Self::on_build_project))
             .on_action(cx.listener(Self::on_load_to_ram))
             .on_action(cx.listener(Self::on_load_to_flash))
@@ -120,6 +129,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.create_new_file(NewFileKind::PythonTest, window, cx);
+    }
+
+    fn on_create_module_testbench(
+        &mut self,
+        action: &CreateModuleTestbench,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_module_testbench(&action.module, window, cx);
     }
 
     fn on_build_project(&mut self, _: &BuildProject, window: &mut Window, cx: &mut Context<Self>) {

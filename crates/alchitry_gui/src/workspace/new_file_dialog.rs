@@ -25,9 +25,17 @@ pub(crate) struct NewFileDialog {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
     kind: NewFileKind,
+    title: Option<String>,
+    contents: Option<String>,
     name_input: Entity<InputState>,
     error: Option<String>,
     _name_subscription: Subscription,
+}
+
+pub(crate) struct NewFileDialogDefaults {
+    pub(crate) title: Option<String>,
+    pub(crate) default_name: Option<String>,
+    pub(crate) contents: Option<String>,
 }
 
 impl NewFileDialog {
@@ -38,12 +46,37 @@ impl NewFileDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_defaults(
+            shell,
+            main_window,
+            kind,
+            NewFileDialogDefaults {
+                title: None,
+                default_name: None,
+                contents: None,
+            },
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn new_with_defaults(
+        shell: WeakEntity<WorkspaceShell>,
+        main_window: AnyWindowHandle,
+        kind: NewFileKind,
+        defaults: NewFileDialogDefaults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("File name"));
-        let default_name = match kind {
-            NewFileKind::Lucid | NewFileKind::SystemVerilog => "new_module",
-            NewFileKind::Acf => "new_constraints",
-            NewFileKind::PythonTest => "new_test",
-        };
+        let default_name = defaults.default_name.unwrap_or_else(|| {
+            match kind {
+                NewFileKind::Lucid | NewFileKind::SystemVerilog => "new_module",
+                NewFileKind::Acf => "new_constraints",
+                NewFileKind::PythonTest => "new_test",
+            }
+            .to_owned()
+        });
         name_input.update(cx, |input, cx| {
             input.set_value(default_name, window, cx);
         });
@@ -64,6 +97,8 @@ impl NewFileDialog {
             shell,
             main_window,
             kind,
+            title: defaults.title,
+            contents: defaults.contents,
             name_input,
             error: None,
             _name_subscription: name_subscription,
@@ -91,7 +126,17 @@ impl NewFileDialog {
         let name = self.name_input.read(cx).value().to_string();
         let result = self.main_window.update(cx, |_, main_window, cx| {
             self.shell.update(cx, |shell, cx| {
-                shell.create_named_project_file(self.kind, &name, main_window, cx)
+                if let Some(contents) = self.contents.as_deref() {
+                    shell.create_named_project_file_with_contents(
+                        self.kind,
+                        &name,
+                        Some(contents),
+                        main_window,
+                        cx,
+                    )
+                } else {
+                    shell.create_named_project_file(self.kind, &name, main_window, cx)
+                }
             })
         });
         match result {
@@ -106,12 +151,13 @@ impl NewFileDialog {
 
 impl Render for NewFileDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, extension) = match self.kind {
+        let (default_title, extension) = match self.kind {
             NewFileKind::Lucid => ("New Lucid source", ".luc"),
             NewFileKind::SystemVerilog => ("New SystemVerilog source", ".sv"),
             NewFileKind::Acf => ("New constraint file", ".acf"),
             NewFileKind::PythonTest => ("New Python testbench", ".py"),
         };
+        let title = self.title.as_deref().unwrap_or(default_title);
         let has_error = self.error.is_some();
         let mut input = Input::new(&self.name_input).id("new-file-name-input");
         if has_error {
@@ -150,7 +196,7 @@ impl Render for NewFileDialog {
             .flex_col()
             .gap_3()
             .p_6()
-            .child(div().text_xl().font_semibold().child(title))
+            .child(div().text_xl().font_semibold().child(title.to_owned()))
             .child(
                 div()
                     .text_sm()

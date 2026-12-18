@@ -20,7 +20,10 @@ use gpui_kit::{
 
 use super::{
     SharedWorkspace, SmoothScrollExt, SmoothScrollHandle, WorkspaceShell,
-    actions::{NewAcfFile, NewLucidFile, NewPythonTestbench, NewSystemVerilogFile},
+    actions::{
+        CreateModuleTestbench, NewAcfFile, NewLucidFile, NewPythonTestbench, NewSystemVerilogFile,
+    },
+    project_workflows::module_names_in_document,
     tree_view::{TreeItem, TreeView, TreeViewState},
 };
 
@@ -492,6 +495,7 @@ impl ProjectPanel {
                 let text_color = severity_color(severity, default_color, cx);
                 let target_cell = self.context_target_file.clone();
                 let action_context = self.focus_handle.clone();
+                let shared = self.shared.clone();
                 let renamable = file.renamable;
                 let deletable = file.deletable;
                 let read_only = file.read_only;
@@ -516,6 +520,12 @@ impl ProjectPanel {
                 })
                 .context_menu(move |menu| {
                     target_cell.set(Some(id));
+                    let module_names = shared
+                        .documents
+                        .borrow()
+                        .get(id)
+                        .map(module_names_in_document)
+                        .unwrap_or_default();
                     let delete_label = if read_only {
                         "Remove from Project"
                     } else {
@@ -532,6 +542,18 @@ impl ProjectPanel {
                         );
                         if deletable {
                             menu = menu.menu(delete_label, Box::new(DeleteContextFile));
+                        }
+                    }
+                    let mut menu = menu;
+                    if !module_names.is_empty() {
+                        menu = menu.separator();
+                        for module in module_names {
+                            menu = menu.menu(
+                                format!("Create Testbench for {module}…"),
+                                Box::new(CreateModuleTestbench {
+                                    module: module.into(),
+                                }),
+                            );
                         }
                     }
                     menu.separator()

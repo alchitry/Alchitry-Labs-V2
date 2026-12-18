@@ -1,19 +1,26 @@
 use std::path::{Path, PathBuf};
 
-use crate::project::{DocumentOverlay, ProjectSession};
+use crate::{
+    document::DocumentModel,
+    project::{DocumentOverlay, ProjectSession},
+};
 use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
-    Language, NewFileKind, add_project_components, create_project_file, delete_project_file,
-    rename_project_file, save_project_as,
+    Language, ModuleDeclaration, NewFileKind, add_project_components, create_project_file,
+    delete_project_file, module_declarations, python_testbench_template, rename_project_file,
+    save_project_as,
 };
 use gpui_kit::{Context, Focusable as _, Size, Window, px};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use super::{
-    alchitry_dialog::AlchitryDialogOptions, new_file_dialog::NewFileDialog,
-    new_project_dialog::NewProjectDialog, shell::WorkspaceShell,
+    alchitry_dialog::AlchitryDialogOptions,
+    new_file_dialog::{NewFileDialog, NewFileDialogDefaults},
+    new_project_dialog::NewProjectDialog,
+    shared::SharedWorkspace,
+    shell::WorkspaceShell,
 };
 
 impl WorkspaceShell {
@@ -258,10 +265,64 @@ impl WorkspaceShell {
         );
     }
 
+    pub(crate) fn create_module_testbench(
+        &mut self,
+        module: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shared.session.borrow().is_none() {
+            *self.shared.status.borrow_mut() = "Open a project before adding files.".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(declaration) = find_module_declaration(&self.shared, module) else {
+            *self.shared.status.borrow_mut() =
+                format!("Could not find module `{module}` in the open project.");
+            cx.notify();
+            return;
+        };
+        let contents = python_testbench_template(&declaration);
+        let title = format!("New testbench for {module}");
+        let default_name = format!("test_{module}");
+        let dialog_shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new(title.clone()),
+            window,
+            cx,
+            move |window, cx| {
+                NewFileDialog::new_with_defaults(
+                    dialog_shell,
+                    main_window,
+                    NewFileKind::PythonTest,
+                    NewFileDialogDefaults {
+                        title: Some(title),
+                        default_name: Some(default_name),
+                        contents: Some(contents),
+                    },
+                    window,
+                    cx,
+                )
+            },
+        );
+    }
+
     pub(crate) fn create_named_project_file(
         &mut self,
         kind: NewFileKind,
         file_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.create_named_project_file_with_contents(kind, file_name, None, window, cx)
+    }
+
+    pub(crate) fn create_named_project_file_with_contents(
+        &mut self,
+        kind: NewFileKind,
+        file_name: &str,
+        contents_override: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -280,14 +341,14 @@ impl WorkspaceShell {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("new_module");
-        let contents = match kind {
+        let contents = contents_override.map(str::to_owned).unwrap_or_else(|| match kind {
             NewFileKind::Lucid => format!("module {module_name} () {{\n}}\n"),
             NewFileKind::SystemVerilog => format!("module {module_name};\nendmodule\n"),
             NewFileKind::Acf => "// Pin and clock constraints\n".to_owned(),
             NewFileKind::PythonTest => {
                 "import cocotb\n\n\n@cocotb.test()\nasync def test_placeholder(dut):\n    assert dut is not None\n".to_owned()
             }
-        };
+        });
         let path = create_project_file(&project_path, relative, kind, &contents)
             .map_err(|error| format!("Could not create project file: {error}"))?;
         *self.shared.status.borrow_mut() = format!("Created {}", path.display());
@@ -781,9 +842,27 @@ fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
     let folder = match kind {
         NewFileKind::Lucid | NewFileKind::SystemVerilog => "source",
         NewFileKind::Acf => "constraints",
-        NewFileKind::PythonTest => "testbench",
+        NewFileKind::PythonTest => "tests",
     };
     Path::new(folder).join(name)
+}
+
+pub(super) fn module_names_in_document(document: &DocumentModel) -> Vec<String> {
+    module_declarations(document.language, &document.path, &document.text)
+        .into_iter()
+        .map(|module| module.name)
+        .collect()
+}
+
+pub(super) fn find_module_declaration(
+    shared: &SharedWorkspace,
+    name: &str,
+) -> Option<ModuleDeclaration> {
+    shared.documents.borrow().iter().find_map(|document| {
+        module_declarations(document.language, &document.path, &document.text)
+            .into_iter()
+            .find(|module| module.name == name)
+    })
 }
 
 #[cfg(test)]
@@ -832,7 +911,7 @@ mod tests {
         );
         assert_eq!(
             project_relative_file_path(NewFileKind::PythonTest, "test.py"),
-            Path::new("testbench/test.py")
+            Path::new("tests/test.py")
         );
     }
 }

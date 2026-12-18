@@ -28,6 +28,7 @@ rfd = "0.18.0"
 lsp-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars = "1.2.3"
 text-size.workspace = true
 usvg = "0.51.0"
 url.workspace = true
