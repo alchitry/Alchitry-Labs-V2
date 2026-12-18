@@ -65,6 +65,29 @@ fn metadata_is_read_and_library_header_is_stripped_from_component_text() {
 }
 
 #[test]
+fn catalog_resolves_direct_and_transitive_component_dependencies() {
+    let catalog = ComponentLibrary::default().catalog();
+    let component = |path: &str| {
+        catalog
+            .iter()
+            .find(|entry| entry.file == path)
+            .unwrap_or_else(|| panic!("missing catalog component {path}"))
+    };
+
+    let ddr_arbiter = component("Memory/ddr_arbiter.luc");
+    assert!(ddr_arbiter.dependencies.contains(&"Memory/fifo.luc".to_owned()));
+    assert!(!ddr_arbiter.dependencies.contains(&ddr_arbiter.file));
+
+    let tmds_decoder = component("Video/TMDS/tmds_decoder.luc");
+    assert!(tmds_decoder.dependencies.contains(&"Video/DVI/dvi_globals.luc".to_owned()));
+    assert!(component("Pulses/edge_detector.luc").dependencies.is_empty());
+
+    assert!(catalog.iter().all(|entry| {
+        !entry.dependencies.contains(&entry.file)
+    }));
+}
+
+#[test]
 fn builtins_take_precedence_and_filename_camel_case_is_normalized() {
     let user = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_data/user_components");
     let library = ComponentLibrary::new([user]);
