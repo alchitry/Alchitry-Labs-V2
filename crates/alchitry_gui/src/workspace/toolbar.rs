@@ -330,7 +330,20 @@ impl WorkspaceShell {
                                         this.start_load(LoadTarget::Erase, window, cx)
                                     },
                                 )),
-                            ),
+                            )
+                        .child(
+                            toolbar_action_button(
+                                cx,
+                                "serial-terminal",
+                                Icon::default().path("alchitry/icons/terminal.svg"),
+                                "Serial Terminal",
+                            )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        // TODO: Launch serial terminal
+                                    },
+                                )),
+                        ),
                     )
                     .child(
                         div()
