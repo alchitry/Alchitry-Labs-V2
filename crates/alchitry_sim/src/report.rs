@@ -2,6 +2,16 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::PortShape;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestKind {
+    #[default]
+    Python,
+    SystemVerilog,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TestStatus {
@@ -16,6 +26,8 @@ pub enum TestStatus {
 pub struct TestReport {
     pub file: PathBuf,
     pub name: String,
+    #[serde(default)]
+    pub kind: TestKind,
     pub status: TestStatus,
     pub message: Option<String>,
     pub traceback: Option<String>,
@@ -24,6 +36,12 @@ pub struct TestReport {
     pub wall_ms: u64,
     pub waveform: Option<PathBuf>,
     pub output: String,
+    #[serde(default)]
+    pub target_module: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<PortShape>,
+    #[serde(default)]
+    pub name_map: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

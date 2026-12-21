@@ -19,12 +19,13 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ManifestBuilder, SimError, SimOptions, Simulator, StagedDesign, TestRef, TestReport,
-    TestStatus, Trace,
+    ManifestBuilder, PortShape, SimError, SimOptions, Simulator, StagedDesign, TestKind, TestRef,
+    TestReport, TestStatus, Trace,
     simulator::{parse_simulator, require, resolve_simulator},
 };
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum PyDriverEvent {
     CacheHit(String),
     TestResult(TestReport),
@@ -57,6 +58,7 @@ struct CollectError {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 enum RunnerEvent {
     CacheHit { target_id: String },
     TestResult { report: TestReport },
@@ -452,6 +454,21 @@ pub fn run_python_tests_with_cancel(
             &options.jobs.max(1).to_string(),
         ]);
 
+    let manifest = builder.manifest();
+    let name_map_path = manifest
+        .name_map
+        .is_file()
+        .then(|| manifest.name_map.clone());
+    let mut target_meta = HashMap::<(PathBuf, String), (String, Vec<PortShape>)>::new();
+    for target in &manifest.targets {
+        for test in &target.tests {
+            target_meta.insert(
+                (test.file.clone(), test.name.clone()),
+                (target.module.clone(), target.ports.clone()),
+            );
+        }
+    }
+
     let mut received = HashMap::<(PathBuf, String), TestReport>::new();
     let mut stderr_lines = Vec::<String>::new();
     let run_result = run_split(&mut command, cancelled, &mut |stream, line| match stream {
@@ -461,7 +478,15 @@ pub fn run_python_tests_with_cancel(
                     RunnerEvent::CacheHit { target_id } => {
                         on_event(&PyDriverEvent::CacheHit(target_id));
                     }
-                    RunnerEvent::TestResult { report } => {
+                    RunnerEvent::TestResult { mut report } => {
+                        report.kind = TestKind::Python;
+                        report.name_map = name_map_path.clone();
+                        if let Some((module, ports)) =
+                            target_meta.get(&(report.file.clone(), report.name.clone()))
+                        {
+                            report.target_module = Some(module.clone());
+                            report.ports = ports.clone();
+                        }
                         on_event(&PyDriverEvent::TestResult(report.clone()));
                         received.insert((report.file.clone(), report.name.clone()), report);
                     }
@@ -556,6 +581,7 @@ fn errored_report(
     TestReport {
         file: file.to_path_buf(),
         name: name.to_owned(),
+        kind: TestKind::Python,
         status: TestStatus::Errored,
         message: Some(message),
         traceback,
@@ -564,6 +590,9 @@ fn errored_report(
         wall_ms: 0,
         waveform: None,
         output,
+        target_module: None,
+        ports: Vec::new(),
+        name_map: None,
     }
 }
 

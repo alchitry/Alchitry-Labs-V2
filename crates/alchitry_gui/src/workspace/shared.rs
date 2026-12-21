@@ -4,8 +4,8 @@ use std::{
 };
 
 use crate::{
-    services::document::DocumentStore, services::project::ProjectSession,
-    services::settings::ScrollbarStyle,
+    panels::simulation::SimulationModel, services::document::DocumentStore,
+    services::project::ProjectSession, services::settings::ScrollbarStyle,
 };
 use alchitry_build::{TimingSummary, UtilizationSummary};
 use alchitry_diagnostics::{Diagnostic, FileId};
@@ -35,6 +35,7 @@ pub(crate) struct SharedWorkspace {
     pub(crate) status: Rc<RefCell<String>>,
     pub(crate) job_output: Rc<RefCell<Vec<String>>>,
     pub(crate) last_build: Rc<RefCell<Option<BuildState>>>,
+    pub(crate) simulation: Rc<RefCell<SimulationModel>>,
     pub(crate) editor_line_wrap: Rc<Cell<bool>>,
     pub(crate) build_log_line_wrap: Rc<Cell<bool>>,
     pub(crate) editor_scrollbar: Rc<Cell<ScrollbarStyle>>,

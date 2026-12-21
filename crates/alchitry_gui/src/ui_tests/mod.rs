@@ -12,6 +12,7 @@ mod scrolling_and_minimap;
 mod settings;
 mod shell_chrome;
 mod shortcuts;
+mod simulation;
 mod status_bar;
 mod support;
 mod toolbar_and_builds;

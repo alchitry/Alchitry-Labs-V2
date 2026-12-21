@@ -10,9 +10,11 @@ use std::{
 };
 
 use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
+use alchitry_project::{FileRole, Language};
+use alchitry_sim::TestStatus;
 use gpui_kit::{
     base::{
-        TestSupportExt,
+        StyledExt, TestSupportExt,
         dock::PanelInfo,
         input::{
             GutterDecoration, GutterDecorationCollection, LineDecorationCollection,
@@ -22,10 +24,12 @@ use gpui_kit::{
         },
     },
     component::{
-        ActiveTheme,
+        ActiveTheme, Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, TabGroup},
         input::{Editor, EditorState, InputEvent, TabSize, default_context_menu},
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
@@ -34,7 +38,8 @@ use crate::{
         self, WorkspaceLanguageProvider, fuzzy_completion_highlights, highlighter_factory,
         matching_bracket_pair, show_document_handler,
     },
-    services::settings::ScrollbarStyle,
+    panels::simulation::extract_python_test_functions,
+    services::{jobs::SimulationJobConfig, settings::ScrollbarStyle},
     ui::{
         EditorChrome, EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
@@ -903,6 +908,7 @@ impl Render for EditorTabPanel {
                     .child(minimap),
             );
         }
+        let testbench_bar = self.render_testbench_bar(cx);
         div()
             .id(("smooth-scroll-editor", entity_id))
             .test_support()
@@ -920,9 +926,164 @@ impl Render for EditorTabPanel {
                 this.search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
             }))
+            .children(testbench_bar)
             .child(self.search_bar.clone())
             .child(editor_row)
             .children(symbol_hover)
+    }
+}
+
+impl EditorTabPanel {
+    fn render_testbench_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (path, language, text) = {
+            let docs = self.shared.documents.borrow();
+            let doc = docs.get(self.file)?;
+            if doc.role != FileRole::Test
+                || !matches!(doc.language, Language::Python | Language::SystemVerilog)
+            {
+                return None;
+            }
+            (doc.path.clone(), doc.language, doc.text.clone())
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("testbench")
+            .to_owned();
+        let py_tests = if language == Language::Python {
+            extract_python_test_functions(&text)
+        } else {
+            Vec::new()
+        };
+        let sim = self.shared.simulation.borrow();
+        let file_status = sim.file_status(&path);
+        let has_results = !sim.tests.is_empty();
+        let preferred_sim = sim.preferred_simulator;
+        drop(sim);
+
+        let theme = cx.theme().clone();
+        let path_for_file = path.clone();
+        let shell_for_file = self.shell.clone();
+
+        let status_badge = file_status.map(|status| {
+            let (label, color) = match status {
+                TestStatus::Passed | TestStatus::ExpectedFailure => ("Passed", theme.success),
+                TestStatus::Failed => ("Failed", theme.danger),
+                TestStatus::Errored => ("Errored", theme.danger),
+                TestStatus::Skipped => ("Skipped", theme.muted_foreground),
+            };
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(color.alpha(0.14))
+                .text_color(color)
+                .text_xs()
+                .font_semibold()
+                .child(label)
+        });
+
+        let test_buttons: Vec<AnyElement> = py_tests
+            .into_iter()
+            .take(6)
+            .enumerate()
+            .map(|(idx, (test_name, _))| {
+                let path_for_test = path.clone();
+                let test_for_click = test_name.clone();
+                let shell = self.shell.clone();
+                Button::new(("editor-run-single-test", idx))
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(theme.muted.alpha(0.55))
+                            .foreground(theme.foreground)
+                            .hover(theme.muted)
+                            .hover_foreground(theme.foreground)
+                            .active(theme.border),
+                    )
+                    .xsmall()
+                    .label(format!("▶ {test_name}"))
+                    .on_click(move |_, window, cx| {
+                        let path = path_for_test.clone();
+                        let name = test_for_click.clone();
+                        let shell = shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.start_simulation_with_config(
+                                    SimulationJobConfig::for_test(path, name)
+                                        .with_simulator(preferred_sim),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        let shell_for_results = self.shell.clone();
+        Some(
+            div()
+                .id("editor-testbench-bar")
+                .test_support()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.title_bar)
+                .font_family(theme.font_family.clone())
+                .child(
+                    Button::new("editor-run-testbench-file")
+                        .primary()
+                        .xsmall()
+                        .label(format!("▶ Run {file_name}"))
+                        .on_click(move |_, window, cx| {
+                            let path = path_for_file.clone();
+                            let shell = shell_for_file.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.start_simulation_with_config(
+                                        SimulationJobConfig::for_file(path)
+                                            .with_simulator(preferred_sim),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            });
+                        }),
+                )
+                .children(test_buttons)
+                .children(status_badge)
+                .when(has_results, |this| {
+                    this.child(
+                        Button::new("editor-view-sim-results")
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(theme.muted.alpha(0.45))
+                                    .foreground(theme.foreground)
+                                    .hover(theme.muted)
+                                    .hover_foreground(theme.foreground)
+                                    .active(theme.border),
+                            )
+                            .xsmall()
+                            .label("View Results")
+                            .on_click(move |_, window, cx| {
+                                let shell = shell_for_results.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = shell.update(cx, |shell, cx| {
+                                        shell.open_simulation_panel(window, cx);
+                                    });
+                                });
+                            }),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 }
 

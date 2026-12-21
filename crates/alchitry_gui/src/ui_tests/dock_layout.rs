@@ -29,7 +29,7 @@ fn saved_tab_groups(pane: &SavedPane) -> Vec<Vec<PathBuf>> {
             tabs.iter()
                 .filter_map(|tab| match tab {
                     SavedTab::File { path } => Some(path.clone()),
-                    SavedTab::SerialTerminal => None,
+                    SavedTab::SerialTerminal | SavedTab::Simulation => None,
                 })
                 .collect(),
         ],

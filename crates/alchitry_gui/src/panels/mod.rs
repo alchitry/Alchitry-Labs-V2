@@ -3,6 +3,7 @@ pub(crate) mod output;
 pub(crate) mod project;
 pub(crate) mod project_summary;
 pub(crate) mod serial_terminal;
+pub(crate) mod simulation;
 
 #[cfg(test)]
 pub(crate) use editor::code_gutter_style;
@@ -13,3 +14,4 @@ pub(crate) use project::ProjectPanel;
 pub(crate) use project::SyncIpCores;
 pub(crate) use project_summary::ProjectSummaryPanel;
 pub(crate) use serial_terminal::SerialTerminalPanel;
+pub(crate) use simulation::SimulationPanel;

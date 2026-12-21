@@ -493,22 +493,6 @@ def _run_target(
         py_module = str(file_tests[0]["module"])
         file_stem = _sanitize_slug(Path(file_path).stem)
         group_slug = _sanitize_slug(f"{target['module']}_{target['id'][:8]}")
-        run_dir = out_dir / "run" / f"{target['id'][:16]}_{target_index}_{file_idx}_{file_stem}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        results_xml = run_dir / "results.xml"
-        if results_xml.is_file():
-            results_xml.unlink()
-        sim_log_path = run_dir / "sim.log"
-
-        wave_path: Path | None = None
-        if trace != "none":
-            ext = "fst" if trace == "fst" else "vcd"
-            wave_path = out_dir / "waves" / file_stem / f"{group_slug}.{ext}"
-            wave_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Build an exact filter matching only the requested test cases for this target group.
-        patterns = [re.escape(f"{t['module']}.{t['name']}") for t in file_tests]
-        test_filter = "^(?:" + "|".join(patterns) + ")$"
 
         py_paths = [str(Path(file_path).parent), package_root]
         existing_py = os.environ.get("PYTHONPATH")
@@ -519,60 +503,86 @@ def _run_target(
             "ALCHITRY_SIM_TARGET": str(target["id"]),
             "PYTHONPATH": os.pathsep.join(py_paths),
             "COCOTB_ANSI_OUTPUT": "0",
+            "PYTHONUNBUFFERED": "1",
         }
-        test_args: list[str] = []
-        if sim == "verilator" and wave_path is not None:
-            test_args.extend(["--trace-file", wave_path.as_posix()])
 
-        runner = get_runner(sim)
-        crash_error: str | None = None
-        actual_wave: Path | None = None
-
-        def _invoke() -> None:
-            nonlocal actual_wave
-            runner.test(
-                test_module=py_module,
-                hdl_toplevel=sv_module,
-                hdl_toplevel_lang="verilog",
-                build_dir=build_dir,
-                test_dir=run_dir,
-                results_xml=str(results_xml),
-                test_filter=test_filter,
-                waves=(trace != "none"),
-                extra_env=extra_env,
-                test_args=test_args,
-                log_file=sim_log_path,
+        # Run each test case individually against the cached compiled target so
+        # every test starts cleanly at 0 ns with its own waveform and console log.
+        for case_idx, t in enumerate(file_tests):
+            name = str(t["name"])
+            case_slug = _sanitize_slug(name)
+            run_dir = (
+                out_dir
+                / "run"
+                / f"{target['id'][:12]}_{target_index}_{file_idx}_{case_idx}_{file_stem}"
             )
-            if sim == "icarus" and wave_path is not None:
-                actual_wave = _copy_icarus_waveform(
-                    manifest, build_dir, sv_module, wave_path, trace
-                )
-            elif wave_path is not None and wave_path.is_file():
-                actual_wave = wave_path
+            run_dir.mkdir(parents=True, exist_ok=True)
+            results_xml = run_dir / "results.xml"
+            if results_xml.is_file():
+                results_xml.unlink()
+            sim_log_path = run_dir / "sim.log"
 
-        try:
-            # Icarus writes <build_dir>/<sv_module>.fst, so serialize Icarus runs sharing a build_dir.
-            if sim == "icarus" and trace != "none":
-                with _build_lock(target["id"]):
-                    _invoke()
-            else:
-                _invoke()
-        except BaseException as exc:
-            crash_error = f"simulator process failed: {exc}"
-            if sim == "icarus" and wave_path is not None:
-                with _build_lock(target["id"]):
+            wave_path: Path | None = None
+            if trace != "none":
+                ext = "fst" if trace == "fst" else "vcd"
+                wave_name = f"{case_idx:03d}_{case_slug}_{group_slug}.{ext}"
+                wave_path = out_dir / "waves" / file_stem / wave_name
+                wave_path.parent.mkdir(parents=True, exist_ok=True)
+                if wave_path.is_file():
+                    wave_path.unlink()
+
+            test_filter = f"^{re.escape(f'{py_module}.{name}')}$"
+            test_args: list[str] = []
+            if sim == "verilator" and wave_path is not None:
+                test_args.extend(["--trace-file", wave_path.as_posix()])
+
+            runner = get_runner(sim)
+            crash_error: str | None = None
+            actual_wave: Path | None = None
+
+            def _invoke() -> None:
+                nonlocal actual_wave
+                runner.test(
+                    test_module=py_module,
+                    hdl_toplevel=sv_module,
+                    hdl_toplevel_lang="verilog",
+                    build_dir=build_dir,
+                    test_dir=run_dir,
+                    results_xml=str(results_xml),
+                    test_filter=test_filter,
+                    waves=(trace != "none"),
+                    extra_env=extra_env,
+                    test_args=test_args,
+                    log_file=sim_log_path,
+                )
+                if sim == "icarus" and wave_path is not None:
                     actual_wave = _copy_icarus_waveform(
                         manifest, build_dir, sv_module, wave_path, trace
                     )
-            elif wave_path is not None and wave_path.is_file():
-                actual_wave = wave_path
+                elif wave_path is not None and wave_path.is_file():
+                    actual_wave = wave_path
 
-        sim_log = _read_text_lossy(sim_log_path)
-        combined_log = (build_log + "\n" + sim_log).strip() if build_log else sim_log
-        parsed = _parse_results_xml(results_xml, file_path, py_module, sim_log, actual_wave)
+            try:
+                # Icarus writes <build_dir>/<sv_module>.fst, so serialize Icarus runs sharing a build_dir.
+                if sim == "icarus" and trace != "none":
+                    with _build_lock(target["id"]):
+                        _invoke()
+                else:
+                    _invoke()
+            except BaseException as exc:
+                crash_error = f"simulator process failed: {exc}"
+                if sim == "icarus" and wave_path is not None:
+                    with _build_lock(target["id"]):
+                        actual_wave = _copy_icarus_waveform(
+                            manifest, build_dir, sv_module, wave_path, trace
+                        )
+                elif wave_path is not None and wave_path.is_file():
+                    actual_wave = wave_path
 
-        for t in file_tests:
-            name = str(t["name"])
+            sim_log = _read_text_lossy(sim_log_path)
+            combined_log = (build_log + "\n" + sim_log).strip() if build_log else sim_log
+            parsed = _parse_results_xml(results_xml, file_path, py_module, sim_log, actual_wave)
+
             if name in parsed:
                 _emit_json_line(out_stream, {"event": "test_result", "report": parsed[name]})
             else:

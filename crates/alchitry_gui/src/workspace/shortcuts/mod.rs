@@ -8,7 +8,12 @@ use std::{
 
 use gpui_kit::{App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
 
-use crate::workspace::actions::{WORKSPACE_CONTEXT, register_menus};
+use crate::{
+    panels::simulation::{
+        SIMULATION_PANEL_CONTEXT, SimFitWaveform, SimNextEdge, SimPrevEdge, SimZoomIn, SimZoomOut,
+    },
+    workspace::actions::{WORKSPACE_CONTEXT, register_menus},
+};
 
 pub(crate) use registry::{SHORTCUTS, ShortcutCategory, ShortcutSpec};
 
@@ -320,6 +325,15 @@ pub(crate) fn apply_keybindings(overrides: &BTreeMap<String, Option<String>>, cx
             }
         }
     }
+
+    bindings.extend([
+        KeyBinding::new("=", SimZoomIn, Some(SIMULATION_PANEL_CONTEXT)),
+        KeyBinding::new("+", SimZoomIn, Some(SIMULATION_PANEL_CONTEXT)),
+        KeyBinding::new("-", SimZoomOut, Some(SIMULATION_PANEL_CONTEXT)),
+        KeyBinding::new("0", SimFitWaveform, Some(SIMULATION_PANEL_CONTEXT)),
+        KeyBinding::new("left", SimPrevEdge, Some(SIMULATION_PANEL_CONTEXT)),
+        KeyBinding::new("right", SimNextEdge, Some(SIMULATION_PANEL_CONTEXT)),
+    ]);
 
     cx.clear_key_bindings();
     cx.bind_keys(bindings);

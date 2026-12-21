@@ -152,6 +152,7 @@ pub(crate) enum SavedTab {
         path: PathBuf,
     },
     SerialTerminal,
+    Simulation,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

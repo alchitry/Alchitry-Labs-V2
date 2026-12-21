@@ -9,6 +9,8 @@ use std::{
 use alchitry_boards::FpgaFamily;
 use alchitry_diagnostics::{FileId, Severity};
 use alchitry_library::mig_project;
+use alchitry_project::{FileRole, Language};
+use alchitry_sim::TestStatus;
 use gpui_kit::{
     base::TestSupportExt,
     component::{
@@ -21,6 +23,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    services::jobs::SimulationJobConfig,
     ui::{SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState},
     workspace::{
         SharedWorkspace, WorkspaceShell,
@@ -38,6 +41,8 @@ actions!(
     alchitry_project_tree,
     [
         OpenContextFile,
+        RunContextTestbench,
+        RunAllTestbenches,
         RenameContextFile,
         DeleteContextFile,
         RegenerateContextIpCore,
@@ -151,9 +156,10 @@ fn build_new_file_menu(
             .menu("New Lucid File…", Box::new(NewLucidFile))
             .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile)),
         Some(CategoryKind::Constraints) => menu.menu("New ACF File…", Box::new(NewAcfFile)),
-        Some(CategoryKind::Testbenches) => {
-            menu.menu("New Python Testbench…", Box::new(NewPythonTestbench))
-        }
+        Some(CategoryKind::Testbenches) => menu
+            .menu("Run All Testbenches", Box::new(RunAllTestbenches))
+            .separator()
+            .menu("New Python Testbench…", Box::new(NewPythonTestbench)),
         None => menu
             .menu("New Lucid File…", Box::new(NewLucidFile))
             .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
@@ -261,7 +267,13 @@ impl ProjectPanel {
                 let renamable = file.renamable;
                 let deletable = file.deletable;
                 let read_only = file.read_only;
-                TreeItem::leaf(
+                let test_badge = shared
+                    .documents
+                    .borrow()
+                    .get(id)
+                    .filter(|doc| doc.role == FileRole::Test)
+                    .and_then(|doc| shared.simulation.borrow().file_status(&doc.path));
+                let item = TreeItem::leaf(
                     format!("project-file:{}", id.0),
                     format!("project-file-{}", id.0),
                     label,
@@ -282,11 +294,18 @@ impl ProjectPanel {
                 })
                 .context_menu(move |menu| {
                     target_cell.set(Some(id));
-                    let module_names = shared
+                    let (module_names, is_runnable_test) = shared
                         .documents
                         .borrow()
                         .get(id)
-                        .map(module_names_in_document)
+                        .map(|doc| {
+                            let runnable = doc.role == FileRole::Test
+                                && matches!(
+                                    doc.language,
+                                    Language::Python | Language::SystemVerilog
+                                );
+                            (module_names_in_document(doc), runnable)
+                        })
                         .unwrap_or_default();
                     let delete_label = if read_only {
                         "Remove from Project"
@@ -296,6 +315,9 @@ impl ProjectPanel {
                     let mut menu = menu
                         .action_context(action_context.clone())
                         .menu("Open", Box::new(OpenContextFile));
+                    if is_runnable_test {
+                        menu = menu.menu("Run Testbench", Box::new(RunContextTestbench));
+                    }
                     if renamable || deletable {
                         menu = menu.separator().menu_with_enable(
                             "Rename…",
@@ -323,7 +345,16 @@ impl ProjectPanel {
                         .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
                         .menu("New ACF File…", Box::new(NewAcfFile))
                         .menu("New Python Testbench…", Box::new(NewPythonTestbench))
-                })
+                });
+                match test_badge {
+                    Some(TestStatus::Passed | TestStatus::ExpectedFailure) => {
+                        item.secondary_label("✓", cx.theme().success)
+                    }
+                    Some(TestStatus::Failed | TestStatus::Errored) => {
+                        item.secondary_label("✕", cx.theme().danger)
+                    }
+                    _ => item,
+                }
             }
             TreeNode::IpCore {
                 key,
@@ -485,6 +516,35 @@ impl Render for ProjectPanel {
                         shell.open_file(id, window, cx);
                     });
                 }
+            }))
+            .on_action(cx.listener(|this, _: &RunContextTestbench, window, cx| {
+                if let Some(id) = this.context_target_file.get()
+                    && let Some(path) = this
+                        .shared
+                        .documents
+                        .borrow()
+                        .get(id)
+                        .map(|doc| doc.path.clone())
+                {
+                    let simulator = this.shared.simulation.borrow().preferred_simulator;
+                    this.defer_shell(window, cx, move |shell, window, cx| {
+                        shell.start_simulation_with_config(
+                            SimulationJobConfig::for_file(path).with_simulator(simulator),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RunAllTestbenches, window, cx| {
+                let simulator = this.shared.simulation.borrow().preferred_simulator;
+                this.defer_shell(window, cx, move |shell, window, cx| {
+                    shell.start_simulation_with_config(
+                        SimulationJobConfig::all().with_simulator(simulator),
+                        window,
+                        cx,
+                    );
+                });
             }))
             .on_action(cx.listener(|this, _: &RenameContextFile, window, cx| {
                 if let Some(id) = this.context_target_file.get() {

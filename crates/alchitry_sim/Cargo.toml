@@ -20,6 +20,7 @@ sha2.workspace = true
 sv_adapter = { path = "../sv_adapter" }
 text-size.workspace = true
 url.workspace = true
+wellen = "0.25.7"
 
 [dev-dependencies]
 alchitry_library = { path = "../alchitry_library" }

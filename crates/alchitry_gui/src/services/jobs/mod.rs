@@ -1,6 +1,7 @@
 mod build;
 mod ip;
 mod load;
+mod simulation;
 
 use std::{
     path::{Path, PathBuf},
@@ -15,11 +16,13 @@ use alchitry_boards::Board;
 use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary};
 use alchitry_interface::LoadStage;
 
-use build::{run_build, run_simulation};
+use build::run_build;
 use ip::{
     run_ip_regeneration, run_mig_generation, run_template_ip_initialization, run_vivado_ip_catalog,
 };
 use load::run_load;
+pub(crate) use simulation::SimulationJobConfig;
+use simulation::run_simulation;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum IpRegenerationTarget {
@@ -119,7 +122,7 @@ pub(crate) enum JobEvent {
 enum JobKind {
     Build(BuildConfig),
     Load(LoadTarget),
-    Simulation,
+    Simulation(SimulationJobConfig),
     RegenerateIpCores {
         board: Board,
         cores_dir: PathBuf,
@@ -185,8 +188,8 @@ impl JobHandle {
         Self::start(project, JobKind::Build(config))
     }
 
-    pub fn simulation(project: PathBuf) -> Self {
-        Self::start(project, JobKind::Simulation)
+    pub fn simulation(project: PathBuf, config: SimulationJobConfig) -> Self {
+        Self::start(project, JobKind::Simulation(config))
     }
 
     pub fn load(project: PathBuf, target: LoadTarget) -> Self {
@@ -277,7 +280,7 @@ impl JobHandle {
             JobKind::InitializeTemplateIpCores { .. } => IpRegenerationTarget::All,
             JobKind::Build(_)
             | JobKind::Load(_)
-            | JobKind::Simulation
+            | JobKind::Simulation(_)
             | JobKind::VivadoIpCatalog { .. } => IpRegenerationTarget::None,
         };
         let control = JobControl {
@@ -301,8 +304,8 @@ impl JobHandle {
                     JobKind::Load(target) => {
                         run_load(&project, target, &worker_control.cancelled, &sender)
                     }
-                    JobKind::Simulation => {
-                        run_simulation(&project, &worker_control.cancelled, &sender)
+                    JobKind::Simulation(config) => {
+                        run_simulation(&project, &config, &worker_control.cancelled, &sender)
                     }
                     JobKind::RegenerateIpCores {
                         board,
@@ -397,7 +400,7 @@ mod tests {
 
     use alchitry_boards::Board;
 
-    use super::{JobEvent, JobHandle, LoadTarget};
+    use super::{JobEvent, JobHandle, LoadTarget, SimulationJobConfig};
 
     struct TestDirectory(PathBuf);
 
@@ -461,7 +464,7 @@ mod tests {
     #[test]
     fn simulation_job_reports_project_open_errors_as_events() {
         let project = PathBuf::from("/path/that/does/not/exist/alchitry-gui-job.alp");
-        let job = JobHandle::simulation(project);
+        let job = JobHandle::simulation(project, SimulationJobConfig::all());
         assert!(matches!(
             job.events.recv_blocking(),
             Ok(JobEvent::Failed(_))

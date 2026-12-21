@@ -24,7 +24,7 @@ use gpui_kit::{
 use crate::{
     panels::{
         EditorTabPanel, EmptyEditorPanel, OutputPanel, ProjectPanel, ProjectSummaryPanel,
-        SerialTerminalPanel,
+        SerialTerminalPanel, SimulationPanel, simulation::SimulationModel,
     },
     services::{
         document::DocumentStore,
@@ -55,6 +55,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) empty_editor_panel: Entity<EmptyEditorPanel>,
     pub(crate) editor_panels: Vec<EditorTabEntry>,
     pub(crate) serial_terminals: Vec<Entity<SerialTerminalPanel>>,
+    pub(crate) simulation_panels: Vec<Entity<SimulationPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
     pub(crate) shared: SharedWorkspace,
@@ -74,6 +75,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) active_job: Option<JobControl>,
     pub(crate) active_job_is_build: bool,
     pub(crate) active_job_is_load: bool,
+    pub(crate) active_job_is_simulation: bool,
     pub(crate) load_status: Option<LoadUiState>,
     pub(crate) load_animation_task: Option<Task<()>>,
     pub(crate) pending_load_after_build: Option<LoadTarget>,
@@ -92,7 +94,7 @@ pub(crate) struct WorkspaceShell {
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
     pub(crate) displayed_fps: FrameRateSample,
-    pub(super) project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
+    pub(super) project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize, u64, usize)>,
     #[cfg(test)]
     pub(crate) toolchain_stores_override: Option<crate::services::toolchain::Stores>,
 }
@@ -127,6 +129,7 @@ impl WorkspaceShell {
             status: Rc::new(RefCell::new("Ready".to_owned())),
             job_output: Rc::new(RefCell::new(Vec::new())),
             last_build: Rc::new(RefCell::new(None)),
+            simulation: Rc::new(RefCell::new(SimulationModel::default())),
             editor_line_wrap: Rc::new(Cell::new(settings_store.line_wrap(LineWrapTarget::Editor))),
             build_log_line_wrap: Rc::new(Cell::new(
                 settings_store.line_wrap(LineWrapTarget::BuildLog),
@@ -177,6 +180,10 @@ impl WorkspaceShell {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else if let Some(tab) = PanelHandle::of(panel)
                 .and_then(|handle| handle.view().downcast::<SerialTerminalPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<SimulationPanel>().ok())
             {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else {
@@ -269,6 +276,7 @@ impl WorkspaceShell {
             empty_editor_panel,
             editor_panels: Vec::new(),
             serial_terminals: Vec::new(),
+            simulation_panels: Vec::new(),
             summary_panel,
             output_panel,
             shared,
@@ -286,6 +294,7 @@ impl WorkspaceShell {
             active_job: None,
             active_job_is_build: false,
             active_job_is_load: false,
+            active_job_is_simulation: false,
             load_status: None,
             load_animation_task: None,
             pending_load_after_build: None,
@@ -376,16 +385,25 @@ impl WorkspaceShell {
         for panel in &self.serial_terminals {
             panel.update(cx, |_, cx| cx.notify());
         }
+        for panel in &self.simulation_panels {
+            panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
+        }
     }
 }
 
 impl Render for WorkspaceShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (sim_run_id, sim_test_count) = {
+            let sim = self.shared.simulation.borrow();
+            (sim.run_id, sim.tests.len())
+        };
         let cache_key = (
             *self.shared.active_file.borrow(),
             self.shared.generation.get(),
             self.project_revision,
             self.shared.diagnostics.borrow().len(),
+            sim_run_id,
+            sim_test_count,
         );
         let project_panel_changed = self.project_panel_cache_key != Some(cache_key);
         self.project_panel_cache_key = Some(cache_key);

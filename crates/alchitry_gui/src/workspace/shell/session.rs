@@ -1,7 +1,9 @@
 use alchitry_build::read_build_reports;
 use gpui_kit::*;
 
-use crate::{services::project::ProjectSession, workspace::BuildState};
+use crate::{
+    panels::simulation::SimulationModel, services::project::ProjectSession, workspace::BuildState,
+};
 
 use super::WorkspaceShell;
 
@@ -98,6 +100,7 @@ impl WorkspaceShell {
             })
         });
         *self.shared.last_build.borrow_mut() = last_build;
+        *self.shared.simulation.borrow_mut() = SimulationModel::default();
         let project_path = session.info.path.clone();
         *self.shared.session.borrow_mut() = Some(session);
         self.reset_editor_tabs(window, cx);

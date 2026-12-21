@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use alchitry_diagnostics::FileId;
 use gpui_kit::{
     base::{Placement, dock::PanelInfo},
@@ -8,7 +10,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    panels::{DocumentChanged, DocumentFocusLost, EditorTabPanel, SerialTerminalPanel},
+    panels::{
+        DocumentChanged, DocumentFocusLost, EditorTabPanel, SerialTerminalPanel, SimulationPanel,
+        simulation::find_document_by_path,
+    },
     services::settings::{EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab},
 };
 
@@ -20,6 +25,8 @@ impl WorkspaceShell {
         self.editor_panels
             .retain(|entry| area.panel(PanelId::from(entry.panel.entity_id())).is_some());
         self.serial_terminals
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        self.simulation_panels
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
     }
 
@@ -36,7 +43,10 @@ impl WorkspaceShell {
                 .last()
                 .map(|entry| entry.panel.read(cx).file);
         }
-        if self.editor_panels.is_empty() && self.serial_terminals.is_empty() {
+        if self.editor_panels.is_empty()
+            && self.serial_terminals.is_empty()
+            && self.simulation_panels.is_empty()
+        {
             self.ensure_editor_placeholder(window, cx);
         }
         cx.notify();
@@ -47,7 +57,10 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editor_panels.is_empty() || !self.serial_terminals.is_empty() {
+        if !self.editor_panels.is_empty()
+            || !self.serial_terminals.is_empty()
+            || !self.simulation_panels.is_empty()
+        {
             return;
         }
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
@@ -171,6 +184,14 @@ impl WorkspaceShell {
                             self.serial_terminals.push(panel.clone());
                             Some(panel_handle(panel))
                         }
+                        SavedTab::Simulation => {
+                            let shell = cx.entity().downgrade();
+                            let shared = self.shared.clone();
+                            let panel =
+                                cx.new(|cx| SimulationPanel::new(shared, shell, window, cx));
+                            self.simulation_panels.push(panel.clone());
+                            Some(panel_handle(panel))
+                        }
                     };
                     if let Some(panel) = panel {
                         if index == *active {
@@ -292,6 +313,113 @@ impl WorkspaceShell {
         self.reconcile_dock_layout(window, cx);
     }
 
+    pub(crate) fn close_simulation_panel(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .simulation_panels
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn open_simulation_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SimulationPanel> {
+        self.prune_closed_editor_panels(cx);
+        if let Some(panel) = self.simulation_panels.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return panel;
+        }
+
+        let shell = cx.entity().downgrade();
+        let shared = self.shared.clone();
+        let panel = cx.new(|cx| SimulationPanel::new(shared, shell, window, cx));
+        let target_group = self.find_editor_target_group(window, cx);
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.simulation_panels.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+        panel
+    }
+
+    pub(crate) fn open_file_path_at_line(
+        &mut self,
+        path: &Path,
+        line_1_based: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = find_document_by_path(&self.shared, path) else {
+            return;
+        };
+        if let Some(panel) = self.open_file(file, window, cx) {
+            let editor = panel.read(cx).editor.clone();
+            editor.update(cx, |state, cx| {
+                let text = state.value().to_string();
+                let target_line = line_1_based.saturating_sub(1) as usize;
+                let mut offset = 0usize;
+                for (idx, line) in text.split('\n').enumerate() {
+                    if idx == target_line {
+                        break;
+                    }
+                    offset += line.len() + 1;
+                }
+                let offset = offset.min(state.text().len());
+                state.set_selected_range(offset..offset, cx);
+            });
+        }
+    }
+
     pub(crate) fn switch_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_closed_editor_panels(cx);
         let target_group = {
@@ -312,6 +440,12 @@ impl WorkspaceShell {
                 .and_then(|entry| tree.find_panel_node(PanelId::from(entry.panel.entity_id())))
                 .or_else(|| {
                     self.serial_terminals
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
+                .or_else(|| {
+                    self.simulation_panels
                         .iter()
                         .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
                         .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
@@ -355,6 +489,12 @@ impl WorkspaceShell {
                 .focus(window, cx);
         } else if let Some(panel) = self
             .serial_terminals
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self
+            .simulation_panels
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
         {
@@ -443,6 +583,11 @@ impl WorkspaceShell {
             return Some(node);
         }
         if let Some(panel) = self.serial_terminals.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(panel) = self.simulation_panels.last()
             && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
         {
             return Some(node);
@@ -727,6 +872,7 @@ fn capture_saved_tab(state: &PanelState) -> Option<SavedTab> {
             Some(SavedTab::File { path: path.into() })
         }
         "SerialTerminalPanel" => Some(SavedTab::SerialTerminal),
+        "SimulationPanel" => Some(SavedTab::Simulation),
         _ => None,
     }
 }

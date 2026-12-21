@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use super::{
     actions::{
         NewAcfFile, NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile,
-        OpenProject, OpenSettings, SaveFiles, SaveProjectCopy,
+        OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -54,6 +54,7 @@ impl WorkspaceShell {
         let job_running = self.active_job.is_some();
         let is_light_theme = !cx.theme().is_dark();
         let dark_title_bar: Hsla = rgb(LabsTheme::dark().title_bar).into();
+        let view = cx.entity();
         let component_library_button = toolbar_action_button(
             cx,
             "component-library",
@@ -65,7 +66,7 @@ impl WorkspaceShell {
         let component_library_button = if let Some(board) =
             current_board.filter(|board| board.family() == FpgaFamily::Artix7)
         {
-            let view = cx.entity();
+            let view = view.clone();
             component_library_button
                 .dropdown_menu(move |menu, window, _cx| {
                     menu.item(PopupMenuItem::new("Component Library").on_click(
@@ -173,7 +174,7 @@ impl WorkspaceShell {
                                 .h_10()
                                 .w_10()
                                 .dropdown_menu(
-                                    move |menu, _window, _cx| {
+                                    move |menu, window, _cx| {
                                         menu.menu("New Project", Box::new(NewProject))
                                             .menu("Open Project", Box::new(OpenProject))
                                             .menu("Save Files", Box::new(SaveFiles))
@@ -188,6 +189,18 @@ impl WorkspaceShell {
                                             .menu(
                                                 "New Python Testbench",
                                                 Box::new(NewPythonTestbench),
+                                            )
+                                            .separator()
+                                            .menu("Run Simulations", Box::new(RunSimulation))
+                                            .item(
+                                                PopupMenuItem::new("Open Simulation Results")
+                                                    .disabled(!project_open)
+                                                    .on_click(window.listener_for(
+                                                        &view,
+                                                        |this, _, window, cx| {
+                                                            this.open_simulation_panel(window, cx);
+                                                        },
+                                                    )),
                                             )
                                             .separator()
                                             .menu("Settings…", Box::new(OpenSettings))
@@ -216,6 +229,17 @@ impl WorkspaceShell {
                                 )
                                 .into_any_element()
                             })
+                            .child(
+                                toolbar_action_button(
+                                    cx,
+                                    "run-simulation",
+                                    Icon::default().path("alchitry/icons/simulate.svg"),
+                                    "Run Testbenches",
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_simulation(window, cx);
+                                })),
+                            )
                             .child(
                                 toolbar_action_button(
                                     cx,

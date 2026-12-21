@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sv_adapter::{SvOptions, SvSource, analyze};
 
 use crate::{
-    SimOptions, Simulator, StagedDesign, TestReport, TestStatus, Trace,
+    SimOptions, Simulator, StagedDesign, TestKind, TestReport, TestStatus, Trace,
     sim_runner::{
         SimBackend, SimCompileConfig, SimCompileError, compile_and_run_sim, posix_path,
         sanitize_slug,
@@ -286,6 +286,9 @@ pub fn run_sv_bench_with_cancel(
         .filter(|path| path.is_file())
         .map(Path::to_path_buf);
 
+    let name_map = staged.source_directory.join("name_map.json");
+    let name_map = name_map.is_file().then_some(name_map);
+
     classify_run(
         run_output.simulator,
         bench,
@@ -294,6 +297,7 @@ pub fn run_sv_bench_with_cancel(
         run_output.wall_ms,
         output,
         waveform,
+        name_map,
     )
 }
 
@@ -352,6 +356,7 @@ fn compile_error_report(bench: &Path, top: &str, error: SimCompileError) -> Test
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_run(
     simulator: Simulator,
     bench: &Path,
@@ -360,36 +365,40 @@ fn classify_run(
     wall_ms: u64,
     output: String,
     waveform: Option<PathBuf>,
+    name_map: Option<PathBuf>,
 ) -> TestReport {
+    let make_report = |status, message, sim_time_ps| TestReport {
+        file: bench.to_path_buf(),
+        name: top.to_owned(),
+        kind: TestKind::SystemVerilog,
+        status,
+        message,
+        traceback: None,
+        location: None,
+        sim_time_ps,
+        wall_ms,
+        waveform: waveform.clone(),
+        output: output.clone(),
+        target_module: Some(top.to_owned()),
+        ports: Vec::new(),
+        name_map: name_map.clone(),
+    };
+
     let status = match run_result {
         Ok(status) => status,
         Err(BuildError::Cancelled) => {
-            return TestReport {
-                file: bench.to_path_buf(),
-                name: top.to_owned(),
-                status: TestStatus::Errored,
-                message: Some("simulation cancelled".to_owned()),
-                traceback: None,
-                location: None,
-                sim_time_ps: 0,
-                wall_ms,
-                waveform,
-                output,
-            };
+            return make_report(
+                TestStatus::Errored,
+                Some("simulation cancelled".to_owned()),
+                0,
+            );
         }
         Err(error) => {
-            return TestReport {
-                file: bench.to_path_buf(),
-                name: top.to_owned(),
-                status: TestStatus::Errored,
-                message: Some(format!("failed to run testbench executable: {error}")),
-                traceback: None,
-                location: None,
-                sim_time_ps: 0,
-                wall_ms,
-                waveform,
-                output,
-            };
+            return make_report(
+                TestStatus::Errored,
+                Some(format!("failed to run testbench executable: {error}")),
+                0,
+            );
         }
     };
 
@@ -403,62 +412,26 @@ fn classify_run(
     };
 
     if let Some(error_line) = first_error {
-        return TestReport {
-            file: bench.to_path_buf(),
-            name: top.to_owned(),
-            status: TestStatus::Failed,
-            message: Some(error_line),
-            traceback: None,
-            location: None,
-            sim_time_ps,
-            wall_ms,
-            waveform,
-            output,
-        };
+        return make_report(TestStatus::Failed, Some(error_line), sim_time_ps);
     }
 
     if !status.success() {
-        return TestReport {
-            file: bench.to_path_buf(),
-            name: top.to_owned(),
-            status: TestStatus::Failed,
-            message: Some(format!("testbench exited with status {status}")),
-            traceback: None,
-            location: None,
+        return make_report(
+            TestStatus::Failed,
+            Some(format!("testbench exited with status {status}")),
             sim_time_ps,
-            wall_ms,
-            waveform,
-            output,
-        };
+        );
     }
 
     if !reached_finish {
-        return TestReport {
-            file: bench.to_path_buf(),
-            name: top.to_owned(),
-            status: TestStatus::Failed,
-            message: Some("testbench exited without calling $finish".to_owned()),
-            traceback: None,
-            location: None,
+        return make_report(
+            TestStatus::Failed,
+            Some("testbench exited without calling $finish".to_owned()),
             sim_time_ps,
-            wall_ms,
-            waveform,
-            output,
-        };
+        );
     }
 
-    TestReport {
-        file: bench.to_path_buf(),
-        name: top.to_owned(),
-        status: TestStatus::Passed,
-        message: None,
-        traceback: None,
-        location: None,
-        sim_time_ps,
-        wall_ms,
-        waveform,
-        output,
-    }
+    make_report(TestStatus::Passed, None, sim_time_ps)
 }
 
 fn find_failure_line(output: &str) -> Option<String> {
@@ -580,6 +553,7 @@ fn errored(bench: &Path, name: &str, message: String, output: String) -> TestRep
     TestReport {
         file: bench.to_path_buf(),
         name: name.to_owned(),
+        kind: TestKind::SystemVerilog,
         status: TestStatus::Errored,
         message: Some(message),
         traceback: None,
@@ -588,5 +562,8 @@ fn errored(bench: &Path, name: &str, message: String, output: String) -> TestRep
         wall_ms: 0,
         waveform: None,
         output,
+        target_module: Some(name.to_owned()),
+        ports: Vec::new(),
+        name_map: None,
     }
 }

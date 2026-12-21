@@ -1,7 +1,12 @@
 #[cfg(not(test))]
 use std::time::Duration;
 
-use crate::services::jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget};
+use crate::{
+    panels::simulation::SimulationRunState,
+    services::jobs::{
+        JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget, SimulationJobConfig,
+    },
+};
 use gpui_kit::{Context, Window, component::dock::PanelId};
 
 use crate::workspace::BuildState;
@@ -83,6 +88,20 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let simulator = self.shared.simulation.borrow().preferred_simulator;
+        self.start_simulation_with_config(
+            SimulationJobConfig::all().with_simulator(simulator),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn start_simulation_with_config(
+        &mut self,
+        config: SimulationJobConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_job.is_some() {
             *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
             cx.notify();
@@ -93,7 +112,7 @@ impl WorkspaceShell {
             false,
             window,
             cx,
-            |shell, window, cx| {
+            move |shell, window, cx| {
                 let Some(project) = shell
                     .shared
                     .session
@@ -106,10 +125,13 @@ impl WorkspaceShell {
                     cx.notify();
                     return;
                 };
-                shell.focus_output_panel(window, cx);
+                let title = config.status_title();
+                shell.shared.simulation.borrow_mut().begin_run(config.clone());
+                shell.open_simulation_panel(window, cx);
+                shell.active_job_is_simulation = true;
                 shell.launch_job(
-                    JobHandle::simulation(project),
-                    "Running simulations",
+                    JobHandle::simulation(project, config),
+                    &title,
                     window,
                     cx,
                 );
@@ -166,6 +188,7 @@ impl WorkspaceShell {
     ) {
         self.active_job_is_build = false;
         self.active_job_is_load = true;
+        self.active_job_is_simulation = false;
         let id = job.control.id;
         self.active_job = Some(job.control);
         let events = job.events;
@@ -249,7 +272,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(in crate::workspace) fn cancel_job(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_job(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = &self.active_job {
             job.cancel();
             if !self.active_job_is_load {
@@ -275,10 +298,20 @@ impl WorkspaceShell {
             JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
         );
         let is_load = self.active_job_is_load;
+        let is_simulation = self.active_job_is_simulation;
         let mut follow_up_load: Option<LoadTarget> = None;
 
         match event {
-            JobEvent::Output(output) => self.append_job_output(&output),
+            JobEvent::Output(output) => {
+                if is_simulation {
+                    self.shared
+                        .simulation
+                        .borrow_mut()
+                        .run_log
+                        .extend(output.lines().map(str::to_owned));
+                }
+                self.append_job_output(&output);
+            }
             JobEvent::Load(load_event) => {
                 if let Some(load) = self.load_status.as_mut() {
                     load.apply_event(load_event);
@@ -295,13 +328,14 @@ impl WorkspaceShell {
                     report.name,
                     report.status
                 ));
-                if let Some(message) = report.message {
-                    self.append_job_output(&message);
+                if let Some(message) = &report.message {
+                    self.append_job_output(message);
                 }
-                if let Some(traceback) = report.traceback {
-                    self.append_job_output(&traceback);
+                if let Some(traceback) = &report.traceback {
+                    self.append_job_output(traceback);
                 }
                 self.append_job_output(&report.output);
+                self.shared.simulation.borrow_mut().push_report(report);
             }
             JobEvent::BuildReport {
                 timing,
@@ -339,8 +373,16 @@ impl WorkspaceShell {
                     self.active_job = None;
                     self.active_job_is_build = false;
                     self.active_job_is_load = false;
+                    self.active_job_is_simulation = false;
                 } else {
                     let is_build = self.active_job_is_build;
+                    if is_simulation {
+                        self.shared.simulation.borrow_mut().run_state =
+                            SimulationRunState::Finished {
+                                summary: message.clone(),
+                                success,
+                            };
+                    }
                     if matches!(
                         self.shared.last_build.borrow().as_ref(),
                         Some(BuildState::Running)
@@ -368,6 +410,7 @@ impl WorkspaceShell {
                     self.active_job = None;
                     self.active_job_is_build = false;
                     self.active_job_is_load = false;
+                    self.active_job_is_simulation = false;
                 }
             }
             JobEvent::Failed(error) => {
@@ -386,7 +429,12 @@ impl WorkspaceShell {
                     self.active_job = None;
                     self.active_job_is_build = false;
                     self.active_job_is_load = false;
+                    self.active_job_is_simulation = false;
                 } else {
+                    if is_simulation {
+                        self.shared.simulation.borrow_mut().run_state =
+                            SimulationRunState::Failed(error.clone());
+                    }
                     if matches!(
                         self.shared.last_build.borrow().as_ref(),
                         Some(BuildState::Running)
@@ -400,6 +448,7 @@ impl WorkspaceShell {
                     self.active_job = None;
                     self.active_job_is_build = false;
                     self.active_job_is_load = false;
+                    self.active_job_is_simulation = false;
                 }
             }
             JobEvent::Cancelled => {
@@ -413,7 +462,12 @@ impl WorkspaceShell {
                     self.active_job = None;
                     self.active_job_is_build = false;
                     self.active_job_is_load = false;
+                    self.active_job_is_simulation = false;
                 } else {
+                    if is_simulation {
+                        self.shared.simulation.borrow_mut().run_state =
+                            SimulationRunState::Cancelled;
+                    }
                     if matches!(
                         self.shared.last_build.borrow().as_ref(),
                         Some(BuildState::Running)
@@ -426,6 +480,7 @@ impl WorkspaceShell {
                     self.active_job = None;
                     self.active_job_is_build = false;
                     self.active_job_is_load = false;
+                    self.active_job_is_simulation = false;
                 }
             }
         }

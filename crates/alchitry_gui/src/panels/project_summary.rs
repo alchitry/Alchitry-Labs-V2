@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    panels::simulation::SimulationRunState,
     ui::{SmoothScrollExt, SmoothScrollHandle},
     workspace::{BuildState, SharedWorkspace, WorkspaceShell},
 };
@@ -362,11 +363,59 @@ impl Render for ProjectSummaryPanel {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let sim_summary = {
+            let sim = self.shared.simulation.borrow();
+            let (passed, failed, errored, _) = sim.counts();
+            match &sim.run_state {
+                SimulationRunState::Running { .. } => {
+                    Some(("Simulation · Running…".to_owned(), theme.warning))
+                }
+                SimulationRunState::Finished { .. } if !sim.tests.is_empty() => {
+                    let ok = failed == 0 && errored == 0;
+                    let text = if ok {
+                        format!("Simulation · {passed} passed")
+                    } else {
+                        format!(
+                            "Simulation · {passed} passed · {} failed",
+                            failed + errored
+                        )
+                    };
+                    Some((text, if ok { theme.success } else { theme.danger }))
+                }
+                SimulationRunState::Failed(err) => {
+                    Some((format!("Simulation · Failed: {err}"), theme.danger))
+                }
+                _ => None,
+            }
+        };
+        let sim_line = sim_summary.map(|(label, color)| {
+            let shell = self.shell.clone();
+            div()
+                .id("summary-simulation-status")
+                .test_support()
+                .aria_label(label.clone())
+                .text_color(color)
+                .font_semibold()
+                .cursor_pointer()
+                .hover(move |row| row.bg(hover_bg))
+                .rounded_sm()
+                .px_1()
+                .on_click(move |_, window, cx| {
+                    let shell = shell.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.open_simulation_panel(window, cx);
+                        });
+                    });
+                })
+                .child(label)
+        });
         let build_section = div()
             .flex()
             .flex_col()
             .gap_y_1()
             .child(status_line.font_semibold())
+            .children(sim_line)
             .children(timing_line)
             .child(div().flex().flex_wrap().gap_2().children(utilization_rows));
         let rows = problems.into_iter().enumerate().map(|(index, problem)| {
