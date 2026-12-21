@@ -42,9 +42,17 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
     tx.send_blocking(JobEvent::Load(LoadEvent::Started {
         board: Some(Board::AuV2T35),
         target: LoadTarget::Flash,
-        file_name: Some("au_v2_35t.bin".to_owned()),
+        file_name: Some("alchitry_au_v2_35t.bin".to_owned()),
         total_bytes: Some(1024 * 1024),
     }))
+    .unwrap();
+    tx.send_blocking(JobEvent::Load(LoadEvent::Stage(LoadStage::ReadingFlashId)))
+        .unwrap();
+    tx.send_blocking(JobEvent::Load(LoadEvent::FlashId(0x00EF_4016)))
+        .unwrap();
+    tx.send_blocking(JobEvent::Load(LoadEvent::LogLine(
+        "Flash ID: 0x00EF4016".to_owned(),
+    )))
     .unwrap();
     tx.send_blocking(JobEvent::Load(LoadEvent::Stage(
         LoadStage::ProgrammingFlash {
@@ -73,6 +81,25 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         let popover = window.find("load-status-popover");
         assert!(popover.visible());
         assert!(popover.label().unwrap().contains("Loading to Flash"));
+        let meta_line = window.find("load-popover-meta-line");
+        assert!(
+            meta_line.bounds().size.height <= window.line_height() * 1.5,
+            "meta line wrapped onto multiple lines: {:?}",
+            meta_line.bounds().size.height
+        );
+        let stats = window.find("load-popover-progress-stats");
+        assert!(
+            stats.bounds().right() <= popover.bounds().right(),
+            "progress stats overshot popover right edge: {:?} > {:?}",
+            stats.bounds().right(),
+            popover.bounds().right()
+        );
+
+        // Completed Read flash ID stage displays the flash IDCODE instead of generic "Done".
+        assert_eq!(
+            window.find(("load-stage-row", 3usize)).label(),
+            Some("Read flash ID: W25Q32JV (0xEF4016)")
+        );
 
         // Existing build log lines remain completely untouched.
         let output = shell.read(cx).shared.job_output.borrow().clone();
@@ -104,11 +131,17 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         assert!(pill.label().unwrap().contains("Loaded to flash"));
         assert!(window.try_find("load-status-popover").is_none());
 
-        // Re-opening the popover shows completion without a Serial Terminal button.
+        // Re-opening the popover shows completion without a Details or Serial Terminal button,
+        // and preserves the read flash IDCODE on the Read flash ID step.
         window.click("status-bar-load-pill", cx);
         window.render_frame(cx);
         assert!(window.find("load-status-popover").visible());
+        assert!(window.try_find("load-popover-details").is_none());
         assert!(window.try_find("load-popover-serial").is_none());
+        assert_eq!(
+            window.find(("load-stage-row", 3usize)).label(),
+            Some("Read flash ID: W25Q32JV (0xEF4016)")
+        );
 
         let output = shell.read(cx).shared.job_output.borrow().clone();
         assert_eq!(output.len(), 2);

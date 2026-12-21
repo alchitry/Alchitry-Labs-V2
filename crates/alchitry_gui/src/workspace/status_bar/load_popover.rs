@@ -13,7 +13,9 @@ use crate::{
     services::jobs::{LoadFailureKind, LoadTarget},
     workspace::{
         WorkspaceShell,
-        load_status::{LoadOutcome, LoadUiState, StageStatus, format_bytes, format_duration},
+        load_status::{
+            LoadOutcome, LoadStageKind, LoadUiState, StageStatus, format_bytes, format_duration,
+        },
     },
 };
 
@@ -181,14 +183,12 @@ impl WorkspaceShell {
         if let Some(file_name) = &load.file_name {
             meta_parts.push(file_name.clone());
         }
-        if load.is_running() || matches!(load.outcome, LoadOutcome::Succeeded { .. }) {
-            meta_parts.push(format_duration(load.elapsed()));
-        }
-        let meta_line = meta_parts.join(" · ");
+        let meta_left = meta_parts.join(" · ");
+        let meta_duration = (load.is_running()
+            || matches!(load.outcome, LoadOutcome::Succeeded { .. }))
+        .then(|| format_duration(load.elapsed()));
 
         let target = load.target;
-        let show_details = load.show_details;
-        let has_logs = !load.log_lines.is_empty();
 
         let body = if load.is_preflight_failure() {
             let (summary, detail) = match &load.outcome {
@@ -227,7 +227,13 @@ impl WorkspaceShell {
                     }
                 };
                 let right_text = match stage.status {
-                    StageStatus::Done => "Done".to_owned(),
+                    StageStatus::Done => {
+                        if stage.kind == LoadStageKind::ReadingFlashId {
+                            stage.meta.clone().unwrap_or_else(|| "Done".to_owned())
+                        } else {
+                            "Done".to_owned()
+                        }
+                    }
                     StageStatus::Failed => "Failed".to_owned(),
                     StageStatus::Active => {
                         if let Some((current, total)) = stage.progress {
@@ -239,9 +245,15 @@ impl WorkspaceShell {
                     }
                     StageStatus::Pending => stage.meta.clone().unwrap_or_default(),
                 };
+                let row_aria = if right_text.is_empty() {
+                    stage.label.clone()
+                } else {
+                    format!("{}: {right_text}", stage.label)
+                };
                 div()
                     .id(("load-stage-row", index))
                     .test_support()
+                    .aria_label(row_aria)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -249,6 +261,7 @@ impl WorkspaceShell {
                     .py_0p5()
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -284,13 +297,8 @@ impl WorkspaceShell {
                     let active = load.active_stage();
                     let progress = active.and_then(|(_, stage)| stage.progress);
                     let caption_left = active
-                        .map(|(index, stage)| {
-                            format!(
-                                "Step {} of {} · {}",
-                                index + 1,
-                                load.stages.len().max(1),
-                                stage.label
-                            )
+                        .map(|(index, _)| {
+                            format!("Step {} of {}", index + 1, load.stages.len().max(1))
                         })
                         .unwrap_or_else(|| "Working…".to_owned());
                     let caption_right = if let Some((current, total)) = progress {
@@ -343,13 +351,32 @@ impl WorkspaceShell {
                             )
                             .child(
                                 div()
+                                    .id("load-popover-progress-caption")
+                                    .test_support()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .text_color(theme.muted_foreground)
-                                    .child(caption_left)
-                                    .child(caption_right),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(caption_left),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("load-popover-progress-stats")
+                                            .test_support()
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .child(caption_right),
+                                    ),
                             ),
                     )
                 }
@@ -370,18 +397,26 @@ impl WorkspaceShell {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .text_color(theme.muted_foreground)
-                                .child(message.clone())
-                                .child("100%"),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(message.clone()),
+                                )
+                                .child(div().flex_none().whitespace_nowrap().child("100%")),
                         ),
                 ),
-                LoadOutcome::Failed {
-                    summary, detail, ..
-                } => Some(
+                LoadOutcome::Failed { summary, .. } => Some(
                     div()
                         .mt_1()
                         .p_2()
@@ -397,30 +432,7 @@ impl WorkspaceShell {
                                 .text_color(theme.danger)
                                 .font_semibold()
                                 .child(summary.clone()),
-                        )
-                        .when(show_details, |box_el| {
-                            let mut lines = Vec::new();
-                            if let Some(detail) = detail
-                                && detail != summary
-                            {
-                                lines.push(detail.clone());
-                            }
-                            lines.extend(load.log_lines.iter().cloned());
-                            if lines.is_empty() {
-                                lines.push("No additional hardware output recorded.".to_owned());
-                            }
-                            box_el.child(
-                                div()
-                                    .pt_1()
-                                    .border_t_1()
-                                    .border_color(theme.border)
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_color(theme.muted_foreground)
-                                    .max_h(px(120.))
-                                    .overflow_hidden()
-                                    .child(lines.join("\n")),
-                            )
-                        }),
+                        ),
                 ),
                 LoadOutcome::Cancelled => Some(
                     div()
@@ -442,23 +454,6 @@ impl WorkspaceShell {
                     .child(load.warnings.join("\n"))
             });
 
-            let success_details =
-                (matches!(load.outcome, LoadOutcome::Succeeded { .. }) && show_details && has_logs)
-                    .then(|| {
-                        div()
-                            .mt_1()
-                            .p_2()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.muted.alpha(0.5))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                            .max_h(px(120.))
-                            .overflow_hidden()
-                            .child(load.log_lines.join("\n"))
-                    });
-
             div()
                 .flex()
                 .flex_col()
@@ -466,17 +461,16 @@ impl WorkspaceShell {
                 .child(div().flex().flex_col().gap_0p5().children(stage_rows))
                 .children(progress_block)
                 .children(warnings_block)
-                .children(success_details)
                 .into_any_element()
         };
 
-        let footer = self.render_load_popover_actions(load, target, show_details, has_logs, cx);
+        let footer = self.render_load_popover_actions(load, target, cx);
 
         let card = div()
             .id("load-status-popover")
             .test_support()
             .aria_label(format!("Board loader details: {}", load.header_title()))
-            .w(px(340.))
+            .w(px(380.))
             .occlude()
             .flex()
             .flex_col()
@@ -508,42 +502,65 @@ impl WorkspaceShell {
             .child(
                 div()
                     .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_2()
+                    .flex_col()
+                    .gap_0p5()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
+                                    .min_w_0()
                                     .font_semibold()
                                     .text_sm()
                                     .child(div().size(px(8.)).rounded_full().bg(accent).flex_none())
                                     .child(load.header_title()),
                             )
-                            .when(!meta_line.is_empty(), |col| {
-                                col.child(div().text_color(theme.muted_foreground).child(meta_line))
-                            }),
+                            .child(
+                                Button::new("load-popover-collapse")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .accessibility_label("Hide loader details")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(load) = this.load_status.as_mut() {
+                                            load.popover_open = false;
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     )
-                    .child(
-                        Button::new("load-popover-collapse")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .accessibility_label("Hide loader details")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(load) = this.load_status.as_mut() {
-                                    load.popover_open = false;
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                    .when(!meta_left.is_empty() || meta_duration.is_some(), |header| {
+                        header.child(
+                            div()
+                                .id("load-popover-meta-line")
+                                .test_support()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(meta_left),
+                                )
+                                .when_some(meta_duration, |row, duration| {
+                                    row.child(div().flex_none().whitespace_nowrap().child(duration))
+                                }),
+                        )
+                    }),
             )
             .child(body)
             .child(footer);
@@ -561,8 +578,6 @@ impl WorkspaceShell {
         &self,
         load: &LoadUiState,
         target: LoadTarget,
-        show_details: bool,
-        has_logs: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let mut actions = div().flex().items_center().justify_end().gap_2().pt_1();
@@ -586,24 +601,6 @@ impl WorkspaceShell {
                 }
             }
             LoadOutcome::Succeeded { .. } => {
-                if has_logs {
-                    actions = actions.child(
-                        Button::new("load-popover-details")
-                            .ghost()
-                            .small()
-                            .label(if show_details {
-                                "Hide details"
-                            } else {
-                                "Details"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(load) = this.load_status.as_mut() {
-                                    load.show_details = !load.show_details;
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
                 actions = actions.child(
                     Button::new("load-popover-dismiss")
                         .ghost()
@@ -616,24 +613,6 @@ impl WorkspaceShell {
                 );
             }
             LoadOutcome::Failed { kind, .. } => {
-                if matches!(kind, LoadFailureKind::Hardware | LoadFailureKind::Other) {
-                    actions = actions.child(
-                        Button::new("load-popover-details")
-                            .ghost()
-                            .small()
-                            .label(if show_details {
-                                "Hide details"
-                            } else {
-                                "Details"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(load) = this.load_status.as_mut() {
-                                    load.show_details = !load.show_details;
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
                 actions = actions.child(
                     Button::new("load-popover-dismiss")
                         .ghost()

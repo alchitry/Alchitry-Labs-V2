@@ -62,7 +62,6 @@ pub(crate) struct LoadUiState {
     pub(crate) outcome: LoadOutcome,
     pub(crate) warnings: Vec<String>,
     pub(crate) log_lines: Vec<String>,
-    pub(crate) show_details: bool,
     pub(crate) popover_open: bool,
     pub(crate) animation_phase: f32,
 }
@@ -85,7 +84,6 @@ impl LoadUiState {
             outcome: LoadOutcome::Running,
             warnings: Vec::new(),
             log_lines: Vec::new(),
-            show_details: false,
             popover_open: true,
             animation_phase: 0.0,
         }
