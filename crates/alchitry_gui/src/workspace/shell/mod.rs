@@ -24,7 +24,7 @@ use gpui_kit::{
 use crate::{
     panels::{
         EditorTabPanel, EmptyEditorPanel, OutputPanel, ProjectPanel, ProjectSummaryPanel,
-        SerialTerminalPanel, SimulationPanel, simulation::SimulationModel,
+        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel, simulation::SimulationModel,
     },
     services::{
         document::DocumentStore,
@@ -55,6 +55,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) empty_editor_panel: Entity<EmptyEditorPanel>,
     pub(crate) editor_panels: Vec<EditorTabEntry>,
     pub(crate) serial_terminals: Vec<Entity<SerialTerminalPanel>>,
+    pub(crate) register_interfaces: Vec<Entity<RegisterInterfacePanel>>,
     pub(crate) simulation_panels: Vec<Entity<SimulationPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
@@ -183,6 +184,10 @@ impl WorkspaceShell {
             {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<RegisterInterfacePanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
                 .and_then(|handle| handle.view().downcast::<SimulationPanel>().ok())
             {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
@@ -276,6 +281,7 @@ impl WorkspaceShell {
             empty_editor_panel,
             editor_panels: Vec::new(),
             serial_terminals: Vec::new(),
+            register_interfaces: Vec::new(),
             simulation_panels: Vec::new(),
             summary_panel,
             output_panel,
@@ -383,6 +389,9 @@ impl WorkspaceShell {
         self.summary_panel.update(cx, |_, cx| cx.notify());
         self.output_panel.update(cx, |_, cx| cx.notify());
         for panel in &self.serial_terminals {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        for panel in &self.register_interfaces {
             panel.update(cx, |_, cx| cx.notify());
         }
         for panel in &self.simulation_panels {

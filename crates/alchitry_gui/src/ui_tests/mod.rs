@@ -8,6 +8,7 @@ mod language_features;
 mod output_and_summary;
 mod project_creation;
 mod project_panel;
+mod register_interface;
 mod scrolling_and_minimap;
 mod settings;
 mod shell_chrome;

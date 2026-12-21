@@ -26,6 +26,7 @@ actions!(
         OpenSettings,
         OpenComponentLibrary,
         OpenSerialTerminal,
+        OpenRegisterInterface,
         FormatDocument,
         SplitEditorRight,
         NextTab,
@@ -65,6 +66,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_component_library))
             .on_action(cx.listener(Self::on_open_serial_terminal))
+            .on_action(cx.listener(Self::on_open_register_interface))
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_split_editor_right))
             .on_action(cx.listener(Self::on_next_tab))
@@ -196,6 +198,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.open_serial_terminal(window, cx);
+    }
+
+    fn on_open_register_interface(
+        &mut self,
+        _: &OpenRegisterInterface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_register_interface(window, cx);
     }
 
     fn on_format_document(

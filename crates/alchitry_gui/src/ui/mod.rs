@@ -13,6 +13,7 @@ pub(crate) mod frame_rate;
 pub(crate) mod smooth_scroll;
 pub mod svg_image;
 pub(crate) mod tree_view;
+pub(crate) mod waveform_graph;
 
 #[allow(unused_imports)]
 pub(crate) use buttons::toggle_icon_button;
