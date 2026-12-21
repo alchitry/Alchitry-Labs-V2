@@ -24,6 +24,7 @@ pub struct ModuleParameter {
 pub struct ModulePort {
     pub name: String,
     pub direction: PortDirection,
+    pub dims: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,9 +67,33 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                                 "inout" => PortDirection::InOut,
                                 _ => return None,
                             };
+                            let dims = port
+                                .width()
+                                .map(|width| {
+                                    width
+                                        .array_sizes()
+                                        .filter_map(|size| {
+                                            let expr = size.expr()?.syntax().text().to_string();
+                                            let expr = expr.trim();
+                                            if expr.is_empty() {
+                                                return None;
+                                            }
+                                            if let Some(count) = decimal_default(expr)
+                                                && let Ok(n) = count.parse::<u128>()
+                                                && n > 0
+                                            {
+                                                Some(format!("[{}:0]", n - 1))
+                                            } else {
+                                                Some(format!("[({expr})-1:0]"))
+                                            }
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             Some(ModulePort {
                                 name: port.name()?.text(),
                                 direction,
+                                dims,
                             })
                         })
                         .collect();
@@ -123,6 +148,7 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                             SvDirection::Output => PortDirection::Output,
                             SvDirection::InOut => PortDirection::InOut,
                         },
+                        dims: port.dims,
                     })
                     .collect(),
             })
@@ -233,6 +259,140 @@ pub fn python_testbench_template(module: &ModuleDeclaration) -> String {
             python_port_access(&port.name, lucid)
         ));
     }
+    output
+}
+
+pub fn system_verilog_testbench_template(module: &ModuleDeclaration) -> String {
+    let mut output = String::from("`timescale 1ns/1ps\n\n");
+    output.push_str(&format!("module {}_tb;\n", module.name));
+
+    let mut parameter_notes = Vec::new();
+    let mut param_connections = Vec::new();
+    for param in &module.params {
+        match param.default.as_deref() {
+            Some(default) => match decimal_default(default) {
+                Some(default) => {
+                    output.push_str(&format!("    localparam {} = {default};\n", param.name));
+                    param_connections.push(format!(".{}({})", param.name, param.name));
+                }
+                None => {
+                    parameter_notes.push(format!(
+                        "{} uses the non-decimal default `{}`; review whether to override it.",
+                        param.name,
+                        default.trim()
+                    ));
+                }
+            },
+            None => {
+                output.push_str(&format!("    localparam {} = 1;\n", param.name));
+                param_connections.push(format!(".{}({})", param.name, param.name));
+                parameter_notes.push(format!(
+                    "TODO: choose a suitable value for required parameter {}.",
+                    param.name
+                ));
+            }
+        }
+    }
+    for note in parameter_notes {
+        output.push_str("    // ");
+        output.push_str(&note);
+        output.push('\n');
+    }
+    if !module.params.is_empty() {
+        output.push('\n');
+    }
+
+    let clock = module.ports.iter().find(|port| {
+        port.direction == PortDirection::Input
+            && matches!(port.name.to_ascii_lowercase().as_str(), "clk" | "clock")
+    });
+    let reset = module.ports.iter().find(|port| {
+        port.direction == PortDirection::Input
+            && matches!(
+                port.name.to_ascii_lowercase().trim_end_matches("_n"),
+                "rst" | "reset"
+            )
+    });
+
+    for port in &module.ports {
+        let dims = if port.dims.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", port.dims.join(""))
+        };
+        let is_reset = Some(port.name.as_str()) == reset.map(|reset| reset.name.as_str());
+        let active_low = port.name.to_ascii_lowercase().ends_with("_n");
+        let decl = match port.direction {
+            PortDirection::Input => {
+                let init = if is_reset && !active_low { "1" } else { "0" };
+                format!("    logic{dims} {} = {init};\n", port.name)
+            }
+            PortDirection::Output => format!("    logic{dims} {};\n", port.name),
+            PortDirection::InOut => format!("    wire{dims} {};\n", port.name),
+        };
+        output.push_str(&decl);
+    }
+    if !module.ports.is_empty() {
+        output.push('\n');
+    }
+
+    if param_connections.is_empty() {
+        output.push_str(&format!("    {} dut (\n", module.name));
+    } else {
+        output.push_str(&format!(
+            "    {} #({}) dut (\n",
+            module.name,
+            param_connections.join(", ")
+        ));
+    }
+    for (index, port) in module.ports.iter().enumerate() {
+        let comma = if index + 1 < module.ports.len() {
+            ","
+        } else {
+            ""
+        };
+        output.push_str(&format!("        .{}({}){comma}\n", port.name, port.name));
+    }
+    output.push_str("    );\n\n");
+
+    if let Some(clock) = clock {
+        output.push_str(&format!("    always #5 {} = ~{};\n\n", clock.name, clock.name));
+    }
+
+    output.push_str("    initial begin\n");
+    if let Some(reset) = reset {
+        let deassert = if reset.name.to_ascii_lowercase().ends_with("_n") {
+            "1"
+        } else {
+            "0"
+        };
+        if let Some(clock) = clock {
+            output.push_str(&format!("        repeat (2) @(posedge {});\n", clock.name));
+            output.push_str(&format!("        @(negedge {});\n", clock.name));
+        } else {
+            output.push_str("        #20;\n");
+        }
+        output.push_str(&format!("        {} = {deassert};\n", reset.name));
+    }
+    if let Some(clock) = clock {
+        output.push_str(&format!("        repeat (2) @(posedge {});\n", clock.name));
+        output.push_str("        #1;\n");
+    } else {
+        output.push_str("        #10;\n");
+    }
+    for port in module
+        .ports
+        .iter()
+        .filter(|port| port.direction == PortDirection::Output)
+    {
+        output.push_str(&format!(
+            "        // assert ({} == 0) else $error(\"unexpected {}: %0d\", {});\n",
+            port.name, port.name, port.name
+        ));
+    }
+    output.push_str("        $finish;\n");
+    output.push_str("    end\n");
+    output.push_str("endmodule\n");
     output
 }
 
@@ -347,7 +507,7 @@ mod tests {
 
     use super::{
         ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, module_declarations,
-        python_testbench_template,
+        python_testbench_template, system_verilog_testbench_template,
     };
     use crate::Language;
 
@@ -356,7 +516,7 @@ mod tests {
         let modules = module_declarations(
             Language::Lucid,
             Path::new("test.luc"),
-            "module sample #(WIDTH=8, REQUIRED) (input clk, input in, output out) {}\n",
+            "module sample #(WIDTH=8, REQUIRED) (input clk, input in[WIDTH], output out[4]) {}\n",
         );
 
         assert_eq!(modules.len(), 1);
@@ -380,14 +540,17 @@ mod tests {
                 ModulePort {
                     name: "clk".to_owned(),
                     direction: PortDirection::Input,
+                    dims: Vec::new(),
                 },
                 ModulePort {
                     name: "in".to_owned(),
                     direction: PortDirection::Input,
+                    dims: vec!["[(WIDTH)-1:0]".to_owned()],
                 },
                 ModulePort {
                     name: "out".to_owned(),
                     direction: PortDirection::Output,
+                    dims: vec!["[3:0]".to_owned()],
                 },
             ]
         );
@@ -444,18 +607,22 @@ mod tests {
                 ModulePort {
                     name: "clk".to_owned(),
                     direction: PortDirection::Input,
+                    dims: Vec::new(),
                 },
                 ModulePort {
                     name: "rst_n".to_owned(),
                     direction: PortDirection::Input,
+                    dims: Vec::new(),
                 },
                 ModulePort {
                     name: "in".to_owned(),
                     direction: PortDirection::Input,
+                    dims: vec!["[7:0]".to_owned()],
                 },
                 ModulePort {
                     name: "out".to_owned(),
                     direction: PortDirection::Output,
+                    dims: vec!["[3:0]".to_owned()],
                 },
             ],
         };
@@ -468,6 +635,20 @@ mod tests {
         assert!(template.contains("TODO: choose a suitable value for required parameter REQUIRED"));
         assert!(template.contains("non-decimal default `MODE_A`"));
         assert!(template.contains("# assert int(io.out.value) == 0"));
+
+        let sv_template = system_verilog_testbench_template(&module);
+        assert!(sv_template.contains("`timescale 1ns/1ps"));
+        assert!(sv_template.contains("module sample_tb;"));
+        assert!(sv_template.contains("localparam WIDTH = 8;"));
+        assert!(sv_template.contains("localparam REQUIRED = 1;"));
+        assert!(sv_template.contains("logic clk = 0;"));
+        assert!(sv_template.contains("logic rst_n = 0;"));
+        assert!(sv_template.contains("logic [7:0] in = 0;"));
+        assert!(sv_template.contains("logic [3:0] out;"));
+        assert!(sv_template.contains("sample #(.WIDTH(WIDTH), .REQUIRED(REQUIRED)) dut ("));
+        assert!(sv_template.contains("always #5 clk = ~clk;"));
+        assert!(sv_template.contains("rst_n = 1;"));
+        assert!(sv_template.contains("$finish;"));
 
         let sv_module = ModuleDeclaration {
             language: Language::SystemVerilog,

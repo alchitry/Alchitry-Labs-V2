@@ -110,13 +110,26 @@ fn lucid_and_acf_token_ranges_cover_unicode_text_without_byte_drift() {
 
 #[test]
 fn systemverilog_and_python_lexers_classify_language_tokens() {
-    let sv_text = "module Top; logic ready; initial $display(\"ok\"); endmodule";
+    let sv_text = "`timescale 1ns/1ps\nmodule Top; logic ready; initial begin assert (value == 4'd15) else $error(\"bad\"); $finish; end endmodule";
     let system_verilog = generic_tokens(sv_text, false);
-    assert!(system_verilog.iter().any(|(_, kind)| *kind == "keyword"));
-    assert!(system_verilog.iter().any(|(_, kind)| *kind == "type"));
-    assert!(system_verilog.iter().any(|(_, kind)| *kind == "function"));
-    let ready = sv_text.find("ready").unwrap();
-    assert!(!system_verilog.iter().any(|(range, _)| range.start == ready));
+    assert_ranges_cover_text(sv_text, system_verilog.clone());
+    let sv_kind = |needle: &str| {
+        let start = sv_text.find(needle).unwrap();
+        system_verilog
+            .iter()
+            .find(|(range, _)| range.start == start)
+            .map(|(_, kind)| *kind)
+    };
+    assert_eq!(sv_kind("`timescale"), Some("namespace"));
+    assert_eq!(sv_kind("module"), Some("keyword"));
+    assert_eq!(sv_kind("Top"), Some("type"));
+    assert_eq!(sv_kind("initial"), Some("keyword"));
+    assert_eq!(sv_kind("assert"), Some("keyword"));
+    assert_eq!(sv_kind("4'd15"), Some("number"));
+    assert_eq!(sv_kind("$error"), Some("function"));
+    assert_eq!(sv_kind("\"bad\""), Some("string"));
+    assert_eq!(sv_kind("$finish"), Some("function"));
+    assert_eq!(sv_kind("ready"), None);
 
     let py_text = "def test_value(): return 42 # test";
     let python = generic_tokens(py_text, true);

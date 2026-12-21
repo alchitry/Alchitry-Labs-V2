@@ -74,6 +74,7 @@ impl NewFileDialog {
                     "new_constraints"
                 }
                 NewFileKind::PythonTest => "new_test",
+                NewFileKind::SystemVerilogTest => "new_tb",
             }
             .to_owned()
         });
@@ -159,6 +160,7 @@ impl Render for NewFileDialog {
             NewFileKind::Pcf => ("New PCF constraint file", ".pcf"),
             NewFileKind::Sdc => ("New SDC constraint file", ".sdc"),
             NewFileKind::PythonTest => ("New Python testbench", ".py"),
+            NewFileKind::SystemVerilogTest => ("New SystemVerilog testbench", ".sv (or .v)"),
         };
         let title = self.title.as_deref().unwrap_or(default_title);
         let has_error = self.error.is_some();

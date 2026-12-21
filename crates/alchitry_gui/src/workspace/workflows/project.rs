@@ -9,9 +9,9 @@ use alchitry_boards::{Board, FpgaFamily};
 use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
-    Language, ModuleDeclaration, NewFileKind, add_project_components, create_project_file,
-    delete_project_file, module_declarations, python_testbench_template, rename_project_file,
-    save_project_as,
+    FileRole, Language, ModuleDeclaration, NewFileKind, add_project_components,
+    create_project_file, delete_project_file, module_declarations, python_testbench_template,
+    rename_project_file, save_project_as, system_verilog_testbench_template,
 };
 use gpui_kit::{Context, Focusable as _, Size, Window, px};
 use rfd::AsyncFileDialog;
@@ -322,6 +322,25 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.create_module_testbench_with_kind(module, NewFileKind::PythonTest, window, cx);
+    }
+
+    pub(crate) fn create_module_sv_testbench(
+        &mut self,
+        module: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_module_testbench_with_kind(module, NewFileKind::SystemVerilogTest, window, cx);
+    }
+
+    fn create_module_testbench_with_kind(
+        &mut self,
+        module: &str,
+        kind: NewFileKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.shared.session.borrow().is_none() {
             *self.shared.status.borrow_mut() = "Open a project before adding files.".to_owned();
             cx.notify();
@@ -333,9 +352,18 @@ impl WorkspaceShell {
             cx.notify();
             return;
         };
-        let contents = python_testbench_template(&declaration);
-        let title = format!("New testbench for {module}");
-        let default_name = format!("test_{module}");
+        let (contents, title, default_name) = match kind {
+            NewFileKind::SystemVerilogTest => (
+                system_verilog_testbench_template(&declaration),
+                format!("New SystemVerilog testbench for {module}"),
+                format!("{module}_tb"),
+            ),
+            _ => (
+                python_testbench_template(&declaration),
+                format!("New Python testbench for {module}"),
+                format!("test_{module}"),
+            ),
+        };
         let dialog_shell = cx.entity().downgrade();
         let main_window = window.window_handle();
         self.open_dialog(
@@ -346,7 +374,7 @@ impl WorkspaceShell {
                 NewFileDialog::new_with_defaults(
                     dialog_shell,
                     main_window,
-                    NewFileKind::PythonTest,
+                    kind,
                     NewFileDialogDefaults {
                         title: Some(title),
                         default_name: Some(default_name),
@@ -403,6 +431,9 @@ impl WorkspaceShell {
             NewFileKind::PythonTest => {
                 "import cocotb\n\n\n@cocotb.test()\nasync def test_placeholder(dut):\n    assert dut is not None\n".to_owned()
             }
+            NewFileKind::SystemVerilogTest => format!(
+                "`timescale 1ns/1ps\n\nmodule {module_name};\n    initial begin\n        // TODO: add test stimulus and assertions\n        #10;\n        $finish;\n    end\nendmodule\n"
+            ),
         });
         let path = create_project_file(&project_path, relative, kind, &contents)
             .map_err(|error| format!("Could not create project file: {error}"))?;
@@ -766,17 +797,31 @@ fn normalize_new_file_name(value: &str, kind: NewFileKind) -> Result<String, Str
     if value.ends_with(['.', ' ']) || value.chars().any(char::is_control) {
         return Err("File names cannot end with a dot or space.".to_owned());
     }
-    let extension = kind.extension();
-    let stem = match value.rsplit_once('.') {
-        Some((stem, supplied_extension)) if supplied_extension.eq_ignore_ascii_case(extension) => {
-            stem
+    let default_extension = kind.extension();
+    let allows_verilog = matches!(
+        kind,
+        NewFileKind::SystemVerilog | NewFileKind::SystemVerilogTest
+    );
+    let (stem, extension) = match value.rsplit_once('.') {
+        Some((stem, supplied_extension))
+            if supplied_extension.eq_ignore_ascii_case(default_extension) =>
+        {
+            (stem, default_extension)
+        }
+        Some((stem, supplied_extension))
+            if allows_verilog && supplied_extension.eq_ignore_ascii_case("v") =>
+        {
+            (stem, "v")
         }
         Some((_, supplied_extension)) if !supplied_extension.is_empty() => {
+            if allows_verilog {
+                return Err("This file type requires the .sv or .v extension.".to_owned());
+            }
             return Err(format!(
-                "This file type requires the .{extension} extension."
+                "This file type requires the .{default_extension} extension."
             ));
         }
-        _ => value,
+        _ => (value, default_extension),
     };
     if stem.is_empty()
         || !stem
@@ -915,7 +960,7 @@ fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
     let folder = match kind {
         NewFileKind::Lucid | NewFileKind::SystemVerilog => "source",
         NewFileKind::Acf | NewFileKind::Xdc | NewFileKind::Pcf | NewFileKind::Sdc => "constraints",
-        NewFileKind::PythonTest => "tests",
+        NewFileKind::PythonTest | NewFileKind::SystemVerilogTest => "tests",
     };
     Path::new(folder).join(name)
 }
@@ -932,6 +977,9 @@ pub(crate) fn find_module_declaration(
     name: &str,
 ) -> Option<ModuleDeclaration> {
     shared.documents.borrow().iter().find_map(|document| {
+        if document.role == FileRole::Test {
+            return None;
+        }
         module_declarations(document.language, &document.path, &document.text)
             .into_iter()
             .find(|module| module.name == name)
@@ -961,6 +1009,19 @@ mod tests {
             normalize_new_file_name("counter.sv", NewFileKind::SystemVerilog).unwrap(),
             "counter.sv"
         );
+        assert_eq!(
+            normalize_new_file_name("counter.v", NewFileKind::SystemVerilog).unwrap(),
+            "counter.v"
+        );
+        assert_eq!(
+            normalize_new_file_name("counter_tb", NewFileKind::SystemVerilogTest).unwrap(),
+            "counter_tb.sv"
+        );
+        assert_eq!(
+            normalize_new_file_name("counter_tb.v", NewFileKind::SystemVerilogTest).unwrap(),
+            "counter_tb.v"
+        );
+        assert!(normalize_new_file_name("counter_tb.py", NewFileKind::SystemVerilogTest).is_err());
         assert_eq!(
             normalize_new_file_name("pins", NewFileKind::Xdc).unwrap(),
             "pins.xdc"
@@ -1026,6 +1087,10 @@ mod tests {
         assert_eq!(
             project_relative_file_path(NewFileKind::PythonTest, "test.py"),
             Path::new("tests/test.py")
+        );
+        assert_eq!(
+            project_relative_file_path(NewFileKind::SystemVerilogTest, "counter_tb.sv"),
+            Path::new("tests/counter_tb.sv")
         );
     }
 }

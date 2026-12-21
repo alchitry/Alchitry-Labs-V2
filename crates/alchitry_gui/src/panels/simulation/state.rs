@@ -603,6 +603,22 @@ static SV_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PY_LOC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"File "([^"]+)", line (\d+)"#).unwrap());
+static SV_LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s:])((?:[A-Za-z]:)?[^\s:"]+\.(?:sv|v|svh|vh)):(\d+)(?::\d+)?:"#)
+        .unwrap()
+});
+
+fn parse_console_location(line: &str) -> Option<(PathBuf, u32)> {
+    if let Some(caps) = PY_LOC_RE.captures(line) {
+        let line_num = caps[2].parse::<u32>().ok()?;
+        return Some((PathBuf::from(&caps[1]), line_num));
+    }
+    if let Some(caps) = SV_LOC_RE.captures(line) {
+        let line_num = caps[2].parse::<u32>().ok()?;
+        return Some((PathBuf::from(&caps[1]), line_num));
+    }
+    None
+}
 
 pub(crate) fn parse_timestamp_ps(line: &str) -> Option<u64> {
     if let Some(caps) = COCOTB_TS_RE.captures(line) {
@@ -641,10 +657,7 @@ pub(crate) fn parse_console_lines(report: &TestReport) -> Vec<ConsoleLine> {
     for raw in report.output.lines() {
         let timestamp_ps = parse_timestamp_ps(raw);
         let severity = classify_console_line(raw);
-        let location = PY_LOC_RE.captures(raw).and_then(|caps| {
-            let line_num = caps[2].parse::<u32>().ok()?;
-            Some((PathBuf::from(&caps[1]), line_num))
-        });
+        let location = parse_console_location(raw);
         lines.push(ConsoleLine {
             text: raw.to_owned(),
             timestamp_ps,
@@ -663,10 +676,7 @@ pub(crate) fn parse_console_lines(report: &TestReport) -> Vec<ConsoleLine> {
         }
         if let Some(traceback) = &report.traceback {
             for raw in traceback.lines() {
-                let location = PY_LOC_RE.captures(raw).and_then(|caps| {
-                    let line_num = caps[2].parse::<u32>().ok()?;
-                    Some((PathBuf::from(&caps[1]), line_num))
-                });
+                let location = parse_console_location(raw);
                 lines.push(ConsoleLine {
                     text: raw.to_owned(),
                     timestamp_ps: None,
@@ -756,6 +766,23 @@ mod tests {
             Some(25_000)
         );
         assert_eq!(parse_timestamp_ps("plain print output"), None);
+    }
+
+    #[test]
+    fn parses_python_and_systemverilog_console_locations() {
+        assert_eq!(
+            parse_console_location(r#"  File "/proj/tests/test_a.py", line 14, in test_a"#),
+            Some((PathBuf::from("/proj/tests/test_a.py"), 14))
+        );
+        assert_eq!(
+            parse_console_location("counter_tb.sv:22: $finish called at 20000 (1ps)"),
+            Some((PathBuf::from("counter_tb.sv"), 22))
+        );
+        assert_eq!(
+            parse_console_location("%Error: /proj/tests/counter_tb.v:18:9: syntax error"),
+            Some((PathBuf::from("/proj/tests/counter_tb.v"), 18))
+        );
+        assert_eq!(parse_console_location("plain log line"), None);
     }
 
     #[test]

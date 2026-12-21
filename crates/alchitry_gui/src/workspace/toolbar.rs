@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 use super::{
     actions::{
         LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
-        NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewXdcFile, OpenProject,
-        OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
+        NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
+        NewXdcFile, OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -213,6 +213,10 @@ impl WorkspaceShell {
                                         menu.menu(
                                             "New Python Testbench",
                                             Box::new(NewPythonTestbench),
+                                        )
+                                        .menu(
+                                            "New SystemVerilog Testbench",
+                                            Box::new(NewSystemVerilogTestbench),
                                         )
                                         .separator()
                                         .menu("Run Simulations", Box::new(RunSimulation))

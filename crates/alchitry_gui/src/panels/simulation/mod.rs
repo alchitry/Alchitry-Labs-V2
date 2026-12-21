@@ -2081,5 +2081,13 @@ pub(crate) fn find_document_by_path(
             return Some(doc.id);
         }
     }
+    if path.is_relative() {
+        let mut suffix_matches = docs.iter().filter(|doc| doc.path.ends_with(path));
+        if let Some(first) = suffix_matches.next()
+            && suffix_matches.next().is_none()
+        {
+            return Some(first.id);
+        }
+    }
     None
 }
