@@ -58,6 +58,8 @@ mod tests {
         let mut store = SettingsStore::load_from(settings_path.clone());
         let saved = ToolSettings {
             theme: ThemeMode::Light,
+            ui_scale: 1.25,
+            editor_font_size: 16.0,
             vivado_path: Some(vivado_dir.clone()),
             icecube_path: Some(icecube_dir.clone()),
             icecube_license: Some(license.clone()),
@@ -458,6 +460,52 @@ mod tests {
         );
         let serialized = serde_json::to_value(reloaded.settings()).unwrap();
         assert_eq!(serialized["stale_build_behavior"], "skip");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ui_scale_and_editor_font_size_default_validate_and_persist() {
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-gui-scale-and-font-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+
+        // Older settings files without ui_scale or editor_font_size use defaults.
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(store.settings().ui_scale, crate::theme::DEFAULT_UI_SCALE);
+        assert_eq!(
+            store.settings().editor_font_size,
+            crate::theme::DEFAULT_EDITOR_FONT_SIZE
+        );
+
+        let mut updated = store.settings().clone();
+        updated.ui_scale = 1.5;
+        updated.editor_font_size = 24.0;
+        store.update(updated).unwrap();
+
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(reloaded.settings().ui_scale, 1.5);
+        assert_eq!(reloaded.settings().editor_font_size, 24.0);
+
+        for invalid_scale in [0.1, 3.0, f32::NAN, f32::INFINITY] {
+            let invalid = ToolSettings {
+                ui_scale: invalid_scale,
+                ..Default::default()
+            };
+            assert!(store.update(invalid).is_err());
+        }
+        for invalid_font_size in [4.0, 96.0, f32::NAN, f32::INFINITY] {
+            let invalid = ToolSettings {
+                editor_font_size: invalid_font_size,
+                ..Default::default()
+            };
+            assert!(store.update(invalid).is_err());
+        }
 
         let _ = fs::remove_dir_all(root);
     }

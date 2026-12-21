@@ -1,6 +1,6 @@
 use gpui_kit::{Context, Render, Window, *};
 
-use crate::services::settings::{LineWrapTarget, ThemeMode, clean_path};
+use crate::services::settings::{LineWrapTarget, clean_path};
 use crate::ui::{AlchitryDialogOptions, open_alchitry_dialog};
 
 use crate::windows::SettingsWindow;
@@ -139,7 +139,6 @@ impl WorkspaceShell {
         let build_log_line_wrap = updated.build_log_line_wrap;
         let editor_scrollbar = updated.editor_scrollbar;
         let build_log_scrollbar = updated.build_log_scrollbar;
-        let theme = updated.theme;
         let shortcuts = updated.shortcuts.clone();
         let previous_user_library =
             clean_path(self.settings_store.settings().user_library_path.as_deref());
@@ -147,10 +146,7 @@ impl WorkspaceShell {
         let user_library_changed = previous_user_library != next_user_library;
         self.settings_store.update(updated)?;
         apply_keybindings(&shortcuts, cx);
-        match theme {
-            ThemeMode::Dark => crate::theme::LabsTheme::dark().apply(cx),
-            ThemeMode::Light => crate::theme::LabsTheme::light().apply(cx),
-        }
+        crate::theme::LabsTheme::from_settings(self.settings_store.settings()).apply(cx);
         cx.refresh_windows();
         self.apply_line_wrap(LineWrapTarget::Editor, editor_line_wrap, window, cx);
         self.apply_line_wrap(LineWrapTarget::BuildLog, build_log_line_wrap, window, cx);

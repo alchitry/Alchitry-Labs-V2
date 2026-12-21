@@ -10,9 +10,30 @@ use gpui_kit::{
 };
 
 const APP_FONT_FAMILY: &str = "Ubuntu";
-const APP_FONT_SIZE: f32 = 18.;
+pub(crate) const APP_FONT_SIZE: f32 = 18.;
 const EDITOR_FONT_FAMILY: &str = "Ubuntu Mono";
-const EDITOR_FONT_SIZE: f32 = 20.;
+pub(crate) const DEFAULT_EDITOR_FONT_SIZE: f32 = 20.;
+pub(crate) const MIN_EDITOR_FONT_SIZE: f32 = 8.;
+pub(crate) const MAX_EDITOR_FONT_SIZE: f32 = 48.;
+pub(crate) const DEFAULT_UI_SCALE: f32 = 1.0;
+pub(crate) const MIN_UI_SCALE: f32 = 0.5;
+pub(crate) const MAX_UI_SCALE: f32 = 2.0;
+
+pub(crate) fn clamp_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+    } else {
+        DEFAULT_UI_SCALE
+    }
+}
+
+pub(crate) fn clamp_editor_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE)
+    } else {
+        DEFAULT_EDITOR_FONT_SIZE
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SyntaxPalette {
@@ -107,6 +128,8 @@ pub(crate) fn syntax_style(kind: &str) -> HighlightStyle {
 #[derive(Clone, Debug)]
 pub(crate) struct LabsTheme {
     pub mode: ThemeMode,
+    pub ui_scale: f32,
+    pub editor_font_size: f32,
     pub background: u32,
     pub foreground: u32,
     pub surface: u32,
@@ -121,9 +144,21 @@ pub(crate) struct LabsTheme {
 }
 
 impl LabsTheme {
+    pub(crate) fn from_settings(settings: &crate::services::settings::ToolSettings) -> Self {
+        let mut theme = match settings.theme {
+            crate::services::settings::ThemeMode::Dark => Self::dark(),
+            crate::services::settings::ThemeMode::Light => Self::light(),
+        };
+        theme.ui_scale = settings.ui_scale;
+        theme.editor_font_size = settings.editor_font_size;
+        theme
+    }
+
     pub(crate) fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
+            ui_scale: DEFAULT_UI_SCALE,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             background: 0x282828,
             foreground: 0xffffff,
             surface: 0x282828,
@@ -141,6 +176,8 @@ impl LabsTheme {
     pub(crate) fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
+            ui_scale: DEFAULT_UI_SCALE,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             background: 0xffffff,
             foreground: 0x1e2024,
             surface: 0xffffff,
@@ -157,13 +194,15 @@ impl LabsTheme {
 
     /// Call after `gpui_kit::init`; use this again to switch palettes.
     pub(crate) fn apply(&self, cx: &mut App) {
+        let ui_scale = clamp_ui_scale(self.ui_scale);
+        let editor_font_size = clamp_editor_font_size(self.editor_font_size);
         SYNTAX.with(|palette| palette.set(self.syntax));
         Theme::change(self.mode, None, cx);
         Theme::update(cx, |theme| {
             theme.font_family = SharedString::from(APP_FONT_FAMILY);
-            theme.font_size = px(APP_FONT_SIZE);
+            theme.font_size = px(APP_FONT_SIZE * ui_scale);
             theme.mono_font_family = SharedString::from(EDITOR_FONT_FAMILY);
-            theme.mono_font_size = px(EDITOR_FONT_SIZE);
+            theme.mono_font_size = px(editor_font_size * ui_scale);
             let is_dark = self.mode.is_dark();
             let accent: Hsla = rgb(self.accent).into();
             let background: Hsla = rgb(self.background).into();

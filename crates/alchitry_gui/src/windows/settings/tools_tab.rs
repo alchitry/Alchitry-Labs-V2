@@ -1,6 +1,13 @@
 use gpui_kit::{
-    base::StyledExt,
-    component::{ActiveTheme, checkbox::Checkbox, radio::Radio},
+    base::{Disableable, StyledExt, TestSupportExt},
+    component::{
+        ActiveTheme, Sizable,
+        button::{Button, ButtonVariants},
+        checkbox::Checkbox,
+        input::NumberInput,
+        radio::Radio,
+        slider::Slider,
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -9,6 +16,10 @@ use crate::{
     services::settings::{
         ScrollbarStyle, StaleBuildBehavior, ThemeMode, clean_input_path, icecube_license_status,
         icecube_status, user_library_status, vivado_status,
+    },
+    theme::{
+        APP_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_SCALE, MAX_EDITOR_FONT_SIZE,
+        MAX_UI_SCALE, MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE,
     },
     ui::{form_error, section_description},
 };
@@ -368,6 +379,127 @@ impl SettingsWindow {
                             ),
                     );
             }
+            SettingsSection::EditorTextSize => {
+                let is_default = (self.editor_font_size - DEFAULT_EDITOR_FONT_SIZE).abs() < 0.01;
+                let preview_size = px(self.editor_font_size * self.ui_scale);
+                let mono_font_family = cx.theme().mono_font_family.clone();
+                let presets = [12_u32, 16, 20, 24, 28];
+                form = form
+                    .child(section_description(
+                        "Set the base font size used in the code editor. The effective size also scales with UI Scale.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("settings-editor-font-size-slider")
+                                    .test_support()
+                                    .flex_1()
+                                    .child(
+                                        Slider::new(&self.editor_font_size_slider)
+                                            .horizontal()
+                                            .accessibility_label("Editor text size"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-editor-font-size-input")
+                                    .test_support()
+                                    .w(rems(9.5))
+                                    .flex_none()
+                                    .child(
+                                        NumberInput::new(&self.editor_font_size_input)
+                                            .suffix("px")
+                                            .accessibility_label("Editor text size in pixels"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("settings-editor-font-size-reset")
+                                    .outline()
+                                    .small()
+                                    .label("Reset")
+                                    .disabled(is_default)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_editor_font_size(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Range: {}–{} px (default {} px)",
+                                        MIN_EDITOR_FONT_SIZE.round() as u32,
+                                        MAX_EDITOR_FONT_SIZE.round() as u32,
+                                        DEFAULT_EDITOR_FONT_SIZE.round() as u32,
+                                    )),
+                            )
+                            .child(
+                                div().flex().items_center().gap_1().children(
+                                    presets.into_iter().map(|size| {
+                                        let active =
+                                            (self.editor_font_size - size as f32).abs() < 0.05;
+                                        let button = Button::new((
+                                            "settings-editor-font-size-preset",
+                                            size as usize,
+                                        ))
+                                        .small()
+                                        .label(format!("{size} px"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_editor_font_size(
+                                                size as f32,
+                                                true,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }));
+                                        if active {
+                                            button.primary()
+                                        } else {
+                                            button.outline()
+                                        }
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-editor-font-size-preview")
+                            .test_support()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Preview"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family)
+                                    .text_size(preview_size)
+                                    .child("module blinker (input clk, output led) {\n    dff counter[25] (.clk(clk))\n}"),
+                            ),
+                    );
+            }
             SettingsSection::Theme => {
                 form = form
                     .child(section_description(
@@ -400,6 +532,134 @@ impl SettingsWindow {
                                             cx.notify();
                                         }
                                     })),
+                            ),
+                    );
+            }
+            SettingsSection::UiScale => {
+                let scale_percent = (self.ui_scale * 100.0).round() as u32;
+                let is_default = (self.ui_scale - DEFAULT_UI_SCALE).abs() < 0.001;
+                let preview_ui_size = px(APP_FONT_SIZE * self.ui_scale);
+                let preview_editor_size = px(self.editor_font_size * self.ui_scale);
+                let mono_font_family = cx.theme().mono_font_family.clone();
+                let presets = [75_u32, 100, 125, 150];
+                form = form
+                    .child(section_description(
+                        "Scale the entire user interface, including menus, panels, dialogs, and editor text.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("settings-ui-scale-slider")
+                                    .test_support()
+                                    .flex_1()
+                                    .child(
+                                        Slider::new(&self.ui_scale_slider)
+                                            .horizontal()
+                                            .accessibility_label("UI scale"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-ui-scale-input")
+                                    .test_support()
+                                    .w(rems(9.5))
+                                    .flex_none()
+                                    .child(
+                                        NumberInput::new(&self.ui_scale_input)
+                                            .suffix("%")
+                                            .accessibility_label("UI scale percentage"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("settings-ui-scale-reset")
+                                    .outline()
+                                    .small()
+                                    .label("Reset")
+                                    .disabled(is_default)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_ui_scale(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "Range: {}%–{}% (default {}%)",
+                                        (MIN_UI_SCALE * 100.0).round() as u32,
+                                        (MAX_UI_SCALE * 100.0).round() as u32,
+                                        (DEFAULT_UI_SCALE * 100.0).round() as u32,
+                                    )),
+                            )
+                            .child(
+                                div().flex().items_center().gap_1().children(
+                                    presets.into_iter().map(|percent| {
+                                        let active = scale_percent == percent;
+                                        let button = Button::new((
+                                            "settings-ui-scale-preset",
+                                            percent as usize,
+                                        ))
+                                        .small()
+                                        .label(format!("{percent}%"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_ui_scale_percent(
+                                                percent as f32,
+                                                true,
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        }));
+                                        if active {
+                                            button.primary()
+                                        } else {
+                                            button.outline()
+                                        }
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-ui-scale-preview")
+                            .test_support()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Preview ({scale_percent}%)")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(preview_ui_size)
+                                    .child("Alchitry Labs interface text"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family)
+                                    .text_size(preview_editor_size)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("sig led[8] = 8hAA"),
                             ),
                     );
             }

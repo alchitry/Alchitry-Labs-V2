@@ -937,3 +937,114 @@ fn user_library_setting_exposes_indicated_user_components_and_adds_them_to_proje
         );
     });
 }
+
+#[gpui_kit::test]
+fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut TestAppContext) {
+    use gpui_kit::{component::ActiveTheme, px};
+
+    use crate::services::settings::SettingsStore;
+
+    let directory = TestDirectory::new();
+    let settings_file = directory.0.join("gui_settings.json");
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(cx.theme().font_size, px(18.));
+        assert_eq!(window.rem_size(), px(18.));
+        assert_eq!(cx.theme().mono_font_size, px(20.));
+
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should open");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+
+        // Configure UI Scale to 125%.
+        window.click("settings-section-ui-scale", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-ui-scale-slider").is_some());
+        assert!(window.try_find("settings-ui-scale-input").is_some());
+        assert!(window.try_find("settings-ui-scale-preview").is_some());
+        window.click(("settings-ui-scale-preset", 125_usize), cx);
+        window.render_frame(cx);
+
+        // Configure Editor Text Size to 16 px.
+        window.click("settings-section-editor-text-size", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-editor-font-size-slider").is_some());
+        assert!(window.try_find("settings-editor-font-size-input").is_some());
+        assert!(window.try_find("settings-editor-font-size-preview").is_some());
+        window.click(("settings-editor-font-size-preset", 16_usize), cx);
+        window.render_frame(cx);
+
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Verify theme, window rem_size, editor mono_font_size, and disk persistence.
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(cx.theme().font_size, px(22.5));
+        assert_eq!(window.rem_size(), px(22.5));
+        assert_eq!(cx.theme().mono_font_size, px(20.));
+    })
+    .unwrap();
+
+    let persisted = SettingsStore::load_from(settings_file.clone());
+    assert_eq!(persisted.settings().ui_scale, 1.25);
+    assert_eq!(persisted.settings().editor_font_size, 16.0);
+
+    // Reopen Settings, change editor text size independently, then reset both to defaults.
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should reopen");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-ui-scale", cx);
+        window.render_frame(cx);
+        window.click("settings-ui-scale-reset", cx);
+        window.render_frame(cx);
+
+        window.click("settings-section-editor-text-size", cx);
+        window.render_frame(cx);
+        window.click(("settings-editor-font-size-preset", 24_usize), cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(cx.theme().font_size, px(18.));
+        assert_eq!(window.rem_size(), px(18.));
+        assert_eq!(cx.theme().mono_font_size, px(24.));
+    })
+    .unwrap();
+
+    let persisted = SettingsStore::load_from(settings_file);
+    assert_eq!(persisted.settings().ui_scale, 1.0);
+    assert_eq!(persisted.settings().editor_font_size, 24.0);
+}

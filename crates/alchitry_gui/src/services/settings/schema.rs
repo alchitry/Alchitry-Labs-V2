@@ -6,13 +6,30 @@ use alchitry_build::{
 use alchitry_library::ComponentLibrary;
 use serde::{Deserialize, Serialize};
 
+use crate::theme::{
+    DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_SCALE, MAX_EDITOR_FONT_SIZE, MAX_UI_SCALE,
+    MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE,
+};
+
 use super::validation::clean_path;
+
+fn default_ui_scale() -> f32 {
+    DEFAULT_UI_SCALE
+}
+
+fn default_editor_font_size() -> f32 {
+    DEFAULT_EDITOR_FONT_SIZE
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ToolSettings {
     #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: f32,
     pub vivado_path: Option<PathBuf>,
     pub icecube_path: Option<PathBuf>,
     pub icecube_license: Option<PathBuf>,
@@ -41,6 +58,8 @@ impl Default for ToolSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::default(),
+            ui_scale: DEFAULT_UI_SCALE,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             vivado_path: None,
             icecube_path: None,
             icecube_license: None,
@@ -243,6 +262,22 @@ impl ToolSettings {
             return Err(format!(
                 "User library folder was not found at `{}`.",
                 user_library.display()
+            ));
+        }
+        if !self.ui_scale.is_finite() || !(MIN_UI_SCALE..=MAX_UI_SCALE).contains(&self.ui_scale) {
+            return Err(format!(
+                "UI scale must be between {}% and {}%.",
+                (MIN_UI_SCALE * 100.0).round() as u32,
+                (MAX_UI_SCALE * 100.0).round() as u32,
+            ));
+        }
+        if !self.editor_font_size.is_finite()
+            || !(MIN_EDITOR_FONT_SIZE..=MAX_EDITOR_FONT_SIZE).contains(&self.editor_font_size)
+        {
+            return Err(format!(
+                "Editor text size must be between {} px and {} px.",
+                MIN_EDITOR_FONT_SIZE.round() as u32,
+                MAX_EDITOR_FONT_SIZE.round() as u32,
             ));
         }
         for (id, binding) in &self.shortcuts {

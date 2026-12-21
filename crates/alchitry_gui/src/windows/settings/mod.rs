@@ -10,6 +10,7 @@ use gpui_kit::{
         ActiveTheme,
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
+        slider::{SliderEvent, SliderState, SliderValue},
     },
     prelude::FluentBuilder,
     *,
@@ -25,6 +26,10 @@ use crate::{
             PackageId, ToolchainAction, ToolchainEvent, ToolchainManager, ToolchainProgress,
             ToolchainSnapshot,
         },
+    },
+    theme::{
+        DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_SCALE, MAX_EDITOR_FONT_SIZE, MAX_UI_SCALE,
+        MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE, clamp_editor_font_size, clamp_ui_scale,
     },
     ui::{
         AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, PathField,
@@ -48,7 +53,9 @@ pub(super) enum SettingsSection {
     UserLibrary,
     LineWrap,
     Scrollbars,
+    EditorTextSize,
     Theme,
+    UiScale,
     Shortcuts,
 }
 
@@ -93,6 +100,17 @@ pub(crate) struct SettingsWindow {
     editor_scrollbar: ScrollbarStyle,
     build_log_scrollbar: ScrollbarStyle,
     theme: ThemeMode,
+    ui_scale: f32,
+    ui_scale_slider: Entity<SliderState>,
+    ui_scale_input: Entity<InputState>,
+    editor_font_size: f32,
+    editor_font_size_slider: Entity<SliderState>,
+    editor_font_size_input: Entity<InputState>,
+    syncing_numeric_inputs: bool,
+    _ui_scale_slider_subscription: Subscription,
+    _ui_scale_input_subscription: Subscription,
+    _editor_font_size_slider_subscription: Subscription,
+    _editor_font_size_input_subscription: Subscription,
     shortcuts: BTreeMap<String, Option<String>>,
     recording_shortcut: Option<&'static str>,
     recording_error: Option<String>,
@@ -160,6 +178,103 @@ impl SettingsWindow {
             "Optional folder containing custom components (e.g. ~/alchitry-library)",
             window,
             cx,
+        );
+        let ui_scale = clamp_ui_scale(settings.ui_scale);
+        let ui_scale_percent = (ui_scale * 100.0).round();
+        let ui_scale_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_UI_SCALE * 100.0)
+                .max(MAX_UI_SCALE * 100.0)
+                .step(5.0)
+                .default_value(ui_scale_percent)
+        });
+        let ui_scale_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_ui_scale_percent(ui_scale))
+                .min(f64::from(MIN_UI_SCALE * 100.0))
+                .max(f64::from(MAX_UI_SCALE * 100.0))
+                .step(5.0)
+        });
+        let editor_font_size = clamp_editor_font_size(settings.editor_font_size);
+        let editor_font_size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_EDITOR_FONT_SIZE)
+                .max(MAX_EDITOR_FONT_SIZE)
+                .step(1.0)
+                .default_value(editor_font_size)
+        });
+        let editor_font_size_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format_editor_font_size(editor_font_size))
+                .min(f64::from(MIN_EDITOR_FONT_SIZE))
+                .max(f64::from(MAX_EDITOR_FONT_SIZE))
+                .step(1.0)
+        });
+        let ui_scale_slider_subscription = cx.subscribe_in(
+            &ui_scale_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                let (SliderEvent::Change(SliderValue::Single(percent))
+                | SliderEvent::Release(SliderValue::Single(percent))) = *event
+                else {
+                    return;
+                };
+                this.set_ui_scale_percent(percent, false, true, window, cx);
+            },
+        );
+        let ui_scale_input_subscription = cx.subscribe_in(
+            &ui_scale_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_numeric_inputs {
+                    return;
+                }
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
+                ) {
+                    let raw = input.read(cx).value();
+                    if let Ok(percent) = raw.trim().parse::<f32>()
+                        && percent.is_finite()
+                        && (MIN_UI_SCALE * 100.0..=MAX_UI_SCALE * 100.0).contains(&percent)
+                    {
+                        this.set_ui_scale_percent(percent, true, false, window, cx);
+                    }
+                }
+            },
+        );
+        let editor_font_size_slider_subscription = cx.subscribe_in(
+            &editor_font_size_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                let (SliderEvent::Change(SliderValue::Single(size))
+                | SliderEvent::Release(SliderValue::Single(size))) = *event
+                else {
+                    return;
+                };
+                this.set_editor_font_size(size, false, true, window, cx);
+            },
+        );
+        let editor_font_size_input_subscription = cx.subscribe_in(
+            &editor_font_size_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if this.syncing_numeric_inputs {
+                    return;
+                }
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
+                ) {
+                    let raw = input.read(cx).value();
+                    if let Ok(size) = raw.trim().parse::<f32>()
+                        && size.is_finite()
+                        && (MIN_EDITOR_FONT_SIZE..=MAX_EDITOR_FONT_SIZE).contains(&size)
+                    {
+                        this.set_editor_font_size(size, true, false, window, cx);
+                    }
+                }
+            },
         );
         let shortcut_search_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search shortcuts by name or key…"));
@@ -236,6 +351,17 @@ impl SettingsWindow {
             editor_scrollbar: settings.editor_scrollbar,
             build_log_scrollbar: settings.build_log_scrollbar,
             theme: settings.theme,
+            ui_scale,
+            ui_scale_slider,
+            ui_scale_input,
+            editor_font_size,
+            editor_font_size_slider,
+            editor_font_size_input,
+            syncing_numeric_inputs: false,
+            _ui_scale_slider_subscription: ui_scale_slider_subscription,
+            _ui_scale_input_subscription: ui_scale_input_subscription,
+            _editor_font_size_slider_subscription: editor_font_size_slider_subscription,
+            _editor_font_size_input_subscription: editor_font_size_input_subscription,
             shortcuts: settings.shortcuts,
             recording_shortcut: None,
             recording_error: None,
@@ -621,9 +747,111 @@ impl SettingsWindow {
         .detach();
     }
 
+    pub(super) fn set_ui_scale_percent(
+        &mut self,
+        percent: f32,
+        sync_slider: bool,
+        sync_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_percent = percent.clamp(MIN_UI_SCALE * 100.0, MAX_UI_SCALE * 100.0);
+        self.ui_scale = clamped_percent / 100.0;
+        if sync_slider {
+            self.ui_scale_slider
+                .update(cx, |slider, cx| slider.set_value(clamped_percent, window, cx));
+        }
+        if sync_input {
+            let formatted = format_ui_scale_percent(self.ui_scale);
+            if self.ui_scale_input.read(cx).value().as_ref() != formatted {
+                self.syncing_numeric_inputs = true;
+                self.ui_scale_input
+                    .update(cx, |input, cx| input.set_value(formatted, window, cx));
+                self.syncing_numeric_inputs = false;
+            }
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn reset_ui_scale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_ui_scale_percent(DEFAULT_UI_SCALE * 100.0, true, true, window, cx);
+    }
+
+    pub(super) fn set_editor_font_size(
+        &mut self,
+        size: f32,
+        sync_slider: bool,
+        sync_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = clamp_editor_font_size(size);
+        self.editor_font_size = clamped;
+        if sync_slider {
+            self.editor_font_size_slider
+                .update(cx, |slider, cx| slider.set_value(clamped, window, cx));
+        }
+        if sync_input {
+            let formatted = format_editor_font_size(clamped);
+            if self.editor_font_size_input.read(cx).value().as_ref() != formatted {
+                self.syncing_numeric_inputs = true;
+                self.editor_font_size_input
+                    .update(cx, |input, cx| input.set_value(formatted, window, cx));
+                self.syncing_numeric_inputs = false;
+            }
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn reset_editor_font_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_editor_font_size(DEFAULT_EDITOR_FONT_SIZE, true, true, window, cx);
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recording_shortcut = None;
         self.recording_error = None;
+        let ui_scale = match self.ui_scale_input.read(cx).value().trim().parse::<f32>() {
+            Ok(percent)
+                if percent.is_finite()
+                    && (MIN_UI_SCALE * 100.0..=MAX_UI_SCALE * 100.0).contains(&percent) =>
+            {
+                percent / 100.0
+            }
+            _ => {
+                self.error = Some(format!(
+                    "UI scale must be a number between {}% and {}%.",
+                    (MIN_UI_SCALE * 100.0).round() as u32,
+                    (MAX_UI_SCALE * 100.0).round() as u32,
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let editor_font_size = match self
+            .editor_font_size_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f32>()
+        {
+            Ok(size)
+                if size.is_finite()
+                    && (MIN_EDITOR_FONT_SIZE..=MAX_EDITOR_FONT_SIZE).contains(&size) =>
+            {
+                size
+            }
+            _ => {
+                self.error = Some(format!(
+                    "Editor text size must be a number between {} px and {} px.",
+                    MIN_EDITOR_FONT_SIZE.round() as u32,
+                    MAX_EDITOR_FONT_SIZE.round() as u32,
+                ));
+                cx.notify();
+                return;
+            }
+        };
         let updated = ToolSettings {
             vivado_path: clean_input_path(&self.vivado_path_input.read(cx).value()),
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
@@ -635,6 +863,8 @@ impl SettingsWindow {
             editor_scrollbar: self.editor_scrollbar,
             build_log_scrollbar: self.build_log_scrollbar,
             theme: self.theme,
+            ui_scale,
+            editor_font_size,
             shortcuts: self.shortcuts.clone(),
             ..self.base_settings.clone()
         };
@@ -666,7 +896,9 @@ impl SettingsWindow {
             SettingsSection::UserLibrary => "settings-section-user-library",
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
+            SettingsSection::EditorTextSize => "settings-section-editor-text-size",
             SettingsSection::Theme => "settings-section-theme",
+            SettingsSection::UiScale => "settings-section-ui-scale",
             SettingsSection::Shortcuts => "settings-section-shortcuts",
         };
         TreeItem::leaf(id, id, label)
@@ -730,12 +962,16 @@ impl SettingsWindow {
                     vec![
                         self.section_tree_item(SettingsSection::LineWrap, "Line Wrapping"),
                         self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
+                        self.section_tree_item(SettingsSection::EditorTextSize, "Text Size"),
                     ],
                 ),
                 self.render_tree_group(
                     SettingsGroup::Appearance,
                     "Appearance",
-                    vec![self.section_tree_item(SettingsSection::Theme, "Theme")],
+                    vec![
+                        self.section_tree_item(SettingsSection::Theme, "Theme"),
+                        self.section_tree_item(SettingsSection::UiScale, "UI Scale"),
+                    ],
                 ),
                 self.render_tree_group(
                     SettingsGroup::Keyboard,
@@ -759,7 +995,9 @@ impl SettingsWindow {
             SettingsSection::UserLibrary => "User Library",
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
+            SettingsSection::EditorTextSize => "Text Size",
             SettingsSection::Theme => "Theme",
+            SettingsSection::UiScale => "UI Scale",
             SettingsSection::Shortcuts => "Shortcuts",
         }
     }
@@ -810,8 +1048,9 @@ impl Render for SettingsWindow {
                     .child(
                         div()
                             .id("settings-navigation")
-                            .w(px(208.))
+                            .w(rems(12.))
                             .flex_shrink_0()
+                            .overflow_y_scroll()
                             .border_r_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().tab_active)
@@ -869,5 +1108,17 @@ impl Render for SettingsWindow {
                     }),
                 ))
             })
+    }
+}
+
+fn format_ui_scale_percent(scale: f32) -> String {
+    format!("{}", (scale * 100.0).round() as u32)
+}
+
+fn format_editor_font_size(size: f32) -> String {
+    if (size - size.round()).abs() < 0.05 {
+        format!("{}", size.round() as u32)
+    } else {
+        format!("{size:.1}")
     }
 }

@@ -842,4 +842,80 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[ignore]
+    fn bench_and_dump_board_svgs() {
+        use std::{path::PathBuf, sync::Arc, time::Instant};
+        use gpui_kit::{AssetSource, DevicePixels, SvgRenderer, SvgSize, assets::Assets};
+
+        let dir = std::env::var("BENCH_SVG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/boards"));
+        let dump_dir = std::env::var("BENCH_DUMP_DIR").ok().map(PathBuf::from);
+        if let Some(d) = &dump_dir {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let renderer = SvgRenderer::new(Arc::new(Assets) as Arc<dyn AssetSource>);
+        let files = [
+            ("au.svg", 1200, 831),
+            ("cu.svg", 1200, 831),
+            ("io.svg", 1200, 831),
+            ("au_v2.svg", 1200, 982),
+            ("cu_v2.svg", 1200, 982),
+            ("pt_v2.svg", 1200, 982),
+            ("io_v2.svg", 1200, 982),
+        ];
+        let mut total_bytes = 0usize;
+        let mut total_parse_ms = 0.0f64;
+        let mut total_render_ms = 0.0f64;
+        for (name, w, h) in files {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            total_bytes += bytes.len();
+            let iters = 3u32;
+            let t0 = Instant::now();
+            let mut parsed = None;
+            for _ in 0..iters {
+                let _tree = usvg::Tree::from_data(
+                    &bytes,
+                    &usvg::Options::default(),
+                    &usvg::Resolvers::default(),
+                )
+                .unwrap();
+                parsed = Some(renderer.parse_svg(&bytes).unwrap());
+            }
+            let parse_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let parsed = parsed.unwrap();
+            let t1 = Instant::now();
+            let mut last_img = None;
+            for _ in 0..iters {
+                last_img = Some(
+                    renderer
+                        .render_parsed(
+                            &parsed,
+                            SvgSize::ExactSize(size(DevicePixels(w), DevicePixels(h))),
+                        )
+                        .unwrap(),
+                );
+            }
+            let render_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            total_parse_ms += parse_ms;
+            total_render_ms += render_ms;
+            println!(
+                "{name:12} {:>9} B | parse: {:7.2} ms | render({w}x{h}): {:7.2} ms",
+                bytes.len(),
+                parse_ms,
+                render_ms
+            );
+            if let (Some(d), Some(img)) = (&dump_dir, last_img) {
+                if let Some(bgra) = img.as_bytes(0) {
+                    std::fs::write(d.join(format!("{name}.{w}x{h}.bgra")), bgra).unwrap();
+                }
+            }
+        }
+        println!(
+            "TOTAL        {:>9} B | parse: {:7.2} ms | render:            {:7.2} ms",
+            total_bytes, total_parse_ms, total_render_ms
+        );
+    }
 }

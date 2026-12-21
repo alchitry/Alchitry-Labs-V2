@@ -7,8 +7,10 @@ use gpui_kit::{
 };
 
 pub(crate) fn code_gutter_style(cx: &App) -> GutterStyle {
-    let highlight = &cx.theme().highlight_theme.style;
-    let mut style = GutterStyle::default().with_gap(px(11.));
+    let theme = cx.theme();
+    let highlight = &theme.highlight_theme.style;
+    let gap = (theme.mono_font_size * 0.55).max(px(6.));
+    let mut style = GutterStyle::default().with_gap(gap);
     if let Some(color) = highlight.editor_line_number {
         style = style.with_line_number_color(color);
     }
@@ -41,6 +43,7 @@ pub(super) fn code_editor_style(cx: &App) -> InputEditorStyle {
         ..Default::default()
     };
     let muted_foreground = theme.muted_foreground;
+    let fold_size = (theme.mono_font_size * 0.8).max(px(10.));
     style.fold_icon_renderer = Some(Rc::new(move |ix, is_folded| {
         let icon = if is_folded {
             IconName::ChevronRight
@@ -53,11 +56,11 @@ pub(super) fn code_editor_style(cx: &App) -> InputEditorStyle {
             .absolute()
             .left(px(2.))
             .top(px(-1.))
-            .size(px(16.))
+            .size(fold_size)
             .flex()
             .items_center()
             .justify_center()
-            .child(Icon::new(icon).size(px(16.)).text_color(muted_foreground))
+            .child(Icon::new(icon).size(fold_size).text_color(muted_foreground))
             .into_any_element()
     }));
     style
