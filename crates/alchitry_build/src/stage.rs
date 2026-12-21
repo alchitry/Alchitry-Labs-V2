@@ -58,7 +58,7 @@ pub(crate) fn prepare(
     if board.family() == FpgaFamily::Artix7 {
         fs::write(
             constraint_directory.join("alchitry.xdc"),
-            to_xdc(&constraint_set, board.spi_bus_width()),
+            to_xdc(&constraint_set, &top_ports, board.spi_bus_width()),
         )?;
     } else {
         fs::write(
@@ -67,7 +67,7 @@ pub(crate) fn prepare(
         )?;
         fs::write(
             constraint_directory.join("alchitry.sdc"),
-            to_sdc(&constraint_set),
+            to_sdc(&constraint_set, &top_ports),
         )?;
     }
     for file in &inputs.constraint_files {
@@ -1038,5 +1038,61 @@ mod tests {
                 .is_some_and(|name| name.to_string_lossy().contains("simple_core_sim_netlist"))
         }));
         std::fs::remove_dir_all(project_root).unwrap();
+    }
+
+    #[test]
+    fn prepare_io_v1_demo_flattens_multidimensional_ports_in_xdc() {
+        use alchitry_library::ComponentLibrary;
+
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let project_path = workspace_root
+            .join("crates/alchitry_library/library/projects/Lucid/Io V1 Demo/Io V1 Demo.alp");
+        let project_text = std::fs::read_to_string(&project_path).unwrap();
+        let mut workspace = Workspace::new();
+        workspace.load_project(&project_path, &project_text, &ComponentLibrary::default());
+
+        let build_directory = workspace_root
+            .join("target")
+            .join(format!("build-io-v1-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&build_directory);
+
+        let prepared = prepare(&mut workspace, &build_directory).unwrap();
+        let top_sv =
+            std::fs::read_to_string(prepared.source_directory.join("alchitry_top.sv")).unwrap();
+        assert!(top_sv.contains("output logic [(24)-1:0] io_led"), "{top_sv}");
+        assert!(top_sv.contains("input logic [(24)-1:0] io_dip"), "{top_sv}");
+
+        let xdc =
+            std::fs::read_to_string(prepared.constraint_directory.join("alchitry.xdc")).unwrap();
+        let sanitized = crate::xray::sanitize_xdc(&xdc);
+        for bit in 0..24 {
+            assert!(
+                xdc.contains(&format!("[get_ports {{io_led[{bit}]}}]")),
+                "missing io_led[{bit}] in:\n{xdc}"
+            );
+            assert!(
+                xdc.contains(&format!("[get_ports {{io_dip[{bit}]}}]")),
+                "missing io_dip[{bit}] in:\n{xdc}"
+            );
+            assert!(
+                sanitized.contains(&format!("[get_ports io_led[{bit}]]")),
+                "missing sanitized io_led[{bit}] in:\n{sanitized}"
+            );
+            assert!(
+                sanitized.contains(&format!("[get_ports io_dip[{bit}]]")),
+                "missing sanitized io_dip[{bit}] in:\n{sanitized}"
+            );
+        }
+        assert!(!xdc.contains("io_led[0][0]"), "{xdc}");
+        assert!(!xdc.contains("io_led[2][7]"), "{xdc}");
+        assert!(!xdc.contains("io_dip[0][0]"), "{xdc}");
+        assert!(!xdc.contains("io_dip[2][7]"), "{xdc}");
+
+        std::fs::remove_dir_all(build_directory).unwrap();
     }
 }

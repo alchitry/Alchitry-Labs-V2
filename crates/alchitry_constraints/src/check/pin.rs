@@ -10,7 +10,10 @@ use super::{
     CONVERTER, Checker, DUPLICATE_PIN, DUPLICATE_PORT, NATIVE_SUBSTITUTION, PORT_SELECTION,
     UNKNOWN_PIN, UNKNOWN_PORT, attrs::RawAttribute,
 };
-use crate::model::{ConstraintFile, PinConstraint, PortPath, PortType, Selector};
+use crate::{
+    export::flattened_port_path,
+    model::{ConstraintFile, PinConstraint, PortPath, PortType, Selector},
+};
 
 impl Checker<'_> {
     pub(super) fn check_pin(
@@ -269,7 +272,7 @@ impl Checker<'_> {
             return None;
         };
         match select_port(&top_port.width, &path.selectors, &path.name) {
-            Ok((Some(1), resolved)) => Some(resolved),
+            Ok((Some(1), resolved)) => Some(flattened_port_path(&path, top).unwrap_or(resolved)),
             Ok((None, _)) => Some(path.to_string()),
             Ok(_) => {
                 self.emit(

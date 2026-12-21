@@ -333,7 +333,7 @@ fn merged_xdc(directory: &Path) -> Result<String, std::io::Error> {
     Ok(merged)
 }
 
-fn sanitize_xdc(text: &str) -> String {
+pub(crate) fn sanitize_xdc(text: &str) -> String {
     let mut output = String::new();
     for line in text.lines() {
         let trimmed = line.trim();

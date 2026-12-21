@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
 
-use crate::{ConstraintSet, PinConstraint, PinPull, PortType, Selector, TopPorts};
+use crate::{ConstraintSet, PinConstraint, PinPull, PortPath, PortType, Selector, TopPorts};
 
-pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
+pub fn to_xdc(set: &ConstraintSet, top: &TopPorts, spi_bus_width: u8) -> String {
     let mut output = String::new();
     let mut clocks = Vec::new();
     for pin in &set.pins {
-        let Some(port) = pin.resolved_port.as_deref() else {
+        let Some(port) = exported_port(pin, top) else {
             continue;
         };
         if let Some(fpga_pin) = pin.fpga_pin.as_deref() {
@@ -14,7 +14,7 @@ pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
                 output,
                 "set_property PACKAGE_PIN {} [get_ports {}]",
                 tcl_value(fpga_pin),
-                tcl_value(port)
+                tcl_value(&port)
             )
             .unwrap();
         }
@@ -24,7 +24,7 @@ pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
                 output,
                 "set_property IOSTANDARD {} [get_ports {}]",
                 tcl_value(&standard.value),
-                tcl_value(port)
+                tcl_value(&port)
             )
             .unwrap();
         }
@@ -37,7 +37,7 @@ pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
             writeln!(
                 output,
                 "set_property {property} TRUE [get_ports {}]",
-                tcl_value(port)
+                tcl_value(&port)
             )
             .unwrap();
         }
@@ -46,7 +46,7 @@ pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
                 output,
                 "set_property DRIVE {} [get_ports {}]",
                 drive.value,
-                tcl_value(port)
+                tcl_value(&port)
             )
             .unwrap();
         }
@@ -55,7 +55,7 @@ pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
                 output,
                 "set_property SLEW {} [get_ports {}]",
                 tcl_value(&slew.value),
-                tcl_value(port)
+                tcl_value(&port)
             )
             .unwrap();
         }
@@ -64,7 +64,7 @@ pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
                 output,
                 "set_property DIFF_TERM {} [get_ports {}]",
                 if diff_term.value { "TRUE" } else { "FALSE" },
-                tcl_value(port)
+                tcl_value(&port)
             )
             .unwrap();
         }
@@ -76,7 +76,7 @@ pub fn to_xdc(set: &ConstraintSet, spi_bus_width: u8) -> String {
                 "create_clock -name {} -period {:.3} [get_ports {}]",
                 tcl_value(&clock_name),
                 period_ns,
-                tcl_value(port)
+                tcl_value(&port)
             )
             .unwrap();
             clocks.push(clock_name);
@@ -129,15 +129,7 @@ pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
         let Some(fpga_pin) = pin.fpga_pin.as_deref() else {
             continue;
         };
-        let port = pin
-            .port
-            .selectors
-            .is_empty()
-            .then(|| pin.resolved_port.as_deref().map(str::to_owned))
-            .flatten()
-            .or_else(|| pcf_port(pin, top))
-            .or_else(|| pin.resolved_port.clone());
-        if let Some(port) = port {
+        if let Some(port) = exported_port(pin, top) {
             writeln!(
                 output,
                 "set_io {} {}",
@@ -151,12 +143,12 @@ pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
     output
 }
 
-pub fn to_sdc(set: &ConstraintSet) -> String {
+pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
     let mut output = String::new();
     let mut clocks = Vec::new();
     for pin in &set.pins {
         let (Some(port), Some(frequency)) = (
-            pin.resolved_port.as_deref(),
+            exported_port(pin, top),
             pin.attributes.frequency_hz.as_ref(),
         ) else {
             continue;
@@ -168,7 +160,7 @@ pub fn to_sdc(set: &ConstraintSet) -> String {
             "create_clock -name {} -period {:.3} [get_ports {}]",
             tcl_value(&clock_name),
             period_ns,
-            tcl_value(port)
+            tcl_value(&port)
         )
         .unwrap();
         clocks.push(clock_name);
@@ -185,15 +177,17 @@ pub fn to_sdc(set: &ConstraintSet) -> String {
     output
 }
 
-fn pcf_port(pin: &PinConstraint, top: &TopPorts) -> Option<String> {
-    if pin.port.selectors.is_empty() {
-        return None;
-    }
-    let port = top.get(&pin.port.name)?;
+fn exported_port(pin: &PinConstraint, top: &TopPorts) -> Option<String> {
+    flattened_port_path(&pin.port, top).or_else(|| pin.resolved_port.clone())
+}
+
+pub(crate) fn flattened_port_path(path: &PortPath, top: &TopPorts) -> Option<String> {
+    let port = top.get(&path.name)?;
+    let total_bits = port.width.bit_count()?;
     let single_bit = PortType::Bits(1);
     let mut offset = 0u64;
     let mut current = &port.width;
-    for selector in &pin.port.selectors {
+    for selector in &path.selectors {
         match (selector, current) {
             (Selector::Index(index), PortType::Array(size, element)) if *index < *size => {
                 offset =
@@ -205,20 +199,24 @@ fn pcf_port(pin: &PinConstraint, top: &TopPorts) -> Option<String> {
                 current = &single_bit;
             }
             (Selector::Member(member), PortType::Struct(members)) => {
-                let mut found = None;
-                for (member_name, member_type) in members {
-                    if member_name == member {
-                        found = Some(member_type);
-                        break;
-                    }
-                    offset = offset.checked_add(member_type.bit_count()?)?;
+                // Packed structs lay out earlier members in more significant bits.
+                let index = members.iter().position(|(name, _)| name == member)?;
+                for (_, lower_type) in &members[index + 1..] {
+                    offset = offset.checked_add(lower_type.bit_count()?)?;
                 }
-                current = found?;
+                current = &members[index].1;
             }
             _ => return None,
         }
     }
-    (current.bit_count()? == 1).then(|| format!("{}[{offset}]", pin.port.name))
+    if current.bit_count()? != 1 {
+        return None;
+    }
+    if total_bits == 1 {
+        Some(path.name.clone())
+    } else {
+        Some(format!("{}[{offset}]", path.name))
+    }
 }
 
 fn append_native(output: &mut String, set: &ConstraintSet) {
@@ -308,21 +306,22 @@ mod tests {
     #[test]
     fn xdc_and_sdc_export_timing_and_native_constraints() {
         let constraints = set();
-        let xdc = to_xdc(&constraints, 4);
+        let empty_top = TopPorts::default();
+        let xdc = to_xdc(&constraints, &empty_top, 4);
         assert!(xdc.contains("set_property PACKAGE_PIN {M1} [get_ports {data[2]}]"));
         assert!(xdc.contains("set_property IOSTANDARD {LVCMOS33}"));
         assert!(xdc.contains("set_property PULLUP TRUE"));
         assert!(xdc.contains("set_property DRIVE 8"));
         assert!(xdc.contains("create_clock -name {clk_data} -period 10.000"));
         assert!(xdc.contains("set_property PACKAGE_PIN N1"));
-        let sdc = to_sdc(&constraints);
+        let sdc = to_sdc(&constraints, &empty_top);
         assert!(sdc.contains("create_clock -name {clk_data} -period 10.000"));
         assert!(sdc.contains("set_property PACKAGE_PIN N1"));
     }
 
     #[test]
     fn xdc_export_includes_bitstream_and_configuration_properties() {
-        let xdc = to_xdc(&ConstraintSet::default(), 4);
+        let xdc = to_xdc(&ConstraintSet::default(), &TopPorts::default(), 4);
         // The properties Alchitry Labs applied to its Vivado builds must be
         // present so the generated bitstream stays compact and fast.
         assert!(
@@ -356,15 +355,15 @@ mod tests {
 
         // The SPI bus width follows the board it was exported for.
         assert!(
-            to_xdc(&ConstraintSet::default(), 1)
+            to_xdc(&ConstraintSet::default(), &TopPorts::default(), 1)
                 .contains("set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 1 [current_design]")
         );
     }
 
     #[test]
-    fn pcf_uses_flattened_top_bit_index() {
+    fn xdc_pcf_and_sdc_flatten_multidimensional_and_struct_ports() {
         let mut constraints = set();
-        constraints.pins[0].resolved_port = None;
+        constraints.pins[0].resolved_port = Some("data[2][0]".to_owned());
         constraints.native.clear();
         let top = TopPorts {
             ports: vec![TopPort {
@@ -376,5 +375,87 @@ mod tests {
             }],
         };
         assert_eq!(to_pcf(&constraints, &top), "set_io data[16] M1\n");
+
+        let xdc = to_xdc(&constraints, &top, 2);
+        assert!(
+            xdc.contains("set_property PACKAGE_PIN {M1} [get_ports {data[16]}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property IOSTANDARD {LVCMOS33} [get_ports {data[16]}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("create_clock -name {clk_data} -period 10.000 [get_ports {data[16]}]"),
+            "{xdc}"
+        );
+        assert!(!xdc.contains("data[2][0]"), "{xdc}");
+
+        let sdc = to_sdc(&constraints, &top);
+        assert!(
+            sdc.contains("create_clock -name {clk_data} -period 10.000 [get_ports {data[16]}]"),
+            "{sdc}"
+        );
+
+        // Packed structs lay out earlier members in more significant bits, matching lucid_sv.
+        let struct_top = TopPorts {
+            ports: vec![TopPort {
+                name: "items".to_owned(),
+                direction: PortDirection::Output,
+                width: PortType::Array(
+                    2,
+                    Box::new(PortType::Struct(vec![
+                        ("high".to_owned(), PortType::Bits(4)),
+                        ("low".to_owned(), PortType::Bits(2)),
+                    ])),
+                ),
+                file: FileId(2),
+                range: TextRange::empty(TextSize::from(0)),
+            }],
+        };
+        let mut struct_constraints = set();
+        struct_constraints.native.clear();
+        struct_constraints.pins[0].port = PortPath {
+            name: "items".to_owned(),
+            selectors: vec![
+                Selector::Index(1),
+                Selector::Member("high".to_owned()),
+                Selector::Index(0),
+            ],
+        };
+        struct_constraints.pins[0].resolved_port = Some("items[1].high[0]".to_owned());
+        // items[1] starts at bit 6; `high` sits above 2-bit `low`, so bit 0 is flat bit 8.
+        assert_eq!(
+            to_pcf(&struct_constraints, &struct_top),
+            "set_io items[8] M1\n"
+        );
+        assert!(
+            to_xdc(&struct_constraints, &struct_top, 2)
+                .contains("set_property PACKAGE_PIN {M1} [get_ports {items[8]}]")
+        );
+
+        // Single-bit ports keep their scalar name even when accessed through a selector.
+        let scalar_top = TopPorts {
+            ports: vec![TopPort {
+                name: "flag".to_owned(),
+                direction: PortDirection::Output,
+                width: PortType::Struct(vec![("bit".to_owned(), PortType::Bits(1))]),
+                file: FileId(2),
+                range: TextRange::empty(TextSize::from(0)),
+            }],
+        };
+        struct_constraints.pins[0].port = PortPath {
+            name: "flag".to_owned(),
+            selectors: vec![Selector::Member("bit".to_owned())],
+        };
+        struct_constraints.pins[0].resolved_port = Some("flag".to_owned());
+        assert_eq!(
+            to_pcf(&struct_constraints, &scalar_top),
+            "set_io flag M1\n"
+        );
+        assert!(
+            to_xdc(&struct_constraints, &scalar_top, 2)
+                .contains("set_property PACKAGE_PIN {M1} [get_ports {flag}]")
+        );
     }
 }

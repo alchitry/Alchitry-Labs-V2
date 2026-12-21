@@ -291,6 +291,30 @@ fn native_substitutions_resolve_board_pins_and_top_ports() {
     let source = include_str!("../test_data/err/native/unknown_pin.acf");
     let (_, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), None);
     assert_eq!(codes(&diagnostics), vec!["C0401"]);
+
+    let multi_top = TopPorts {
+        ports: vec![top_port(
+            "io_led",
+            PortDirection::Output,
+            PortType::Array(3, Box::new(PortType::Bits(8))),
+        )],
+    };
+    let (constraints, diagnostics) = check_acf(
+        &[file(
+            "native { set_property PACKAGE_PIN acf_pin(A2) [get_ports {acf_port(io_led[2][7])}] }\n",
+            1,
+        )],
+        Some(Board::Au),
+        Some(&multi_top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert!(
+        constraints.native[0]
+            .text
+            .contains("PACKAGE_PIN T8 [get_ports {io_led[23]}]"),
+        "{}",
+        constraints.native[0].text
+    );
 }
 
 #[test]
