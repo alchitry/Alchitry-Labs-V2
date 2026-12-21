@@ -421,7 +421,7 @@ mod tests {
     fn snapshot_lists_each_package_individually_with_active_and_update_status() {
         let (root, stores) = test_stores("snapshot");
         seed_oss_cad(&stores.oss_cad_user, "oss-old", "2026-01-01");
-        seed_oss_cad(&stores.oss_cad_user, "oss-current", "2026-12-08");
+        seed_oss_cad(&stores.oss_cad_user, "oss-current", "2026-12-21");
         stores.oss_cad_user.set_active("oss-current").unwrap();
 
         seed_openxc7(&stores.openxc7_user, "1900-01-01");
@@ -433,7 +433,7 @@ mod tests {
         let snapshot = build_snapshot(&stores, None);
         assert_eq!(
             snapshot.oss_cad.active_version.as_deref(),
-            Some("2026-12-08")
+            Some("2026-12-21")
         );
         assert_eq!(snapshot.oss_cad.active_source, Some(DownloadSource::User));
         assert_eq!(snapshot.oss_cad.downloads.len(), 2);

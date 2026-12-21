@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn openxc7_release_is_pinned_only_on_supported_hosts() {
-        assert_eq!(openxc7_release().unwrap(), "2026-12-15");
+        assert_eq!(openxc7_release().unwrap(), "2026-12-21");
         for platform in [
             Platform::LinuxX64,
             Platform::DarwinArm64,
@@ -441,7 +441,7 @@ mod tests {
         ] {
             let artifact = platform_spec(platform).unwrap().openxc7.unwrap();
             assert_eq!(artifact.sha256.len(), 64);
-            assert!(artifact.url.contains("2026-12-15"));
+            assert!(artifact.url.contains("2026-12-21"));
             assert!(
                 supported_profiles(platform)
                     .unwrap()

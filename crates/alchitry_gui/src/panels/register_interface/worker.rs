@@ -40,6 +40,7 @@ pub(super) enum RegisterEvent {
     Closed,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn register_worker(
     board: Board,
     index: usize,

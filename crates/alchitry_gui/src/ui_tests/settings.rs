@@ -387,7 +387,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     };
 
     let host = Platform::host().unwrap();
-    for (id, date) in [("oss-old", "2026-01-01"), ("oss-new", "2026-12-08")] {
+    for (id, date) in [("oss-old", "2026-01-01"), ("oss-new", "2026-12-21")] {
         let root = stores.oss_cad_user.root().join(id);
         fs::create_dir_all(&root).unwrap();
         let installed = Installed {
@@ -474,7 +474,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
         assert!(window.try_find("settings-toolchain-openxc7-card").is_some());
         assert!(window.try_find("settings-toolchain-ty-card").is_some());
 
-        // OSS CAD Suite already has the pinned 2026-12-08 downloaded, so no update button
+        // OSS CAD Suite already has the pinned 2026-12-21 downloaded, so no update button
         // and no redundant Active pill on the package title, while its inactive download can
         // be activated or removed.
         assert!(

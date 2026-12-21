@@ -225,7 +225,7 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
         let status_bar = window.find("workspace-status-bar").bounds();
         let pill = window.find("status-bar-board-pill");
         assert!(pill.visible());
-        assert_eq!(pill.label().as_deref(), Some("Target board: Alchitry Au"));
+        assert_eq!(pill.label(), Some("Target board: Alchitry Au"));
         assert!(pill.bounds().top() >= status_bar.top());
         assert!(pill.bounds().bottom() <= status_bar.bottom());
 
@@ -280,7 +280,7 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
             Some(Board::AuV2T35)
         );
         assert_eq!(
-            window.find("status-bar-board-pill").label().as_deref(),
+            window.find("status-bar-board-pill").label(),
             Some("Target board: Alchitry Au V2 35T")
         );
 

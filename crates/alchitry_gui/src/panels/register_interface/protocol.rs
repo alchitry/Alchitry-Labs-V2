@@ -148,8 +148,8 @@ pub(crate) fn read_registers(
                 )
             });
         }
-        for word in response.chunks_exact(4) {
-            values.push(i32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+        for word in response.as_chunks::<4>().0 {
+            values.push(i32::from_le_bytes(*word));
         }
     }
     Ok(values)

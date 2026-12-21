@@ -145,6 +145,7 @@ fn assert_mig_core_healthy(alp: &Path, expected_board: Board) {
 }
 
 #[test]
+#[ignore = "requires Vivado"]
 fn mig_generation_board_switch_and_delete_recreate_work_in_paths_with_spaces() {
     let Some(vivado_path) = resolve_gui_vivado_for_test() else {
         return;
@@ -224,6 +225,7 @@ fn mig_generation_board_switch_and_delete_recreate_work_in_paths_with_spaces() {
 }
 
 #[test]
+#[ignore = "requires Vivado"]
 fn au_35t_hd_gpu_demo_switches_to_50t_and_builds() {
     let Some(vivado_path) = resolve_gui_vivado_for_test() else {
         return;

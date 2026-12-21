@@ -323,7 +323,6 @@ impl RegisterInterfacePanel {
             }
             cx.notify();
             self.notify_tab_group(cx);
-            return;
         }
         #[cfg(not(test))]
         {
@@ -1005,6 +1004,8 @@ fn switch_colors(
     (track, thumb)
 }
 
+type SwitchChangeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 fn signed_switch(
     id: impl Into<ElementId>,
     checked: bool,
@@ -1012,7 +1013,7 @@ fn signed_switch(
     accessibility_label: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
-    on_change: Option<Rc<dyn Fn(bool, &mut Window, &mut App)>>,
+    on_change: Option<SwitchChangeHandler>,
 ) -> AnyElement {
     let id: ElementId = id.into();
     let progress = spring(

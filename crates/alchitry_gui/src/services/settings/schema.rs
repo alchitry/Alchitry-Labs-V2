@@ -134,20 +134,11 @@ impl Default for SavedPane {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedPaneChild {
     pub pane: SavedPane,
     pub size: Option<f32>,
-}
-
-impl Default for SavedPaneChild {
-    fn default() -> Self {
-        Self {
-            pane: SavedPane::default(),
-            size: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

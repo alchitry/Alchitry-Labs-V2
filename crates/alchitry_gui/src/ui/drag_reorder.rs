@@ -426,9 +426,11 @@ impl Element for BoundsObserver {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.position = Position::Absolute;
-        style.inset = Edges::all(px(0.0).into());
+        let style = Style {
+            position: Position::Absolute,
+            inset: Edges::all(px(0.0).into()),
+            ..Default::default()
+        };
         (window.request_layout(style, [], cx), ())
     }
 
@@ -457,12 +459,15 @@ impl Element for BoundsObserver {
     }
 }
 
+type DragMoveHandler = Rc<dyn Fn(Pixels, &mut Window, &mut App)>;
+type DragUpHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Invisible window-level mouse listener active while a vertical reorder drag
 /// is in flight so fast pointer movement and release anywhere in the window
 /// are always delivered reliably.
 pub(crate) struct DragSessionListener {
-    on_move: Rc<dyn Fn(Pixels, &mut Window, &mut App)>,
-    on_up: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_move: DragMoveHandler,
+    on_up: DragUpHandler,
 }
 
 impl DragSessionListener {

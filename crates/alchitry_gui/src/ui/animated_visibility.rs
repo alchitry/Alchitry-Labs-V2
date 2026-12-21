@@ -112,7 +112,7 @@ where
         if visible { 1.0_f32 } else { 0.0_f32 },
         transition.spring,
         window,
-        &mut **cx,
+        cx,
     )
     .clamp(0.0, 1.0);
 

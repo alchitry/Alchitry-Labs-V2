@@ -900,8 +900,8 @@ fn unknown_width(ty: &SvType) -> Width {
 }
 
 fn cached_primitive_sv_analysis(primitive_sources: &[SvSource]) -> SvAnalysis {
-    static CACHE: LazyLock<Mutex<HashMap<Vec<(PathBuf, String)>, SvAnalysis>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    type PrimitiveSvCache = HashMap<Vec<(PathBuf, String)>, SvAnalysis>;
+    static CACHE: LazyLock<Mutex<PrimitiveSvCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
     let mut sorted: Vec<&SvSource> = primitive_sources.iter().collect();
     sorted.sort_by(|left, right| left.path.cmp(&right.path));

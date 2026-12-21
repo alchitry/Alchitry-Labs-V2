@@ -172,8 +172,8 @@ mod tests {
     #[test]
     fn pinned_release_has_the_expected_platform_and_digest() {
         let release = Pinned.latest().unwrap();
-        assert_eq!(release.date, "2026-12-08");
-        assert_eq!(release.id, "oss-cad-2026-12-08");
+        assert_eq!(release.date, "2026-12-21");
+        assert_eq!(release.id, "oss-cad-2026-12-21");
         assert_eq!(release.sha256.len(), 64);
         assert!(release.url.contains(&release.platform));
     }

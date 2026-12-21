@@ -41,6 +41,7 @@ fn pill_x_bounds(y: f32, width: f32, height: f32, radius: f32) -> (f32, f32) {
 
 /// Computes the polygon vertices (in local coordinates `[0..width, 0..height]`)
 /// of the sliding skewed indicator intersected cleanly with the rounded pill container.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_skew_indicator_points(
     width: f32,
     height: f32,

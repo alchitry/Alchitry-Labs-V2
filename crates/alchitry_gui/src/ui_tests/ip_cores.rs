@@ -616,8 +616,10 @@ fn board_change_and_ip_core_deletion_use_alchitry_confirmation_dialogs(cx: &mut 
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
-            let mut settings = crate::services::settings::ToolSettings::default();
-            settings.vivado_path = Some(directory.0.join("missing-vivado"));
+            let settings = crate::services::settings::ToolSettings {
+                vivado_path: Some(directory.0.join("missing-vivado")),
+                ..Default::default()
+            };
             shell.settings_store =
                 crate::services::settings::SettingsStore::load_from(settings_file);
             let _ = shell.settings_store.update(settings);

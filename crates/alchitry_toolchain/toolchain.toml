@@ -1,10 +1,10 @@
 default_profiles = ["sim", "ice40", "artix7"]
 
 [oss_cad]
-date = "2026-12-08"
+date = "2026-12-21"
 
 [openxc7]
-date = "2026-12-15"
+date = "2026-12-21"
 keep_globs = [
   "bin/**", "libexec/**", "lib/**",
   "share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin",
@@ -32,24 +32,24 @@ keep_globs = [
 ]
 
 [openxc7.platforms."linux-x64"]
-url = "https://github.com/openXC7/distribution/releases/download/2026-12-15/openxc7-toolchain-linux-x86-64-20261215.tgz"
-sha256 = "9442005ba47a352fb2c250a6bcc5fb66d4260ad044353bc425d3aa30cfd56132"
-size = 170886885
+url = "https://github.com/openXC7/distribution/releases/download/2026-12-21/openxc7-toolchain-linux-x86-64-20261221.tgz"
+sha256 = "996d097346cc72faa8e3e4b9ad8a59ebd17e8c194fc578486159c9caf178a54f"
+size = 172472596
 
 [openxc7.platforms."darwin-arm64"]
-url = "https://github.com/openXC7/distribution/releases/download/2026-12-15/openxc7-toolchain-darwin-arm64-20261215.tgz"
-sha256 = "71ec4ffb06b30d5b810cce2ce2c16dcfd5a15af000d47b678153ab27ce18a4ed"
-size = 155626335
+url = "https://github.com/openXC7/distribution/releases/download/2026-12-21/openxc7-toolchain-darwin-arm64-20261221.tgz"
+sha256 = "e1bec0f699d3772af49d5e5ccfbb07541ba7c9c8c8ae387ad0ea6a8990a5fc8b"
+size = 157214562
 
 [openxc7.platforms."windows-x64"]
-url = "https://github.com/openXC7/distribution/releases/download/2026-12-15/openxc7-toolchain-windows-amd64-20261215.tgz"
-sha256 = "c59a57e95ba2b73a3beedd11ce0f95b7ce8f8fbcbadbcdce64922323f3caf121"
-size = 153013804
+url = "https://github.com/openXC7/distribution/releases/download/2026-12-21/openxc7-toolchain-windows-amd64-20261221.tgz"
+sha256 = "681ea80b12ec12ab3a9525cb42317387b12929421cd03923b543c231328dc4d0"
+size = 158937275
 
 [platforms."linux-x64"]
-url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-linux-x64-20261208.tgz"
-sha256 = "bc7a32cd11a494863282267031187fea70ea00b1e5beb8b5554d18d5edec99c3"
-size = 704678000
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-21/oss-cad-suite-linux-x64-20261221.tgz"
+sha256 = "1b4061d7cb9ee4ead1d36df36a153a7f4dbbd34a7ae9bc460a7009bb51c0bdb2"
+size = 685870014
 binary_format = "elf"
 exe_suffix = ""
 tool_dirs = { iverilog = "libexec", ivl = "libexec", ivlpp = "libexec", vvp = "libexec", verilator = "libexec", python = "libexec", yosys = "libexec", nextpnr-ice40 = "libexec", icepack = "libexec", icetime = "libexec", fst2vcd = "libexec" }
@@ -59,9 +59,9 @@ lib_env = "LD_LIBRARY_PATH"
 python = "oss-cad"
 
 [platforms."linux-arm64"]
-url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-linux-arm64-20261208.tgz"
-sha256 = "cff6d567377c4250957446e494120b6aa5f9b699c9f451623317197a469ab32f"
-size = 647387803
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-21/oss-cad-suite-linux-arm64-20261221.tgz"
+sha256 = "5669b51a409d66a333067d0a4855de6e4f7dbe80fc87bdc082586f96851d0a41"
+size = 628557559
 binary_format = "elf"
 exe_suffix = ""
 tool_dirs = { iverilog = "libexec", ivl = "libexec", ivlpp = "libexec", vvp = "libexec", verilator = "libexec", python = "libexec", yosys = "libexec", nextpnr-ice40 = "libexec", icepack = "libexec", icetime = "libexec", fst2vcd = "libexec" }
@@ -71,9 +71,9 @@ lib_env = "LD_LIBRARY_PATH"
 python = "oss-cad"
 
 [platforms."darwin-arm64"]
-url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-darwin-arm64-20261208.tgz"
-sha256 = "3432a5e049dcaf4a69c1c76d7c0adc757816c1292a7a04eabf6ebb555e3348d2"
-size = 531634499
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-21/oss-cad-suite-darwin-arm64-20261221.tgz"
+sha256 = "a59b7b9907c39fe4d6aee6fa1c93eaf1e7edfceecc6907989034dc76be1ec4c5"
+size = 511651037
 binary_format = "macho"
 exe_suffix = ""
 tool_dirs = { iverilog = "libexec", ivl = "libexec", ivlpp = "libexec", vvp = "libexec", verilator = "libexec", python = "libexec", yosys = "libexec", nextpnr-ice40 = "libexec", icepack = "libexec", icetime = "libexec", fst2vcd = "libexec" }
@@ -83,9 +83,9 @@ lib_env = "DYLD_FALLBACK_LIBRARY_PATH"
 python = "oss-cad"
 
 [platforms."windows-x64"]
-url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-08/oss-cad-suite-windows-x64-20261208.tgz"
-sha256 = "09590761bfdbda4016ba1a87b524efa0fc7217a2b33e71568c81e6d30d80914e"
-size = 589650310
+url = "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-21/oss-cad-suite-windows-x64-20261221.tgz"
+sha256 = "104d1c79d74cc8e5c559873d0e45c7ed93f6117fc7483cedf5f3f71033f8ee8c"
+size = 570832308
 binary_format = "pe"
 exe_suffix = ".exe"
 tool_dirs = { iverilog = "bin", ivl = "lib/ivl", ivlpp = "bin", vvp = "bin", verilator = "bin", python = "python", yosys = "bin", nextpnr-ice40 = "bin", icepack = "bin", icetime = "bin", fst2vcd = "bin" }
@@ -95,9 +95,9 @@ lib_env = "PATH"
 python = "standalone"
 
 [python.standalone.windows-x64]
-url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
-sha256 = "2d16757ea05436136798e235dd87ba3f92fc8691d77c9898e6746f26379430c3"
-size = 25494767
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.11.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+sha256 = "6d08094757f2f7a0dc7bd6f64bdbd4cab2210c4ba203344cd496b1d506c0379e"
+size = 25522169
 
 [[python.standalone.windows-x64.wheels]]
 name = "cocotb"
@@ -106,23 +106,28 @@ sha256 = "53c1d90d6724ce776ea44fdbce0a8cd6dc66bd4232348ee3cbfdba938d40fe06"
 
 [[python.standalone.windows-x64.wheels]]
 name = "pytest"
-url = "https://files.pythonhosted.org/packages/a8/a4/20da314d277121d6534b3a980b29035dcd51e6744bd79075a6ce8fa4eb8d/pytest-8.4.2-py3-none-any.whl"
-sha256 = "872f880de3fc3a5bdc88a11b39c9710c3497a547cfa9320bc3c5e62fbf272e79"
+url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl"
+sha256 = "07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588"
+
+[[python.standalone.windows-x64.wheels]]
+name = "pygments"
+url = "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl"
+sha256 = "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
 
 [[python.standalone.windows-x64.wheels]]
 name = "pluggy"
-url = "https://files.pythonhosted.org/packages/54/20/4d324d65cc6d9205fabedc306948156824eb9f0ee1633355a8f7ec5c66bf/pluggy-1.6.0-py3-none-any.whl"
-sha256 = "e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746"
+url = "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl"
+sha256 = "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec"
 
 [[python.standalone.windows-x64.wheels]]
 name = "iniconfig"
-url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl"
-sha256 = "f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12"
+url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl"
+sha256 = "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7"
 
 [[python.standalone.windows-x64.wheels]]
 name = "packaging"
-url = "https://files.pythonhosted.org/packages/20/12/38679034af332785aac8774540895e234f4d07f7545804097de4b666afd8/packaging-25.0-py3-none-any.whl"
-sha256 = "29572ef2b1f17581046b3a2227d5c611fb25ec70ca1ba8554b24b0e69331a484"
+url = "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl"
+sha256 = "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
 
 [[python.standalone.windows-x64.wheels]]
 name = "colorama"
@@ -133,9 +138,6 @@ sha256 = "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6"
 name = "find_libpython"
 url = "https://files.pythonhosted.org/packages/34/1f/1d6079f4f0540aaa368aa20d89d98eda42f081c397a822c547340e32d1e3/find_libpython-0.5.1-py3-none-any.whl"
 sha256 = "723a8cfe6fed255a1f58b53c62ed556fb340ec0d456e9863ebc01a5cc047607d"
-
-[cocotb]
-version = "2.1.0.dev0"
 
 [ty]
 version = "1.5.0"
