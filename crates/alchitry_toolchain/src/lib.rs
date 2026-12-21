@@ -2,6 +2,7 @@ mod catalog;
 mod cxx;
 mod install;
 mod locate;
+mod openxc7;
 mod overlay;
 mod platform;
 mod shims;
@@ -15,6 +16,10 @@ pub use catalog::{OssCadLatest, Pinned, Release, ReleaseSource};
 pub use cxx::{CxxStatus, detect_cxx};
 pub use install::{CancelToken, InstallStage, Installer, NoopProgress, Progress};
 pub use locate::{Missing, Tool, Toolchain, require};
+pub use openxc7::{
+    InstalledOpenXc7, OpenXc7Store, install_openxc7, install_openxc7_to, locate_openxc7,
+    locate_openxc7_in,
+};
 pub use platform::{
     Artifact, BinaryFormat, Platform, PlatformSpec, Profile, default_profiles,
     default_profiles_for_host, openxc7_release, profile_specs, supported_profiles, ty_artifact,
@@ -22,7 +27,10 @@ pub use platform::{
 };
 pub use smoke::{SmokeReport, SmokeResult};
 pub use store::{InstallKind, InstallLock, Installed, Store};
-pub use ty::{TyBinary, TySource, TyStore, install_ty, locate_ty, ty_version_of};
+pub use ty::{
+    InstalledTy, TyBinary, TySource, TyStore, install_ty, install_ty_to, locate_ty, locate_ty_in,
+    ty_version_of,
+};
 pub use update::check_updates;
 
 use std::{error::Error, fmt};

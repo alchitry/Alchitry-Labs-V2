@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     ffi::OsString,
     fs::{self, File},
     io,
@@ -8,6 +9,7 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
 use tar::Archive;
 use zip::ZipArchive;
 
@@ -30,9 +32,22 @@ pub struct TyBinary {
     pub source: TySource,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledTy {
+    pub version: String,
+    pub path: PathBuf,
+    pub source: TySource,
+    pub size_bytes: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct TyStore {
     root: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    active: String,
 }
 
 impl TyStore {
@@ -57,31 +72,108 @@ impl TyStore {
         &self.root
     }
 
-    pub fn installed_versions(&self) -> Vec<String> {
+    pub fn list(&self) -> Vec<InstalledTy> {
         let platform = Platform::host().ok();
         let binary_name = format!("ty{}", platform.map(platform_exe_suffix).unwrap_or(""));
-        let mut versions = fs::read_dir(&self.root)
+        let mut installs = fs::read_dir(&self.root)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
-                (path.is_dir() && path.join(&binary_name).is_file())
-                    .then(|| entry.file_name().to_string_lossy().into_owned())
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name == "cache" || !path.is_dir() {
+                    return None;
+                }
+                let binary = path.join(&binary_name);
+                if !binary.is_file() {
+                    return None;
+                }
+                let size_bytes = fs::metadata(&binary).map_or(0, |meta| meta.len());
+                Some(InstalledTy {
+                    version: name,
+                    path: binary,
+                    source: TySource::Managed,
+                    size_bytes,
+                })
             })
+            .collect::<Vec<_>>();
+        installs.sort_by(|left, right| compare_versions(&right.version, &left.version));
+        installs
+    }
+
+    pub fn installed_versions(&self) -> Vec<String> {
+        let mut versions = self
+            .list()
+            .into_iter()
+            .map(|install| install.version)
             .collect::<Vec<_>>();
         versions.sort();
         versions
     }
 
-    fn version_root(&self) -> Result<PathBuf, ToolchainError> {
-        Ok(self.root.join(ty_version()?))
+    pub fn active(&self) -> Option<InstalledTy> {
+        let installs = self.list();
+        if let Ok(bytes) = fs::read(self.root.join("state.json"))
+            && let Ok(state) = serde_json::from_slice::<State>(&bytes)
+            && let Some(found) = installs
+                .iter()
+                .find(|install| install.version == state.active)
+        {
+            return Some(found.clone());
+        }
+        installs.into_iter().next()
     }
 
-    fn binary_path(&self, platform: Platform) -> Result<PathBuf, ToolchainError> {
-        Ok(self
-            .version_root()?
-            .join(format!("ty{}", platform_exe_suffix(platform))))
+    pub fn set_active(&self, version: &str) -> Result<(), ToolchainError> {
+        let install = self
+            .list()
+            .into_iter()
+            .find(|install| install.version == version)
+            .ok_or_else(|| {
+                ToolchainError::InvalidConfig(format!("ty `{version}` is not installed"))
+            })?;
+        fs::create_dir_all(&self.root)?;
+        let state_path = self.root.join("state.json");
+        let temp_path = self.root.join(format!(".state-{}.tmp", std::process::id()));
+        let data = serde_json::to_vec(&State {
+            active: install.version,
+        })
+        .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
+        fs::write(&temp_path, data)?;
+        fs::rename(temp_path, state_path)?;
+        Ok(())
+    }
+
+    pub fn clear_active(&self) -> Result<(), ToolchainError> {
+        match fs::remove_file(self.root.join("state.json")) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes a downloaded Ty version. If it was active, switches to the newest
+    /// remaining version (or clears the active selection when none remain).
+    pub fn remove(&self, version: &str) -> Result<(), ToolchainError> {
+        let exists = self.list().iter().any(|install| install.version == version);
+        if !exists {
+            return Err(ToolchainError::InvalidConfig(format!(
+                "ty `{version}` is not installed"
+            )));
+        }
+        let was_active = self
+            .active()
+            .is_some_and(|active| active.version == version);
+        let target = self.root.join(version);
+        fs::remove_dir_all(&target)?;
+        if was_active {
+            if let Some(next) = self.list().into_iter().next() {
+                self.set_active(&next.version)?;
+            } else {
+                self.clear_active()?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -92,6 +184,16 @@ pub fn locate_ty() -> Option<TyBinary> {
         std::env::var_os("PATH"),
         platform,
         &TyStore::user(),
+    )
+}
+
+pub fn locate_ty_in(store: &TyStore) -> Option<TyBinary> {
+    let platform = Platform::host().ok()?;
+    locate_ty_from(
+        std::env::var_os("ALCHITRY_TY").map(PathBuf::from),
+        std::env::var_os("PATH"),
+        platform,
+        store,
     )
 }
 
@@ -121,25 +223,28 @@ fn locate_ty_from(
         }
     }
 
-    store
-        .binary_path(platform)
-        .ok()
-        .and_then(executable)
-        .map(|path| TyBinary {
-            path,
-            source: TySource::Managed,
-        })
+    store.active().map(|installed| TyBinary {
+        path: installed.path,
+        source: TySource::Managed,
+    })
 }
 
 pub fn install_ty(
     progress: &dyn Progress,
     cancel: &CancelToken,
 ) -> Result<TyBinary, ToolchainError> {
+    install_ty_to(&TyStore::user(), progress, cancel)
+}
+
+pub fn install_ty_to(
+    store: &TyStore,
+    progress: &dyn Progress,
+    cancel: &CancelToken,
+) -> Result<TyBinary, ToolchainError> {
     let platform = Platform::host()?;
     let artifact = ty_artifact(platform)?;
     let version = ty_version()?;
-    let store = TyStore::user();
-    let version_root = store.version_root()?;
+    let version_root = store.root.join(&version);
     let cache = store.root.join("cache");
     fs::create_dir_all(&cache)?;
     let archive_path = cache.join(format!("{}-{}", artifact.sha256, artifact.name));
@@ -192,11 +297,8 @@ pub fn install_ty(
     }
     fs::rename(&staged_binary, &destination)?;
     fs::remove_dir_all(&staging)?;
-    for installed_version in store.installed_versions() {
-        if installed_version != version {
-            let _ = fs::remove_dir_all(store.root.join(installed_version));
-        }
-    }
+    progress.stage(InstallStage::Activate);
+    store.set_active(&version)?;
     Ok(TyBinary {
         path: destination,
         source: TySource::Managed,
@@ -220,6 +322,16 @@ pub fn ty_version_of(path: &Path) -> Option<String> {
             })
             .map(|version| version.trim_start_matches('v').to_owned())
     })
+}
+
+fn compare_versions(left: &str, right: &str) -> Ordering {
+    let parse = |version: &str| {
+        version
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    };
+    parse(left).cmp(&parse(right)).then_with(|| left.cmp(right))
 }
 
 fn extract_binary(
@@ -361,5 +473,34 @@ mod tests {
         fs::create_dir_all(temp.0.join("cache")).unwrap();
 
         assert_eq!(store.installed_versions(), ["1.5.0"]);
+    }
+
+    #[test]
+    fn ty_store_switches_active_version_and_removes_versions() {
+        let temp = TestDirectory::new();
+        let store = TyStore::at(&temp.0);
+        let binary_name = if cfg!(windows) { "ty.exe" } else { "ty" };
+        for version in ["1.4.0", "1.5.0"] {
+            fs::create_dir_all(temp.0.join(version)).unwrap();
+            fs::write(temp.0.join(version).join(binary_name), b"ty").unwrap();
+        }
+
+        // Without state.json, active defaults to newest installed version.
+        assert_eq!(store.active().unwrap().version, "1.5.0");
+
+        store.set_active("1.4.0").unwrap();
+        assert_eq!(store.active().unwrap().version, "1.4.0");
+        let located = locate_ty_from(None, None, Platform::host().unwrap(), &store).unwrap();
+        assert_eq!(located.source, TySource::Managed);
+        assert!(located.path.ends_with(format!("1.4.0/{binary_name}")));
+
+        // Removing the active version activates the newest remaining one.
+        store.remove("1.4.0").unwrap();
+        assert_eq!(store.active().unwrap().version, "1.5.0");
+        assert_eq!(store.list().len(), 1);
+
+        store.remove("1.5.0").unwrap();
+        assert!(store.active().is_none());
+        assert!(store.list().is_empty());
     }
 }

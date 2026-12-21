@@ -100,7 +100,16 @@ pub(crate) fn build(
     ensure_success(status, "Yosys")?;
 
     output("Starting nextpnr-xilinx...");
-    let chipdb = chipdb_path(&toolchain.installed.root, prepared.board);
+    let chipdb = chipdb_path(
+        toolchain
+            .openxc7_root()
+            .ok_or_else(|| BuildError::MissingTool {
+                tool: "Alchitry open source Artix-7 toolchain".to_owned(),
+                detail: "openXC7 is not installed. Download openXC7 in Settings > Open Source Toolchain."
+                    .to_owned(),
+            })?,
+        prepared.board,
+    );
     let mut nextpnr = toolchain.command(Tool::NextpnrXilinx);
     nextpnr
         .args(nextpnr_args(
@@ -374,7 +383,7 @@ fn unbrace_single_tokens(line: &str) -> String {
     result
 }
 
-fn chipdb_path(root: &Path, board: Board) -> PathBuf {
+fn chipdb_path(openxc7_root: &Path, board: Board) -> PathBuf {
     let part = board.fpga_part();
     let chip = if part.starts_with("xc7a35t") || part.starts_with("xc7a50t") {
         "xc7a50t"
@@ -383,7 +392,8 @@ fn chipdb_path(root: &Path, board: Board) -> PathBuf {
     } else {
         "xc7a200t"
     };
-    root.join("openxc7/share/nextpnr/himbaechel/xilinx")
+    openxc7_root
+        .join("share/nextpnr/himbaechel/xilinx")
         .join(format!("chipdb-{chip}.bin"))
 }
 
@@ -528,8 +538,8 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "xdc=constraints.xdc"));
         assert!(args.iter().any(|arg| arg == "fasm=design.fasm"));
         assert_eq!(
-            chipdb_path(PathBuf::from("toolchain").as_path(), Board::Au),
-            PathBuf::from("toolchain/openxc7/share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin")
+            chipdb_path(PathBuf::from("openxc7").as_path(), Board::Au),
+            PathBuf::from("openxc7/share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin")
         );
         assert_eq!(
             chipdb_path(PathBuf::from("toolchain").as_path(), Board::PtV2T200)

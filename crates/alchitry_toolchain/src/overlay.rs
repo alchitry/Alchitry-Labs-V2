@@ -13,28 +13,7 @@ use crate::{
     install::{CancelToken, InstallStage, Progress, extract_tgz_strip},
 };
 
-pub(crate) fn install_openxc7(
-    root: &Path,
-    artifact: &Artifact,
-    keep_globs: &[String],
-    store_cache: &Path,
-    progress: &dyn Progress,
-    cancel: &CancelToken,
-) -> Result<(), ToolchainError> {
-    fs::create_dir_all(store_cache)?;
-    progress.stage(InstallStage::Download);
-    let archive = fetch(artifact, store_cache, progress, cancel)?;
-    progress.stage(InstallStage::Verify);
-    let openxc7_root = root.join("openxc7");
-    fs::create_dir_all(&openxc7_root)?;
-    progress.stage(InstallStage::Extract);
-    extract_tgz_strip(&archive, &openxc7_root, "", cancel)?;
-    progress.stage(InstallStage::Trim);
-    trim_openxc7(&openxc7_root, keep_globs)?;
-    Ok(())
-}
-
-fn trim_openxc7(root: &Path, keep_globs: &[String]) -> Result<(), ToolchainError> {
+pub(crate) fn trim_openxc7(root: &Path, keep_globs: &[String]) -> Result<(), ToolchainError> {
     let mut builder = GlobSetBuilder::new();
     for pattern in keep_globs {
         builder.add(
@@ -91,7 +70,7 @@ pub(crate) fn install_python(
 ) -> Result<(), ToolchainError> {
     let cache = root.join(".overlay-cache");
     fs::create_dir_all(&cache)?;
-    let runtime_path = fetch(runtime, &cache, progress, cancel)?;
+    let runtime_path = fetch_artifact(runtime, &cache, progress, cancel)?;
     progress.stage(InstallStage::Extract);
     let python_root = root.join("python");
     fs::create_dir_all(&python_root)?;
@@ -100,14 +79,14 @@ pub(crate) fn install_python(
     fs::create_dir_all(&site_packages)?;
     for wheel in wheels {
         cancel.check()?;
-        let archive = fetch(wheel, &cache, progress, cancel)?;
+        let archive = fetch_artifact(wheel, &cache, progress, cancel)?;
         unpack_wheel(&archive, &site_packages)?;
     }
     fs::remove_dir_all(cache)?;
     Ok(())
 }
 
-fn fetch(
+pub(crate) fn fetch_artifact(
     artifact: &Artifact,
     cache: &Path,
     progress: &dyn Progress,
@@ -223,14 +202,11 @@ fn unpack_wheel(archive: &Path, destination: &Path) -> Result<(), ToolchainError
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write, path::Path};
+    use std::{fs, io::Write};
 
-    use flate2::{Compression, write::GzEncoder};
-    use sha2::{Digest, Sha256};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
-    use super::{install_openxc7, unpack_wheel};
-    use crate::{CancelToken, NoopProgress, platform::openxc7_keep_globs};
+    use super::unpack_wheel;
 
     #[test]
     fn wheel_unpacking_keeps_members_inside_site_packages() {
@@ -252,80 +228,6 @@ mod tests {
             fs::read(output.join("pkg/__init__.py")).unwrap(),
             b"value = 1\n"
         );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn openxc7_overlay_installs_verified_files_and_trims_unused_family_data() {
-        let root = std::env::temp_dir().join(format!("alchitry-openxc7-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let archive_path = root.join("openxc7.tgz");
-        let file = fs::File::create(&archive_path).unwrap();
-        let encoder = GzEncoder::new(file, Compression::fast());
-        let mut archive = tar::Builder::new(encoder);
-        for (path, contents) in [
-            ("bin/nextpnr-xilinx", b"nextpnr".as_slice()),
-            ("libexec/fasm2frames", b"fasm".as_slice()),
-            (
-                "share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin",
-                b"chipdb".as_slice(),
-            ),
-            (
-                "share/nextpnr/external/prjxray-db/artix7/xc7a50t/tile.db",
-                b"tile".as_slice(),
-            ),
-            (
-                "share/nextpnr/external/prjxray-db/artix7/xc7k325t/tile.db",
-                b"unused".as_slice(),
-            ),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(contents.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            archive.append_data(&mut header, path, contents).unwrap();
-        }
-        archive.into_inner().unwrap().finish().unwrap();
-        let bytes = fs::read(&archive_path).unwrap();
-        let artifact = crate::Artifact {
-            name: "openxc7.tgz".to_owned(),
-            url: format!("file://{}", archive_path.display()),
-            sha256: crate::digest_hex(&Sha256::digest(&bytes)[..]),
-            size: Some(bytes.len() as u64),
-        };
-        let store_cache = root.join("cache");
-        let install_root = root.join("install");
-        fs::create_dir_all(&install_root).unwrap();
-        install_openxc7(
-            &install_root,
-            &artifact,
-            &openxc7_keep_globs().unwrap(),
-            &store_cache,
-            &NoopProgress,
-            &CancelToken::default(),
-        )
-        .unwrap();
-
-        let openxc7 = install_root.join("openxc7");
-        assert!(openxc7.join("bin/nextpnr-xilinx").is_file());
-        assert!(openxc7.join("libexec/fasm2frames").is_file());
-        assert!(
-            openxc7
-                .join("share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin")
-                .is_file()
-        );
-        assert!(
-            openxc7
-                .join("share/nextpnr/external/prjxray-db/artix7/xc7a50t/tile.db")
-                .is_file()
-        );
-        assert!(
-            !openxc7
-                .join("share/nextpnr/external/prjxray-db/artix7/xc7k325t/tile.db")
-                .exists()
-        );
-        assert!(Path::new(&artifact.url.strip_prefix("file://").unwrap()).is_file());
         let _ = fs::remove_dir_all(root);
     }
 }

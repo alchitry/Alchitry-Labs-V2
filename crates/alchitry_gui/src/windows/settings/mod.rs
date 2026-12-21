@@ -106,6 +106,24 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_toolchain(
+            shell,
+            main_window,
+            settings,
+            ToolchainManager::new(),
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn new_with_toolchain(
+        shell: WeakEntity<WorkspaceShell>,
+        main_window: AnyWindowHandle,
+        settings: ToolSettings,
+        toolchain_manager: ToolchainManager,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let vivado_path_input = path_input_state(
             settings.vivado_path.as_deref(),
             "Auto-detect or PATH (e.g. /opt/Xilinx/2025.2/Vivado)",
@@ -150,7 +168,6 @@ impl SettingsWindow {
                     cx.stop_propagation();
                 }
             });
-        let toolchain_manager = ToolchainManager::new();
         let toolchain_snapshot = toolchain_manager.snapshot();
         let toolchain_events = toolchain_manager.events();
         let settings_entity = cx.entity().downgrade();
@@ -162,7 +179,7 @@ impl SettingsWindow {
             }
         })
         .detach();
-        Self {
+        let mut window = Self {
             shell,
             main_window,
             focus_handle: cx.focus_handle(),
@@ -194,6 +211,25 @@ impl SettingsWindow {
             toolchain_error: None,
             error: None,
             browse_pending: false,
+        };
+        window.sync_backend_availability();
+        window
+    }
+
+    fn sync_backend_availability(&mut self) {
+        if self
+            .toolchain_snapshot
+            .cu_backend_disabled_reason()
+            .is_some()
+        {
+            self.cu_open_source_build = false;
+        }
+        if self
+            .toolchain_snapshot
+            .au_pt_backend_disabled_reason()
+            .is_some()
+        {
+            self.au_pt_open_source_build = false;
         }
     }
 
@@ -279,6 +315,11 @@ impl SettingsWindow {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_toolchain_busy(&self) -> bool {
+        self.toolchain_busy
+    }
+
     fn start_toolchain_action(&mut self, action: ToolchainAction, cx: &mut Context<Self>) {
         if self.toolchain_busy {
             return;
@@ -327,6 +368,7 @@ impl SettingsWindow {
             ToolchainEvent::Completed { message, snapshot } => {
                 self.toolchain_manager.finish_operation();
                 self.toolchain_snapshot = snapshot;
+                self.sync_backend_availability();
                 self.toolchain_busy = false;
                 self.toolchain_progress = None;
                 self.toolchain_message = Some(message);
@@ -335,6 +377,7 @@ impl SettingsWindow {
             ToolchainEvent::Failed { message, snapshot } => {
                 self.toolchain_manager.finish_operation();
                 self.toolchain_snapshot = snapshot;
+                self.sync_backend_availability();
                 self.toolchain_busy = false;
                 self.toolchain_progress = None;
                 self.toolchain_error = Some(message);

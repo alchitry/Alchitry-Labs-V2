@@ -60,7 +60,6 @@ mod tests {
                 kind: InstallKind::User,
                 release: release(date),
                 profiles: vec![Profile::Sim],
-                openxc7: None,
                 size_bytes: 0,
                 smoke: SmokeReport::default(),
                 installed_at: "0".to_owned(),

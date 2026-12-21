@@ -5,8 +5,10 @@ use std::{
 };
 
 use crate::{
-    CxxStatus, InstallKind, Installed, Pinned, Release, ReleaseSource, SmokeReport, ToolchainError,
+    CxxStatus, InstallKind, Installed, InstalledOpenXc7, Pinned, Release, ReleaseSource,
+    SmokeReport, ToolchainError,
     cxx::detect_cxx,
+    openxc7::locate_openxc7,
     platform::{
         Platform, PlatformSpec, Profile, PythonSource, default_profiles_for_host, platform_spec,
     },
@@ -51,6 +53,7 @@ impl Tool {
 #[derive(Clone, Debug)]
 pub struct Toolchain {
     pub installed: Installed,
+    pub openxc7: Option<InstalledOpenXc7>,
     pub cxx: CxxStatus,
     pub platform: PlatformSpec,
 }
@@ -117,8 +120,23 @@ impl Toolchain {
         Err(missing())
     }
 
+    pub fn openxc7_root(&self) -> Option<&Path> {
+        self.openxc7
+            .as_ref()
+            .map(|installed| installed.root.as_path())
+    }
+
+    pub fn chipdb_dir(&self) -> Option<PathBuf> {
+        self.openxc7_root()
+            .map(|root| root.join("share/nextpnr/himbaechel/xilinx"))
+    }
+
     pub fn has(&self, profile: Profile) -> bool {
-        self.installed.profiles.contains(&profile)
+        if profile == Profile::Artix7 {
+            self.installed.profiles.contains(&Profile::Artix7) && self.openxc7_root().is_some()
+        } else {
+            self.installed.profiles.contains(&profile)
+        }
     }
 
     pub fn path(&self, tool: Tool) -> PathBuf {
@@ -127,6 +145,7 @@ impl Toolchain {
             tool,
             Tool::NextpnrXilinx | Tool::Fasm2Frames | Tool::Xc7Frames2Bit
         ) {
+            let openxc7_root = self.openxc7_root().unwrap_or_else(|| Path::new("openxc7"));
             let directory =
                 if tool == Tool::Fasm2Frames && self.platform.platform == Platform::WindowsX64 {
                     "libexec"
@@ -139,8 +158,7 @@ impl Toolchain {
                 } else {
                     ""
                 };
-            return root
-                .join("openxc7")
+            return openxc7_root
                 .join(directory)
                 .join(format!("{}{suffix}", tool.key()));
         }
@@ -170,6 +188,7 @@ impl Toolchain {
             tool,
             Tool::NextpnrXilinx | Tool::Fasm2Frames | Tool::Xc7Frames2Bit
         ) {
+            let openxc7_root = self.openxc7_root().unwrap_or_else(|| Path::new("openxc7"));
             let mut command =
                 if tool == Tool::Fasm2Frames && self.platform.platform == Platform::WindowsX64 {
                     let python = self.path(Tool::Python);
@@ -178,9 +197,7 @@ impl Toolchain {
                     command.env("PYTHONHOME", self.installed.root.join("python"));
                     command.env(
                         "PYTHONPATH",
-                        self.installed
-                            .root
-                            .join("openxc7/lib/python3.12/site-packages"),
+                        openxc7_root.join("lib/python3.12/site-packages"),
                     );
                     command
                 } else {
@@ -188,10 +205,7 @@ impl Toolchain {
                 };
             command.env("PRJXRAY_DB_DIR", self.prjxray_db_dir().into_os_string());
             if self.platform.platform == Platform::WindowsX64 {
-                let mut paths = vec![
-                    self.installed.root.join("openxc7/bin"),
-                    self.installed.root.join("openxc7/lib"),
-                ];
+                let mut paths = vec![openxc7_root.join("bin"), openxc7_root.join("lib")];
                 if let Some(existing) = std::env::var_os("PATH") {
                     paths.extend(std::env::split_paths(&existing));
                 }
@@ -216,9 +230,8 @@ impl Toolchain {
     }
 
     pub fn prjxray_db_dir(&self) -> PathBuf {
-        self.installed
-            .root
-            .join("openxc7/share/nextpnr/external/prjxray-db/artix7")
+        let openxc7_root = self.openxc7_root().unwrap_or_else(|| Path::new("openxc7"));
+        openxc7_root.join("share/nextpnr/external/prjxray-db/artix7")
     }
 
     pub fn env(&self) -> Vec<(OsString, OsString)> {
@@ -305,8 +318,10 @@ impl Toolchain {
                 platform.key()
             )));
         }
+        let openxc7 = locate_openxc7();
         Ok(Self {
             installed,
+            openxc7,
             cxx: detect_cxx(),
             platform: spec,
         })
@@ -320,17 +335,13 @@ fn load_override(path: &Path, suggested: &Release) -> Option<Installed> {
     if !path.is_dir() {
         return None;
     }
-    let mut profiles = default_profiles_for_host().ok()?;
-    if !path.join("openxc7").is_dir() {
-        profiles.retain(|profile| *profile != Profile::Artix7);
-    }
+    let profiles = default_profiles_for_host().ok()?;
     Some(Installed {
         id: "environment-override".to_owned(),
         root: path.to_path_buf(),
         kind: InstallKind::Override,
         release: suggested.clone(),
         profiles,
-        openxc7: None,
         size_bytes: 0,
         smoke: SmokeReport::default(),
         installed_at: String::new(),
@@ -351,7 +362,8 @@ mod tests {
 
     use super::{Tool, Toolchain, load_override};
     use crate::{
-        CxxStatus, InstallKind, Installed, Pinned, Profile, Release, ReleaseSource, SmokeReport,
+        CxxStatus, InstallKind, Installed, InstalledOpenXc7, Pinned, Profile, Release,
+        ReleaseSource, SmokeReport,
     };
 
     #[test]
@@ -363,7 +375,6 @@ mod tests {
         let installed = load_override(&root, &release).unwrap();
         assert_eq!(installed.kind, InstallKind::Override);
         assert_eq!(installed.root, PathBuf::from(&root));
-        assert!(!installed.profiles.contains(&Profile::Artix7));
         assert_eq!(
             installed.smoke.checks.len(),
             SmokeReport::default().checks.len()
@@ -382,8 +393,9 @@ mod tests {
     }
 
     #[test]
-    fn openxc7_tools_resolve_from_the_overlay_and_windows_runs_fasm2frames_with_python() {
+    fn openxc7_tools_resolve_from_independent_store_and_windows_runs_fasm2frames_with_python() {
         let root = PathBuf::from("toolchain");
+        let openxc7_root = PathBuf::from("tools/openxc7/2026-12-15");
         let platform = crate::platform::platform_spec(crate::Platform::WindowsX64).unwrap();
         let toolchain = Toolchain {
             installed: Installed {
@@ -399,30 +411,38 @@ mod tests {
                     size: 0,
                 },
                 profiles: vec![Profile::Artix7],
-                openxc7: Some("2026-12-15".to_owned()),
                 size_bytes: 0,
                 smoke: SmokeReport::default(),
                 installed_at: String::new(),
             },
+            openxc7: Some(InstalledOpenXc7 {
+                version: "2026-12-15".to_owned(),
+                root: openxc7_root.clone(),
+                kind: InstallKind::User,
+                platform: "windows-x64".to_owned(),
+                size_bytes: 0,
+                installed_at: String::new(),
+            }),
             cxx: CxxStatus::Missing {
                 reason: String::new(),
             },
             platform,
         };
 
+        assert!(toolchain.has(Profile::Artix7));
         assert_eq!(
             toolchain.path(Tool::NextpnrXilinx),
-            root.join("openxc7/bin/nextpnr-xilinx.exe")
+            openxc7_root.join("bin/nextpnr-xilinx.exe")
         );
         assert_eq!(
             toolchain.path(Tool::Fasm2Frames),
-            root.join("openxc7/libexec/fasm2frames")
+            openxc7_root.join("libexec/fasm2frames")
         );
         let fasm_command = toolchain.command(Tool::Fasm2Frames);
         assert_eq!(fasm_command.get_program(), root.join("python/python.exe"));
         assert_eq!(
             fasm_command.get_args().next(),
-            Some(root.join("openxc7/libexec/fasm2frames").as_os_str())
+            Some(openxc7_root.join("libexec/fasm2frames").as_os_str())
         );
     }
 }

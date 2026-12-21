@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use alchitry_boards::FpgaFamily;
+
 use super::schema::{EditorLayout, LineWrapTarget, ScrollbarStyle, ToolSettings, WorkspaceLayout};
 
 #[derive(Clone, Debug)]
@@ -158,6 +160,18 @@ impl SettingsStore {
         match target {
             LineWrapTarget::Editor => self.settings.editor_line_wrap = wrap,
             LineWrapTarget::BuildLog => self.settings.build_log_line_wrap = wrap,
+        }
+        self.write_to_disk(&self.settings)
+    }
+
+    pub fn set_open_source_build(
+        &mut self,
+        family: FpgaFamily,
+        enabled: bool,
+    ) -> Result<(), String> {
+        match family {
+            FpgaFamily::Ice40 => self.settings.cu_open_source_build = enabled,
+            FpgaFamily::Artix7 => self.settings.au_pt_open_source_build = enabled,
         }
         self.write_to_disk(&self.settings)
     }

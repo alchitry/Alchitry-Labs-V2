@@ -49,6 +49,7 @@ impl WorkspaceShell {
         self.project_revision = self.project_revision.wrapping_add(1);
         self.pending_dialog = None;
         self.board_picker_open = false;
+        self.backend_picker_open = false;
         self.load_status = None;
         self.load_animation_task = None;
         self.pending_load_after_build = None;

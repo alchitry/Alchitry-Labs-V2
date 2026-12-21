@@ -1,3 +1,4 @@
+mod backend_picker;
 mod board_picker;
 mod load_popover;
 
@@ -47,6 +48,7 @@ impl WorkspaceShell {
             .load_status
             .as_ref()
             .map(|load| self.render_load_pill(load, cx));
+        let backend_pill = self.render_backend_pill(cx);
         let board_pill = self.render_board_pill(cx);
 
         let load_popover = self
@@ -54,6 +56,10 @@ impl WorkspaceShell {
             .as_ref()
             .filter(|load| load.popover_open)
             .map(|load| self.render_load_popover(load, window, cx));
+        let backend_popover = self
+            .backend_picker_open
+            .then(|| self.render_backend_picker_popover(window, cx))
+            .flatten();
         let board_popover = self
             .board_picker_open
             .then(|| self.render_board_picker_popover(window, cx));
@@ -91,6 +97,7 @@ impl WorkspaceShell {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .children(backend_pill)
                     .children(board_pill)
                     .child(
                         div()
@@ -111,6 +118,7 @@ impl WorkspaceShell {
                     ),
             )
             .children(load_popover)
+            .children(backend_popover)
             .children(board_popover)
     }
 }

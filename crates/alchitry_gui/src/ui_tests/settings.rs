@@ -9,9 +9,65 @@ use super::support::{TestDirectory, open_project_for_ui_test, project, workspace
 
 #[gpui_kit::test]
 fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAppContext) {
-    use crate::services::settings::SettingsStore;
+    use alchitry_toolchain::{
+        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+        SmokeReport, Store, TyStore,
+    };
+
+    use crate::services::{settings::SettingsStore, toolchain::Stores};
 
     let directory = TestDirectory::new();
+    let stores = Stores {
+        oss_cad_user: Store::at(directory.0.join("oss-cad"), InstallKind::User),
+        oss_cad_bundled: None,
+        oss_cad_dev: Store::at(directory.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(directory.0.join("openxc7"), InstallKind::User),
+        openxc7_bundled: None,
+        openxc7_dev: OpenXc7Store::at(directory.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(directory.0.join("ty")),
+        use_host_env: false,
+    };
+    let host = Platform::host().unwrap();
+    let oss_root = stores.oss_cad_user.root().join("oss-test");
+    fs::create_dir_all(&oss_root).unwrap();
+    let oss_installed = Installed {
+        id: "oss-test".to_owned(),
+        root: oss_root.clone(),
+        kind: InstallKind::User,
+        release: Release {
+            id: "oss-test".to_owned(),
+            date: "2026-12-08".to_owned(),
+            platform: host.key().to_owned(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        },
+        profiles: vec![Profile::Sim, Profile::Ice40, Profile::Artix7],
+        size_bytes: 0,
+        smoke: SmokeReport::default(),
+        installed_at: "0".to_owned(),
+    };
+    fs::write(
+        oss_root.join("toolchain.json"),
+        serde_json::to_vec(&oss_installed).unwrap(),
+    )
+    .unwrap();
+    stores.oss_cad_user.set_active("oss-test").unwrap();
+
+    let openxc7_root = stores.openxc7_user.root().join("2026-12-15");
+    fs::create_dir_all(&openxc7_root).unwrap();
+    stores
+        .openxc7_user
+        .write_install(&InstalledOpenXc7 {
+            version: "2026-12-15".to_owned(),
+            root: openxc7_root,
+            kind: InstallKind::User,
+            platform: host.key().to_owned(),
+            size_bytes: 0,
+            installed_at: "0".to_owned(),
+        })
+        .unwrap();
+    stores.openxc7_user.set_active("2026-12-15").unwrap();
     let vivado_dir = directory.0.join("Vivado");
     let vivado_exe = vivado_dir.join("bin").join(if cfg!(windows) {
         "vivado.bat"
@@ -41,6 +97,7 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     cx.update_window(main_window.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            shell.toolchain_stores_override = Some(stores.clone());
             open_project_for_ui_test(shell, project_path.clone(), window, cx);
         });
         window.render_frame(cx);
@@ -229,7 +286,7 @@ fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
     let (initial_top, target_scroll) = cx
         .update_window(settings_window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("settings-section-open-source", cx);
+            window.click("settings-section-shortcuts", cx);
             window.render_frame(cx);
 
             let region = window.find("settings-scroll-region").bounds();
@@ -237,7 +294,7 @@ fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
             let max_scroll = f64::from(f32::from(form.size.height - region.size.height));
             assert!(
                 max_scroll > 100.0,
-                "expected Open Source settings to overflow vertically, max scroll was {max_scroll}"
+                "expected Shortcuts settings to overflow vertically, max scroll was {max_scroll}"
             );
             let initial_top = f64::from(f32::from(form.top()));
             let line_height = f64::from(f32::from(window.line_height()));
@@ -298,4 +355,349 @@ fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
         (previous_scroll - target_scroll).abs() < 0.5,
         "settings: expected smooth scroll to settle near {target_scroll}, got {previous_scroll}"
     );
+}
+
+#[gpui_kit::test]
+fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut TestAppContext) {
+    use alchitry_toolchain::{
+        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+        SmokeReport, Store, TyStore, supported_profiles,
+    };
+    use gpui_kit::{base::Root, px, size};
+
+    use crate::{
+        services::{
+            settings::ToolSettings,
+            toolchain::{Stores, ToolchainManager},
+        },
+        windows::SettingsWindow,
+    };
+
+    cx.executor().allow_parking();
+    let dir = TestDirectory::new();
+    let stores = Stores {
+        oss_cad_user: Store::at(dir.0.join("oss-cad"), InstallKind::User),
+        oss_cad_bundled: None,
+        oss_cad_dev: Store::at(dir.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(dir.0.join("openxc7"), InstallKind::User),
+        openxc7_bundled: None,
+        openxc7_dev: OpenXc7Store::at(dir.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(dir.0.join("ty")),
+        use_host_env: false,
+    };
+
+    let host = Platform::host().unwrap();
+    for (id, date) in [("oss-old", "2026-01-01"), ("oss-new", "2026-12-08")] {
+        let root = stores.oss_cad_user.root().join(id);
+        fs::create_dir_all(&root).unwrap();
+        let installed = Installed {
+            id: id.to_owned(),
+            root: root.clone(),
+            kind: InstallKind::User,
+            release: Release {
+                id: id.to_owned(),
+                date: date.to_owned(),
+                platform: host.key().to_owned(),
+                url: String::new(),
+                sha256: String::new(),
+                size: 0,
+            },
+            profiles: vec![Profile::Sim, Profile::Ice40],
+            size_bytes: 512 * 1024 * 1024,
+            smoke: SmokeReport::default(),
+            installed_at: "0".to_owned(),
+        };
+        fs::write(
+            root.join("toolchain.json"),
+            serde_json::to_vec(&installed).unwrap(),
+        )
+        .unwrap();
+    }
+    stores.oss_cad_user.set_active("oss-old").unwrap();
+
+    let artix7_supported = supported_profiles(host).unwrap().contains(&Profile::Artix7);
+    if artix7_supported {
+        for version in ["2026-01-01", "2026-02-01"] {
+            let root = stores.openxc7_user.root().join(version);
+            fs::create_dir_all(&root).unwrap();
+            stores
+                .openxc7_user
+                .write_install(&InstalledOpenXc7 {
+                    version: version.to_owned(),
+                    root,
+                    kind: InstallKind::User,
+                    platform: host.key().to_owned(),
+                    size_bytes: 120 * 1024 * 1024,
+                    installed_at: "0".to_owned(),
+                })
+                .unwrap();
+        }
+        stores.openxc7_user.set_active("2026-01-01").unwrap();
+    }
+
+    let ty_bin = if cfg!(windows) { "ty.exe" } else { "ty" };
+    for version in ["1.0.0", "1.1.0"] {
+        let root = stores.ty_user.root().join(version);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(ty_bin), b"ty").unwrap();
+    }
+    stores.ty_user.set_active("1.0.0").unwrap();
+
+    let (main_window, shell) = workspace(cx);
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let manager = ToolchainManager::with_stores(stores.clone());
+    let mut settings_view = None;
+    let settings_window = cx.open_window(size(px(1000.), px(1100.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new_with_toolchain(
+                shell_weak,
+                main_any,
+                ToolSettings::default(),
+                manager,
+                window,
+                cx,
+            )
+        });
+        settings_view = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let settings_view = settings_view.unwrap();
+
+    cx.update_window(settings_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-open-source", cx);
+        window.render_frame(cx);
+
+        // All three package cards are shown with individual downloaded rows.
+        assert!(window.try_find("settings-toolchain-oss-cad-card").is_some());
+        assert!(window.try_find("settings-toolchain-openxc7-card").is_some());
+        assert!(window.try_find("settings-toolchain-ty-card").is_some());
+
+        // OSS CAD Suite already has the pinned 2026-12-08 downloaded, so no update button
+        // and no redundant Active pill on the package title, while its inactive download can
+        // be activated or removed.
+        assert!(
+            window
+                .try_find("settings-toolchain-oss-cad-status")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("settings-toolchain-oss-cad-update")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("settings-toolchain-oss-cad-use-oss-new")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("settings-toolchain-oss-cad-remove-oss-old")
+                .is_none()
+        );
+
+        // Older openXC7 and Ty downloads show update buttons and Update all.
+        if artix7_supported {
+            assert!(
+                window
+                    .try_find("settings-toolchain-openxc7-update")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("settings-toolchain-openxc7-use-2026-02-01")
+                    .is_some()
+            );
+        }
+        assert!(window.try_find("settings-toolchain-ty-update").is_some());
+        assert!(window.try_find("settings-toolchain-ty-use-1.1.0").is_some());
+        assert!(window.try_find("settings-toolchain-update-all").is_some());
+
+        // Activate the newer OSS CAD download via its individual Use button.
+        window.click("settings-toolchain-oss-cad-use-oss-new", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Wait for the background worker thread to complete and SettingsWindow to clear busy state.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
+    assert_eq!(stores.oss_cad_user.active().unwrap().id, "oss-new");
+
+    // Remove the older Ty download independently.
+    cx.update_window(settings_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-toolchain-ty-remove-1.0.0", cx);
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
+
+    assert_eq!(stores.ty_user.installed_versions(), ["1.1.0"]);
+    assert_eq!(stores.ty_user.active().unwrap().version, "1.1.0");
+}
+
+#[gpui_kit::test]
+fn build_backend_checkboxes_disable_with_reason_when_required_tools_are_missing(
+    cx: &mut TestAppContext,
+) {
+    use alchitry_toolchain::{
+        InstallKind, Installed, OpenXc7Store, Platform, Profile, Release, SmokeReport, Store,
+        TyStore, supported_profiles,
+    };
+    use gpui_kit::{base::Root, px, size};
+
+    use crate::{
+        services::{
+            settings::ToolSettings,
+            toolchain::{Stores, ToolchainManager},
+        },
+        windows::SettingsWindow,
+    };
+
+    let host = Platform::host().unwrap();
+    let artix7_supported = supported_profiles(host).unwrap().contains(&Profile::Artix7);
+    let (main_window, shell) = workspace(cx);
+
+    // 1. Neither OSS CAD Suite nor openXC7 installed: both checkboxes are disabled with reasons.
+    let empty_dir = TestDirectory::new();
+    let empty_stores = Stores {
+        oss_cad_user: Store::at(empty_dir.0.join("oss-cad"), InstallKind::User),
+        oss_cad_bundled: None,
+        oss_cad_dev: Store::at(empty_dir.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(empty_dir.0.join("openxc7"), InstallKind::User),
+        openxc7_bundled: None,
+        openxc7_dev: OpenXc7Store::at(empty_dir.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(empty_dir.0.join("ty")),
+        use_host_env: false,
+    };
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let manager = ToolchainManager::with_stores(empty_stores);
+    let empty_window = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new_with_toolchain(
+                shell_weak,
+                main_any,
+                ToolSettings::default(),
+                manager,
+                window,
+                cx,
+            )
+        });
+        Root::new(view, window, cx)
+    });
+    cx.update_window(empty_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-open-source", cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            window
+                .find("settings-cu-open-source-disabled-reason")
+                .label(),
+            Some("Requires OSS CAD Suite to be downloaded.")
+        );
+        if artix7_supported {
+            assert_eq!(
+                window
+                    .find("settings-au-pt-open-source-disabled-reason")
+                    .label(),
+                Some("Requires OSS CAD Suite and openXC7 to be downloaded.")
+            );
+        }
+        // Disabled checkboxes ignore clicks.
+        window.click("settings-cu-open-source-build", cx);
+        window.click("settings-au-pt-open-source-build", cx);
+    })
+    .unwrap();
+
+    // 2. Only OSS CAD Suite installed: Cu is enabled with no reason; Au/Pt explains openXC7 is required.
+    let oss_only_dir = TestDirectory::new();
+    let oss_only_stores = Stores {
+        oss_cad_user: Store::at(oss_only_dir.0.join("oss-cad"), InstallKind::User),
+        oss_cad_bundled: None,
+        oss_cad_dev: Store::at(oss_only_dir.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(oss_only_dir.0.join("openxc7"), InstallKind::User),
+        openxc7_bundled: None,
+        openxc7_dev: OpenXc7Store::at(oss_only_dir.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(oss_only_dir.0.join("ty")),
+        use_host_env: false,
+    };
+    let oss_root = oss_only_stores.oss_cad_user.root().join("oss-test");
+    fs::create_dir_all(&oss_root).unwrap();
+    let installed = Installed {
+        id: "oss-test".to_owned(),
+        root: oss_root.clone(),
+        kind: InstallKind::User,
+        release: Release {
+            id: "oss-test".to_owned(),
+            date: "2026-12-08".to_owned(),
+            platform: host.key().to_owned(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        },
+        profiles: vec![Profile::Sim, Profile::Ice40, Profile::Artix7],
+        size_bytes: 0,
+        smoke: SmokeReport::default(),
+        installed_at: "0".to_owned(),
+    };
+    fs::write(
+        oss_root.join("toolchain.json"),
+        serde_json::to_vec(&installed).unwrap(),
+    )
+    .unwrap();
+    oss_only_stores.oss_cad_user.set_active("oss-test").unwrap();
+
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let manager = ToolchainManager::with_stores(oss_only_stores);
+    let oss_window = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new_with_toolchain(
+                shell_weak,
+                main_any,
+                ToolSettings::default(),
+                manager,
+                window,
+                cx,
+            )
+        });
+        Root::new(view, window, cx)
+    });
+    cx.update_window(oss_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-open-source", cx);
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .try_find("settings-cu-open-source-disabled-reason")
+                .is_none()
+        );
+        if artix7_supported {
+            assert_eq!(
+                window
+                    .find("settings-au-pt-open-source-disabled-reason")
+                    .label(),
+                Some("Requires openXC7 to be downloaded.")
+            );
+        }
+    })
+    .unwrap();
 }

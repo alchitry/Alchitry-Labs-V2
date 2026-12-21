@@ -77,6 +77,7 @@ impl WorkspaceShell {
                     if let Some(load) = this.load_status.as_mut() {
                         load.popover_open = false;
                     }
+                    this.backend_picker_open = false;
                     this.board_picker_open = !this.board_picker_open;
                     cx.notify();
                 }))

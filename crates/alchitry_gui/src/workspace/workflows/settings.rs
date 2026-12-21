@@ -16,13 +16,28 @@ impl WorkspaceShell {
         let dialog_shell = cx.entity().downgrade();
         let main_window = window.window_handle();
         let settings = self.settings_store.settings().clone();
+        #[cfg(test)]
+        let toolchain_stores = self.toolchain_stores_override.clone();
         self.open_dialog(
             AlchitryDialogOptions::new("Settings")
                 .default_size(size(px(1000.), px(750.)))
                 .min_size(size(px(480.), px(360.))),
             window,
             cx,
-            move |window, cx| SettingsWindow::new(dialog_shell, main_window, settings, window, cx),
+            move |window, cx| {
+                #[cfg(test)]
+                if let Some(stores) = toolchain_stores {
+                    return SettingsWindow::new_with_toolchain(
+                        dialog_shell,
+                        main_window,
+                        settings,
+                        crate::services::toolchain::ToolchainManager::with_stores(stores),
+                        window,
+                        cx,
+                    );
+                }
+                SettingsWindow::new(dialog_shell, main_window, settings, window, cx)
+            },
         );
     }
 

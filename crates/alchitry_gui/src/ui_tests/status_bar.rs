@@ -326,3 +326,191 @@ fn board_picker_options_have_distinct_hover_colors_in_dark_and_light_themes(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn status_bar_backend_pill_switches_backends_and_explains_missing_tools(cx: &mut TestAppContext) {
+    use alchitry_toolchain::{
+        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+        SmokeReport, Store, TyStore, supported_profiles,
+    };
+
+    use crate::services::{settings::SettingsStore, toolchain::Stores};
+
+    use super::support::TestDirectory;
+
+    let host = Platform::host().unwrap();
+    let artix7_supported = supported_profiles(host).unwrap().contains(&Profile::Artix7);
+    let (_project_dir, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+
+    let dir = TestDirectory::new();
+    let settings_file = dir.0.join("gui_settings.json");
+    let empty_stores = Stores {
+        oss_cad_user: Store::at(dir.0.join("empty-oss"), InstallKind::User),
+        oss_cad_bundled: None,
+        oss_cad_dev: Store::at(dir.0.join("empty-oss-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(dir.0.join("empty-xc7"), InstallKind::User),
+        openxc7_bundled: None,
+        openxc7_dev: OpenXc7Store::at(dir.0.join("empty-xc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(dir.0.join("empty-ty")),
+        use_host_env: false,
+    };
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            shell.toolchain_stores_override = Some(empty_stores.clone());
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+
+        let status_bar = window.find("workspace-status-bar").bounds();
+        let pill = window.find("status-bar-backend-pill");
+        assert!(pill.visible());
+        assert_eq!(pill.label(), Some("Build backend: Vivado"));
+        assert!(pill.bounds().top() >= status_bar.top());
+        assert!(pill.bounds().bottom() <= status_bar.bottom());
+
+        // Without open source tools installed, Open Source is disabled with a clear reason.
+        window.click("status-bar-backend-pill", cx);
+        window.render_frame(cx);
+        assert!(window.find("backend-picker-popover").visible());
+        let oss_option = window.find("backend-picker-option-open-source");
+        assert!(oss_option.label().unwrap().contains("unavailable"));
+        window.click("backend-picker-option-open-source", cx);
+        window.render_frame(cx);
+        assert!(
+            !shell
+                .read(cx)
+                .settings_store
+                .settings()
+                .au_pt_open_source_build
+        );
+        assert_eq!(
+            window.find("status-bar-backend-pill").label(),
+            Some("Build backend: Vivado")
+        );
+    })
+    .unwrap();
+
+    // Seed OSS CAD Suite and openXC7 so both iCE40 and Artix-7 open source backends are available.
+    let seeded_stores = Stores {
+        oss_cad_user: Store::at(dir.0.join("seeded-oss"), InstallKind::User),
+        oss_cad_bundled: None,
+        oss_cad_dev: Store::at(dir.0.join("seeded-oss-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(dir.0.join("seeded-xc7"), InstallKind::User),
+        openxc7_bundled: None,
+        openxc7_dev: OpenXc7Store::at(dir.0.join("seeded-xc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(dir.0.join("seeded-ty")),
+        use_host_env: false,
+    };
+    let oss_root = seeded_stores.oss_cad_user.root().join("oss-test");
+    fs::create_dir_all(&oss_root).unwrap();
+    let oss_installed = Installed {
+        id: "oss-test".to_owned(),
+        root: oss_root.clone(),
+        kind: InstallKind::User,
+        release: Release {
+            id: "oss-test".to_owned(),
+            date: "2026-12-08".to_owned(),
+            platform: host.key().to_owned(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        },
+        profiles: vec![Profile::Sim, Profile::Ice40, Profile::Artix7],
+        size_bytes: 0,
+        smoke: SmokeReport::default(),
+        installed_at: "0".to_owned(),
+    };
+    fs::write(
+        oss_root.join("toolchain.json"),
+        serde_json::to_vec(&oss_installed).unwrap(),
+    )
+    .unwrap();
+    seeded_stores.oss_cad_user.set_active("oss-test").unwrap();
+
+    if artix7_supported {
+        let xc7_root = seeded_stores.openxc7_user.root().join("2026-12-15");
+        fs::create_dir_all(&xc7_root).unwrap();
+        seeded_stores
+            .openxc7_user
+            .write_install(&InstalledOpenXc7 {
+                version: "2026-12-15".to_owned(),
+                root: xc7_root,
+                kind: InstallKind::User,
+                platform: host.key().to_owned(),
+                size_bytes: 0,
+                installed_at: "0".to_owned(),
+            })
+            .unwrap();
+        seeded_stores.openxc7_user.set_active("2026-12-15").unwrap();
+    }
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            shell.toolchain_stores_override = Some(seeded_stores.clone());
+            shell.backend_picker_open = false;
+        });
+        window.render_frame(cx);
+
+        if artix7_supported {
+            window.click("status-bar-backend-pill", cx);
+            window.render_frame(cx);
+            window.click("backend-picker-option-open-source", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("backend-picker-popover").is_none());
+            assert_eq!(
+                window.find("status-bar-backend-pill").label(),
+                Some("Build backend: Open Source")
+            );
+            assert!(
+                SettingsStore::load_from(settings_file.clone())
+                    .settings()
+                    .au_pt_open_source_build
+            );
+        }
+
+        // Switching to a Cu (iCE40) board updates the pill to iCEcube2 and lets the user toggle it independently.
+        window.click("status-bar-board-pill", cx);
+        window.render_frame(cx);
+        window.click("board-picker-option-cu", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status-bar-backend-pill").label(),
+            Some("Build backend: iCEcube2")
+        );
+
+        window.click("status-bar-backend-pill", cx);
+        window.render_frame(cx);
+        window.click("backend-picker-option-open-source", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status-bar-backend-pill").label(),
+            Some("Build backend: Open Source")
+        );
+        assert!(
+            SettingsStore::load_from(settings_file.clone())
+                .settings()
+                .cu_open_source_build
+        );
+
+        // Switching back to the vendor tool persists and updates the pill.
+        window.click("status-bar-backend-pill", cx);
+        window.render_frame(cx);
+        window.click("backend-picker-option-vendor", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status-bar-backend-pill").label(),
+            Some("Build backend: iCEcube2")
+        );
+        assert!(
+            !SettingsStore::load_from(settings_file.clone())
+                .settings()
+                .cu_open_source_build
+        );
+    })
+    .unwrap();
+}

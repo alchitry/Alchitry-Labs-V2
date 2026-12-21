@@ -24,8 +24,6 @@ pub struct Installed {
     pub kind: InstallKind,
     pub release: Release,
     pub profiles: Vec<Profile>,
-    #[serde(default)]
-    pub openxc7: Option<String>,
     pub size_bytes: u64,
     pub smoke: SmokeReport,
     pub installed_at: String,
@@ -45,6 +43,34 @@ struct State {
 
 pub struct InstallLock {
     _file: File,
+}
+
+impl InstallLock {
+    pub(crate) fn new(file: File) -> Self {
+        Self { _file: file }
+    }
+}
+
+pub(crate) fn dev_target_dir() -> PathBuf {
+    let from_exe = std::env::current_exe().ok().and_then(|exe| {
+        let profile_dir = exe.parent()?;
+        let profile_dir = if profile_dir.ends_with("deps") {
+            profile_dir.parent()?
+        } else {
+            profile_dir
+        };
+        let target = profile_dir.parent()?;
+        (target.file_name()? == "target").then(|| target.to_path_buf())
+    });
+    let from_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(|workspace| workspace.join("target"));
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .or(from_exe)
+        .or(from_manifest)
+        .unwrap_or_else(|| PathBuf::from("target"))
 }
 
 impl Store {
@@ -77,28 +103,8 @@ impl Store {
     /// `target/toolchain`, found from `CARGO_TARGET_DIR`, from a binary living in
     /// `target/<profile>/`, or relative to the working directory.
     pub fn dev() -> Self {
-        let from_exe = std::env::current_exe().ok().and_then(|exe| {
-            let profile_dir = exe.parent()?;
-            let profile_dir = if profile_dir.ends_with("deps") {
-                profile_dir.parent()?
-            } else {
-                profile_dir
-            };
-            let target = profile_dir.parent()?;
-            (target.file_name()? == "target").then(|| target.to_path_buf())
-        });
-        let from_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .map(|workspace| workspace.join("target"));
-        let root = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .or(from_exe)
-            .or(from_manifest)
-            .unwrap_or_else(|| PathBuf::from("target"))
-            .join("toolchain");
         Self {
-            root,
+            root: dev_target_dir().join("toolchain"),
             kind: InstallKind::Dev,
             read_only: false,
         }

@@ -78,8 +78,11 @@ pub(crate) struct WorkspaceShell {
     pub(crate) load_animation_task: Option<Task<()>>,
     pub(crate) pending_load_after_build: Option<LoadTarget>,
     pub(crate) board_picker_open: bool,
+    pub(crate) backend_picker_open: bool,
     pub(crate) load_pill_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) board_pill_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) backend_pill_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) backend_open_source_disabled: (Option<&'static str>, Option<&'static str>),
     pub(crate) refresh_project_after_job: bool,
     pub(crate) external_tool_running: bool,
     pub(crate) pending_dialog: Option<u64>,
@@ -90,6 +93,8 @@ pub(crate) struct WorkspaceShell {
     frame_rate: FrameRateMonitor,
     pub(crate) displayed_fps: FrameRateSample,
     pub(super) project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
+    #[cfg(test)]
+    pub(crate) toolchain_stores_override: Option<crate::services::toolchain::Stores>,
 }
 
 impl WorkspaceShell {
@@ -285,8 +290,11 @@ impl WorkspaceShell {
             load_animation_task: None,
             pending_load_after_build: None,
             board_picker_open: false,
+            backend_picker_open: false,
             load_pill_bounds: Rc::new(Cell::new(Bounds::default())),
             board_pill_bounds: Rc::new(Cell::new(Bounds::default())),
+            backend_pill_bounds: Rc::new(Cell::new(Bounds::default())),
+            backend_open_source_disabled: (None, None),
             refresh_project_after_job: false,
             external_tool_running: false,
             pending_dialog: None,
@@ -297,6 +305,8 @@ impl WorkspaceShell {
             frame_rate,
             displayed_fps,
             project_panel_cache_key: None,
+            #[cfg(test)]
+            toolchain_stores_override: None,
             _horizontal_resize_subscription: horizontal_resize_subscription,
             _vertical_resize_subscription: vertical_resize_subscription,
         };

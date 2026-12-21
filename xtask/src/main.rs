@@ -9,8 +9,8 @@ use std::{
 };
 
 use alchitry_toolchain::{
-    CancelToken, InstallStage, Installer, Pinned, Profile, Progress, ReleaseSource, Store,
-    default_profiles_for_host,
+    CancelToken, InstallStage, Installer, OpenXc7Store, Pinned, Profile, Progress, ReleaseSource,
+    Store, default_profiles_for_host, install_openxc7_to,
 };
 
 fn main() {
@@ -86,8 +86,14 @@ fn toolchain(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             .join(","),
         installed.size_bytes as f64 / (1024.0 * 1024.0)
     );
-    if let Some(version) = installed.openxc7 {
-        println!("OpenXC7 overlay: {version}");
+    if profiles.contains(&Profile::Artix7) {
+        let openxc7_store = OpenXc7Store::dev();
+        let openxc7 = install_openxc7_to(&openxc7_store, &progress, &cancel)?;
+        println!(
+            "Installed openXC7 {}: {:.1} MiB",
+            openxc7.version,
+            openxc7.size_bytes as f64 / (1024.0 * 1024.0)
+        );
     }
     Ok(())
 }
@@ -160,6 +166,9 @@ fn dist(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             .active()
             .ok_or("no dev toolchain is installed; run `cargo xtask toolchain` first")?;
         copy_dir(&installed.root, &dist_dir.join("toolchain"))?;
+        if let Some(openxc7) = OpenXc7Store::dev().active() {
+            copy_dir(&openxc7.root, &dist_dir.join("tools").join("openxc7"))?;
+        }
     }
 
     let output = root.join("dist").join(if cfg!(windows) {

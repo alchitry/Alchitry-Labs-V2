@@ -6,9 +6,10 @@ use std::{
 };
 
 use alchitry_toolchain::{
-    CancelToken, CxxStatus, InstallStage, Installed, Installer, OssCadLatest, Pinned, Platform,
-    Profile, Progress, Release, ReleaseSource, Store, Toolchain, TySource, check_updates,
-    default_profiles_for_host, detect_cxx, install_ty, locate_ty,
+    CancelToken, CxxStatus, InstallStage, Installed, Installer, OpenXc7Store, OssCadLatest, Pinned,
+    Platform, Profile, Progress, Release, ReleaseSource, Store, Toolchain, TySource, check_updates,
+    default_profiles_for_host, detect_cxx, install_openxc7, install_ty, locate_openxc7, locate_ty,
+    supported_profiles,
 };
 use serde::Serialize;
 
@@ -145,7 +146,6 @@ struct InstallSummary {
     id: String,
     kind: String,
     release: String,
-    openxc7_version: Option<String>,
     profiles: Vec<String>,
     size_mib: f64,
     active: bool,
@@ -199,6 +199,7 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
         }
         _ => None,
     };
+    let active_openxc7_version = locate_openxc7().map(|o| o.version);
     let report = StatusReport {
         platform: platform.key().to_owned(),
         active: located
@@ -206,10 +207,7 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
             .ok()
             .map(|toolchain| toolchain.installed.id.clone()),
         active_root: active_root.as_ref().map(|root| root.display().to_string()),
-        active_openxc7_version: located
-            .as_ref()
-            .ok()
-            .and_then(|toolchain| toolchain.installed.openxc7.clone()),
+        active_openxc7_version,
         installs,
         verilator,
         pinned_release: pinned.map(|release| release.date),
@@ -246,9 +244,6 @@ fn status(args: &[String]) -> Result<i32, Box<dyn Error>> {
                 install.profiles.join(","),
                 install.size_mib
             );
-            if let Some(version) = &install.openxc7_version {
-                println!("    openXC7 {version}");
-            }
         }
     }
     if report.verilator.available {
@@ -271,7 +266,6 @@ fn summary(installed: &Installed, active_root: Option<&std::path::Path>) -> Inst
         id: installed.id.clone(),
         kind: format!("{:?}", installed.kind).to_ascii_lowercase(),
         release: installed.release.date.clone(),
-        openxc7_version: installed.openxc7.clone(),
         profiles: installed
             .profiles
             .iter()
@@ -302,6 +296,22 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
         "Installed and activated {} ({})",
         installed.id, installed.release.date
     );
+    if parsed.profiles.contains(&Profile::Artix7)
+        && Platform::host()
+            .ok()
+            .and_then(|platform| supported_profiles(platform).ok())
+            .is_some_and(|profiles| profiles.contains(&Profile::Artix7))
+        && (parsed.force || OpenXc7Store::user().active().is_none())
+    {
+        let cancel = CancelToken::default();
+        let handler = cancel.clone();
+        let _ = ctrlc::set_handler(move || handler.cancel());
+        let progress = LineProgress::default();
+        let result = install_openxc7(&progress, &cancel);
+        progress.finish();
+        let openxc7 = result?;
+        println!("Installed and activated openXC7 {}", openxc7.version);
+    }
     Ok(0)
 }
 

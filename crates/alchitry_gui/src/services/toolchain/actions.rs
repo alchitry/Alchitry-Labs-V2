@@ -1,246 +1,310 @@
 use alchitry_toolchain::{
-    CancelToken, InstallKind, InstallStage, Installed, Installer, OssCadLatest, Pinned, Profile,
-    Progress, Release, ReleaseSource, Toolchain, check_updates, install_ty, locate_ty,
+    CancelToken, InstallStage, Installed, InstalledOpenXc7, Installer, OssCadLatest, Pinned,
+    Profile, Progress, Release, ReleaseSource, Toolchain, check_updates, default_profiles_for_host,
+    install_openxc7_to, install_ty_to, locate_openxc7_in,
 };
 
 use super::{
-    Component, Request, Stores, ToolchainAction, ToolchainEvent, ToolchainProgress,
-    snapshot::{all_installs, artix7_info, ty_info},
+    PackageId, Request, Stores, ToolchainAction, ToolchainEvent, ToolchainProgress,
+    snapshot::{all_oss_cad_installs, openxc7_snapshot, ty_snapshot},
 };
 
 pub(super) fn run_action(
     stores: &Stores,
     request: &Request,
     events: &async_channel::Sender<ToolchainEvent>,
-    last_base_candidate: &mut Option<Release>,
+    last_oss_cad_candidate: &mut Option<Release>,
 ) -> Result<String, String> {
     let progress = EventProgress(events.clone());
     match &request.action {
-        ToolchainAction::Install(Component::Base) => {
+        ToolchainAction::Install(PackageId::OssCad) => {
             let release = Pinned.latest().map_err(|error| error.to_string())?;
-            let installed = install_release(
-                stores,
-                &release,
-                &base_profiles(stores),
-                &progress,
-                &request.cancel,
-            )?;
-            *last_base_candidate = None;
+            let installed = install_oss_cad(stores, &release, &progress, &request.cancel)?;
+            *last_oss_cad_candidate = None;
             Ok(format!(
-                "Installed and activated {} ({})",
-                installed.id, installed.release.date
+                "Downloaded and activated OSS CAD Suite {}.",
+                installed.release.date
             ))
         }
-        ToolchainAction::Install(Component::Artix7) => {
-            install_artix7(stores, &progress, &request.cancel)
+        ToolchainAction::Install(PackageId::OpenXc7) => {
+            let installed = install_openxc7_to(&stores.openxc7_user, &progress, &request.cancel)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Downloaded and activated openXC7 {}.",
+                installed.version
+            ))
         }
-        ToolchainAction::Install(Component::Ty) => {
-            install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
-            Ok("Installed Ty. Open projects will use it on the next Python edit.".to_owned())
+        ToolchainAction::Install(PackageId::Ty) => {
+            install_ty_to(&stores.ty_user, &progress, &request.cancel)
+                .map_err(|error| error.to_string())?;
+            Ok("Downloaded and activated Ty.".to_owned())
         }
-        ToolchainAction::CheckUpdates(Component::Base) => {
-            check_base_updates(stores, last_base_candidate, &progress)
-        }
-        ToolchainAction::CheckUpdates(Component::Artix7) => Ok(check_artix7_updates(stores)),
-        ToolchainAction::CheckUpdates(Component::Ty) => Ok(check_ty_updates()),
-        ToolchainAction::Update(Component::Base) => {
-            if last_base_candidate.is_none() {
-                check_base_updates(stores, last_base_candidate, &progress)?;
+        ToolchainAction::Update(PackageId::OssCad) => {
+            if last_oss_cad_candidate.is_none() {
+                check_oss_cad_updates(stores, last_oss_cad_candidate, &progress)?;
             }
-            let Some(release) = last_base_candidate.clone() else {
-                return Ok("The base open source toolchain is up to date.".to_owned());
+            let Some(release) = last_oss_cad_candidate.clone() else {
+                return Ok("OSS CAD Suite is already up to date.".to_owned());
             };
-            let installed = install_release(
-                stores,
-                &release,
-                &base_profiles(stores),
-                &progress,
-                &request.cancel,
-            )?;
-            *last_base_candidate = None;
+            let installed = install_oss_cad(stores, &release, &progress, &request.cancel)?;
+            *last_oss_cad_candidate = None;
             Ok(format!(
-                "Updated and activated {} ({}).",
-                installed.id, installed.release.date
+                "Updated and activated OSS CAD Suite {}.",
+                installed.release.date
             ))
         }
-        ToolchainAction::Update(Component::Artix7) => {
-            if !artix7_info(stores).update_available {
-                return Ok("The Artix-7 open source tools are up to date.".to_owned());
+        ToolchainAction::Update(PackageId::OpenXc7) => {
+            let info = openxc7_snapshot(stores, active_openxc7(stores).as_ref());
+            if info.update_available.is_none() {
+                return Ok("openXC7 is already up to date.".to_owned());
             }
-            install_artix7(stores, &progress, &request.cancel)
+            let installed = install_openxc7_to(&stores.openxc7_user, &progress, &request.cancel)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Updated and activated openXC7 {}.",
+                installed.version
+            ))
         }
-        ToolchainAction::Update(Component::Ty) => {
-            if !ty_info().update_available {
+        ToolchainAction::Update(PackageId::Ty) => {
+            let info = ty_snapshot(stores);
+            if info.update_available.is_none() {
                 return Ok("Ty is up to date or externally managed.".to_owned());
             }
-            install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
-            Ok("Updated Ty. Open projects will use it on the next Python edit.".to_owned())
-        }
-        ToolchainAction::InstallLatest => {
-            let release = OssCadLatest::default()
-                .latest()
+            install_ty_to(&stores.ty_user, &progress, &request.cancel)
                 .map_err(|error| error.to_string())?;
-            let installed = install_release(
-                stores,
-                &release,
-                &base_profiles(stores),
-                &progress,
-                &request.cancel,
-            )?;
-            *last_base_candidate = None;
-            Ok(format!(
-                "Installed and activated latest {} ({})",
-                installed.id, installed.release.date
-            ))
+            Ok("Updated and activated Ty.".to_owned())
         }
-        ToolchainAction::InstallAll => {
-            let mut messages = Vec::new();
-            if active_for_stores(stores).is_none() {
-                let release = Pinned.latest().map_err(|error| error.to_string())?;
-                let installed = install_release(
-                    stores,
-                    &release,
-                    &[Profile::Ice40],
-                    &progress,
-                    &request.cancel,
-                )?;
-                messages.push(format!("base {}", installed.release.date));
-            }
-            let artix = artix7_info(stores);
-            if artix.supported && artix.installed.is_none() {
-                messages.push(install_artix7(stores, &progress, &request.cancel)?);
-            }
-            if locate_ty().is_none() {
-                install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
-                messages.push("Ty".to_owned());
-            }
-            if messages.is_empty() {
-                Ok(
-                    "All supported open source toolchain components are already installed."
-                        .to_owned(),
-                )
-            } else {
-                Ok(format!("Installed {}.", messages.join(", ")))
-            }
-        }
+        ToolchainAction::Use { package, id } => activate_package(stores, *package, id),
+        ToolchainAction::Remove { package, id } => remove_package(stores, *package, id),
         ToolchainAction::CheckAll => {
-            let base = check_base_updates(stores, last_base_candidate, &progress)?;
-            let artix = check_artix7_updates(stores);
-            let ty = check_ty_updates();
-            Ok(format!("{base} {artix} {ty}"))
+            let mut updates = Vec::new();
+            if let Some(date) = check_oss_cad_updates(stores, last_oss_cad_candidate, &progress)? {
+                updates.push(format!("OSS CAD Suite {date}"));
+            }
+            if let Some(version) =
+                openxc7_snapshot(stores, active_openxc7(stores).as_ref()).update_available
+            {
+                updates.push(format!("openXC7 {version}"));
+            }
+            if let Some(version) = ty_snapshot(stores).update_available {
+                updates.push(format!("Ty {version}"));
+            }
+            if updates.is_empty() {
+                Ok("All downloaded packages are up to date.".to_owned())
+            } else {
+                Ok(format!("Updates available: {}.", updates.join(", ")))
+            }
+        }
+        ToolchainAction::InstallMissing => {
+            let mut installed_names = Vec::new();
+            if active_oss_cad(stores).is_none() {
+                let release = Pinned.latest().map_err(|error| error.to_string())?;
+                let installed = install_oss_cad(stores, &release, &progress, &request.cancel)?;
+                *last_oss_cad_candidate = None;
+                installed_names.push(format!("OSS CAD Suite {}", installed.release.date));
+            }
+            let openxc7 = openxc7_snapshot(stores, active_openxc7(stores).as_ref());
+            if openxc7.supported && !openxc7.is_installed() {
+                let installed =
+                    install_openxc7_to(&stores.openxc7_user, &progress, &request.cancel)
+                        .map_err(|error| error.to_string())?;
+                installed_names.push(format!("openXC7 {}", installed.version));
+            }
+            let ty = ty_snapshot(stores);
+            if ty.supported && !ty.is_installed() {
+                install_ty_to(&stores.ty_user, &progress, &request.cancel)
+                    .map_err(|error| error.to_string())?;
+                installed_names.push("Ty".to_owned());
+            }
+            if installed_names.is_empty() {
+                Ok("All supported packages are already downloaded.".to_owned())
+            } else {
+                Ok(format!("Downloaded {}.", installed_names.join(", ")))
+            }
         }
         ToolchainAction::UpdateAll => {
-            let mut messages = Vec::new();
-            if let Some(release) = last_base_candidate.clone() {
-                let installed = install_release(
-                    stores,
-                    &release,
-                    &base_profiles(stores),
-                    &progress,
-                    &request.cancel,
-                )?;
-                messages.push(format!("base {}", installed.release.date));
-                *last_base_candidate = None;
-            } else if artix7_info(stores).update_available {
-                messages.push(install_artix7(stores, &progress, &request.cancel)?);
+            let mut updated = Vec::new();
+            let oss_candidate = last_oss_cad_candidate.clone().or_else(|| {
+                let pinned = Pinned.latest().ok()?;
+                let newest = all_oss_cad_installs(stores)
+                    .into_iter()
+                    .map(|install| install.release.date)
+                    .max();
+                newest
+                    .is_some_and(|newest| pinned.date > newest)
+                    .then_some(pinned)
+            });
+            if let Some(release) = oss_candidate {
+                let installed = install_oss_cad(stores, &release, &progress, &request.cancel)?;
+                *last_oss_cad_candidate = None;
+                updated.push(format!("OSS CAD Suite {}", installed.release.date));
             }
-            if ty_info().update_available {
-                install_ty(&progress, &request.cancel).map_err(|error| error.to_string())?;
-                messages.push("Ty".to_owned());
+            if openxc7_snapshot(stores, active_openxc7(stores).as_ref())
+                .update_available
+                .is_some()
+            {
+                let installed =
+                    install_openxc7_to(&stores.openxc7_user, &progress, &request.cancel)
+                        .map_err(|error| error.to_string())?;
+                updated.push(format!("openXC7 {}", installed.version));
             }
-            if messages.is_empty() {
-                Ok("No component updates are available.".to_owned())
+            if ty_snapshot(stores).update_available.is_some() {
+                install_ty_to(&stores.ty_user, &progress, &request.cancel)
+                    .map_err(|error| error.to_string())?;
+                updated.push("Ty".to_owned());
+            }
+            if updated.is_empty() {
+                Ok("No package updates are available.".to_owned())
             } else {
-                Ok(format!("Updated {}.", messages.join(", ")))
+                Ok(format!("Updated {}.", updated.join(", ")))
             }
-        }
-        ToolchainAction::Use(id) => {
-            stores
-                .user
-                .set_active(id)
-                .map_err(|error| error.to_string())?;
-            Ok(format!("Activated toolchain {id}."))
-        }
-        ToolchainAction::Remove(id) => {
-            stores.user.remove(id).map_err(|error| error.to_string())?;
-            Ok(format!("Removed toolchain {id}."))
         }
     }
 }
 
-fn install_release(
+fn activate_package(stores: &Stores, package: PackageId, id: &str) -> Result<String, String> {
+    match package {
+        PackageId::OssCad => {
+            if stores
+                .oss_cad_user
+                .list()
+                .iter()
+                .any(|install| install.id == id)
+            {
+                stores
+                    .oss_cad_user
+                    .set_active(id)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                stores
+                    .oss_cad_user
+                    .clear_active()
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok("Switched active OSS CAD Suite version.".to_owned())
+        }
+        PackageId::OpenXc7 => {
+            if stores
+                .openxc7_user
+                .list()
+                .iter()
+                .any(|install| install.version == id)
+            {
+                stores
+                    .openxc7_user
+                    .set_active(id)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                stores
+                    .openxc7_user
+                    .clear_active()
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(format!("Activated openXC7 {id}."))
+        }
+        PackageId::Ty => {
+            stores
+                .ty_user
+                .set_active(id)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Activated Ty {id}."))
+        }
+    }
+}
+
+fn remove_package(stores: &Stores, package: PackageId, id: &str) -> Result<String, String> {
+    match package {
+        PackageId::OssCad => {
+            stores
+                .oss_cad_user
+                .remove(id)
+                .map_err(|error| error.to_string())?;
+            Ok("Removed OSS CAD Suite download.".to_owned())
+        }
+        PackageId::OpenXc7 => {
+            stores
+                .openxc7_user
+                .remove(id)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Removed openXC7 {id}."))
+        }
+        PackageId::Ty => {
+            stores
+                .ty_user
+                .remove(id)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Removed Ty {id}."))
+        }
+    }
+}
+
+fn install_oss_cad(
     stores: &Stores,
     release: &Release,
-    profiles: &[Profile],
     progress: &dyn Progress,
     cancel: &CancelToken,
 ) -> Result<Installed, String> {
-    drop(stores.user.try_lock().map_err(|error| error.to_string())?);
+    let profiles =
+        default_profiles_for_host().unwrap_or_else(|_| vec![Profile::Sim, Profile::Ice40]);
+    drop(
+        stores
+            .oss_cad_user
+            .try_lock()
+            .map_err(|error| error.to_string())?,
+    );
     Installer {
-        store: &stores.user,
+        store: &stores.oss_cad_user,
         activate: true,
         force: false,
     }
-    .install(release, profiles, progress, cancel)
+    .install(release, &profiles, progress, cancel)
     .map_err(|error| error.to_string())
 }
 
-fn base_profiles(stores: &Stores) -> Vec<Profile> {
-    active_for_stores(stores)
-        .map(|installed| installed.profiles)
-        .unwrap_or_else(|| vec![Profile::Ice40])
-}
-
-pub(super) fn active_for_stores(stores: &Stores) -> Option<Installed> {
-    if std::env::var_os("ALCHITRY_TOOLCHAIN").is_some() {
+pub(super) fn active_oss_cad(stores: &Stores) -> Option<Installed> {
+    if stores.use_host_env && std::env::var_os("ALCHITRY_TOOLCHAIN").is_some() {
         return Toolchain::locate()
             .ok()
             .map(|toolchain| toolchain.installed);
     }
     stores
-        .user
+        .oss_cad_user
         .active()
         .or_else(|| {
             stores
-                .bundled
+                .oss_cad_bundled
                 .as_ref()
                 .and_then(|store| store.list().into_iter().next())
         })
-        .or_else(|| stores.dev.list().into_iter().next())
+        .or_else(|| {
+            stores
+                .oss_cad_dev
+                .active()
+                .or_else(|| stores.oss_cad_dev.list().into_iter().next())
+        })
 }
 
-fn install_artix7(
-    stores: &Stores,
-    progress: &dyn Progress,
-    cancel: &CancelToken,
-) -> Result<String, String> {
-    let active = active_for_stores(stores);
-    let release = active
-        .as_ref()
-        .filter(|installed| matches!(installed.kind, InstallKind::User | InstallKind::Bundled))
-        .map(|installed| Ok(installed.release.clone()))
-        .unwrap_or_else(|| Pinned.latest())
-        .map_err(|error| error.to_string())?;
-    let mut profiles = active
-        .map(|installed| installed.profiles)
-        .unwrap_or_else(|| vec![Profile::Ice40]);
-    if !profiles.contains(&Profile::Artix7) {
-        profiles.push(Profile::Artix7);
-    }
-    let installed = install_release(stores, &release, &profiles, progress, cancel)?;
-    Ok(format!(
-        "Artix-7 tools installed with {} ({})",
-        installed.id, installed.release.date
-    ))
+pub(super) fn active_openxc7(stores: &Stores) -> Option<InstalledOpenXc7> {
+    let env_override = stores
+        .use_host_env
+        .then(|| std::env::var_os("ALCHITRY_OPENXC7").map(std::path::PathBuf::from))
+        .flatten();
+    locate_openxc7_in(
+        env_override,
+        &stores.openxc7_user,
+        stores.openxc7_bundled.as_ref(),
+        &stores.openxc7_dev,
+    )
 }
 
-fn check_base_updates(
+fn check_oss_cad_updates(
     stores: &Stores,
-    last_base_candidate: &mut Option<Release>,
+    last_candidate: &mut Option<Release>,
     progress: &dyn Progress,
-) -> Result<String, String> {
-    let mut candidate = check_updates(&Pinned, &stores.user).map_err(|error| error.to_string())?;
-    match check_updates(&OssCadLatest::default(), &stores.user) {
+) -> Result<Option<String>, String> {
+    let mut candidate =
+        check_updates(&Pinned, &stores.oss_cad_user).map_err(|error| error.to_string())?;
+    match check_updates(&OssCadLatest::default(), &stores.oss_cad_user) {
         Ok(Some(latest))
             if candidate
                 .as_ref()
@@ -251,48 +315,16 @@ fn check_base_updates(
         Ok(_) => {}
         Err(error) => progress.log(&format!("Could not check OSS CAD Suite releases: {error}")),
     }
-    let newest_installed = all_installs(stores)
+    let newest_installed = all_oss_cad_installs(stores)
         .into_iter()
         .map(|install| install.release.date)
         .max();
-    *last_base_candidate = candidate.filter(|release| {
+    *last_candidate = candidate.filter(|release| {
         newest_installed
             .as_ref()
             .is_none_or(|installed| release.date > *installed)
     });
-    Ok(last_base_candidate.as_ref().map_or_else(
-        || "The base open source tools are up to date.".to_owned(),
-        |release| format!("Base open source tools update available: {}.", release.date),
-    ))
-}
-
-fn check_artix7_updates(stores: &Stores) -> String {
-    let info = artix7_info(stores);
-    if !info.supported {
-        "Artix-7 tools are not supported on this platform.".to_owned()
-    } else if info.update_available {
-        format!(
-            "Artix-7 tools update available: {}.",
-            info.pinned.unwrap_or_default()
-        )
-    } else if info.installed.is_none() {
-        "Artix-7 tools are not installed.".to_owned()
-    } else {
-        "Artix-7 tools are up to date.".to_owned()
-    }
-}
-
-fn check_ty_updates() -> String {
-    let info = ty_info();
-    if info.update_available {
-        format!("Ty update available: {}.", info.pinned.unwrap_or_default())
-    } else if info.path.is_none() {
-        "Ty is not installed.".to_owned()
-    } else if info.managed {
-        "Ty is up to date.".to_owned()
-    } else {
-        "Ty is externally managed and cannot be updated here.".to_owned()
-    }
+    Ok(last_candidate.as_ref().map(|release| release.date.clone()))
 }
 
 struct EventProgress(async_channel::Sender<ToolchainEvent>);

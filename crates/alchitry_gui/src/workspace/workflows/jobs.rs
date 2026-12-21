@@ -151,6 +151,7 @@ impl WorkspaceShell {
                     return;
                 };
                 shell.board_picker_open = false;
+                shell.backend_picker_open = false;
                 shell.load_status = Some(LoadUiState::new_starting(board, target));
                 shell.launch_load_job(JobHandle::load(project, target), window, cx);
             },
