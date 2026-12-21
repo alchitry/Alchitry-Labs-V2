@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use alchitry_diagnostics::FileId;
 use gpui_kit::*;
@@ -90,28 +90,46 @@ impl WorkspaceShell {
     }
 
     pub(crate) fn check_external_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !window.is_window_active()
+        if self.external_tool_running {
+            return;
+        }
+        self.prune_closed_editor_panels(cx);
+        let open_files = self
+            .editor_panels
+            .iter()
+            .map(|entry| entry.panel.read(cx).file)
+            .collect::<BTreeSet<_>>();
+        let (open_ids, open_paths, closed_ids) = {
+            let documents = self.shared.documents.borrow();
+            let mut open_ids = Vec::new();
+            let mut open_paths = Vec::new();
+            let mut closed_ids = Vec::new();
+            for id in documents.external_changes() {
+                if open_files.contains(&id) {
+                    if let Some(document) = documents.get(id) {
+                        open_ids.push(id);
+                        open_paths.push(document.path.clone());
+                    }
+                } else {
+                    closed_ids.push(id);
+                }
+            }
+            (open_ids, open_paths, closed_ids)
+        };
+        if !closed_ids.is_empty() {
+            self.resolve_external_changes(&closed_ids, true, window, cx);
+        }
+        if open_ids.is_empty()
+            || !window.is_window_active()
             || self.pending_dialog.is_some()
             || self.dialog_modal_blocked()
         {
             return;
         }
-        let (ids, paths) = {
-            let documents = self.shared.documents.borrow();
-            let ids = documents.external_changes();
-            let paths = ids
-                .iter()
-                .filter_map(|id| documents.get(*id).map(|document| document.path.clone()))
-                .collect::<Vec<_>>();
-            (ids, paths)
-        };
-        if ids.is_empty() {
-            return;
-        }
         let project_revision = self.project_revision;
         let message = format!(
             "The following files changed outside the editor:\n\n{}\n\nReload from disk or keep your editor changes?",
-            paths
+            open_paths
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
@@ -124,7 +142,7 @@ impl WorkspaceShell {
             cx,
             move |shell, keep_changes, window, cx| {
                 if shell.project_revision == project_revision {
-                    shell.resolve_external_changes(&ids, !keep_changes, window, cx);
+                    shell.resolve_external_changes(&open_ids, !keep_changes, window, cx);
                 }
             },
         );

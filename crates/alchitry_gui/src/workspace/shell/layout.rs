@@ -523,6 +523,10 @@ impl WorkspaceShell {
             return Some(existing);
         }
 
+        if self.shared.documents.borrow().has_external_change(file) {
+            self.resolve_external_changes(&[file], true, window, cx);
+        }
+
         let target_group = self.find_editor_target_group(window, cx);
         let panel = self.create_editor_panel(file, window, cx)?;
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());

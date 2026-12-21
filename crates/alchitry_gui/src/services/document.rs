@@ -103,6 +103,10 @@ impl DocumentStore {
         Ok(true)
     }
 
+    pub fn has_external_change(&self, id: FileId) -> bool {
+        self.documents.get(&id).is_some_and(has_external_change)
+    }
+
     pub fn external_changes(&self) -> Vec<FileId> {
         self.documents
             .values()
