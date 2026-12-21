@@ -8,10 +8,9 @@ use gpui_kit::{
     *,
 };
 
-use super::shell::WorkspaceShell;
+use super::dialog::dialog_footer;
 
-type ConfirmationChoice =
-    Box<dyn FnOnce(&mut WorkspaceShell, bool, &mut Window, &mut Context<WorkspaceShell>) + 'static>;
+type ConfirmationChoice = Box<dyn FnOnce(bool, &mut App) + 'static>;
 
 pub(crate) struct ConfirmationPrompt {
     message: String,
@@ -34,8 +33,6 @@ impl ConfirmationPrompt {
 }
 
 pub(crate) struct ConfirmationDialog {
-    shell: WeakEntity<WorkspaceShell>,
-    main_window: AnyWindowHandle,
     message: String,
     confirm_label: String,
     cancel_label: String,
@@ -44,37 +41,25 @@ pub(crate) struct ConfirmationDialog {
 
 impl ConfirmationDialog {
     pub(crate) fn new(
-        shell: WeakEntity<WorkspaceShell>,
-        main_window: AnyWindowHandle,
         prompt: ConfirmationPrompt,
-        on_choice: impl FnOnce(&mut WorkspaceShell, bool, &mut Window, &mut Context<WorkspaceShell>)
-        + 'static,
-        _window: &mut Window,
+        on_choice: impl FnOnce(bool, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let on_choice = Rc::new(RefCell::new(
             Some(Box::new(on_choice) as ConfirmationChoice),
         ));
         let release_choice = on_choice.clone();
-        let release_shell = shell.clone();
-        let release_main_window = main_window;
         cx.on_release(move |_, cx| {
             cx.defer(move |cx| {
                 let Some(on_choice) = release_choice.borrow_mut().take() else {
                     return;
                 };
-                let _ = release_main_window.update(cx, |_, window, cx| {
-                    let _ = release_shell.update(cx, |shell, cx| {
-                        on_choice(shell, false, window, cx);
-                    });
-                });
+                on_choice(false, cx);
             });
         })
         .detach();
 
         Self {
-            shell,
-            main_window,
             message: prompt.message,
             confirm_label: prompt.confirm_label,
             cancel_label: prompt.cancel_label,
@@ -84,12 +69,7 @@ impl ConfirmationDialog {
 
     fn choose(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(on_choice) = self.on_choice.borrow_mut().take() {
-            let shell = self.shell.clone();
-            let _ = self.main_window.update(cx, |_, main_window, cx| {
-                let _ = shell.update(cx, |shell, cx| {
-                    on_choice(shell, confirmed, main_window, cx);
-                });
-            });
+            on_choice(confirmed, cx);
         }
         window.remove_window();
     }
@@ -112,14 +92,7 @@ impl Render for ConfirmationDialog {
                     .child(self.message.clone()),
             )
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .px_6()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
+                dialog_footer(cx)
                     .child(
                         Button::new("confirmation-cancel")
                             .outline()

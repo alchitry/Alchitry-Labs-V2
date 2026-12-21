@@ -2,10 +2,7 @@ use std::{cell::RefCell, ops::Range, path::Path, rc::Rc};
 
 use alchitry_diagnostics::{Diagnostic, FileId, Severity};
 use gpui_kit::{
-    base::{
-        Scrollbar, ScrollbarAxis, StyledExt, TestSupportExt,
-        input::{EditorScrollbarContext, EditorScrollbarRenderer},
-    },
+    base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
@@ -19,13 +16,14 @@ use gpui_kit::{
 };
 
 use super::{
-    BuildState, SharedWorkspace, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
-    SmoothScrollHandle, WorkspaceShell,
-    actions::ToggleBuildLogLineWrap,
+    BuildState, SharedWorkspace, WorkspaceShell, actions::ToggleBuildLogLineWrap,
     editor::minimal_text_edit,
-    minimap::{Minimap, MinimapState},
 };
 use crate::settings::ScrollbarStyle;
+use crate::ui::{
+    Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
+    SmoothScrollHandle, horizontal_only_scrollbar_renderer,
+};
 
 pub(crate) struct ProjectSummaryPanel {
     pub(super) focus_handle: FocusHandle,
@@ -716,19 +714,8 @@ impl Render for OutputPanel {
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.build_log_line_wrap.clone();
         let scrollbar_style = self.shared.build_log_scrollbar.get();
-        let scrollbar_renderer = (scrollbar_style == ScrollbarStyle::Minimap).then(|| {
-            Rc::new(
-                |context: EditorScrollbarContext, _: &mut Window, _: &mut App| {
-                    if context.axis() == ScrollbarAxis::Both {
-                        Scrollbar::new(&context)
-                            .axis(ScrollbarAxis::Horizontal)
-                            .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    }
-                },
-            ) as EditorScrollbarRenderer
-        });
+        let scrollbar_renderer =
+            (scrollbar_style == ScrollbarStyle::Minimap).then(horizontal_only_scrollbar_renderer);
         self.editor.update(cx, |state, _| {
             state.set_scrollbar_renderer(scrollbar_renderer)
         });

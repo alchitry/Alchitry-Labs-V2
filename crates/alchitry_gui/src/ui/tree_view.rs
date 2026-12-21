@@ -2,136 +2,21 @@ use std::{collections::HashSet, f32::consts::FRAC_PI_2, rc::Rc, time::Duration};
 
 use gpui_base::{Spring, motion::spring};
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Element, ElementId, FlexDirection,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
-    MouseButton, Overflow, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Style,
-    Styled, Window,
+    AnyElement, ClickEvent, Context, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
     base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         menu::{ContextMenuExt, PopupMenu},
     },
-    div, point,
+    div,
     prelude::FluentBuilder as _,
-    px, radians, relative,
+    px, radians,
 };
 
+use super::expand_shrink::ExpandShrink;
+
 const TREE_ROW_GAP: f32 = 2.0;
-
-pub(crate) struct ExpandShrink {
-    id: ElementId,
-    progress: f32,
-    child: AnyElement,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ExpandShrinkState {
-    height: Option<Pixels>,
-}
-
-impl ExpandShrink {
-    fn new(id: impl Into<ElementId>, progress: f32, child: AnyElement) -> Self {
-        Self {
-            id: id.into(),
-            progress: progress.clamp(0.0, 1.0),
-            child,
-        }
-    }
-}
-
-impl Element for ExpandShrink {
-    type RequestLayoutState = LayoutId;
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let child_layout_id = self.child.request_layout(window, cx);
-        let height = window.with_element_state(
-            global_id.expect("ExpandShrink must have an id"),
-            |state: Option<ExpandShrinkState>, _| {
-                let state = state.unwrap_or_default();
-                (state.height, state)
-            },
-        );
-        let mut style = Style {
-            flex_direction: FlexDirection::Column,
-            overflow: point(Overflow::Hidden, Overflow::Hidden),
-            ..Style::default()
-        };
-        style.min_size.height = px(0.0).into();
-        style.size.width = relative(1.0).into();
-        if self.progress < 1.0 {
-            match height {
-                None if self.progress > 0.0 => {}
-                None => style.size.height = px(0.0).into(),
-                Some(height) => style.size.height = (height * self.progress).into(),
-            }
-        }
-        (
-            window.request_layout(style, Some(child_layout_id), cx),
-            child_layout_id,
-        )
-    }
-
-    fn prepaint(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        child_layout_id: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let natural_bounds = window.layout_bounds(*child_layout_id);
-        let natural_height = natural_bounds.size.height;
-        let changed = window.with_element_state(
-            global_id.expect("ExpandShrink must have an id"),
-            |state: Option<ExpandShrinkState>, _| {
-                let mut state = state.unwrap_or_default();
-                let changed = state.height != Some(natural_height);
-                state.height = Some(natural_height);
-                (changed, state)
-            },
-        );
-        if changed && self.progress > 0.0 && self.progress < 1.0 {
-            window.request_animation_frame();
-        }
-        let offset_y = bounds.size.height - natural_height;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            window.with_element_offset(point(px(0.0), offset_y), |window| {
-                self.child.prepaint(window, cx);
-            });
-        });
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            self.child.paint(window, cx);
-        });
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckState {

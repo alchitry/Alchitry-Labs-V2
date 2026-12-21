@@ -8,24 +8,28 @@ use crate::language::{
     WorkspaceLanguageProvider, fuzzy_completion_highlights, highlighter_factory,
     matching_bracket_pair, show_document_handler,
 };
+use crate::ui::{
+    EditorChrome, Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor,
+    SmoothScrollHandle, fading_tab_close_button, horizontal_only_scrollbar_renderer,
+    tab_close_button,
+};
 use crate::{language, settings::ScrollbarStyle};
 use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
 use alchitry_project::Language;
 use gpui_kit::{
     base::{
-        Scrollbar, ScrollbarAxis, TestSupportExt,
+        TestSupportExt,
         dock::PanelInfo,
         input::{
-            EditorScrollbarContext, EditorScrollbarRenderer, GutterDecoration,
-            GutterDecorationCollection, InputEditorStyle, LineDecoration, LineDecorationCollection,
-            LineDecorationProvider, OverviewRulerDecoration, OverviewRulerDecorationCollection,
-            OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
-            RopeExt as _, TextDecoration, TextDecorationCollection,
+            GutterDecoration, GutterDecorationCollection, InputEditorStyle, LineDecoration,
+            LineDecorationCollection, LineDecorationProvider, OverviewRulerDecoration,
+            OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
+            RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TextDecoration,
+            TextDecorationCollection,
         },
     },
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
+        ActiveTheme, Icon, IconName,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, TabGroup},
         input::{Editor, EditorState, GutterStyle, InputEvent, TabSize, default_context_menu},
     },
@@ -33,10 +37,8 @@ use gpui_kit::{
 };
 
 use super::{
-    EditorChrome, SharedWorkspace, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollHandle,
-    WorkspaceShell,
+    SharedWorkspace, WorkspaceShell,
     actions::{CreateModuleTestbench, FormatDocument, SplitEditorRight, ToggleEditorLineWrap},
-    minimap::{Minimap, MinimapState},
     project_workflows::find_module_declaration,
     symbol_hover::{PanelHoverProvider, SymbolHover},
 };
@@ -128,11 +130,6 @@ impl BasePanel for EditorTabPanel {
 
 impl Panel for EditorTabPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let foreground = theme.tab_foreground;
-        let hover_foreground = theme.foreground;
-        let hover = theme.foreground.alpha(0.1);
-        let pressed = theme.foreground.alpha(0.2);
         let label = self
             .shared
             .documents
@@ -155,14 +152,11 @@ impl Panel for EditorTabPanel {
             .active_file
             .borrow()
             .is_some_and(|active| active == self.file);
-        let close_opacity = if active || hovered.get() { 1.0 } else { 0.0 };
+        let close_visible = active || hovered.get();
         div()
             .id(format!("editor-tab-{}", self.file.0))
             .flex()
             .items_center()
-            // The close button pulls into the dock tab's 0.75rem padding by
-            // 0.25rem, so it sits 0.5rem from both the label and the tab's
-            // right edge.
             .gap(rems(0.5))
             .test_support()
             .child(
@@ -171,51 +165,21 @@ impl Panel for EditorTabPanel {
                     .test_support()
                     .child(label),
             )
-            .child(
-                div()
-                    .mr(-rems(0.25))
-                    .with_spring(
-                        ("tab-close-fade", entity_id.as_u64()),
-                        // Twice as fast as a 300/36 spring (stiffness scales with
-                        // frequency squared) and still slightly overdamped so the
-                        // fade never overshoots its target opacity in either
-                        // direction.
-                        SpringAnimation::new(SpringConfig::new(1200., 72., 1.)).to(close_opacity),
-                        move |close_button, opacity| close_button.opacity(opacity),
-                    )
-                    .child(
-                        Button::new(("close-tab", entity_id.as_u64()))
-                            .icon(IconName::Close)
-                            .xsmall()
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .foreground(hover_foreground)
-                                    .hover_foreground(hover_foreground)
-                                    .hover(hover)
-                                    .active(pressed),
-                            )
-                            // The variant's foreground is also used while pressed,
-                            // so it carries the hover colour and only the resting
-                            // state is dimmed, like the window controls.
-                            .text_color(foreground)
-                            // A fixed square with fully rounded corners keeps the
-                            // hover fill a true circle.
-                            .size_5()
-                            .p_0()
-                            .rounded_full()
-                            .tab_stop(false)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                let shell = this.shell.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = shell.update(cx, |shell, cx| {
-                                        shell.close_editor_panel(entity_id, window, cx);
-                                    });
-                                });
-                            })),
-                    ),
-            )
+            .child(fading_tab_close_button(
+                ("tab-close-fade", entity_id.as_u64()),
+                close_visible,
+                tab_close_button(("close-tab", entity_id.as_u64()), cx).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let shell = this.shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.close_editor_panel(entity_id, window, cx);
+                            });
+                        });
+                    },
+                )),
+            ))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -782,19 +746,8 @@ impl Render for EditorTabPanel {
         self.synchronize_view(window, cx);
         self.update_bracket_highlights(cx);
         let scrollbar_style = self.shared.editor_scrollbar.get();
-        let scrollbar_renderer = (scrollbar_style == ScrollbarStyle::Minimap).then(|| {
-            Rc::new(
-                |context: EditorScrollbarContext, _: &mut Window, _: &mut App| {
-                    if context.axis() == ScrollbarAxis::Both {
-                        Scrollbar::new(&context)
-                            .axis(ScrollbarAxis::Horizontal)
-                            .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    }
-                },
-            ) as EditorScrollbarRenderer
-        });
+        let scrollbar_renderer =
+            (scrollbar_style == ScrollbarStyle::Minimap).then(horizontal_only_scrollbar_renderer);
         self.editor.update(cx, |state, _| {
             state.set_scrollbar_renderer(scrollbar_renderer)
         });

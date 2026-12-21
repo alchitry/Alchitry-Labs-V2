@@ -1,12 +1,10 @@
 use gpui_kit::{Context, Render, Window, *};
 
 use crate::settings::{LineWrapTarget, ThemeMode};
+use crate::ui::{AlchitryDialogOptions, open_alchitry_dialog};
 
 use super::{
-    alchitry_dialog::{AlchitryDialogOptions, open_alchitry_dialog},
-    settings_window::SettingsWindow,
-    shell::WorkspaceShell,
-    shortcuts::apply_keybindings,
+    settings_window::SettingsWindow, shell::WorkspaceShell, shortcuts::apply_keybindings,
 };
 
 impl WorkspaceShell {

@@ -1,12 +1,12 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    base::StyledExt,
-    component::{ActiveTheme, Colorize, Icon, TitleBar, button::Button},
+    base::{StyledExt, TestSupportExt},
+    component::{ActiveTheme, TitleBar},
     *,
 };
 
-use super::toolbar::toolbar_icon_button_with_colors;
+use super::toolbar_button::titlebar_close_button;
 
 const TITLE_BAR_HEIGHT: Rems = rems(2.5);
 const DEFAULT_MIN_CONTENT_SIZE: Size<Pixels> = Size {
@@ -18,25 +18,42 @@ const ESTIMATED_FIT_SIZE: Size<Pixels> = Size {
     height: px(240.),
 };
 
-pub(super) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> Button {
-    let danger = cx.theme().danger;
-    let foreground = cx.theme().foreground;
-    let (hover, active) = titlebar_close_button_colors(danger, foreground);
-    toolbar_icon_button_with_colors(
-        cx,
-        id,
-        Icon::default().path("alchitry/icons/close.svg"),
-        0.5,
-        "Close",
-        hover,
-        active,
-        foreground,
-    )
-    .text_color(cx.theme().muted_foreground.alpha(0.5))
+/// Standard bottom action bar for dialog windows with top divider and
+/// right-aligned action spacing.
+pub(crate) fn dialog_footer(cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .px_6()
+        .py_3()
+        .border_t_1()
+        .border_color(cx.theme().border)
 }
 
-fn titlebar_close_button_colors(danger: Hsla, foreground: Hsla) -> (Hsla, Hsla) {
-    (danger, danger.mix(foreground, 0.2))
+/// Full-window translucent scrim that occludes interaction with a parent window
+/// while a modal dialog is open.
+pub(crate) fn modal_backdrop(
+    radii: Corners<Pixels>,
+    cx: &App,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("dialog-modal-blocker")
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom_0()
+        .left_0()
+        .occlude()
+        .test_support()
+        .rounded_tl(radii.top_left)
+        .rounded_tr(radii.top_right)
+        .rounded_bl(radii.bottom_left)
+        .rounded_br(radii.bottom_right)
+        .bg(cx.theme().foreground.alpha(0.05))
+        .on_mouse_down(MouseButton::Left, on_click)
 }
 
 pub(crate) struct AlchitryDialogOptions {
@@ -306,22 +323,8 @@ fn snap_size_up(size: Size<Pixels>, scale_factor: f32) -> Size<Pixels> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_dialog_size, snap_size_up, titlebar_close_button_colors};
-    use gpui_kit::{Hsla, Pixels, Size, component::Colorize, px, rgb, size};
-
-    #[test]
-    fn titlebar_close_button_keeps_its_red_active_color() {
-        let danger: Hsla = rgb(0xce1111).into();
-        let dark_foreground: Hsla = rgb(0xffffff).into();
-        let light_foreground: Hsla = rgb(0x000000).into();
-
-        let (hover, active) = titlebar_close_button_colors(danger, dark_foreground);
-        assert_eq!(hover, danger);
-        assert_eq!(active, danger.mix(dark_foreground, 0.2));
-
-        let (_, active) = titlebar_close_button_colors(danger, light_foreground);
-        assert_eq!(active, danger.mix(light_foreground, 0.2));
-    }
+    use super::{fit_dialog_size, snap_size_up};
+    use gpui_kit::{Pixels, Size, px, size};
 
     #[test]
     fn fit_dialog_size_clamps_to_minimum_and_maximum() {

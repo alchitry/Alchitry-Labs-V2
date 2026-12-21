@@ -7,17 +7,19 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
     *,
 };
 use rfd::AsyncFileDialog;
 
-use super::{SmoothScrollExt, SmoothScrollHandle, shell::WorkspaceShell};
+use crate::ui::{
+    PathField, SmoothScrollExt, SmoothScrollHandle, ValidatedInput, dialog_footer,
+    selectable_card, smooth_vertical_scroll_region,
+};
 
-const NAME_ERROR_RING_WIDTH: Pixels = px(3.);
-const NAME_ERROR_RING_OPACITY: f32 = 0.5;
+use super::shell::WorkspaceShell;
 
 fn project_name_error(name: &str, workspace_text: &str) -> Option<String> {
     if name.trim().is_empty() {
@@ -316,27 +318,12 @@ impl Render for NewProjectDialog {
             }
             template_count += 1;
             let selected = self.selected_template == Some(index);
-            let mut row = div()
-                .id(format!("new-project-template-{index}"))
+            let row = selectable_card(format!("new-project-template-{index}"), selected, cx)
                 .test_support()
                 .aria_label(template.name.clone())
-                .flex()
-                .flex_col()
-                .gap_1()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(if selected {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().border
-                })
-                .p_2()
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.select_template(index, window, cx)),
                 );
-            if selected {
-                row = row.bg(cx.theme().border.alpha(0.18));
-            }
             template_list = template_list.child(
                 row.child(div().text_sm().font_medium().child(template.name.clone()))
                     .child(
@@ -369,71 +356,33 @@ impl Render for NewProjectDialog {
             .vertical_scrollbar(self.template_scroll.scroll_handle());
 
         let has_name_error = self.name_error.is_some();
-        let mut name_input = Input::new(&self.name_input).id("new-project-name-input");
-        if has_name_error {
-            name_input = name_input
-                .focus_bordered(false)
-                .border_color(cx.theme().danger);
-        }
-        let mut name_field = div().relative().child(name_input);
-        if has_name_error {
-            name_field = name_field.child(
-                div()
-                    .absolute()
-                    .top(-NAME_ERROR_RING_WIDTH)
-                    .left(-NAME_ERROR_RING_WIDTH)
-                    .right(-NAME_ERROR_RING_WIDTH)
-                    .bottom(-NAME_ERROR_RING_WIDTH)
-                    .border(NAME_ERROR_RING_WIDTH)
-                    .border_color(cx.theme().danger.alpha(NAME_ERROR_RING_OPACITY))
-                    .rounded(cx.theme().radius + NAME_ERROR_RING_WIDTH),
-            );
-        }
         // The error only takes up space while it is shown.
-        let name_group = div().flex().flex_col().gap_1().child(name_field).children(
-            self.name_error.as_ref().map(|error| {
-                div()
-                    .id("new-project-name-error")
-                    .test_support()
-                    .aria_label(error.clone())
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone())
-            }),
-        );
-        let form =
-            div()
-                .min_h_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_6()
-                .child(div().text_xl().font_semibold().child("Create a project"))
-                .child(div().text_sm().child("Project name"))
-                .child(name_group)
-                .child(div().text_sm().child("Workspace"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().child(
-                            Input::new(&self.workspace_input).id("new-project-workspace-input"),
-                        ))
-                        .child(
-                            Button::new("choose-destination")
-                                .outline()
-                                .label("Browse…")
-                                .disabled(self.browse_pending)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_destination(window, cx)
-                                })),
-                        ),
-                )
-                .child(div().text_sm().child("Board"))
-                .child(board_rows)
-                .child(div().text_sm().child("Template"))
-                .child(template_list);
+        let name_group = ValidatedInput::new("new-project-name-input", &self.name_input)
+            .error(self.name_error.clone())
+            .error_id("new-project-name-error")
+            .render(cx);
+        let workspace_field = PathField::new("new-project-workspace-input", &self.workspace_input)
+            .browse_button(
+                "choose-destination",
+                self.browse_pending,
+                cx.listener(|this, _, window, cx| this.choose_destination(window, cx)),
+            )
+            .render(cx);
+        let form = div()
+            .min_h_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_6()
+            .child(div().text_xl().font_semibold().child("Create a project"))
+            .child(div().text_sm().child("Project name"))
+            .child(name_group)
+            .child(div().text_sm().child("Workspace"))
+            .child(workspace_field)
+            .child(div().text_sm().child("Board"))
+            .child(board_rows)
+            .child(div().text_sm().child("Template"))
+            .child(template_list);
         let mut footer_message = div().flex_1().min_w_0();
         if let Some(error) = &self.error {
             footer_message = footer_message.child(
@@ -451,32 +400,17 @@ impl Render for NewProjectDialog {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .id("new-project-scroll-region")
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("new-project-form-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .restrict_scroll_to_axis()
-                            .child(form)
-                            .smooth_scroll(&self.scroll),
-                    )
-                    .vertical_scrollbar(self.scroll.scroll_handle()),
+                smooth_vertical_scroll_region(
+                    "new-project-scroll-region",
+                    "new-project-form-scroll",
+                    &self.scroll,
+                    form,
+                )
+                .flex_1()
+                .min_h_0(),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_6()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
+                dialog_footer(cx)
                     .child(footer_message)
                     .child(
                         Button::new("cancel-create")

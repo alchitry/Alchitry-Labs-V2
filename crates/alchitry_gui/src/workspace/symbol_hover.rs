@@ -1,29 +1,18 @@
 //! Editor hover tooltips sized to their content.
 //!
-//! The toolkit's built-in hover popover always takes a fixed width. The panel
-//! keeps the toolkit's hover timing and requests, but presents the answer in
-//! its own popover that is only as wide as its content.
+//! Keeps the toolkit's hover timing and requests, then presents the result
+//! using the reusable [`MarkdownHoverPopover`](crate::ui::MarkdownHoverPopover).
 use std::{ops::Range, rc::Rc};
 
 use gpui_kit::{
-    StatefulInteractiveElement,
-    base::{
-        TestSupportExt,
-        input::{HoverProvider, Rope, RopeExt as _},
-    },
-    component::{
-        ActiveTheme,
-        text::{TextView, TextViewStyle},
-    },
+    base::input::{HoverProvider, Rope, RopeExt as _},
     *,
 };
 use lsp_types::{Hover, HoverContents, MarkedString};
 
-use super::{EditorTabPanel, SmoothScrollExt};
+use crate::ui::MarkdownHoverPopover;
 
-/// Maximum tooltip size, in rems, matching the toolkit's hover popover.
-const MAX_WIDTH_REMS: f32 = 32.;
-const MAX_HEIGHT_REMS: f32 = 20.;
+use super::EditorTabPanel;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SymbolHover {
@@ -131,98 +120,18 @@ impl EditorTabPanel {
         let trigger = self.editor.read(cx).range_to_bounds(&hover.symbol_range)?;
         let entity_id = cx.entity_id().as_u64();
         let panel = cx.entity().downgrade();
-        let theme = cx.theme();
-        let max_width = window.rem_size() * MAX_WIDTH_REMS;
-        let max_height = window.rem_size() * MAX_HEIGHT_REMS;
-        let markdown = TextView::markdown(("symbol-hover-markdown", entity_id), hover.markdown())
-            .style(
-                TextViewStyle::default()
-                    .paragraph_gap(rems(0.5))
-                    .code_block(
-                        StyleRefinement::default()
-                            .bg(theme.transparent)
-                            .p_0()
-                            .border_0()
-                            .rounded_none()
-                            .text_size(rems(0.75)),
-                    ),
-            )
-            .code_block_actions(|_, _, _| Empty)
-            .selectable(true);
-        let dismiss_listener = {
-            let panel = panel.clone();
-            move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
-                let _ = panel.update(cx, |panel, cx| panel.dismiss_symbol_hover(cx));
-            }
-        };
-        let content = div()
-            .id("symbol-hover-popover")
-            .test_support()
-            .relative()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .occlude()
-            .max_w(max_width)
-            .max_h(max_height)
-            .overflow_hidden()
-            .font_family(theme.font_family.clone())
-            .text_sm()
-            .bg(theme.popover)
-            .text_color(theme.popover_foreground)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(theme.radius)
-            .shadow_md()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(dismiss_listener)
-            .child(
-                div()
-                    .id("symbol-hover-scroll-region")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(div().p_2().child(markdown))
-                    .smooth_scroll(&self.hover_scroll),
-            )
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let keep_open = trigger.union(&bounds);
-                        let panel_on_move = panel.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
-                            if !keep_open.contains(&event.position) {
-                                let _ = panel_on_move
-                                    .update(cx, |panel, cx| panel.dismiss_symbol_hover(cx));
-                            }
-                        });
-                        let panel_on_exit = panel.clone();
-                        window.on_mouse_event(move |event: &MouseExitEvent, _, window, cx| {
-                            let viewport = Bounds::new(Point::default(), window.viewport_size());
-                            if !viewport.contains(&event.position)
-                                || !keep_open.contains(&event.position)
-                            {
-                                let _ = panel_on_exit
-                                    .update(cx, |panel, cx| panel.dismiss_symbol_hover(cx));
-                            }
-                        });
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
         Some(
-            deferred(
-                anchored()
-                    .attach(trigger, Anchor::TopLeft)
-                    .anchor(Anchor::BottomLeft)
-                    .child(content),
+            MarkdownHoverPopover::new(
+                "symbol-hover-popover",
+                "symbol-hover-scroll-region",
+                ("symbol-hover-markdown", entity_id),
+                trigger,
+                hover.markdown(),
+                move |cx| {
+                    let _ = panel.update(cx, |panel, cx| panel.dismiss_symbol_hover(cx));
+                },
             )
-            .with_priority(1)
-            .into_any_element(),
+            .render(&self.hover_scroll, window, cx),
         )
     }
 }

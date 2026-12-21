@@ -8,11 +8,32 @@ use std::{
 use gpui_kit::{
     AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Entity, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Rgba, ScrollEvent, Styled, Window, base::input::DisplayMap,
-    base::input::EditorState, div, fill, point, px, relative, size,
+    MouseMoveEvent, MouseUpEvent, Rgba, ScrollEvent, Styled, Window,
+    base::{
+        Scrollbar, ScrollbarAxis,
+        input::{DisplayMap, EditorScrollbarContext, EditorScrollbarRenderer, EditorState},
+    },
+    div, fill, point, px, relative, size,
 };
 
-use super::SmoothEditorScroll;
+use super::smooth_scroll::SmoothEditorScroll;
+
+/// Returns an editor scrollbar renderer that suppresses the built-in vertical
+/// scrollbar (replaced by a [`Minimap`]) while retaining the horizontal
+/// scrollbar when horizontal overflow exists.
+pub(crate) fn horizontal_only_scrollbar_renderer() -> EditorScrollbarRenderer {
+    Rc::new(
+        |context: EditorScrollbarContext, _: &mut Window, _: &mut App| {
+            if context.axis() == ScrollbarAxis::Both {
+                Scrollbar::new(&context)
+                    .axis(ScrollbarAxis::Horizontal)
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            }
+        },
+    )
+}
 
 pub(crate) const MINIMAP_SCALE: f64 = 0.08;
 const MINIMAP_INK_TOP: f64 = 0.2;

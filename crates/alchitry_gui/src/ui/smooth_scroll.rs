@@ -2,9 +2,11 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui_kit::{
     AnyElement, App, Bounds, DispatchPhase, Div, Element, ElementId, Entity, GlobalElementId,
-    Hitbox, HitboxBehavior, IntoElement, LayoutId, Pixels, Point, ScrollDelta, ScrollEvent,
-    ScrollHandle, Stateful, StatefulInteractiveElement, WeakEntity, Window,
-    base::input::InputEditorStyle, component::input::EditorState, point, px,
+    Hitbox, HitboxBehavior, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels,
+    Point, ScrollDelta, ScrollEvent, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
+    WeakEntity, Window,
+    component::{input::EditorState, scroll::ScrollableElement},
+    div, point, px,
 };
 
 const SMOOTH_SCROLL_TAU_SECS: f64 = 0.048;
@@ -12,10 +14,6 @@ const INITIAL_STEP_SECS: f64 = 1.0 / 60.0;
 const MAX_FRAME_DT_SECS: f64 = 0.05;
 const SETTLE_EPSILON_PX: f64 = 0.25;
 const EXTERNAL_SCROLL_EPSILON_PX: f64 = 0.75;
-
-pub(crate) type LineBands = Rc<dyn Fn(&App) -> Vec<(usize, gpui_kit::Hsla)>>;
-pub(crate) type ScrollabilityChanged = Rc<dyn Fn(bool, &mut Window, &mut App)>;
-pub(crate) type EditorStyle = Rc<dyn Fn(&App) -> InputEditorStyle>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Step {
@@ -570,6 +568,30 @@ fn scroll_to_y<T: ScrollTarget>(
     if step.animating {
         ensure_next_frame(target, smooth.clone(), window);
     }
+}
+
+/// Builds a clipped, relative container with an axis-locked smooth vertical
+/// scroll area and an overlaid vertical scrollbar.
+pub(crate) fn smooth_vertical_scroll_region(
+    region_id: impl Into<ElementId>,
+    scroll_id: impl Into<ElementId>,
+    handle: &SmoothScrollHandle,
+    content: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(region_id)
+        .relative()
+        .overflow_hidden()
+        .child(
+            div()
+                .id(scroll_id)
+                .size_full()
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .child(content)
+                .smooth_scroll(handle),
+        )
+        .vertical_scrollbar(handle.scroll_handle())
 }
 
 /// A tracked scrollable div gets its handle and wheel animation attached together.

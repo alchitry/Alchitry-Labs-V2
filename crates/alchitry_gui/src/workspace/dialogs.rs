@@ -1,19 +1,18 @@
 use gpui_kit::{
     base::StyledExt,
     component::{
-        ActiveTheme,
         button::{Button, ButtonVariants},
         input::Input,
     },
     *,
 };
 
-use super::{
-    SmoothScrollExt,
-    alchitry_dialog::AlchitryDialogOptions,
-    confirmation_dialog::{ConfirmationDialog, ConfirmationPrompt},
-    shell::WorkspaceShell,
+use crate::ui::{
+    AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, SmoothScrollExt, form_error,
+    section_description,
 };
+
+use super::shell::WorkspaceShell;
 
 impl WorkspaceShell {
     pub(super) fn with_unsaved_confirmation(
@@ -68,8 +67,18 @@ impl WorkspaceShell {
             AlchitryDialogOptions::new(title),
             window,
             cx,
-            move |window, cx| {
-                ConfirmationDialog::new(shell, main_window, prompt, on_choice, window, cx)
+            move |_window, cx| {
+                ConfirmationDialog::new(
+                    prompt,
+                    move |confirmed, cx| {
+                        let _ = main_window.update(cx, |_, main_window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                on_choice(shell, confirmed, main_window, cx);
+                            });
+                        });
+                    },
+                    cx,
+                )
             },
         );
     }
@@ -135,20 +144,10 @@ impl WorkspaceShell {
             .p_8()
             .max_w(px(560.))
             .child(div().text_xl().font_semibold().child("Rename project file"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("Current file: {current_name}")),
-            )
+            .child(section_description(format!("Current file: {current_name}"), cx))
             .child(Input::new(&self.rename_input));
         if let Some(error) = &self.rename_error {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
+            form = form.child(form_error(error.clone(), cx));
         }
         form.child(
             div()
