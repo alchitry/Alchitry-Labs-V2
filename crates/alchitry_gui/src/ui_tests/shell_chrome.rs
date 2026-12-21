@@ -375,6 +375,11 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
         );
         assert_eq!(theme.drag_border, expected_dark_accent);
         assert_eq!(theme.drop_target, expected_dark_accent.alpha(0.25));
+        assert_eq!(theme.button_danger, theme.danger);
+        assert_eq!(
+            theme.button_danger_foreground,
+            gpui_kit::rgb(0xffffff).into()
+        );
 
         // Verify angle-bracket fill highlight in dark mode.
         let panel = shell.read(cx).editor_panels[0].panel.clone();
@@ -435,6 +440,11 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
         );
         assert_eq!(theme.drag_border, expected_light_accent);
         assert_eq!(theme.drop_target, expected_light_accent.alpha(0.22));
+        assert_eq!(theme.button_danger, theme.danger);
+        assert_eq!(
+            theme.button_danger_foreground,
+            gpui_kit::rgb(0xffffff).into()
+        );
     })
     .unwrap();
 }

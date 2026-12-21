@@ -46,10 +46,11 @@ pub struct DocumentOverlay {
 
 impl ProjectSession {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let (mut workspace, info) = load_saved_workspace(path)?;
+        let (mut workspace, info) = load_saved_workspace_without_python_checker(path)?;
         let diagnostics: Vec<Diagnostic> = workspace.diagnostics();
         let diagnostic_count = diagnostics.len();
         let documents = DocumentStore::from_project(&workspace, &info);
+        workspace.set_python_checker(TyChecker::new());
         let analysis = AnalysisController::new(
             workspace,
             info.files.iter().map(|file| file.id),
@@ -149,7 +150,9 @@ impl ProjectSession {
     }
 }
 
-pub fn load_saved_workspace(path: impl AsRef<Path>) -> Result<(Workspace, ProjectInfo), String> {
+fn load_saved_workspace_without_python_checker(
+    path: impl AsRef<Path>,
+) -> Result<(Workspace, ProjectInfo), String> {
     let path = path
         .as_ref()
         .canonicalize()
@@ -157,6 +160,11 @@ pub fn load_saved_workspace(path: impl AsRef<Path>) -> Result<(Workspace, Projec
     let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let mut workspace = Workspace::new();
     let info = workspace.load_project(path, text, &ComponentLibrary::default());
+    Ok((workspace, info))
+}
+
+pub fn load_saved_workspace(path: impl AsRef<Path>) -> Result<(Workspace, ProjectInfo), String> {
+    let (mut workspace, info) = load_saved_workspace_without_python_checker(path)?;
     workspace.set_python_checker(TyChecker::new());
     Ok((workspace, info))
 }

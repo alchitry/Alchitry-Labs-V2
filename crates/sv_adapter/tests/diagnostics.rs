@@ -15,7 +15,7 @@ fn run(text: &str, options: SvOptions) -> Vec<alchitry_diagnostics::Diagnostic> 
 fn options() -> SvOptions {
     SvOptions {
         lint: false,
-        known_modules: Vec::new(),
+        ..SvOptions::default()
     }
 }
 
@@ -110,7 +110,7 @@ fn lint_can_be_disabled_and_lowrisc_is_disabled_without_disabling_correctness() 
         source,
         SvOptions {
             lint: true,
-            known_modules: Vec::new(),
+            ..SvOptions::default()
         },
     );
 

@@ -32,6 +32,7 @@ pub struct SvSource {
 pub struct SvOptions {
     pub lint: bool,
     pub known_modules: Vec<String>,
+    pub skip_diagnostics_files: HashSet<FileId>,
 }
 
 impl Default for SvOptions {
@@ -39,6 +40,7 @@ impl Default for SvOptions {
         Self {
             lint: true,
             known_modules: Vec::new(),
+            skip_diagnostics_files: HashSet::new(),
         }
     }
 }
@@ -203,27 +205,32 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
     let mut diagnostics = Vec::new();
     let mut hirs = Vec::with_capacity(source_files.len());
     for (source, (_, file)) in sources.iter().zip(&source_files) {
+        let skip_diagnostics = options.skip_diagnostics_files.contains(&source.file);
         let expanded = session.expand(*file);
-        for diagnostic in expanded.diagnostics {
-            if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
-                diagnostics.push(convert_diagnostic(
-                    diagnostic,
-                    session.origins(),
-                    &source_by_path,
-                    source.file,
-                ));
+        if !skip_diagnostics {
+            for diagnostic in expanded.diagnostics {
+                if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
+                    diagnostics.push(convert_diagnostic(
+                        diagnostic,
+                        session.origins(),
+                        &source_by_path,
+                        source.file,
+                    ));
+                }
             }
         }
 
         let parsed = parse_expanded(&session, &expanded.tokens);
-        for diagnostic in parsed.diagnostics.iter().cloned() {
-            if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
-                diagnostics.push(convert_diagnostic(
-                    diagnostic,
-                    session.origins(),
-                    &source_by_path,
-                    source.file,
-                ));
+        if !skip_diagnostics {
+            for diagnostic in parsed.diagnostics.iter().cloned() {
+                if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
+                    diagnostics.push(convert_diagnostic(
+                        diagnostic,
+                        session.origins(),
+                        &source_by_path,
+                        source.file,
+                    ));
+                }
             }
         }
         hirs.push(Arc::new(astli::sema::lower(&parsed)));
@@ -232,6 +239,9 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
     let elaboration = Elaboration::new(Arc::clone(&design));
     for (index, (file, _)) in design.files().enumerate() {
         let fallback = sources.get(index).map_or(FileId(0), |source| source.file);
+        if options.skip_diagnostics_files.contains(&fallback) {
+            continue;
+        }
         for diagnostic in astli::sema::check(&elaboration, file, None) {
             if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
                 diagnostics.push(convert_diagnostic(
@@ -251,13 +261,22 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
         &adapter_file_ids,
         &source_by_path,
     );
-    let occurrences =
-        extract_occurrences(&design, session.origins(), &source_by_path, &text_by_path);
+    let occurrences = extract_occurrences(
+        &design,
+        session.origins(),
+        &adapter_file_ids,
+        &options.skip_diagnostics_files,
+        &source_by_path,
+        &text_by_path,
+    );
 
     if options.lint {
         let mut config = Config::default();
         let _ = config.set("lowrisc", Level::Allow);
         for source in sources {
+            if options.skip_diagnostics_files.contains(&source.file) {
+                continue;
+            }
             let tree = SyntaxTree::parse(source.path.clone(), source.text.clone());
             let origins = tree.origins();
             for diagnostic in tree.diagnostics().iter().cloned().chain(tree.unparsed()) {
@@ -310,11 +329,19 @@ fn format_result(result: Result<String, astli::fmt::Refusal>) -> Result<String, 
 fn extract_occurrences(
     design: &Design,
     origins: &Origins,
+    adapter_file_ids: &[FileId],
+    skip_files: &HashSet<FileId>,
     source_by_path: &HashMap<PathBuf, FileId>,
     text_by_path: &HashMap<PathBuf, &str>,
 ) -> Vec<SvOccurrence> {
     let mut occurrences = Vec::new();
-    for (design_file, hir) in design.files() {
+    for (index, (design_file, hir)) in design.files().enumerate() {
+        if adapter_file_ids
+            .get(index)
+            .is_some_and(|file| skip_files.contains(file))
+        {
+            continue;
+        }
         'sites: for site in Sites::new(design, design_file, origins).iter() {
             let spelled = origins.spelled(site.span);
             let text = origins.slice(spelled);

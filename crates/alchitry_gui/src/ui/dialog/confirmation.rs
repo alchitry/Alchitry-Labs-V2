@@ -16,6 +16,7 @@ pub(crate) struct ConfirmationPrompt {
     message: String,
     confirm_label: String,
     cancel_label: String,
+    destructive: bool,
 }
 
 impl ConfirmationPrompt {
@@ -28,7 +29,13 @@ impl ConfirmationPrompt {
             message: message.into(),
             confirm_label: confirm_label.into(),
             cancel_label: cancel_label.into(),
+            destructive: false,
         }
+    }
+
+    pub(crate) fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
     }
 }
 
@@ -36,6 +43,7 @@ pub(crate) struct ConfirmationDialog {
     message: String,
     confirm_label: String,
     cancel_label: String,
+    destructive: bool,
     on_choice: Rc<RefCell<Option<ConfirmationChoice>>>,
 }
 
@@ -63,15 +71,16 @@ impl ConfirmationDialog {
             message: prompt.message,
             confirm_label: prompt.confirm_label,
             cancel_label: prompt.cancel_label,
+            destructive: prompt.destructive,
             on_choice,
         }
     }
 
     fn choose(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(on_choice) = self.on_choice.borrow_mut().take() {
-            on_choice(confirmed, cx);
-        }
         window.remove_window();
+        if let Some(on_choice) = self.on_choice.borrow_mut().take() {
+            cx.defer(move |cx| on_choice(confirmed, cx));
+        }
     }
 }
 
@@ -101,14 +110,18 @@ impl Render for ConfirmationDialog {
                                 cx.listener(|this, _, window, cx| this.choose(false, window, cx)),
                             ),
                     )
-                    .child(
-                        Button::new("confirmation-confirm")
-                            .primary()
+                    .child({
+                        let button = Button::new("confirmation-confirm")
                             .label(self.confirm_label.clone())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.choose(true, window, cx)),
-                            ),
-                    ),
+                            );
+                        if self.destructive {
+                            button.danger()
+                        } else {
+                            button.primary()
+                        }
+                    }),
             )
     }
 }

@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::{Error, ErrorKind},
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 
 use alchitry_boards::Board;
@@ -15,7 +16,9 @@ use lucid_analysis::{
 };
 use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
-use sv_adapter::{SvAnalysis, SvDirection, SvModule, SvOptions, SvSource, SvType, analyze};
+use sv_adapter::{
+    SvAnalysis, SvDirection, SvModule, SvOptions, SvSource, SvSymbolKey, SvType, analyze,
+};
 use text_size::{TextRange, TextSize};
 
 use crate::alp::ProjectInfo;
@@ -510,14 +513,66 @@ impl Workspace {
             lint: self.lint,
         };
         if self.cached_sv_snapshot.as_ref() != Some(&snapshot) {
-            self.cached_sv_analysis = analyze(
-                &sources,
-                &headers,
-                &SvOptions {
-                    lint: self.lint,
-                    known_modules: Vec::new(),
-                },
-            );
+            let primitive_ids: HashSet<FileId> = self
+                .files
+                .values()
+                .filter(|file| file.role == FileRole::Primitive)
+                .map(|file| file.id)
+                .collect();
+            let (primitive_sources, user_sources): (Vec<_>, Vec<_>) = sources
+                .iter()
+                .cloned()
+                .partition(|source| primitive_ids.contains(&source.file));
+            self.cached_sv_analysis = if primitive_sources.is_empty() {
+                analyze(
+                    &sources,
+                    &headers,
+                    &SvOptions {
+                        lint: self.lint,
+                        ..SvOptions::default()
+                    },
+                )
+            } else if user_sources.is_empty() && headers.is_empty() {
+                cached_primitive_sv_analysis(&primitive_sources)
+            } else {
+                let primitive_analysis = cached_primitive_sv_analysis(&primitive_sources);
+                let mut user_analysis = analyze(
+                    &user_sources,
+                    &headers,
+                    &SvOptions {
+                        lint: self.lint,
+                        ..SvOptions::default()
+                    },
+                );
+                let primitive_names: HashSet<&str> = primitive_analysis
+                    .modules
+                    .iter()
+                    .map(|module| module.name.as_str())
+                    .collect();
+                let references_primitive = user_analysis.occurrences.iter().any(|occurrence| {
+                    matches!(
+                        &occurrence.key,
+                        SvSymbolKey::Module(name) if primitive_names.contains(name.as_str())
+                    )
+                });
+                if references_primitive {
+                    analyze(
+                        &sources,
+                        &headers,
+                        &SvOptions {
+                            lint: self.lint,
+                            known_modules: Vec::new(),
+                            skip_diagnostics_files: primitive_ids,
+                        },
+                    )
+                } else {
+                    user_analysis.modules.extend(primitive_analysis.modules);
+                    user_analysis
+                        .occurrences
+                        .extend(primitive_analysis.occurrences);
+                    user_analysis
+                }
+            };
             self.cached_sv_snapshot = Some(snapshot);
         }
     }
@@ -844,6 +899,70 @@ fn unknown_width(ty: &SvType) -> Width {
     }
 }
 
+fn cached_primitive_sv_analysis(primitive_sources: &[SvSource]) -> SvAnalysis {
+    static CACHE: LazyLock<Mutex<HashMap<Vec<(PathBuf, String)>, SvAnalysis>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let mut sorted: Vec<&SvSource> = primitive_sources.iter().collect();
+    sorted.sort_by(|left, right| left.path.cmp(&right.path));
+    let key: Vec<(PathBuf, String)> = sorted
+        .iter()
+        .map(|source| (source.path.clone(), source.text.clone()))
+        .collect();
+
+    let cached = {
+        let guard = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(&key).cloned()
+    };
+    let mut analysis = match cached {
+        Some(analysis) => analysis,
+        None => {
+            let canonical_sources: Vec<SvSource> = sorted
+                .iter()
+                .enumerate()
+                .map(|(index, source)| SvSource {
+                    file: FileId(index as u32),
+                    path: source.path.clone(),
+                    text: source.text.clone(),
+                })
+                .collect();
+            let skip_ids: HashSet<FileId> =
+                canonical_sources.iter().map(|source| source.file).collect();
+            let computed = analyze(
+                &canonical_sources,
+                &[],
+                &SvOptions {
+                    lint: false,
+                    known_modules: Vec::new(),
+                    skip_diagnostics_files: skip_ids,
+                },
+            );
+            let mut guard = CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.entry(key).or_insert_with(|| computed.clone()).clone()
+        }
+    };
+
+    let remap = |file: FileId| -> FileId {
+        sorted
+            .get(file.0 as usize)
+            .map_or(file, |source| source.file)
+    };
+    for module in &mut analysis.modules {
+        module.file = remap(module.file);
+    }
+    for occurrence in &mut analysis.occurrences {
+        occurrence.file = remap(occurrence.file);
+        if let SvSymbolKey::Local(file, _) = &mut occurrence.key {
+            *file = remap(*file);
+        }
+    }
+    analysis
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FileRole, Language, Workspace};
@@ -906,5 +1025,55 @@ mod tests {
         workspace.remove_file("pins.acf").unwrap();
         assert!(!workspace.cached_acf_parses.contains_key(&file));
         assert!(workspace.acf_parse(file).is_none());
+    }
+
+    #[test]
+    fn caches_primitive_sv_analysis_across_workspaces_and_remaps_file_ids() {
+        use super::Board;
+
+        let mut first = Workspace::new();
+        first.set_board(Some(Board::Au));
+        let first_stub_id = first
+            .files()
+            .find(|file| file.role == FileRole::Primitive)
+            .unwrap()
+            .id;
+        first.refresh_sv_analysis();
+        assert!(!first.cached_sv_analysis.modules.is_empty());
+        assert!(
+            first
+                .cached_sv_analysis
+                .modules
+                .iter()
+                .all(|module| module.file == first_stub_id)
+        );
+
+        let mut second = Workspace::new();
+        // Insert a Lucid file first so the primitive stub gets a different FileId.
+        second
+            .upsert_file(
+                "source/top.luc",
+                "module top () { always {} }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        second.set_board(Some(Board::Au));
+        let second_stub_id = second
+            .files()
+            .find(|file| file.role == FileRole::Primitive)
+            .unwrap()
+            .id;
+        second.refresh_sv_analysis();
+        assert_eq!(
+            second.cached_sv_analysis.modules.len(),
+            first.cached_sv_analysis.modules.len()
+        );
+        assert!(
+            second
+                .cached_sv_analysis
+                .modules
+                .iter()
+                .all(|module| module.file == second_stub_id)
+        );
     }
 }

@@ -88,7 +88,6 @@ impl Workspace {
         }
         self.project_load_diagnostics.clear();
         self.component_library = component_library.clone();
-        self.sync_primitive_stubs();
 
         let alp_file = self
             .upsert_file(path.clone(), text.clone(), FileRole::Source)
@@ -96,6 +95,7 @@ impl Workspace {
         let root = match serde_json::from_str::<Value>(&text) {
             Ok(value) => value,
             Err(error) => {
+                self.sync_primitive_stubs();
                 self.prune_project_files(&[path.clone()].into_iter().collect());
                 self.refresh_sv_analysis();
                 let externals = self.sync_external_modules();
@@ -501,9 +501,10 @@ impl Workspace {
         let loaded = match kind.as_deref() {
             Some("Component") => {
                 let role = match default_role {
-                    FileRole::Extern | FileRole::IpStub | FileRole::IpCore | FileRole::Primitive => {
-                        default_role
-                    }
+                    FileRole::Extern
+                    | FileRole::IpStub
+                    | FileRole::IpCore
+                    | FileRole::Primitive => default_role,
                     FileRole::Test => FileRole::Test,
                     FileRole::Source | FileRole::Library => FileRole::Library,
                 };

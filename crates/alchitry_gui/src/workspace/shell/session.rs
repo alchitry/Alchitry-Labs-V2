@@ -65,6 +65,16 @@ impl WorkspaceShell {
         #[cfg(test)]
         let generation = 0;
         #[cfg(not(test))]
+        if session
+            .info
+            .files
+            .iter()
+            .any(|file| file.language == alchitry_project::Language::Python)
+            && session.analysis.current_sequence() == 0
+        {
+            let _ = session.analysis.refresh_diagnostics();
+        }
+        #[cfg(not(test))]
         let analysis_events = session.analysis.take_events();
         #[cfg(test)]
         drop(session.analysis.take_events());

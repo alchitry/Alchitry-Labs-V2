@@ -26,7 +26,7 @@ impl CategoryKind {
         match self {
             Self::Sources => "source",
             Self::Constraints => "constraint",
-            Self::Testbenches => "testbench",
+            Self::Testbenches => "tests",
         }
     }
 }

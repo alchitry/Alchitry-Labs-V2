@@ -238,6 +238,20 @@ impl LabsTheme {
                 colors.danger = rgb(0xc81e1e).into();
                 colors.info = rgb(0x0369a1).into();
             }
+            let danger_foreground: Hsla = rgb(0xffffff).into();
+            colors.danger_foreground = danger_foreground;
+            colors.button_danger = colors.danger;
+            colors.button_danger_hover = if is_dark {
+                colors.danger.lighten(0.10)
+            } else {
+                colors.danger.darken(0.08)
+            };
+            colors.button_danger_active = if is_dark {
+                colors.danger.darken(0.15)
+            } else {
+                colors.danger.darken(0.16)
+            };
+            colors.button_danger_foreground = danger_foreground;
             colors.red = colors.danger;
             colors.yellow = colors.warning;
 

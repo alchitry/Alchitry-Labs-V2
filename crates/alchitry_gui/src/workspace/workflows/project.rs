@@ -586,7 +586,7 @@ impl WorkspaceShell {
         let target_path = doc.path;
         self.open_confirmation_dialog(
             title,
-            ConfirmationPrompt::new(message, confirm_label, "Cancel"),
+            ConfirmationPrompt::new(message, confirm_label, "Cancel").destructive(),
             window,
             cx,
             move |shell, confirmed, window, cx| {

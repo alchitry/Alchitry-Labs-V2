@@ -39,6 +39,9 @@ pub(crate) struct DefinitionTarget {
 }
 
 enum AnalysisRequest {
+    Refresh {
+        sequence: u64,
+    },
     Update {
         file: FileId,
         path: PathBuf,
@@ -126,6 +129,14 @@ impl AnalysisController {
             .lock()
             .map(|diagnostics| diagnostics.clone())
             .unwrap_or_default()
+    }
+
+    pub fn refresh_diagnostics(&self) -> Result<u64, String> {
+        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sender
+            .send(AnalysisRequest::Refresh { sequence })
+            .map_err(|error| error.to_string())?;
+        Ok(sequence)
     }
 
     pub fn update_document(
@@ -223,6 +234,20 @@ fn run_worker(
 ) {
     while let Ok(request) = receiver.recv() {
         match request {
+            AnalysisRequest::Refresh {
+                sequence: request_sequence,
+            } => {
+                let latest_diagnostics = workspace.diagnostics();
+                if let Ok(mut current) = diagnostics.lock() {
+                    *current = latest_diagnostics.clone();
+                }
+                let _ = events.send_blocking(AnalysisEvent {
+                    generation,
+                    sequence: request_sequence,
+                    diagnostics: latest_diagnostics,
+                    error: None,
+                });
+            }
             AnalysisRequest::Update {
                 file,
                 path,
@@ -391,5 +416,8 @@ mod tests {
                 .unwrap()
                 .is_ok()
         );
+
+        let refresh_sequence = controller.refresh_diagnostics().unwrap();
+        assert_eq!(refresh_sequence, sequence + 1);
     }
 }

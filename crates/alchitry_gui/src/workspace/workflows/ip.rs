@@ -412,7 +412,7 @@ impl WorkspaceShell {
         let project_revision = self.project_revision;
         self.open_confirmation_dialog(
             title,
-            ConfirmationPrompt::new(message, confirm_label, "Cancel"),
+            ConfirmationPrompt::new(message, confirm_label, "Cancel").destructive(),
             window,
             cx,
             move |shell, confirmed, window, cx| {

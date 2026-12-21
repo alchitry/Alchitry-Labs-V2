@@ -30,7 +30,7 @@ pub fn detect_sv_bench_top(bench: &Path, text: &str) -> Result<String, String> {
         &[],
         &SvOptions {
             lint: false,
-            known_modules: Vec::new(),
+            ..SvOptions::default()
         },
     );
     let portless: Vec<String> = analysis
