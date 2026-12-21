@@ -6316,3 +6316,77 @@ fn next_and_previous_tab_shortcuts_cycle_tabs_and_are_customizable(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn scrolling_large_file_with_minimap_stays_fast_and_skips_unrelated_panels(
+    cx: &mut TestAppContext,
+) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let mut source =
+        String::from("module alchitry_top (input clk, output led[8]) {\n    always {\n");
+    for line in 0..2_000 {
+        source.push_str(&format!(
+            "        sig value_{line:04}[8] = 8h{:02X} // comment for line {line:04}\n",
+            line & 0xff
+        ));
+    }
+    source.push_str("        led = 8b0\n    }\n}\n");
+    fs::write(&top_path, &source).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (editor, project_panel, output_panel) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            let shell_ref = shell.read(cx);
+            (
+                shell_ref.editor_panels[0].panel.read(cx).editor.clone(),
+                shell_ref.project_panel.clone(),
+                shell_ref.output_panel.clone(),
+            )
+        })
+        .unwrap();
+
+    // Warm the initial frame and first tiles (without `refresh()`, matching real frames).
+    let (project_before, output_before) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            (
+                project_panel.read(cx).render_count(),
+                output_panel.read(cx).render_count(),
+            )
+        })
+        .unwrap();
+
+    let frames = 60usize;
+    let start = std::time::Instant::now();
+    for frame in 1..=frames {
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_scroll_y_f64(-(frame as f64) * 35.0, cx);
+            });
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+    let elapsed = start.elapsed();
+
+    let (project_after, output_after) = cx
+        .update_window(window_handle.into(), |_, _, cx| {
+            (
+                project_panel.read(cx).render_count(),
+                output_panel.read(cx).render_count(),
+            )
+        })
+        .unwrap();
+
+    assert_eq!(project_after, project_before);
+    assert_eq!(output_after, output_before);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "60 scroll frames took too long: {elapsed:?}"
+    );
+}

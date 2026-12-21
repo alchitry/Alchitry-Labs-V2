@@ -43,6 +43,11 @@ use super::{
     symbol_hover::{PanelHoverProvider, SymbolHover},
 };
 
+struct CachedMinimapMarkers {
+    palette: (Hsla, Hsla, Hsla),
+    markers: Rc<Vec<(usize, Hsla)>>,
+}
+
 pub(crate) struct EditorTabPanel {
     pub(crate) shared: SharedWorkspace,
     pub(crate) file: FileId,
@@ -51,6 +56,9 @@ pub(crate) struct EditorTabPanel {
     smooth_scroll: SmoothEditorScroll,
     pub(crate) hover_scroll: SmoothScrollHandle,
     minimap_state: Rc<RefCell<MinimapState>>,
+    last_scrollbar_style: Option<ScrollbarStyle>,
+    cached_char_advance: Option<(SharedString, Pixels, f64)>,
+    cached_markers: Option<CachedMinimapMarkers>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
     overview_marks: Vec<OverviewRulerDecoration>,
@@ -297,6 +305,9 @@ impl EditorTabPanel {
             smooth_scroll,
             hover_scroll: SmoothScrollHandle::default(),
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
+            last_scrollbar_style: None,
+            cached_char_advance: None,
+            cached_markers: None,
             gutter_decorations,
             overview_decorations,
             overview_marks: Vec::new(),
@@ -471,6 +482,7 @@ impl EditorTabPanel {
         self.overview_marks = overview_marks;
         self.sync_overview_ruler(cx);
         *self.line_severities.borrow_mut() = line_severities.clone();
+        self.cached_markers = None;
         if line_severities.is_empty() {
             self.line_decorations.clear(cx);
         } else {
@@ -746,11 +758,14 @@ impl Render for EditorTabPanel {
         self.synchronize_view(window, cx);
         self.update_bracket_highlights(cx);
         let scrollbar_style = self.shared.editor_scrollbar.get();
-        let scrollbar_renderer =
-            (scrollbar_style == ScrollbarStyle::Minimap).then(horizontal_only_scrollbar_renderer);
-        self.editor.update(cx, |state, _| {
-            state.set_scrollbar_renderer(scrollbar_renderer)
-        });
+        if self.last_scrollbar_style != Some(scrollbar_style) {
+            self.last_scrollbar_style = Some(scrollbar_style);
+            let scrollbar_renderer =
+                (scrollbar_style == ScrollbarStyle::Minimap).then(horizontal_only_scrollbar_renderer);
+            self.editor.update(cx, |state, _| {
+                state.set_scrollbar_renderer(scrollbar_renderer)
+            });
+        }
         let read_only = self
             .shared
             .documents
@@ -789,27 +804,51 @@ impl Render for EditorTabPanel {
                             .collect::<Vec<_>>();
                         (text, spans)
                     });
-            let text_system = window.text_system();
-            let font_id = text_system.resolve_font(&font(mono_font_family.clone()));
-            let char_advance = f64::from(f32::from(text_system.layout_width(
-                font_id,
-                mono_font_size,
-                '0',
-            )));
+            let char_advance = match &self.cached_char_advance {
+                Some((family, size, advance))
+                    if *family == mono_font_family && *size == mono_font_size =>
+                {
+                    *advance
+                }
+                _ => {
+                    let text_system = window.text_system();
+                    let font_id = text_system.resolve_font(&font(mono_font_family.clone()));
+                    let advance = f64::from(f32::from(text_system.layout_width(
+                        font_id,
+                        mono_font_size,
+                        '0',
+                    )));
+                    self.cached_char_advance =
+                        Some((mono_font_family.clone(), mono_font_size, advance));
+                    advance
+                }
+            };
             let theme = cx.theme();
-            let markers = self
-                .line_severities
-                .borrow()
-                .iter()
-                .map(|(&line, &severity)| {
-                    let color = match severity {
-                        Severity::Error => theme.danger,
-                        Severity::Warning => theme.warning,
-                        Severity::Info => theme.info,
-                    };
-                    (line, color)
-                })
-                .collect();
+            let marker_palette = (theme.danger, theme.warning, theme.info);
+            let markers = match &self.cached_markers {
+                Some(cached) if cached.palette == marker_palette => cached.markers.clone(),
+                _ => {
+                    let built = Rc::new(
+                        self.line_severities
+                            .borrow()
+                            .iter()
+                            .map(|(&line, &severity)| {
+                                let color = match severity {
+                                    Severity::Error => marker_palette.0,
+                                    Severity::Warning => marker_palette.1,
+                                    Severity::Info => marker_palette.2,
+                                };
+                                (line, color)
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    self.cached_markers = Some(CachedMinimapMarkers {
+                        palette: marker_palette,
+                        markers: built.clone(),
+                    });
+                    built
+                }
+            };
             let panel = cx.weak_entity();
             let on_hover_change = Rc::new(move |cx: &mut App| {
                 let _ = panel.update(cx, |_, cx| cx.notify());

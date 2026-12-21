@@ -468,6 +468,9 @@ pub(crate) struct OutputPanel {
     smooth_scroll: SmoothEditorScroll,
     minimap_state: Rc<RefCell<MinimapState>>,
     minimap_revision: u64,
+    last_scrollbar_style: Option<ScrollbarStyle>,
+    cached_char_advance: Option<(SharedString, Pixels, f64)>,
+    empty_markers: Rc<Vec<(usize, Hsla)>>,
     decorations: TextDecorationCollection,
     last_decoration_colors: Option<(Hsla, Hsla)>,
     last_header_text: String,
@@ -507,6 +510,9 @@ impl OutputPanel {
             smooth_scroll,
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
             minimap_revision: 0,
+            last_scrollbar_style: None,
+            cached_char_advance: None,
+            empty_markers: Rc::new(Vec::new()),
             decorations,
             last_decoration_colors: None,
             last_header_text: String::new(),
@@ -714,11 +720,14 @@ impl Render for OutputPanel {
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.build_log_line_wrap.clone();
         let scrollbar_style = self.shared.build_log_scrollbar.get();
-        let scrollbar_renderer =
-            (scrollbar_style == ScrollbarStyle::Minimap).then(horizontal_only_scrollbar_renderer);
-        self.editor.update(cx, |state, _| {
-            state.set_scrollbar_renderer(scrollbar_renderer)
-        });
+        if self.last_scrollbar_style != Some(scrollbar_style) {
+            self.last_scrollbar_style = Some(scrollbar_style);
+            let scrollbar_renderer =
+                (scrollbar_style == ScrollbarStyle::Minimap).then(horizontal_only_scrollbar_renderer);
+            self.editor.update(cx, |state, _| {
+                state.set_scrollbar_renderer(scrollbar_renderer)
+            });
+        }
         let font_family = cx.theme().font_family.clone();
         let font_size = cx.theme().font_size;
         let (minimap, minimap_width) = if scrollbar_style == ScrollbarStyle::Minimap {
@@ -739,10 +748,21 @@ impl Render for OutputPanel {
                     (last_job_text.clone(), spans)
                 },
             );
-            let text_system = window.text_system();
-            let font_id = text_system.resolve_font(&font(font_family.clone()));
-            let char_advance =
-                f64::from(f32::from(text_system.layout_width(font_id, font_size, '0')));
+            let char_advance = match &self.cached_char_advance {
+                Some((family, size, advance))
+                    if *family == font_family && *size == font_size =>
+                {
+                    *advance
+                }
+                _ => {
+                    let text_system = window.text_system();
+                    let font_id = text_system.resolve_font(&font(font_family.clone()));
+                    let advance =
+                        f64::from(f32::from(text_system.layout_width(font_id, font_size, '0')));
+                    self.cached_char_advance = Some((font_family.clone(), font_size, advance));
+                    advance
+                }
+            };
             let panel = cx.weak_entity();
             let on_hover_change = Rc::new(move |cx: &mut App| {
                 let _ = panel.update(cx, |_, cx| cx.notify());
@@ -752,7 +772,7 @@ impl Render for OutputPanel {
                 &self.smooth_scroll,
                 source,
                 char_advance,
-                Vec::new(),
+                self.empty_markers.clone(),
                 cx.theme().background,
                 cx.theme().muted.alpha(0.28),
                 cx.theme().muted_foreground.alpha(0.25),

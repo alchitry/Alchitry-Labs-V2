@@ -382,7 +382,10 @@ impl ScrollTarget for EditorTarget {
     fn apply(&self, offset: Point<f64>, cx: &mut App) {
         if let Some(editor) = self.0.upgrade() {
             editor.update(cx, |state, cx| {
-                state.set_scroll_offset(to_px_point(offset), cx);
+                let target_x = px(offset.x as f32);
+                if state.scroll_offset().x != target_x {
+                    state.set_scroll_offset(point(target_x, px(offset.y as f32)), cx);
+                }
                 state.set_scroll_y_f64(offset.y, cx);
             });
         }

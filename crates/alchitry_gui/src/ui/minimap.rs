@@ -1,14 +1,15 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui_kit::{
-    AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Entity, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Rgba, ScrollEvent, Styled, Window,
+    AnyElement, App, Bounds, Corners, DispatchPhase, Element, ElementId, Entity, GlobalElementId,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, RenderImage, Rgba, ScrollEvent, Styled, Window,
     base::{
         Scrollbar, ScrollbarAxis,
         input::{DisplayMap, EditorScrollbarContext, EditorScrollbarRenderer, EditorState},
@@ -39,6 +40,8 @@ pub(crate) const MINIMAP_SCALE: f64 = 0.08;
 const MINIMAP_INK_TOP: f64 = 0.2;
 const MINIMAP_INK_BOTTOM: f64 = 0.8;
 const MINIMAP_INK_DENSITY: f64 = 0.55;
+const TILE_DEVICE_HEIGHT: i64 = 256;
+const TILE_CACHE_CAPACITY: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MinimapLineRun {
@@ -101,19 +104,20 @@ struct MinimapRowsKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MinimapRasterKey {
+struct MinimapTileCacheKey {
     rows_key: MinimapRowsKey,
-    visible_start: usize,
-    visible_end: usize,
-    left_bits: u64,
-    top_bits: u64,
-    width_bits: u64,
-    height_bits: u64,
+    pixel_width: u32,
     scale_factor_bits: u64,
     line_px_bits: u64,
     char_advance_bits: u64,
-    minimap_scroll_bits: u64,
     scroll_x_bits: u64,
+}
+
+#[derive(Clone)]
+struct CachedTile {
+    dev_top: i64,
+    dev_height: u32,
+    image: Option<Arc<RenderImage>>,
 }
 
 fn hsla_bits(color: Hsla) -> [u32; 4] {
@@ -133,8 +137,9 @@ pub(crate) struct MinimapState {
     cached_rows_key: Option<MinimapRowsKey>,
     cached_rows_start: usize,
     cached_rows: VecDeque<Vec<MinimapLineRun>>,
-    cached_raster_key: Option<MinimapRasterKey>,
-    cached_quads: Vec<MinimapPixelQuad>,
+    cached_tile_key: Option<MinimapTileCacheKey>,
+    tiles: HashMap<i64, CachedTile>,
+    tile_lru: VecDeque<i64>,
     dragging: Rc<Cell<bool>>,
     drag_offset: Rc<Cell<f64>>,
     hovered: Rc<Cell<bool>>,
@@ -160,13 +165,50 @@ impl MinimapState {
             self.cached_rows_key = None;
             self.cached_rows_start = 0;
             self.cached_rows.clear();
-            self.cached_raster_key = None;
-            self.cached_quads.clear();
         }
         self.source
             .as_ref()
             .cloned()
             .expect("minimap source built before use")
+    }
+
+    fn clear_tiles(&mut self, evicted: &mut Vec<Arc<RenderImage>>) {
+        for (_, tile) in self.tiles.drain() {
+            if let Some(image) = tile.image {
+                evicted.push(image);
+            }
+        }
+        self.tile_lru.clear();
+        self.cached_tile_key = None;
+    }
+
+    fn touch_tile(&mut self, tile_index: i64) {
+        self.tile_lru.retain(|&idx| idx != tile_index);
+        self.tile_lru.push_back(tile_index);
+    }
+
+    fn insert_tile(
+        &mut self,
+        tile_index: i64,
+        tile: CachedTile,
+        evicted: &mut Vec<Arc<RenderImage>>,
+    ) {
+        if let Some(old) = self.tiles.insert(tile_index, tile)
+            && let Some(image) = old.image
+        {
+            evicted.push(image);
+        }
+        self.touch_tile(tile_index);
+        while self.tiles.len() > TILE_CACHE_CAPACITY {
+            let Some(oldest) = self.tile_lru.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.tiles.remove(&oldest)
+                && let Some(image) = old.image
+            {
+                evicted.push(image);
+            }
+        }
     }
 
     fn sync_visible_rows(
@@ -251,23 +293,34 @@ impl MinimapState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ensure_rasterized(
+    fn ensure_visible_tiles(
         &mut self,
         source: &MinimapSource,
         display_map: &DisplayMap,
         use_display_map: bool,
         display_map_version: usize,
         row_count: usize,
-        visible_rows: Range<usize>,
         geometry: MinimapGeometry,
         char_advance: f64,
         scroll_x: f64,
-        left: f64,
-        top: f64,
         width: f64,
         area_height: f64,
         scale_factor: f64,
-    ) {
+        evicted: &mut Vec<Arc<RenderImage>>,
+    ) -> (u32, Vec<CachedTile>) {
+        if !scale_factor.is_finite()
+            || scale_factor <= 0.0
+            || !width.is_finite()
+            || width <= 0.0
+            || !area_height.is_finite()
+            || area_height <= 0.0
+            || geometry.line_px <= 0.0
+            || row_count == 0
+        {
+            return (0, Vec::new());
+        }
+
+        let pixel_width = (width * scale_factor).round().max(1.0) as u32;
         let rows_key = MinimapRowsKey {
             revision: source.revision,
             foreground: hsla_bits(source.foreground),
@@ -275,76 +328,129 @@ impl MinimapState {
             display_map_version,
             display_row_count: row_count,
         };
-        let raster_key = MinimapRasterKey {
+        let tile_key = MinimapTileCacheKey {
             rows_key,
-            visible_start: visible_rows.start,
-            visible_end: visible_rows.end,
-            left_bits: left.to_bits(),
-            top_bits: top.to_bits(),
-            width_bits: width.to_bits(),
-            height_bits: area_height.to_bits(),
+            pixel_width,
             scale_factor_bits: scale_factor.to_bits(),
             line_px_bits: geometry.line_px.to_bits(),
             char_advance_bits: char_advance.to_bits(),
-            minimap_scroll_bits: geometry.minimap_scroll.to_bits(),
             scroll_x_bits: scroll_x.to_bits(),
         };
-        if self.cached_raster_key == Some(raster_key) {
-            return;
+        if self.cached_tile_key != Some(tile_key) {
+            self.clear_tiles(evicted);
+            self.cached_tile_key = Some(tile_key);
         }
 
-        self.sync_visible_rows(
-            rows_key,
-            visible_rows.clone(),
-            source,
-            display_map,
-            use_display_map,
-        );
+        let total_doc_height_px =
+            ((row_count as f64 * geometry.line_px) * scale_factor).ceil().max(0.0) as i64;
+        let visible_min_y = (geometry.minimap_scroll * scale_factor).floor().max(0.0) as i64;
+        let visible_max_y = ((geometry.minimap_scroll + area_height) * scale_factor)
+            .ceil()
+            .max(0.0)
+            .min(total_doc_height_px as f64) as i64;
+        if visible_max_y <= visible_min_y {
+            return (pixel_width, Vec::new());
+        }
 
-        let row_height = geometry.line_px;
+        let first_tile = visible_min_y.div_euclid(TILE_DEVICE_HEIGHT);
+        let last_tile = (visible_max_y - 1).div_euclid(TILE_DEVICE_HEIGHT);
+        let logical_width = f64::from(pixel_width) / scale_factor;
         let inset = 3.0;
-        let content_left = left + inset;
-        let content_right = (left + width - inset).max(content_left);
-        let mut ink_rects = Vec::new();
-        if row_height > 0.0 {
-            for (offset, runs) in self.cached_rows.iter().enumerate() {
-                let row = self.cached_rows_start + offset;
-                let y = top + row as f64 * geometry.line_px - geometry.minimap_scroll;
-                for run in runs {
-                    if let Some((x, end)) = minimap_run_span(
-                        run.start,
-                        run.end,
-                        char_advance,
-                        geometry.scale,
-                        scroll_x,
-                        content_left,
-                        content_right,
-                    ) {
-                        ink_rects.push(MinimapInkRect {
-                            rect: MinimapRect {
-                                left: x,
-                                top: y + row_height * MINIMAP_INK_TOP,
-                                right: end,
-                                bottom: y + row_height * MINIMAP_INK_BOTTOM,
-                            },
-                            color: run.color,
-                        });
-                    }
-                }
+        let content_left = inset;
+        let content_right = (logical_width - inset).max(content_left);
+
+        let mut missing_tiles = Vec::new();
+        for tile_index in first_tile..=last_tile {
+            if !self.tiles.contains_key(&tile_index) {
+                missing_tiles.push(tile_index);
             }
         }
 
-        self.cached_quads = rasterize_minimap(
-            &ink_rects,
-            scale_factor,
-            MinimapRect {
-                left,
-                top,
-                right: left + width,
-                bottom: top + area_height,
-            },
-        );
-        self.cached_raster_key = Some(raster_key);
+        if !missing_tiles.is_empty() {
+            let min_tile_y = (missing_tiles[0] * TILE_DEVICE_HEIGHT) as f64 / scale_factor;
+            let max_tile_y = (((*missing_tiles.last().unwrap() + 1) * TILE_DEVICE_HEIGHT)
+                .min(total_doc_height_px)) as f64
+                / scale_factor;
+            let start_row = (min_tile_y / geometry.line_px).floor().max(0.0) as usize;
+            let end_row = (max_tile_y / geometry.line_px)
+                .ceil()
+                .min(row_count as f64) as usize;
+            let row_range = start_row.min(row_count)..end_row.max(start_row.min(row_count));
+            self.sync_visible_rows(rows_key, row_range, source, display_map, use_display_map);
+
+            let row_height = geometry.line_px;
+            let mut ink_rects = Vec::new();
+            for tile_index in missing_tiles {
+                let dev_top = tile_index * TILE_DEVICE_HEIGHT;
+                let dev_bottom = (dev_top + TILE_DEVICE_HEIGHT).min(total_doc_height_px);
+                let dev_height = (dev_bottom - dev_top).max(0) as u32;
+                if dev_height == 0 {
+                    continue;
+                }
+                let doc_top = dev_top as f64 / scale_factor;
+                let doc_bottom = dev_bottom as f64 / scale_factor;
+                let tile_start_row = (doc_top / row_height).floor().max(0.0) as usize;
+                let tile_end_row = (doc_bottom / row_height)
+                    .ceil()
+                    .min(row_count as f64) as usize;
+
+                ink_rects.clear();
+                let cached_end = self.cached_rows_start + self.cached_rows.len();
+                let clamped_start = tile_start_row.max(self.cached_rows_start);
+                let clamped_end = tile_end_row.min(cached_end);
+                for row in clamped_start..clamped_end {
+                    let y = row as f64 * row_height;
+                    let runs = &self.cached_rows[row - self.cached_rows_start];
+                    for run in runs {
+                        if let Some((x, end)) = minimap_run_span(
+                            run.start,
+                            run.end,
+                            char_advance,
+                            geometry.scale,
+                            scroll_x,
+                            content_left,
+                            content_right,
+                        ) {
+                            ink_rects.push(MinimapInkRect {
+                                rect: MinimapRect {
+                                    left: x,
+                                    top: y + row_height * MINIMAP_INK_TOP,
+                                    right: end,
+                                    bottom: y + row_height * MINIMAP_INK_BOTTOM,
+                                },
+                                color: run.color,
+                            });
+                        }
+                    }
+                }
+
+                let image = rasterize_minimap_tile(
+                    &ink_rects,
+                    scale_factor,
+                    pixel_width,
+                    dev_top,
+                    dev_height,
+                );
+                self.insert_tile(
+                    tile_index,
+                    CachedTile {
+                        dev_top,
+                        dev_height,
+                        image,
+                    },
+                    evicted,
+                );
+            }
+        }
+
+        let mut visible = Vec::with_capacity((last_tile - first_tile + 1) as usize);
+        for tile_index in first_tile..=last_tile {
+            if let Some(tile) = self.tiles.get(&tile_index).cloned() {
+                self.touch_tile(tile_index);
+                visible.push(tile);
+            }
+        }
+        (pixel_width, visible)
     }
 }
 
@@ -529,12 +635,6 @@ struct MinimapInkRect {
     color: Hsla,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct MinimapPixelQuad {
-    rect: MinimapRect,
-    color: Hsla,
-}
-
 #[derive(Clone, Copy, Default)]
 struct MinimapPixelAccumulation {
     red: f64,
@@ -553,30 +653,27 @@ struct ClippedInkRect {
     end_x: i64,
 }
 
-fn rasterize_minimap(
+fn rasterize_minimap_bgra(
     rects: &[MinimapInkRect],
     scale_factor: f64,
-    clip: MinimapRect,
-) -> Vec<MinimapPixelQuad> {
-    if !scale_factor.is_finite()
-        || scale_factor <= 0.0
-        || ![clip.left, clip.top, clip.right, clip.bottom]
-            .into_iter()
-            .all(f64::is_finite)
-        || clip.right <= clip.left
-        || clip.bottom <= clip.top
-    {
-        return Vec::new();
+    pixel_width: u32,
+    dev_top: i64,
+    dev_height: u32,
+) -> Option<Vec<u8>> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 || pixel_width == 0 || dev_height == 0 {
+        return None;
     }
 
-    let min_x = (clip.left * scale_factor).floor() as i64;
-    let max_x = (clip.right * scale_factor).ceil() as i64;
-    let min_y = (clip.top * scale_factor).floor() as i64;
-    let max_y = (clip.bottom * scale_factor).ceil() as i64;
-    let pixel_width = (max_x - min_x) as usize;
-    if pixel_width == 0 || max_y <= min_y {
-        return Vec::new();
-    }
+    let min_x = 0i64;
+    let max_x = i64::from(pixel_width);
+    let min_y = dev_top;
+    let max_y = dev_top + i64::from(dev_height);
+    let clip = MinimapRect {
+        left: 0.0,
+        top: min_y as f64 / scale_factor,
+        right: max_x as f64 / scale_factor,
+        bottom: max_y as f64 / scale_factor,
+    };
 
     let mut clipped_rects = Vec::with_capacity(rects.len());
     let mut sorted = true;
@@ -620,17 +717,20 @@ fn rasterize_minimap(
     }
 
     if clipped_rects.is_empty() {
-        return Vec::new();
+        return None;
     }
     if !sorted {
         clipped_rects.sort_by_key(|item| item.first_y);
     }
 
-    let mut quads = Vec::new();
-    let mut pixels = vec![MinimapPixelAccumulation::default(); pixel_width];
+    let width = pixel_width as usize;
+    let height = dev_height as usize;
+    let mut bgra = vec![0u8; width * height * 4];
+    let mut pixels = vec![MinimapPixelAccumulation::default(); width];
     let mut active: Vec<usize> = Vec::new();
     let mut next_rect = 0usize;
     let mut pixel_y = min_y;
+    let mut any_ink = false;
 
     while pixel_y < max_y {
         if active.is_empty() {
@@ -655,7 +755,7 @@ fn rasterize_minimap(
 
         let pixel_top = pixel_y as f64 / scale_factor;
         let pixel_bottom = (pixel_y + 1) as f64 / scale_factor;
-        let mut min_touched = pixel_width;
+        let mut min_touched = width;
         let mut max_touched = 0usize;
 
         for &rect_idx in &active {
@@ -672,8 +772,8 @@ fn rasterize_minimap(
             let r = f64::from(color.r);
             let g = f64::from(color.g);
             let b = f64::from(color.b);
-            let start_col = (item.first_x - min_x) as usize;
-            let end_col = (item.end_x - min_x) as usize;
+            let start_col = item.first_x as usize;
+            let end_col = item.end_x as usize;
             min_touched = min_touched.min(start_col);
             max_touched = max_touched.max(end_col);
 
@@ -689,7 +789,7 @@ fn rasterize_minimap(
                 let coverage =
                     ((overlap_right - overlap_left) * scale_factor * y_coverage).clamp(0.0, 1.0);
                 let weight = coverage * alpha_clamped;
-                let pixel = &mut pixels[(pixel_x - min_x) as usize];
+                let pixel = &mut pixels[pixel_x as usize];
                 pixel.red += r * weight;
                 pixel.green += g * weight;
                 pixel.blue += b * weight;
@@ -699,66 +799,28 @@ fn rasterize_minimap(
         }
 
         if min_touched < max_touched {
-            let mut run_start: Option<usize> = None;
-            let mut run_key: [u8; 4] = [0; 4];
-            let mut run_color = Hsla::default();
-
+            let row_offset = ((pixel_y - min_y) as usize) * width * 4;
             for (offset, slot) in pixels[min_touched..max_touched].iter_mut().enumerate() {
-                let index = min_touched + offset;
                 let pixel = std::mem::take(slot);
-                let current = if pixel.alpha > 0.0 {
-                    let alpha = (pixel.coverage.min(1.0)
-                        * (pixel.alpha / pixel.coverage)
-                        * MINIMAP_INK_DENSITY)
-                        .clamp(0.0, 1.0);
-                    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    Some([
-                        channel(pixel.red / pixel.alpha),
-                        channel(pixel.green / pixel.alpha),
-                        channel(pixel.blue / pixel.alpha),
-                        channel(alpha),
-                    ])
-                } else {
-                    None
-                };
-
-                if let Some(start) = run_start
-                    && current != Some(run_key)
-                {
-                    quads.push(MinimapPixelQuad {
-                        rect: MinimapRect {
-                            left: (min_x + start as i64) as f64 / scale_factor,
-                            top: pixel_top,
-                            right: (min_x + index as i64) as f64 / scale_factor,
-                            bottom: pixel_bottom,
-                        },
-                        color: run_color,
-                    });
-                    run_start = None;
+                if pixel.alpha <= 0.0 {
+                    continue;
                 }
-                if run_start.is_none()
-                    && let Some(key) = current
-                {
-                    run_start = Some(index);
-                    run_key = key;
-                    run_color = Hsla::from(Rgba {
-                        r: f32::from(key[0]) / 255.0,
-                        g: f32::from(key[1]) / 255.0,
-                        b: f32::from(key[2]) / 255.0,
-                        a: f32::from(key[3]) / 255.0,
-                    });
+                let alpha = (pixel.coverage.min(1.0)
+                    * (pixel.alpha / pixel.coverage)
+                    * MINIMAP_INK_DENSITY)
+                    .clamp(0.0, 1.0);
+                let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let a = channel(alpha);
+                if a == 0 {
+                    continue;
                 }
-            }
-            if let Some(start) = run_start {
-                quads.push(MinimapPixelQuad {
-                    rect: MinimapRect {
-                        left: (min_x + start as i64) as f64 / scale_factor,
-                        top: pixel_top,
-                        right: (min_x + max_touched as i64) as f64 / scale_factor,
-                        bottom: pixel_bottom,
-                    },
-                    color: run_color,
-                });
+                any_ink = true;
+                let dst = row_offset + (min_touched + offset) * 4;
+                // RenderImage stores straight (un-premultiplied) BGRA8 pixels.
+                bgra[dst] = channel(pixel.blue / pixel.alpha);
+                bgra[dst + 1] = channel(pixel.green / pixel.alpha);
+                bgra[dst + 2] = channel(pixel.red / pixel.alpha);
+                bgra[dst + 3] = a;
             }
         }
 
@@ -767,7 +829,19 @@ fn rasterize_minimap(
         pixel_y = next_y;
     }
 
-    quads
+    any_ink.then_some(bgra)
+}
+
+fn rasterize_minimap_tile(
+    rects: &[MinimapInkRect],
+    scale_factor: f64,
+    pixel_width: u32,
+    dev_top: i64,
+    dev_height: u32,
+) -> Option<Arc<RenderImage>> {
+    let bgra = rasterize_minimap_bgra(rects, scale_factor, pixel_width, dev_top, dev_height)?;
+    let buffer = image::RgbaImage::from_raw(pixel_width, dev_height, bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -857,7 +931,7 @@ pub(crate) struct Minimap {
     smooth: SmoothEditorScroll,
     source: Rc<MinimapSource>,
     char_advance: f64,
-    markers: Vec<(usize, Hsla)>,
+    markers: Rc<Vec<(usize, Hsla)>>,
     background: Hsla,
     track: Hsla,
     thumb: Hsla,
@@ -874,7 +948,7 @@ impl Minimap {
         smooth: &SmoothEditorScroll,
         source: Rc<MinimapSource>,
         char_advance: f64,
-        markers: Vec<(usize, Hsla)>,
+        markers: Rc<Vec<(usize, Hsla)>>,
         background: Hsla,
         track: Hsla,
         thumb: Hsla,
@@ -957,7 +1031,8 @@ impl Element for Minimap {
         let width = f64::from(f32::from(bounds.size.width));
         let scale_factor = f64::from(window.scale_factor());
 
-        let (geometry, marker_rows) = {
+        let mut evicted_images = Vec::new();
+        let (geometry, pixel_width, visible_tiles, marker_rows) = {
             let editor_state = self.editor.read(cx);
             let line_height = f64::from(f32::from(
                 editor_state
@@ -985,42 +1060,47 @@ impl Element for Minimap {
             } else {
                 self.source.line_ranges.len()
             };
-            let visible_rows = geometry.visible_rows(row_count);
-            self.state.borrow_mut().ensure_rasterized(
+            let (pixel_width, visible_tiles) = self.state.borrow_mut().ensure_visible_tiles(
                 &self.source,
                 display_map,
                 use_display_map,
                 display_map.version(),
                 row_count,
-                visible_rows.clone(),
                 geometry,
                 self.char_advance,
                 scroll_x,
-                left,
-                top,
                 width,
                 area_height,
                 scale_factor,
+                &mut evicted_images,
             );
-            let buffer_line_count = display_map.buffer_line_count();
-            let marker_rows = self
-                .markers
-                .iter()
-                .filter_map(|&(line, color)| {
-                    let row = if use_display_map {
-                        if line < buffer_line_count {
-                            display_map.buffer_line_to_display_row(line)
+            let marker_rows = if self.markers.is_empty() {
+                Vec::new()
+            } else {
+                let visible_rows = geometry.visible_rows(row_count);
+                let buffer_line_count = display_map.buffer_line_count();
+                self.markers
+                    .iter()
+                    .filter_map(|&(line, color)| {
+                        let row = if use_display_map {
+                            if line < buffer_line_count {
+                                display_map.buffer_line_to_display_row(line)
+                            } else {
+                                row_count.saturating_sub(1)
+                            }
                         } else {
-                            row_count.saturating_sub(1)
-                        }
-                    } else {
-                        line.min(row_count.saturating_sub(1))
-                    };
-                    visible_rows.contains(&row).then_some((row, color))
-                })
-                .collect::<Vec<_>>();
-            (geometry, marker_rows)
+                            line.min(row_count.saturating_sub(1))
+                        };
+                        visible_rows.contains(&row).then_some((row, color))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (geometry, pixel_width, visible_tiles, marker_rows)
         };
+
+        for evicted in evicted_images {
+            let _ = window.drop_image(evicted);
+        }
 
         window.paint_quad(fill(bounds, self.background));
         if geometry.slider.is_some() {
@@ -1034,19 +1114,29 @@ impl Element for Minimap {
         }
 
         let row_height = geometry.line_px;
-        {
-            let state = self.state.borrow();
-            for quad in &state.cached_quads {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(quad.rect.left as f32), px(quad.rect.top as f32)),
-                        size(
-                            px((quad.rect.right - quad.rect.left) as f32),
-                            px((quad.rect.bottom - quad.rect.top) as f32),
-                        ),
+        if pixel_width > 0 && scale_factor > 0.0 {
+            let tile_logical_width = f64::from(pixel_width) / scale_factor;
+            for tile in visible_tiles {
+                let Some(image) = tile.image else {
+                    continue;
+                };
+                let tile_doc_top = tile.dev_top as f64 / scale_factor;
+                let tile_logical_height = f64::from(tile.dev_height) / scale_factor;
+                let tile_bounds = Bounds::new(
+                    point(
+                        bounds.left(),
+                        px((top + tile_doc_top - geometry.minimap_scroll) as f32),
                     ),
-                    quad.color,
-                ));
+                    size(px(tile_logical_width as f32), px(tile_logical_height as f32)),
+                );
+                let _ = window.paint_image(
+                    bounds,
+                    tile_bounds,
+                    Corners::default(),
+                    image,
+                    0,
+                    false,
+                );
             }
         }
         for (row, color) in marker_rows {
@@ -1168,7 +1258,7 @@ mod tests {
 
     use super::{
         MINIMAP_INK_DENSITY, MINIMAP_SCALE, MinimapGeometry, MinimapInkRect, MinimapRect,
-        build_minimap_model, minimap_run_span, rasterize_minimap,
+        build_minimap_model, minimap_run_span, rasterize_minimap_bgra,
     };
 
     fn ink_rect(
@@ -1189,94 +1279,107 @@ mod tests {
         }
     }
 
-    fn minimap_clip(left: f64, top: f64, right: f64, bottom: f64) -> MinimapRect {
-        MinimapRect {
-            left,
-            top,
-            right,
-            bottom,
-        }
+    fn pixel_at(bgra: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [bgra[idx], bgra[idx + 1], bgra[idx + 2], bgra[idx + 3]]
     }
 
     #[test]
     fn rasterizer_applies_density_to_a_full_device_pixel() {
-        let quads = rasterize_minimap(
+        let bgra = rasterize_minimap_bgra(
             &[ink_rect(0.0, 0.0, 1.0, 1.0, hsla(0.0, 1.0, 0.5, 1.0))],
             1.0,
-            minimap_clip(0.0, 0.0, 1.0, 1.0),
-        );
+            1,
+            0,
+            1,
+        )
+        .unwrap();
 
-        assert_eq!(quads.len(), 1);
-        assert_eq!(quads[0].rect, minimap_clip(0.0, 0.0, 1.0, 1.0));
-        assert!((f64::from(quads[0].color.to_rgb().a) - MINIMAP_INK_DENSITY).abs() < 0.005);
+        let [b, g, r, a] = pixel_at(&bgra, 1, 0, 0);
+        assert_eq!((r, g, b), (255, 0, 0));
+        assert!((f64::from(a) / 255.0 - MINIMAP_INK_DENSITY).abs() < 0.005);
     }
 
     #[test]
-    fn rasterizer_merges_adjacent_columns_with_the_same_quantized_color() {
-        let quads = rasterize_minimap(
+    fn rasterizer_fills_adjacent_columns_with_identical_color() {
+        let bgra = rasterize_minimap_bgra(
             &[ink_rect(0.0, 0.0, 2.0, 1.0, hsla(0.0, 1.0, 0.5, 1.0))],
             1.0,
-            minimap_clip(0.0, 0.0, 2.0, 1.0),
-        );
+            2,
+            0,
+            1,
+        )
+        .unwrap();
 
-        assert_eq!(quads.len(), 1);
-        assert_eq!(quads[0].rect, minimap_clip(0.0, 0.0, 2.0, 1.0));
+        assert_eq!(pixel_at(&bgra, 2, 0, 0), pixel_at(&bgra, 2, 1, 0));
+        assert!(pixel_at(&bgra, 2, 0, 0)[3] > 0);
     }
 
     #[test]
     fn rasterizer_softens_a_half_pixel_wide_run() {
-        let quads = rasterize_minimap(
+        let bgra = rasterize_minimap_bgra(
             &[ink_rect(0.0, 0.0, 0.5, 1.0, hsla(0.0, 1.0, 0.5, 1.0))],
             1.0,
-            minimap_clip(0.0, 0.0, 1.0, 1.0),
-        );
+            1,
+            0,
+            1,
+        )
+        .unwrap();
 
-        assert_eq!(quads.len(), 1);
-        assert_eq!(quads[0].rect, minimap_clip(0.0, 0.0, 1.0, 1.0));
-        assert!((f64::from(quads[0].color.to_rgb().a) - MINIMAP_INK_DENSITY / 2.0).abs() < 0.005);
+        let [_, _, _, a] = pixel_at(&bgra, 1, 0, 0);
+        assert!((f64::from(a) / 255.0 - MINIMAP_INK_DENSITY / 2.0).abs() < 0.005);
     }
 
     #[test]
-    fn rasterizer_aligns_quads_to_device_pixels_at_high_dpi() {
-        let quads = rasterize_minimap(
+    fn rasterizer_aligns_pixels_at_high_dpi() {
+        let bgra = rasterize_minimap_bgra(
             &[ink_rect(0.5, 1.0, 1.0, 1.5, hsla(0.0, 1.0, 0.5, 1.0))],
             2.0,
-            minimap_clip(0.0, 0.0, 2.0, 2.0),
-        );
+            4,
+            0,
+            4,
+        )
+        .unwrap();
 
-        assert_eq!(quads.len(), 1);
-        assert_eq!(quads[0].rect, minimap_clip(0.5, 1.0, 1.0, 1.5));
+        assert_eq!(pixel_at(&bgra, 4, 0, 2)[3], 0);
+        assert!(pixel_at(&bgra, 4, 1, 2)[3] > 0);
+        assert_eq!(pixel_at(&bgra, 4, 2, 2)[3], 0);
+        assert_eq!(pixel_at(&bgra, 4, 1, 1)[3], 0);
+        assert_eq!(pixel_at(&bgra, 4, 1, 3)[3], 0);
     }
 
     #[test]
     fn rasterizer_mixes_overlapping_colors_and_caps_coverage() {
-        let quads = rasterize_minimap(
+        let bgra = rasterize_minimap_bgra(
             &[
                 ink_rect(0.0, 0.0, 1.0, 1.0, hsla(0.0, 1.0, 0.5, 1.0)),
                 ink_rect(0.0, 0.0, 1.0, 1.0, hsla(2.0 / 3.0, 1.0, 0.5, 1.0)),
             ],
             1.0,
-            minimap_clip(0.0, 0.0, 1.0, 1.0),
-        );
+            1,
+            0,
+            1,
+        )
+        .unwrap();
 
-        assert_eq!(quads.len(), 1);
-        let color = quads[0].color.to_rgb();
-        assert!((color.r - 0.5).abs() < 0.01);
-        assert!((color.b - 0.5).abs() < 0.01);
-        assert!((f64::from(color.a) - MINIMAP_INK_DENSITY).abs() < 0.005);
+        let [b, _, r, a] = pixel_at(&bgra, 1, 0, 0);
+        assert!((f64::from(r) / 255.0 - 0.5).abs() < 0.01);
+        assert!((f64::from(b) / 255.0 - 0.5).abs() < 0.01);
+        assert!((f64::from(a) / 255.0 - MINIMAP_INK_DENSITY).abs() < 0.005);
     }
 
     #[test]
-    fn rasterizer_returns_no_quads_for_empty_input_or_zero_scale() {
-        let clip = minimap_clip(0.0, 0.0, 1.0, 1.0);
-        assert!(rasterize_minimap(&[], 1.0, clip).is_empty());
+    fn rasterizer_returns_none_for_empty_input_or_zero_scale() {
+        assert!(rasterize_minimap_bgra(&[], 1.0, 1, 0, 1).is_none());
         assert!(
-            rasterize_minimap(
+            rasterize_minimap_bgra(
                 &[ink_rect(0.0, 0.0, 1.0, 1.0, hsla(0.0, 1.0, 0.5, 1.0))],
                 0.0,
-                clip,
+                1,
+                0,
+                1,
             )
-            .is_empty()
+            .is_none()
         );
     }
 
@@ -1415,23 +1518,27 @@ mod tests {
 
     #[test]
     fn rasterizer_handles_unsorted_rects_and_stays_fast_for_dense_hidpi_minimap() {
-        let unsorted = rasterize_minimap(
+        let unsorted = rasterize_minimap_bgra(
             &[
                 ink_rect(0.0, 5.0, 2.0, 6.0, hsla(0.3, 0.8, 0.5, 1.0)),
                 ink_rect(0.0, 1.0, 2.0, 2.0, hsla(0.0, 0.8, 0.5, 1.0)),
                 ink_rect(1.0, 1.0, 3.0, 2.0, hsla(0.6, 0.8, 0.5, 1.0)),
             ],
             1.0,
-            minimap_clip(0.0, 0.0, 4.0, 8.0),
+            4,
+            0,
+            8,
         );
-        let sorted = rasterize_minimap(
+        let sorted = rasterize_minimap_bgra(
             &[
                 ink_rect(0.0, 1.0, 2.0, 2.0, hsla(0.0, 0.8, 0.5, 1.0)),
                 ink_rect(1.0, 1.0, 3.0, 2.0, hsla(0.6, 0.8, 0.5, 1.0)),
                 ink_rect(0.0, 5.0, 2.0, 6.0, hsla(0.3, 0.8, 0.5, 1.0)),
             ],
             1.0,
-            minimap_clip(0.0, 0.0, 4.0, 8.0),
+            4,
+            0,
+            8,
         );
         assert_eq!(unsorted, sorted);
 
@@ -1453,13 +1560,71 @@ mod tests {
             }
         }
         let start = std::time::Instant::now();
-        let quads = rasterize_minimap(&dense, 2.0, minimap_clip(0.0, 0.0, 90.0, 800.0));
+        let tile = rasterize_minimap_bgra(&dense, 2.0, 180, 0, 256);
         let elapsed = start.elapsed();
-        assert!(!quads.is_empty());
+        assert!(tile.is_some());
         assert!(
             elapsed < std::time::Duration::from_millis(250),
-            "rasterizing dense HiDPI minimap took too long: {elapsed:?}"
+            "rasterizing dense HiDPI minimap tile took too long: {elapsed:?}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn vertical_scrolling_reuses_cached_minimap_tiles(cx: &mut gpui_kit::TestAppContext) {
+        let mut text = String::new();
+        for i in 0..1_200 {
+            text.push_str(&format!("sig line_{i:04} = 8hAA;\n"));
+        }
+        let fg = hsla(0.0, 0.0, 1.0, 1.0);
+        let source = super::MinimapSource::new(1, text.clone(), Vec::new(), fg);
+        cx.update(|cx| {
+            let mut map = gpui_kit::base::input::DisplayMap::new(
+                gpui_kit::font("Ubuntu Mono"),
+                gpui_kit::px(20.0),
+                None,
+            );
+            let rope = gpui_kit::base::input::Rope::from(text.as_str());
+            map.set_text(&rope, cx);
+            let row_count = map.display_row_count();
+            let mut state = super::MinimapState::default();
+            let mut evicted = Vec::new();
+            let geom0 = MinimapGeometry::new(400.0, MINIMAP_SCALE, 30.0, row_count as f64 * 30.0, 400.0, 0.0);
+            let (_, tiles0) = state.ensure_visible_tiles(
+                &source,
+                &map,
+                true,
+                map.version(),
+                row_count,
+                geom0,
+                10.0,
+                0.0,
+                100.0,
+                400.0,
+                2.0,
+                &mut evicted,
+            );
+            assert!(!tiles0.is_empty());
+            let first_id = tiles0[0].image.as_ref().unwrap().id;
+
+            // Scrolling slightly in document space must reuse the exact same RenderImage tile.
+            let geom1 = MinimapGeometry::new(400.0, MINIMAP_SCALE, 30.0, row_count as f64 * 30.0, 400.0, -300.0);
+            let (_, tiles1) = state.ensure_visible_tiles(
+                &source,
+                &map,
+                true,
+                map.version(),
+                row_count,
+                geom1,
+                10.0,
+                0.0,
+                100.0,
+                400.0,
+                2.0,
+                &mut evicted,
+            );
+            assert_eq!(tiles1[0].image.as_ref().unwrap().id, first_id);
+            assert!(evicted.is_empty());
+        });
     }
 
     #[gpui_kit::test]

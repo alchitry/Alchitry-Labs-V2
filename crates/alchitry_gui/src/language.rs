@@ -86,9 +86,10 @@ fn styles_from_tokens(
     let end = range.end.min(source_len).max(start);
     let mut styles = Vec::new();
     let mut cursor = start;
-    for (token, kind) in tokens
+    let first = tokens.partition_point(|(token, _)| token.end <= start);
+    for (token, kind) in tokens[first..]
         .iter()
-        .filter(|(token, _)| token.end > start && token.start < end)
+        .take_while(|(token, _)| token.start < end)
     {
         let token_start = token.start.max(start);
         let token_end = token.end.min(end);

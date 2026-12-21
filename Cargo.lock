@@ -299,6 +299,7 @@ dependencies = [
  "dirs 7.0.0",
  "gpui-base",
  "gpui-kit",
+ "image",
  "lsp-types",
  "lucid_syntax",
  "rfd",
