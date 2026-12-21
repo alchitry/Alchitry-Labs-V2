@@ -242,22 +242,28 @@ pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCor
                 Ok(relative.to_string_lossy().replace('\\', "/"))
             };
             let xci_path = relative_path(xci)?;
-            let stub_reference = match stub {
-                Some(stub) => serde_json::json!({
-                    "type": "DiskFile",
-                    "path": relative_path(stub)?
-                }),
+            let mut core = serde_json::Map::new();
+            core.insert("name".to_owned(), Value::String(name.clone()));
+            match stub {
+                Some(stub) => {
+                    core.insert(
+                        "stub".to_owned(),
+                        serde_json::json!({
+                            "type": "DiskFile",
+                            "path": relative_path(stub)?
+                        }),
+                    );
+                }
                 None => {
                     scan.missing_stub.push(name.clone());
-                    Value::Null
                 }
-            };
-            scan.found.push(name.clone());
-            cores.push(serde_json::json!({
-                "name": name,
-                "stub": stub_reference,
-                "files": [{"type": "DiskFile", "path": xci_path}]
-            }));
+            }
+            core.insert(
+                "files".to_owned(),
+                serde_json::json!([{"type": "DiskFile", "path": xci_path}]),
+            );
+            scan.found.push(name);
+            cores.push(Value::Object(core));
         }
     }
 
@@ -377,6 +383,63 @@ pub fn rename_project_file(
         return Err(error);
     }
     Ok(new_target)
+}
+
+pub fn delete_project_ip_core(project_path: impl AsRef<Path>, core_name: &str) -> io::Result<()> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = project_path
+        .parent()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Project file has no parent directory.",
+            )
+        })?
+        .canonicalize()?;
+
+    let mut json = read_project_json(&project_path)?;
+    let project = project_data_mut(&mut json)?;
+    let Some(cores) = project.get_mut("ipCores").and_then(Value::as_array_mut) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("IP core \"{core_name}\" is not registered in this project."),
+        ));
+    };
+    let original_len = cores.len();
+    cores.retain(|core| core.get("name").and_then(Value::as_str) != Some(core_name));
+    if cores.len() == original_len {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("IP core \"{core_name}\" is not registered in this project."),
+        ));
+    }
+
+    write_project_json(&project_path, &json)?;
+
+    if is_safe_ip_core_dir_name(core_name) {
+        let relative = Path::new("cores").join(core_name);
+        if ensure_no_symlink_parents(&project_root, &relative).is_ok() {
+            let core_dir = project_root.join(&relative);
+            if let Ok(metadata) = fs::symlink_metadata(&core_dir)
+                && metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+            {
+                fs::remove_dir_all(&core_dir)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_ip_core_dir_name(name: &str) -> bool {
+    if name.is_empty()
+        || matches!(name, "managed_ip_project" | ".Xil" | "ip_user_files")
+        || name.contains(['/', '\\'])
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 pub fn delete_project_file(

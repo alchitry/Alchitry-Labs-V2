@@ -1,11 +1,13 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path},
     rc::Rc,
 };
 
+use alchitry_boards::FpgaFamily;
 use alchitry_diagnostics::{FileId, Severity};
+use alchitry_library::mig_project;
 use alchitry_project::{FileRole, Language, ProjectFileInfo};
 use gpui_kit::{
     base::TestSupportExt,
@@ -30,7 +32,17 @@ use super::{
 
 actions!(
     alchitry_project_tree,
-    [OpenContextFile, RenameContextFile, DeleteContextFile]
+    [
+        OpenContextFile,
+        RenameContextFile,
+        DeleteContextFile,
+        RegenerateContextIpCore,
+        DeleteContextIpCore,
+        RegenerateAllIpCores,
+        SyncIpCores,
+        OpenVivadoIpCatalog,
+        GenerateMigCore
+    ]
 );
 
 pub(crate) struct ProjectPanel {
@@ -40,6 +52,7 @@ pub(crate) struct ProjectPanel {
     pub(crate) scroll: SmoothScrollHandle,
     tree_state: TreeViewState,
     context_target_file: Rc<Cell<Option<FileId>>>,
+    context_target_ip_core: Rc<RefCell<Option<String>>>,
     #[cfg(test)]
     render_count: Cell<usize>,
 }
@@ -57,6 +70,7 @@ impl ProjectPanel {
             scroll: SmoothScrollHandle::default(),
             tree_state: TreeViewState::default(),
             context_target_file: Rc::new(Cell::new(None)),
+            context_target_ip_core: Rc::new(RefCell::new(None)),
             #[cfg(test)]
             render_count: Cell::new(0),
         }
@@ -168,6 +182,8 @@ enum TreeNode {
         key: String,
         name: String,
         stub: Option<FileNodeData>,
+        has_xci: bool,
+        status_note: Option<&'static str>,
     },
 }
 
@@ -349,10 +365,22 @@ fn build_project_tree(session: &crate::project::ProjectSession) -> TreeNode {
         cores.sort_by(|left, right| left.1.name.cmp(&right.1.name));
         let ip_children = cores
             .into_iter()
-            .map(|(index, core)| TreeNode::IpCore {
-                key: format!("ip:{index}:{}", core.name),
-                name: core.name.clone(),
-                stub: core.stub.and_then(|id| ip_stubs.get(&id).cloned()),
+            .map(|(index, core)| {
+                let stub = core.stub.and_then(|id| ip_stubs.get(&id).cloned());
+                let has_xci = core.xci.as_ref().is_some_and(|path| path.is_file());
+                let status_note = match (has_xci, stub.is_some()) {
+                    (false, false) => Some("(missing XCI & stub)"),
+                    (true, false) => Some("(missing stub)"),
+                    (false, true) => Some("(missing XCI)"),
+                    (true, true) => None,
+                };
+                TreeNode::IpCore {
+                    key: format!("ip:{index}:{}", core.name),
+                    name: core.name.clone(),
+                    stub,
+                    has_xci,
+                    status_note,
+                }
             })
             .collect();
         root_children.push(TreeNode::Folder {
@@ -451,7 +479,9 @@ impl ProjectPanel {
             } => {
                 let text_color = cx.theme().foreground;
                 let category_copy = *category;
+                let is_ip_group = key == "group:IpCores";
                 let action_context = self.focus_handle.clone();
+                let shared = self.shared.clone();
                 let toggle_key = key.clone();
                 let item =
                     TreeItem::branch(key.clone(), format!("project-folder-{key}"), name.clone())
@@ -468,7 +498,46 @@ impl ProjectPanel {
                             }),
                         )
                         .context_menu(move |menu| {
-                            build_new_file_menu(menu, category_copy, action_context.clone())
+                            if is_ip_group {
+                                let (is_artix7, has_regenerable, supports_mig) = shared
+                                    .session
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|session| {
+                                        let board = session.info.board;
+                                        let is_artix7 = board.is_some_and(|board| {
+                                            board.family() == FpgaFamily::Artix7
+                                        });
+                                        let has_regenerable =
+                                            session.info.ip_cores.iter().any(|core| {
+                                                core.xci.as_ref().is_some_and(|path| path.is_file())
+                                            });
+                                        let supports_mig =
+                                            board.is_some_and(|board| mig_project(board).is_some());
+                                        (is_artix7, has_regenerable, supports_mig)
+                                    })
+                                    .unwrap_or((false, false, false));
+                                menu.action_context(action_context.clone())
+                                    .menu_with_enable(
+                                        "Regenerate All IP Cores",
+                                        Box::new(RegenerateAllIpCores),
+                                        is_artix7 && has_regenerable,
+                                    )
+                                    .menu("Sync IP Cores from Disk", Box::new(SyncIpCores))
+                                    .separator()
+                                    .menu_with_enable(
+                                        "Vivado IP Catalog",
+                                        Box::new(OpenVivadoIpCatalog),
+                                        is_artix7,
+                                    )
+                                    .menu_with_enable(
+                                        "Generate MIG Core (DDR)",
+                                        Box::new(GenerateMigCore),
+                                        is_artix7 && supports_mig,
+                                    )
+                            } else {
+                                build_new_file_menu(menu, category_copy, action_context.clone())
+                            }
                         });
                 let item = if *is_root { item.no_icon() } else { item };
                 if let Some(subtitle) = subtitle {
@@ -554,10 +623,24 @@ impl ProjectPanel {
                         .menu("New Python Testbench…", Box::new(NewPythonTestbench))
                 })
             }
-            TreeNode::IpCore { key, name, stub } => {
-                let text_color = cx.theme().foreground;
-                if let Some(stub_file) = stub {
-                    let action_context = self.focus_handle.clone();
+            TreeNode::IpCore {
+                key,
+                name,
+                stub,
+                has_xci,
+                status_note,
+            } => {
+                let text_color = if status_note.is_some() {
+                    cx.theme().danger
+                } else {
+                    cx.theme().foreground
+                };
+                let target_ip_cell = self.context_target_ip_core.clone();
+                let action_context = self.focus_handle.clone();
+                let shared = self.shared.clone();
+                let core_name = name.clone();
+                let has_xci = *has_xci;
+                let item = if let Some(stub_file) = stub {
                     let toggle_key = key.clone();
                     TreeItem::branch(key.clone(), format!("project-ip-core-{key}"), name.clone())
                         .icon(IconName::Cpu)
@@ -571,16 +654,48 @@ impl ProjectPanel {
                             active_file,
                             cx,
                         )])
-                        .context_menu(move |menu| {
-                            build_new_file_menu(menu, None, action_context.clone())
-                        })
                 } else {
                     TreeItem::leaf(key.clone(), format!("project-ip-core-{key}"), name.clone())
                         .icon(IconName::Cpu)
                         .text_color(text_color)
-                }
+                };
+                let item = if let Some(note) = status_note {
+                    item.secondary_label(*note, cx.theme().danger)
+                } else {
+                    item
+                };
+                item.context_menu(move |menu| {
+                    *target_ip_cell.borrow_mut() = Some(core_name.clone());
+                    let is_artix7 = shared
+                        .session
+                        .borrow()
+                        .as_ref()
+                        .and_then(|session| session.info.board)
+                        .is_some_and(|board| board.family() == FpgaFamily::Artix7);
+                    menu.action_context(action_context.clone())
+                        .menu_with_enable(
+                            "Regenerate IP Core",
+                            Box::new(RegenerateContextIpCore),
+                            is_artix7 && has_xci,
+                        )
+                        .menu("Delete IP Core…", Box::new(DeleteContextIpCore))
+                        .separator()
+                        .menu("Sync IP Cores from Disk", Box::new(SyncIpCores))
+                })
             }
         }
+    }
+
+    fn defer_shell(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut WorkspaceShell, &mut Window, &mut Context<WorkspaceShell>) + 'static,
+    ) {
+        let shell = self.shell.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| action(shell, window, cx));
+        });
     }
 
     fn tree_state_mut(&mut self) -> &mut TreeViewState {
@@ -662,24 +777,62 @@ impl Render for ProjectPanel {
             .on_action(cx.listener(|this, _: &OpenContextFile, window, cx| {
                 if let Some(id) = this.context_target_file.get() {
                     *this.shared.active_file.borrow_mut() = Some(id);
-                    let _ = this.shell.update(cx, |shell, cx| {
+                    this.defer_shell(window, cx, move |shell, window, cx| {
                         shell.open_file(id, window, cx);
                     });
                 }
             }))
             .on_action(cx.listener(|this, _: &RenameContextFile, window, cx| {
                 if let Some(id) = this.context_target_file.get() {
-                    let _ = this.shell.update(cx, |shell, cx| {
+                    this.defer_shell(window, cx, move |shell, window, cx| {
                         shell.start_rename_file(id, window, cx);
                     });
                 }
             }))
             .on_action(cx.listener(|this, _: &DeleteContextFile, window, cx| {
                 if let Some(id) = this.context_target_file.get() {
-                    let _ = this.shell.update(cx, |shell, cx| {
+                    this.defer_shell(window, cx, move |shell, window, cx| {
                         shell.request_delete_file(id, window, cx);
                     });
                 }
+            }))
+            .on_action(
+                cx.listener(|this, _: &RegenerateContextIpCore, window, cx| {
+                    let target = this.context_target_ip_core.borrow().clone();
+                    if let Some(name) = target {
+                        this.defer_shell(window, cx, move |shell, window, cx| {
+                            shell.regenerate_ip_core(&name, window, cx);
+                        });
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &DeleteContextIpCore, window, cx| {
+                let target = this.context_target_ip_core.borrow().clone();
+                if let Some(name) = target {
+                    this.defer_shell(window, cx, move |shell, window, cx| {
+                        shell.request_delete_ip_core(name, window, cx);
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RegenerateAllIpCores, window, cx| {
+                this.defer_shell(window, cx, |shell, window, cx| {
+                    shell.regenerate_all_ip_cores(window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &SyncIpCores, window, cx| {
+                this.defer_shell(window, cx, |shell, window, cx| {
+                    shell.sync_ip_cores(window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &OpenVivadoIpCatalog, window, cx| {
+                this.defer_shell(window, cx, |shell, window, cx| {
+                    shell.open_vivado_ip_catalog(window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &GenerateMigCore, window, cx| {
+                this.defer_shell(window, cx, |shell, window, cx| {
+                    shell.request_mig_core(window, cx);
+                });
             }))
             .child(scroll_area)
             .vertical_scrollbar(self.scroll.scroll_handle())

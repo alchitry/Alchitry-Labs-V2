@@ -28,6 +28,8 @@ pub(crate) use editor::code_gutter_style;
 pub(crate) use editor::{DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel};
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;
+#[cfg(test)]
+pub(crate) use project_panel::SyncIpCores;
 pub(crate) use serial_terminal::SerialTerminalPanel;
 pub(crate) use shared::{BuildState, SharedWorkspace};
 pub(crate) use shell::{WorkspaceShell, run};

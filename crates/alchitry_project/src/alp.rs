@@ -230,6 +230,7 @@ impl Workspace {
                 let core_range = string_value_range(&text, &name);
                 let stub = core
                     .get("stub")
+                    .filter(|stub| !stub.is_null())
                     .and_then(|stub| {
                         self.load_reference(stub, base, FileRole::IpStub, index, &text, alp_file)
                     })

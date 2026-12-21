@@ -591,7 +591,7 @@ impl WorkspaceShell {
         self.refresh_project_with_changes(window, cx, newly_created, None, None);
     }
 
-    fn refresh_project_with_changes(
+    pub(super) fn refresh_project_with_changes(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

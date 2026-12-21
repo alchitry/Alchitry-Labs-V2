@@ -6103,3 +6103,131 @@ fn editor_search_bar_supports_case_whole_word_and_regex_toggles(cx: &mut TestApp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn broken_ip_core_can_be_synced_or_deleted_to_clear_errors(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new();
+    let project_dir = directory.0.join("Hello RAM Test");
+    fs::create_dir_all(project_dir.join("source")).unwrap();
+    fs::create_dir_all(project_dir.join("constraint")).unwrap();
+    fs::create_dir_all(project_dir.join("cores/mig_7series_0")).unwrap();
+    fs::write(
+        project_dir.join("source/alchitry_top.luc"),
+        "module alchitry_top (input clk, output led) {\n    always {\n        led = clk\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("constraint/pins.acf"),
+        "pin clk C11;\npin led K13;\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("cores/mig_7series_0/mig_7series_0.xci"),
+        "<ipxact:component/>",
+    )
+    .unwrap();
+    let alp_path = project_dir.join("Hello RAM Test.alp");
+    fs::write(
+        &alp_path,
+        r#"{
+  "project": {
+    "type": "V1.3",
+    "projectName": "Hello RAM Test",
+    "board": "Alchitry Au V2 (35T)",
+    "sourceFiles": [
+      { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true }
+    ],
+    "constraintFiles": [
+      { "file": { "type": "DiskFile", "path": "constraint/pins.acf" } }
+    ],
+    "ipCores": [
+      {
+        "name": "mig_7series_0",
+        "stub": null,
+        "files": [ { "type": "DiskFile", "path": "cores/mig_7series_0/mig_7series_0.xci" } ]
+      }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, alp_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let diagnostics = shell.read(cx).shared.diagnostics.borrow().clone();
+        assert!(
+            diagnostics.iter().any(|d| d.code == "P0010"),
+            "expected missing stub diagnostic: {diagnostics:#?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| !d.message.contains("DiskFile is missing its path")),
+            "null stub should not emit DiskFile missing path: {diagnostics:#?}"
+        );
+        assert!(
+            window
+                .try_find("project-ip-core-ip:0:mig_7series_0")
+                .is_some(),
+            "broken IP core without stub should still appear in the Project panel"
+        );
+
+        // If a stub appears on disk (e.g. regenerated), dispatching SyncIpCores on
+        // ProjectPanel resolves the error without double-leasing ProjectPanel.
+        fs::write(
+            project_dir.join("cores/mig_7series_0/mig_7series_0_stub.v"),
+            "module mig_7series_0(); endmodule\n",
+        )
+        .unwrap();
+        let project_focus = shell.read(cx).project_panel.read(cx).focus_handle(cx);
+        window.focus(&project_focus, cx);
+        window.dispatch_action(Box::new(crate::workspace::SyncIpCores), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let diagnostics_after_sync = shell.read(cx).shared.diagnostics.borrow().clone();
+        assert!(
+            diagnostics_after_sync.iter().all(|d| d.code != "P0010"),
+            "syncing should register the stub and clear P0010: {diagnostics_after_sync:#?}"
+        );
+
+        // Deleting the IP core removes it from the project, tree, and disk.
+        shell.update(cx, |shell, cx| {
+            shell.delete_ip_core_now(
+                alp_path.clone(),
+                "mig_7series_0".to_owned(),
+                None,
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(!project_dir.join("cores/mig_7series_0").exists());
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .info
+                .ip_cores
+                .is_empty()
+        );
+        assert!(
+            window
+                .try_find("project-ip-core-ip:0:mig_7series_0")
+                .is_none()
+        );
+    })
+    .unwrap();
+}

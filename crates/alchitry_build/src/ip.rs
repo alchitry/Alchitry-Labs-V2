@@ -22,15 +22,19 @@ pub fn ip_regeneration_script(board: Board, cores_dir: &Path, xci_files: &[PathB
         board.fpga_part(),
     );
 
+    script.push_str(
+        "foreach ip_file [get_files -quiet -all -filter {FILE_TYPE == IP}] {\n    if {![file exists $ip_file]} {\n        catch { remove_files $ip_file }\n    }\n}\nset target_xci_files [list]\n",
+    );
+
     for xci in xci_files {
         let xci = tcl(xci);
         script.push_str(&format!(
-            "if {{[llength [get_files -quiet -all [list {xci}]]] == 0}} {{\n    add_files -norecurse [list {xci}]\n}}\n"
+            "if {{[llength [get_files -quiet -all [list {xci}]]] == 0}} {{\n    add_files -norecurse [list {xci}]\n}}\nlappend target_xci_files [file normalize {xci}]\n"
         ));
     }
 
     script.push_str(
-        "set ip_cores [get_ips -quiet -all]\nforeach ip $ip_cores {\n    if {[get_property IS_LOCKED $ip]} { upgrade_ip $ip }\n    reset_target all $ip\n    generate_target all $ip\n}\nforeach ip $ip_cores {\n    set ip_name [get_property NAME $ip]\n    set run_name [format \"%s_synth_1\" $ip_name]\n    if {[llength [get_runs -quiet $run_name]] == 0} { create_ip_run $ip }\n    reset_run $run_name\n    launch_runs $run_name\n    wait_on_run $run_name\n    if {![string equal [get_property PROGRESS [get_runs $run_name]] \"100%\"]} { error \"Out-of-context synthesis failed for $ip_name\" }\n}\nclose_project\n",
+        "set ip_cores [list]\nforeach ip [get_ips -quiet -all] {\n    if {[llength $target_xci_files] == 0 || [lsearch -exact $target_xci_files [file normalize [get_property IP_FILE $ip]]] >= 0} {\n        lappend ip_cores $ip\n    }\n}\nforeach ip $ip_cores {\n    if {[get_property IS_LOCKED $ip]} { upgrade_ip $ip }\n    reset_target all $ip\n    generate_target all $ip\n}\nforeach ip $ip_cores {\n    set ip_name [get_property NAME $ip]\n    set run_name [format \"%s_synth_1\" $ip_name]\n    if {[llength [get_runs -quiet $run_name]] == 0} { create_ip_run $ip }\n    reset_run $run_name\n    launch_runs $run_name\n    wait_on_run $run_name\n    if {![string equal [get_property PROGRESS [get_runs $run_name]] \"100%\"]} { error \"Out-of-context synthesis failed for $ip_name\" }\n}\nclose_project\n",
     );
     script
 }
@@ -57,11 +61,11 @@ pub fn mig_core_script(board: Board, cores_dir: &Path) -> String {
     let ip_static_directory = cores_dir.join("ip_user_files").join("ipstatic");
     let managed_directory = cores_dir.join("managed_ip_project");
     format!(
-        "open_project {}\nset_property PART {{{}}} [current_project]\ncreate_ip -name mig_7series -vendor xilinx.com -library ip -module_name mig_7series_0 -dir {}\nset_property -dict [list CONFIG.XML_INPUT_FILE {{../managed_ip_project/mig.prj}} CONFIG.RESET_BOARD_INTERFACE {{Custom}} CONFIG.MIG_DONT_TOUCH_PARAM {{Custom}} CONFIG.BOARD_MIG_PARAM {{Custom}}] [get_ips mig_7series_0]\nset xci_file {}\ngenerate_target all [get_files $xci_file]\ncatch {{ config_ip_cache -export [get_ips -all mig_7series_0] }}\nexport_ip_user_files -of_objects [get_files $xci_file] -no_script -sync -force -quiet\ncreate_ip_run [get_files -of_objects [get_fileset sources_1] $xci_file]\nlaunch_runs -jobs 16 mig_7series_0_synth_1\nwait_on_run mig_7series_0_synth_1\nexport_simulation -of_objects [get_files $xci_file] -directory {} -ip_user_files_dir {} -ipstatic_source_dir {} -lib_map_path [list {{modelsim={}/managed_ip_project/managed_ip_project.cache/compile_simlib/modelsim}} {{questa={}/managed_ip_project/managed_ip_project.cache/compile_simlib/questa}} {{ies={}/managed_ip_project/managed_ip_project.cache/compile_simlib/ies}} {{xcelium={}/managed_ip_project/managed_ip_project.cache/compile_simlib/xcelium}} {{vcs={}/managed_ip_project/managed_ip_project.cache/compile_simlib/vcs}} {{riviera={}/managed_ip_project/managed_ip_project.cache/compile_simlib/riviera}}] -use_ip_compiled_libs -force -quiet\nclose_project\n",
+        "open_project {}\nset_property PART {{{}}} [current_project]\nset xci_file {}\nset existing_mig [get_files -quiet -all [list $xci_file]]\nif {{[llength $existing_mig] > 0}} {{\n    catch {{ remove_files $existing_mig }}\n}}\ncreate_ip -name mig_7series -vendor xilinx.com -library ip -module_name mig_7series_0 -dir {}\nset_property -dict [list CONFIG.XML_INPUT_FILE {{../managed_ip_project/mig.prj}} CONFIG.RESET_BOARD_INTERFACE {{Custom}} CONFIG.MIG_DONT_TOUCH_PARAM {{Custom}} CONFIG.BOARD_MIG_PARAM {{Custom}}] [get_ips mig_7series_0]\ngenerate_target all [get_files [list $xci_file]]\ncatch {{ config_ip_cache -export [get_ips -all mig_7series_0] }}\nexport_ip_user_files -of_objects [get_files [list $xci_file]] -no_script -sync -force -quiet\ncreate_ip_run [get_files -of_objects [get_fileset sources_1] [list $xci_file]]\nlaunch_runs -jobs 16 mig_7series_0_synth_1\nwait_on_run mig_7series_0_synth_1\nif {{![string equal [get_property PROGRESS [get_runs mig_7series_0_synth_1]] \"100%\"]}} {{ error \"Out-of-context synthesis failed for mig_7series_0\" }}\nexport_simulation -of_objects [get_files [list $xci_file]] -directory {} -ip_user_files_dir {} -ipstatic_source_dir {} -lib_map_path [list {{modelsim={}/managed_ip_project.cache/compile_simlib/modelsim}} {{questa={}/managed_ip_project.cache/compile_simlib/questa}} {{ies={}/managed_ip_project.cache/compile_simlib/ies}} {{xcelium={}/managed_ip_project.cache/compile_simlib/xcelium}} {{vcs={}/managed_ip_project.cache/compile_simlib/vcs}} {{riviera={}/managed_ip_project.cache/compile_simlib/riviera}}] -use_ip_compiled_libs -force -quiet\nclose_project\n",
         tcl(&ip_project_file(cores_dir)),
         board.fpga_part(),
-        tcl(cores_dir),
         tcl(&xci_file),
+        tcl(cores_dir),
         tcl(&simulation_directory),
         tcl(&ip_user_files_directory),
         tcl(&ip_static_directory),
@@ -145,16 +149,22 @@ pub fn generate_mig_core(
         )?;
     }
 
+    let mig_dir = cores_dir.join("mig_7series_0");
+    let mig_dir_existed = mig_dir.exists();
     let script_path = cores_dir.join("mig_ip.tcl");
     fs::write(&script_path, mig_core_script(board, &cores_dir))?;
-    run_vivado_script(
+    let result = run_vivado_script(
         &vivado,
         &script_path,
         &cores_dir,
         "Vivado MIG core generation",
         cancelled,
         &mut output,
-    )
+    );
+    if result.is_err() && !mig_dir_existed && mig_dir.is_dir() {
+        let _ = fs::remove_dir_all(&mig_dir);
+    }
+    result
 }
 
 fn ensure_vivado_board(board: Board) -> Result<(), BuildError> {
@@ -276,6 +286,33 @@ mod tests {
         assert!(script.contains("/project/cores/mig_7series_0/mig_7series_0.xci"));
         assert!(script.contains("launch_runs -jobs 16 mig_7series_0_synth_1"));
         assert!(script.contains("wait_on_run mig_7series_0_synth_1"));
+        assert!(
+            script.contains("managed_ip_project/managed_ip_project.cache/compile_simlib/modelsim")
+        );
+        assert!(!script.contains("managed_ip_project/managed_ip_project/managed_ip_project.cache"));
+    }
+
+    #[test]
+    fn mig_script_quotes_xci_file_as_single_tcl_list_item_for_paths_with_spaces() {
+        let cores_dir = Path::new("/home/justin/alchitry/Hello RAM Test/cores");
+        let script = mig_core_script(Board::AuV2T35, cores_dir);
+
+        assert!(script.contains("set xci_file {/home/justin/alchitry/Hello RAM Test/cores/mig_7series_0/mig_7series_0.xci}"));
+        assert!(script.contains("set existing_mig [get_files -quiet -all [list $xci_file]]"));
+        assert!(script.contains("catch { remove_files $existing_mig }"));
+        assert!(script.contains("generate_target all [get_files [list $xci_file]]"));
+        assert!(script.contains(
+            "export_ip_user_files -of_objects [get_files [list $xci_file]] -no_script -sync -force -quiet"
+        ));
+        assert!(script.contains(
+            "create_ip_run [get_files -of_objects [get_fileset sources_1] [list $xci_file]]"
+        ));
+        assert!(script.contains("export_simulation -of_objects [get_files [list $xci_file]]"));
+        assert!(!script.contains("[get_files $xci_file]"));
+        assert!(!script.contains("[get_files -of_objects [get_fileset sources_1] $xci_file]"));
+        assert!(script.contains(
+            "{modelsim=/home/justin/alchitry/Hello RAM Test/cores/managed_ip_project/managed_ip_project.cache/compile_simlib/modelsim}"
+        ));
     }
 
     #[test]
@@ -299,6 +336,8 @@ mod tests {
         assert!(script.contains("create_ip_run $ip"));
         assert!(script.contains("launch_runs $run_name"));
         assert!(script.contains("wait_on_run $run_name"));
+        assert!(script.contains("if {![file exists $ip_file]}"));
+        assert!(script.contains("lappend target_xci_files [file normalize"));
         assert!(script.contains("close_project"));
     }
 }
