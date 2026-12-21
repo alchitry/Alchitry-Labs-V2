@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::{
     services::document::DocumentModel,
     services::project::{DocumentOverlay, ProjectSession},
-    ui::AlchitryDialogOptions,
+    ui::{AlchitryDialogOptions, ConfirmationPrompt},
 };
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_diagnostics::FileId;
@@ -14,7 +14,7 @@ use alchitry_project::{
     save_project_as,
 };
 use gpui_kit::{Context, Focusable as _, Size, Window, px};
-use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
+use rfd::AsyncFileDialog;
 
 use crate::windows::{
     new_file::{NewFileDialog, NewFileDialogDefaults},
@@ -569,35 +569,32 @@ impl WorkspaceShell {
         let project_root = project_path.parent();
         let deletes_from_disk =
             !doc.read_only && project_root.is_some_and(|root| doc.path.starts_with(root));
-        let prompt = if deletes_from_disk {
-            format!("Delete `{file_name}` from the project and disk?")
+        let (title, message, confirm_label) = if deletes_from_disk {
+            (
+                "Delete project file",
+                format!("Delete `{file_name}` from the project and disk?"),
+                "Delete",
+            )
         } else {
-            format!("Remove `{file_name}` from the project?")
+            (
+                "Remove project file",
+                format!("Remove `{file_name}` from the project?"),
+                "Remove",
+            )
         };
-        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
-            return;
-        };
+        let project_revision = self.project_revision;
         let target_path = doc.path;
-        cx.spawn_in(window, async move |this, cx| {
-            let result = AsyncMessageDialog::new()
-                .set_level(MessageLevel::Warning)
-                .set_title("Delete project file")
-                .set_description(prompt)
-                .set_buttons(MessageButtons::YesNo)
-                .show()
-                .await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                if !shell.dialog_is_current(dialog_id, project_revision) {
-                    return;
+        self.open_confirmation_dialog(
+            title,
+            ConfirmationPrompt::new(message, confirm_label, "Cancel"),
+            window,
+            cx,
+            move |shell, confirmed, window, cx| {
+                if shell.project_revision == project_revision && confirmed {
+                    shell.delete_project_file_path(project_path, target_path, window, cx);
                 }
-                shell.finish_dialog(dialog_id);
-                if result != MessageDialogResult::Yes {
-                    return;
-                }
-                shell.delete_project_file_path(project_path, target_path, window, cx);
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(crate) fn delete_project_file_path(

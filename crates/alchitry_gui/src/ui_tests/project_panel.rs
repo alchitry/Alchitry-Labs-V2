@@ -493,3 +493,85 @@ fn project_tree_nested_expansion_keeps_parent_stationary_and_uses_full_width(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn delete_project_file_uses_alchitry_confirmation_dialog(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let helper_path = directory.0.join("project/source/helper.luc");
+    create_project_file(
+        &project_path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let helper_id = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            let helper_id = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path == helper_path)
+                .unwrap()
+                .id;
+            shell.update(cx, |shell, cx| {
+                shell.request_delete_file(helper_id, window, cx);
+            });
+            helper_id
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Cancelling leaves the file intact on disk and in the project.
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("delete file confirmation dialog should open");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(helper_path.exists());
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+
+    // Confirming deletes the file from disk and removes it from the project.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.request_delete_file(helper_id, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("delete file confirmation dialog should re-open");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!helper_path.exists());
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .all(|doc| doc.path != helper_path)
+        );
+    });
+}

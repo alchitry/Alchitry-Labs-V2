@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use alchitry_boards::FpgaFamily;
 use alchitry_project::{delete_project_ip_core, sync_project_ip_cores};
 use gpui_kit::{Context, Window};
-use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use crate::services::jobs::JobHandle;
 use crate::ui::ConfirmationPrompt;
@@ -397,34 +396,31 @@ impl WorkspaceShell {
         let deletes_from_disk = project_path
             .parent()
             .is_some_and(|root| root.join("cores").join(&core_name).is_dir());
-        let prompt = if deletes_from_disk {
-            format!("Delete IP core `{core_name}` from the project and disk?")
+        let (title, message, confirm_label) = if deletes_from_disk {
+            (
+                "Delete IP core",
+                format!("Delete IP core `{core_name}` from the project and disk?"),
+                "Delete",
+            )
         } else {
-            format!("Remove IP core `{core_name}` from the project?")
+            (
+                "Remove IP core",
+                format!("Remove IP core `{core_name}` from the project?"),
+                "Remove",
+            )
         };
-        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
-            return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let result = AsyncMessageDialog::new()
-                .set_level(MessageLevel::Warning)
-                .set_title("Delete IP core")
-                .set_description(prompt)
-                .set_buttons(MessageButtons::YesNo)
-                .show()
-                .await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                if !shell.dialog_is_current(dialog_id, project_revision) {
-                    return;
+        let project_revision = self.project_revision;
+        self.open_confirmation_dialog(
+            title,
+            ConfirmationPrompt::new(message, confirm_label, "Cancel"),
+            window,
+            cx,
+            move |shell, confirmed, window, cx| {
+                if shell.project_revision == project_revision && confirmed {
+                    shell.delete_ip_core_now(project_path, core_name, stub_path, window, cx);
                 }
-                shell.finish_dialog(dialog_id);
-                if result != MessageDialogResult::Yes {
-                    return;
-                }
-                shell.delete_ip_core_now(project_path, core_name, stub_path, window, cx);
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(crate) fn delete_ip_core_now(

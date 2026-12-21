@@ -1,8 +1,8 @@
 use alchitry_boards::{BOARDS, Board, FpgaFamily};
 use alchitry_project::set_project_board;
 use gpui_kit::{Context, Window};
-use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
+use crate::ui::ConfirmationPrompt;
 use crate::windows::component_library::installed_catalog_components;
 
 use crate::services::jobs::JobHandle;
@@ -133,31 +133,25 @@ impl WorkspaceShell {
             return;
         }
 
-        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
-            return;
-        };
+        let project_revision = self.project_revision;
         let names = ip_names.join(", ");
-        cx.spawn_in(window, async move |this, cx| {
-            let result = AsyncMessageDialog::new()
-                .set_level(MessageLevel::Warning)
-                .set_title("Regenerate IP cores?")
-                .set_description(format!(
+        self.open_confirmation_dialog(
+            "Regenerate IP cores?",
+            ConfirmationPrompt::new(
+                format!(
                     "This project has IP cores ({names}). Changing to {board} will regenerate all IP cores with Vivado. Continue?"
-                ))
-                .set_buttons(MessageButtons::OkCancel)
-                .show()
-                .await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                if !shell.dialog_is_current(dialog_id, project_revision) {
-                    return;
-                }
-                shell.finish_dialog(dialog_id);
-                if result == MessageDialogResult::Ok {
+                ),
+                "Regenerate",
+                "Cancel",
+            ),
+            window,
+            cx,
+            move |shell, confirmed, window, cx| {
+                if shell.project_revision == project_revision && confirmed {
                     shell.apply_board(board, true, window, cx);
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn apply_board(

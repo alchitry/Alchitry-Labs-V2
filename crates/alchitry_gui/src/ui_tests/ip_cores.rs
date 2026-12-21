@@ -487,7 +487,10 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
             let (xci_file, xci_path) = {
                 let session = shell.read(cx).shared.session.borrow();
                 let core = &session.as_ref().unwrap().info.ip_cores[0];
-                (core.xci_file.expect("xci file id"), core.xci.clone().unwrap())
+                (
+                    core.xci_file.expect("xci file id"),
+                    core.xci.clone().unwrap(),
+                )
             };
 
             let problems = shell.read(cx).summary_panel.read(cx).problems();
@@ -574,6 +577,171 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
                 || status.contains("missing-vivado")
                 || status.contains("Vivado"),
             "expected regeneration job to start after confirming, got status: {status}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn board_change_and_ip_core_deletion_use_alchitry_confirmation_dialogs(cx: &mut TestAppContext) {
+    use alchitry_boards::Board;
+    use alchitry_project::set_project_board;
+
+    let (directory, alp_path) = super::support::project();
+    set_project_board(&alp_path, Board::Au).unwrap();
+    let project_dir = alp_path.parent().unwrap();
+    fs::create_dir_all(project_dir.join("cores/clk_wiz_0")).unwrap();
+    fs::write(
+        project_dir.join("cores/clk_wiz_0/clk_wiz_0_stub.v"),
+        "module clk_wiz_0(input clk_in1, output clk_out1); endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("cores/clk_wiz_0/clk_wiz_0.xci"),
+        r#"{"ip_inst":{"project_parameters":{"PART":[{"value":"xc7a35tftg256-1"}]}}}"#,
+    )
+    .unwrap();
+    let mut alp: serde_json::Value = serde_json::from_slice(&fs::read(&alp_path).unwrap()).unwrap();
+    alp["project"]["ipCores"] = serde_json::json!([
+        {
+            "name": "clk_wiz_0",
+            "stub": { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0_stub.v" },
+            "files": [
+                { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0.xci" }
+            ]
+        }
+    ]);
+    fs::write(&alp_path, serde_json::to_vec_pretty(&alp).unwrap()).unwrap();
+
+    let settings_file = directory.0.join("gui_settings.json");
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            let mut settings = crate::services::settings::ToolSettings::default();
+            settings.vivado_path = Some(directory.0.join("missing-vivado"));
+            shell.settings_store =
+                crate::services::settings::SettingsStore::load_from(settings_file);
+            let _ = shell.settings_store.update(settings);
+            open_project_for_ui_test(shell, alp_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        window.click("status-bar-board-pill", cx);
+        window.render_frame(cx);
+        window.click("board-picker-option-au-v2-35t", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Cancelling the board change confirmation keeps the current board.
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("board change with IP cores should open an Alchitry confirmation dialog");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|session| session.info.board),
+            Some(Board::Au)
+        );
+    });
+
+    // Confirming applies the new board.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("status-bar-board-pill", cx);
+        window.render_frame(cx);
+        window.click("board-picker-option-au-v2-35t", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("board change confirmation should re-open");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|session| session.info.board),
+            Some(Board::AuV2T35)
+        );
+        // Clear any finished/failed regeneration job before testing IP core deletion.
+        shell.update(cx, |shell, _| {
+            shell.active_job = None;
+        });
+    });
+
+    // Requesting IP core deletion opens an Alchitry confirmation dialog; cancel preserves it.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.request_delete_ip_core("clk_wiz_0".to_owned(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("IP core deletion should open an Alchitry confirmation dialog");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(project_dir.join("cores/clk_wiz_0").exists());
+
+    // Confirming deletes the IP core from disk and the project.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.request_delete_ip_core("clk_wiz_0".to_owned(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("IP core deletion confirmation should re-open");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!project_dir.join("cores/clk_wiz_0").exists());
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .info
+                .ip_cores
+                .is_empty()
         );
     });
 }
