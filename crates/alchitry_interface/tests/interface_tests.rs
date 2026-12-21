@@ -7,10 +7,10 @@ use alchitry_interface::usb::ftdi::d3xx;
 use alchitry_interface::usb::ftdi::enums::FlashCommand;
 use alchitry_interface::{
     ALL_BOARDS, AlchitryFt, BitMode, Board, BoardHardwareExt, BoardLoader, D2xx, D3xx, Ftdi, Jtag,
-    JtagState, LatticeSpi, LogListener, NoopLogger, PortInterfaceType, ProgressBarHandle, Result,
-    UsbBackend, UsbUtil, create_loader, generate_eeprom, generate_eeprom_for_board,
-    generate_random_serial, has_d2xx, has_libusb, match_d2xx_description, preferred_backend,
-    preferred_backend_for, set_log_listener,
+    JtagState, LatticeSpi, LoadStage, LogListener, NoopLogger, PortInterfaceType,
+    ProgressBarHandle, Result, UsbBackend, UsbUtil, create_loader, generate_eeprom,
+    generate_eeprom_for_board, generate_random_serial, has_d2xx, has_libusb,
+    match_d2xx_description, preferred_backend, preferred_backend_for, set_log_listener,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -446,4 +446,140 @@ fn custom_log_listener_receives_messages() {
 
     let recorded = messages.lock().unwrap().clone();
     assert_eq!(recorded, vec!["hello", "ERR:oops", "OK:great"]);
+}
+
+struct StageRecorder {
+    stages: Arc<Mutex<Vec<LoadStage>>>,
+    flash_ids: Arc<Mutex<Vec<u32>>>,
+    progress_calls: Arc<Mutex<usize>>,
+}
+
+struct CountingBar {
+    calls: Arc<Mutex<usize>>,
+}
+
+impl ProgressBarHandle for CountingBar {
+    fn step(&mut self) {
+        *self.calls.lock().unwrap() += 1;
+    }
+    fn step_by(&mut self, _n: u64) {
+        *self.calls.lock().unwrap() += 1;
+    }
+    fn step_to(&mut self, _pos: u64) {
+        *self.calls.lock().unwrap() += 1;
+    }
+    fn finish(&mut self) {}
+}
+
+impl LogListener for StageRecorder {
+    fn on_message(&self, _message: &str) {}
+    fn on_error(&self, _message: &str) {}
+    fn on_success(&self, _message: &str) {}
+    fn on_stage(&self, stage: LoadStage) {
+        self.stages.lock().unwrap().push(stage);
+    }
+    fn on_flash_id(&self, id: u32) {
+        self.flash_ids.lock().unwrap().push(id);
+    }
+    fn start_progress(&self, _task_name: &str, _total: u64) -> Box<dyn ProgressBarHandle> {
+        Box::new(CountingBar {
+            calls: Arc::clone(&self.progress_calls),
+        })
+    }
+}
+
+#[test]
+fn structured_load_stages_are_emitted_for_xilinx_and_lattice() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let flash_ids = Arc::new(Mutex::new(Vec::new()));
+    let progress_calls = Arc::new(Mutex::new(0usize));
+    set_log_listener(Some(Arc::new(StageRecorder {
+        stages: Arc::clone(&stages),
+        flash_ids: Arc::clone(&flash_ids),
+        progress_calls: Arc::clone(&progress_calls),
+    })));
+
+    // 1. Xilinx RAM load
+    let (mock, _) = MockFtdi::new(|written, st| {
+        if written == [0xAA] {
+            st.read_queue.extend([0xFA, 0xAA]);
+            return;
+        }
+        if written.starts_with(&[0x39, 0x02, 0x00]) {
+            st.read_queue.extend([0x93, 0xD0, 0x62]);
+        } else if written.len() == 3 && written[0] == 0x3B {
+            st.read_queue.push_back(0x00);
+        } else if written.len() == 3 && written[0] == 0x6E {
+            if st
+                .writes
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x14])
+            {
+                st.read_queue.push_back(0x11 << 2);
+            } else if st
+                .writes
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x09])
+            {
+                st.read_queue.push_back(0x31 << 2);
+            } else {
+                st.read_queue.push_back(0x03);
+            }
+        }
+    });
+    let mut xilinx = create_loader(Board::Au, Box::new(mock)).expect("XilinxJtag init");
+    xilinx.write_bin(&[0xA5, 0x5A, 0xF0, 0x0F], false).unwrap();
+
+    assert_eq!(
+        *stages.lock().unwrap(),
+        vec![
+            LoadStage::CheckingIdcode,
+            LoadStage::LoadingRam { total_bytes: 4 },
+            LoadStage::ResettingFpga,
+        ]
+    );
+    assert!(*progress_calls.lock().unwrap() > 0);
+
+    // 2. Lattice SPI flash load
+    stages.lock().unwrap().clear();
+    let (mock_spi, _) = MockFtdi::new(|written, st| {
+        if written == [0xAA] {
+            st.read_queue.extend([0xFA, 0xAA]);
+            return;
+        }
+        if written.len() == 3 && written[0] == 0x33 {
+            st.read_queue.push_back(0xFF);
+            return;
+        }
+        if written == [FlashCommand::Jedecid.command(), 0, 0, 0] {
+            st.read_queue.extend([0x00, 0xEF, 0x40, 0x16]);
+            return;
+        }
+        if written == [FlashCommand::Rsr1.command(), 0] {
+            st.read_queue.extend([0x00, 0x00]);
+        }
+    });
+    let mut spi = LatticeSpi::init(Box::new(mock_spi)).expect("LatticeSpi init");
+    spi.write_bin(&[0x11, 0x22, 0x33, 0x44], true).unwrap();
+
+    assert_eq!(*flash_ids.lock().unwrap(), vec![0x00EF_4016]);
+    assert_eq!(
+        *stages.lock().unwrap(),
+        vec![
+            LoadStage::ReadingFlashId,
+            LoadStage::ErasingFlash {
+                sectors: Some(1),
+                sector_size_bytes: Some(0x10000),
+            },
+            LoadStage::ProgrammingFlash { total_bytes: 4 },
+            LoadStage::ResettingFpga,
+        ]
+    );
+
+    set_log_listener(None);
 }

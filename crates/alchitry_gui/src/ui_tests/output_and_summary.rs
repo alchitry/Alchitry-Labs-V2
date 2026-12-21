@@ -244,8 +244,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_region = window.find("output-region").bounds();
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         assert!(
-            (status_bounds.size.height - px(18. * 1.625)).abs() <= px(0.5),
-            "expected a 1.625rem status bar, got {status_bounds:?}"
+            (status_bounds.size.height - px(18. * 2.5)).abs() <= px(0.5),
+            "expected a 2.5rem status bar, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
@@ -296,8 +296,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         let output_region = window.find("output-region").bounds();
         assert!(
-            (status_bounds.size.height - px(18. * 1.625)).abs() <= px(0.5),
-            "expected a 1.625rem status bar after resize, got {status_bounds:?}"
+            (status_bounds.size.height - px(18. * 2.5)).abs() <= px(0.5),
+            "expected a 2.5rem status bar after resize, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),

@@ -7,21 +7,76 @@ use super::{component_library_window::installed_catalog_components, shell::Works
 use crate::jobs::JobHandle;
 
 impl WorkspaceShell {
-    pub(super) fn compatible_boards(&self) -> Vec<Board> {
+    pub(super) fn project_board_incompatibility_reason(&self, board: Board) -> Option<String> {
         let session = self.shared.session.borrow();
         let Some(session) = session.as_ref() else {
-            return Vec::new();
+            return Some("Open a project before changing boards.".to_owned());
         };
-        let installed = installed_catalog_components(&session.info);
-        let has_ip_cores = !session.info.ip_cores.is_empty();
+        let mut reasons = Vec::new();
+        if !session.info.ip_cores.is_empty() && board.family() == FpgaFamily::Ice40 {
+            let mut names = session
+                .info
+                .ip_cores
+                .iter()
+                .map(|core| core.name.as_str())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names.dedup();
+            let list = names.join(", ");
+            if names.len() == 1 {
+                reasons.push(format!(
+                    "Uses Vivado IP core ({list}), which is not supported on iCE40 boards."
+                ));
+            } else {
+                reasons.push(format!(
+                    "Uses Vivado IP cores ({list}), which are not supported on iCE40 boards."
+                ));
+            }
+        }
+        let mut incompatible_components = installed_catalog_components(&session.info)
+            .into_iter()
+            .filter(|component| !component.component.supports_board(board))
+            .map(|component| component.component.name.clone())
+            .collect::<Vec<_>>();
+        incompatible_components.sort();
+        incompatible_components.dedup();
+        if !incompatible_components.is_empty() {
+            let summary = match incompatible_components.as_slice() {
+                [only] => format!("Installed component \"{only}\" does not support {board}."),
+                [first, second] => {
+                    format!("Installed components \"{first}\" and \"{second}\" do not support {board}.")
+                }
+                [first, second, rest @ ..] => format!(
+                    "Installed components \"{first}\", \"{second}\", and {} more do not support {board}.",
+                    rest.len()
+                ),
+                [] => unreachable!(),
+            };
+            reasons.push(summary);
+        }
+        (!reasons.is_empty()).then(|| reasons.join(" "))
+    }
+
+    pub(super) fn board_switch_disabled_reason(&self, board: Board) -> Option<String> {
+        let current_board = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|session| session.info.board);
+        if self.active_job.is_some() && current_board != Some(board) {
+            return Some("Wait for the current job to finish before changing boards.".to_owned());
+        }
+        self.project_board_incompatibility_reason(board)
+    }
+
+    pub(super) fn compatible_boards(&self) -> Vec<Board> {
+        if self.shared.session.borrow().is_none() {
+            return Vec::new();
+        }
         BOARDS
             .into_iter()
-            .filter(|board| !has_ip_cores || board.family() != FpgaFamily::Ice40)
-            .filter(|board| {
-                installed
-                    .iter()
-                    .all(|component| component.component.supports_board(*board))
-            })
+            .filter(|board| self.project_board_incompatibility_reason(*board).is_none())
             .collect()
     }
 

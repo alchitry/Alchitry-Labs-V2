@@ -4,7 +4,7 @@ use alchitry_boards::Board;
 
 use crate::board::BoardHardwareExt;
 use crate::error::{InterfaceError, Result};
-use crate::log::Log;
+use crate::log::{LoadStage, Log};
 use crate::usb::board_loader::BoardLoader;
 use crate::usb::ftdi::Ftdi;
 use crate::usb::ftdi::jtag::Jtag;
@@ -80,7 +80,7 @@ impl XilinxJtag {
     }
 
     // See page 166 of UG470
-    fn load_bin(&mut self, bin_data: &[u8]) -> Result<()> {
+    fn load_bin(&mut self, bin_data: &[u8], progress_name: Option<&str>) -> Result<()> {
         let reversed: Vec<u8> = bin_data.iter().map(|&b| b.reverse_bits()).collect();
         self.jtag.ftdi_mut().usb_purge_buffers()?;
         self.jtag.set_freq(10_000_000.0)?;
@@ -95,8 +95,17 @@ impl XilinxJtag {
 
         // config/slr
         self.set_ir(Instruction::CfgIn)?;
-        self.jtag
-            .shift_dr(reversed.len() * 8, &reversed, None, |_| {})?;
+        if let Some(name) = progress_name {
+            Log::progress_bar(name, reversed.len().max(1) as u64, |bar| -> Result<()> {
+                self.jtag
+                    .shift_dr(reversed.len() * 8, &reversed, None, |offset| {
+                        bar.step_to(offset as u64);
+                    })
+            })?;
+        } else {
+            self.jtag
+                .shift_dr(reversed.len() * 8, &reversed, None, |_| {})?;
+        }
 
         // config/start
         self.jtag.navigate_to_state(JtagState::RunTestIdle)?;
@@ -130,6 +139,10 @@ impl XilinxJtag {
     }
 
     fn erase(&mut self) -> Result<()> {
+        Log::stage(LoadStage::ErasingFlash {
+            sectors: None,
+            sector_size_bytes: None,
+        });
         Log::println("Erasing entire flash...");
         self.jtag.set_freq(1_500_000.0)?;
         self.set_ir(Instruction::User1)?;
@@ -139,28 +152,37 @@ impl XilinxJtag {
     }
 
     fn load_bridge(&mut self) -> Result<()> {
-        Log::println("Loading bridge configuration...");
         let bridge_bytes = self.board.bridge_bytes().ok_or_else(|| {
             InterfaceError::Unsupported(format!(
                 "No bridge bitstream available for {}",
                 self.board.name()
             ))
         })?;
-        self.load_bin(bridge_bytes)
+        Log::stage(LoadStage::LoadingBridge {
+            total_bytes: bridge_bytes.len() as u64,
+        });
+        Log::println("Loading bridge configuration...");
+        self.load_bin(bridge_bytes, Some("Loading bridge"))
     }
 
     fn get_id_code(&mut self) -> Result<u32> {
+        Log::stage(LoadStage::ReadingFlashId);
         self.jtag.set_freq(1_500_000.0)?;
         self.set_ir(Instruction::User4)?;
         let mut id_code = [0u8; 4];
         let zeros = [0u8; 4];
         self.jtag.shift_dr(24, &zeros, Some(&mut id_code), |_| {})?;
         let id = u32::from_le_bytes(id_code);
+        Log::flash_id(id);
         Log::println(format!("Flash ID: 0x{id:08X}"));
         Ok(id)
     }
 
     fn erase_4k_sectors(&mut self, sectors: usize) -> Result<()> {
+        Log::stage(LoadStage::ErasingFlash {
+            sectors: Some(sectors),
+            sector_size_bytes: Some(4096),
+        });
         Log::println(format!("Erasing {sectors} 4KB sectors..."));
         self.jtag.set_freq(1_500_000.0)?;
         self.set_ir(Instruction::User3)?;
@@ -178,6 +200,7 @@ impl BoardLoader for XilinxJtag {
             self.get_id_code()?;
         }
         self.erase()?;
+        Log::stage(LoadStage::ResettingFpga);
         self.set_ir(Instruction::Jprogram)?;
         self.jtag.reset_state()?;
         Log::println("Done.");
@@ -185,6 +208,7 @@ impl BoardLoader for XilinxJtag {
     }
 
     fn write_bin(&mut self, bin_data: &[u8], flash: bool) -> Result<()> {
+        Log::stage(LoadStage::CheckingIdcode);
         Log::println("Checking IDCODE...");
         let id_code = self.board.id_code().ok_or_else(|| {
             InterfaceError::Unsupported(format!(
@@ -206,6 +230,9 @@ impl BoardLoader for XilinxJtag {
             self.set_ir(Instruction::User2)?;
             let mut buffer_full = vec![0u8; bin_data.len()];
             self.jtag.set_freq(1_500_000.0)?;
+            Log::stage(LoadStage::ProgrammingFlash {
+                total_bytes: bin_data.len() as u64,
+            });
             Log::progress_bar(
                 "Flashing",
                 bin_data.len().saturating_sub(1) as u64,
@@ -222,18 +249,23 @@ impl BoardLoader for XilinxJtag {
             )?;
             Log::println("");
             if let Some(overflow_index) = buffer_full.iter().position(|&b| b != 0) {
-                Log::error(format!(
+                Log::warning(format!(
                     "Flash buffer overflowed after {overflow_index} bytes!"
                 ));
             }
+            Log::stage(LoadStage::ResettingFpga);
             Log::println("Resetting FPGA...");
             std::thread::sleep(Duration::from_millis(1000));
             self.jtag.reset_state()?;
             std::thread::sleep(Duration::from_millis(100));
             self.set_ir(Instruction::Jprogram)?;
         } else {
+            Log::stage(LoadStage::LoadingRam {
+                total_bytes: bin_data.len() as u64,
+            });
             Log::println("Loading bin...");
-            self.load_bin(bin_data)?;
+            self.load_bin(bin_data, Some("Loading RAM"))?;
+            Log::stage(LoadStage::ResettingFpga);
         }
 
         self.jtag.reset_state()?;
