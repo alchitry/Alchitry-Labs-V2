@@ -306,7 +306,7 @@ impl WorkspaceShell {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        // TODO: Open Register Interface
+                                        this.open_register_interface(window, cx);
                                     },
                                 )),
                             ),

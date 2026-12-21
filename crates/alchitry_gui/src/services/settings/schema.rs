@@ -155,6 +155,7 @@ pub(crate) enum SavedTab {
         path: PathBuf,
     },
     SerialTerminal,
+    RegisterInterface,
     Simulation,
 }
 

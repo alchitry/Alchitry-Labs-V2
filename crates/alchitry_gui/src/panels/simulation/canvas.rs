@@ -9,18 +9,17 @@ use gpui_kit::{
     *,
 };
 
+use crate::ui::waveform_graph::{
+    DragPanInteraction, paint_analog_step_segments, paint_time_ruler, paint_vertical_marker,
+    pick_tick_step_ps,
+};
+
 use super::state::{SimulationModel, VisibleRow, WaveformViewport};
 
 pub(crate) const RULER_HEIGHT_PX: f32 = 28.0;
 pub(crate) const ROW_HEIGHT_PX: f32 = 26.0;
 
-#[derive(Default)]
-pub(crate) struct CanvasInteractionState {
-    dragging: bool,
-    drag_moved: bool,
-    drag_start_x: f32,
-    last_drag_x: f32,
-}
+pub(crate) type CanvasInteractionState = DragPanInteraction;
 
 pub(crate) type CanvasChangeCallback = Rc<dyn Fn(&mut App)>;
 pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App)>;
@@ -377,11 +376,7 @@ impl WaveformCanvas {
                     return;
                 }
                 let local_x = f32::from(event.position.x - bounds.origin.x);
-                let mut state = interaction.borrow_mut();
-                state.dragging = true;
-                state.drag_moved = false;
-                state.drag_start_x = local_x;
-                state.last_drag_x = local_x;
+                interaction.borrow_mut().begin(local_x);
                 cx.stop_propagation();
             });
         }
@@ -397,17 +392,9 @@ impl WaveformCanvas {
                     return;
                 }
                 let local_x = f32::from(event.position.x - bounds.origin.x);
-                let is_dragging = interaction.borrow().dragging;
-                if is_dragging {
-                    let mut state = interaction.borrow_mut();
-                    let dx = local_x - state.last_drag_x;
-                    if (local_x - state.drag_start_x).abs() > 3.5 {
-                        state.drag_moved = true;
-                    }
-                    state.last_drag_x = local_x;
-                    let moved = state.drag_moved;
-                    drop(state);
-                    if moved && dx.abs() > 0.01 {
+                if interaction.borrow().is_dragging() {
+                    let dx = interaction.borrow_mut().update(local_x);
+                    if let Some(dx) = dx {
                         sim.borrow_mut().viewport.pan_by_pixels(dx, width_px);
                         on_change(cx);
                     }
@@ -444,14 +431,9 @@ impl WaveformCanvas {
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                     return;
                 }
-                let mut state = interaction.borrow_mut();
-                if !state.dragging {
+                let Some(was_drag) = interaction.borrow_mut().end() else {
                     return;
-                }
-                let was_drag = state.drag_moved;
-                state.dragging = false;
-                state.drag_moved = false;
-                drop(state);
+                };
 
                 if was_drag {
                     return;
@@ -523,24 +505,6 @@ fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla
     }
 }
 
-fn pick_tick_step_ps(visible_span_ps: f64, width_px: f32) -> u64 {
-    let desired_ticks = (f64::from(width_px) / 115.0).max(2.0);
-    let raw_step = (visible_span_ps / desired_ticks).max(1.0);
-    let exp = raw_step.log10().floor();
-    let pow10 = 10.0_f64.powf(exp);
-    let norm = raw_step / pow10;
-    let nice = if norm <= 1.0 {
-        1.0
-    } else if norm <= 2.0 {
-        2.0
-    } else if norm <= 5.0 {
-        5.0
-    } else {
-        10.0
-    };
-    (nice * pow10).round().max(1.0) as u64
-}
-
 fn paint_ruler(
     bounds: Bounds<Pixels>,
     viewport: &WaveformViewport,
@@ -552,71 +516,20 @@ fn paint_ruler(
 ) {
     let width_px = f32::from(bounds.size.width);
     let step_ps = pick_tick_step_ps(viewport.visible_span_ps(), width_px);
-    let first_tick = ((viewport.view_start_ps.max(0.0) / step_ps as f64).floor() as u64)
-        .saturating_mul(step_ps);
-    let end_ps = viewport.view_end_ps.ceil().max(0.0) as u64;
-    let step_px = (step_ps as f64 / viewport.visible_span_ps() * f64::from(width_px)) as f32;
-    let draw_minor = step_px >= 48.0 && step_ps >= 2;
-
-    let mut t = first_tick;
-    let mut guard = 0usize;
-    while t <= end_ps && guard < 200 {
-        guard += 1;
-        let x = viewport.time_to_x(t as f64, width_px);
-        if x >= -2.0 && x <= width_px + 2.0 {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(
-                        bounds.origin.x + px(x),
-                        bounds.origin.y + px(RULER_HEIGHT_PX - 8.0),
-                    ),
-                    size(px(1.0), px(8.0)),
-                ),
-                tick_color,
-            ));
-
-            let label = SharedString::from(format_time_ps(t));
-            let run = TextRun {
-                len: label.len(),
-                font: mono_font.clone(),
-                color: text_color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window
-                .text_system()
-                .shape_line(label, px(11.0), &[run], None);
-            let label_x = (x + 4.0).min(width_px - f32::from(shaped.width()) - 2.0);
-            if label_x >= 0.0 {
-                let _ = shaped.paint(
-                    point(bounds.origin.x + px(label_x), bounds.origin.y + px(5.0)),
-                    px(13.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        }
-
-        if draw_minor {
-            let minor_x = viewport.time_to_x((t + step_ps / 2) as f64, width_px);
-            if minor_x >= 0.0 && minor_x <= width_px {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(
-                            bounds.origin.x + px(minor_x),
-                            bounds.origin.y + px(RULER_HEIGHT_PX - 4.0),
-                        ),
-                        size(px(1.0), px(4.0)),
-                    ),
-                    tick_color.alpha(0.55),
-                ));
-            }
-        }
-        t = t.saturating_add(step_ps);
-    }
+    paint_time_ruler(
+        bounds,
+        viewport.view_start_ps.max(0.0),
+        viewport.view_end_ps.max(0.0),
+        step_ps as f64,
+        RULER_HEIGHT_PX,
+        step_ps >= 2,
+        mono_font,
+        text_color,
+        tick_color,
+        |t| format_time_ps(t.round().max(0.0) as u64),
+        window,
+        cx,
+    );
 }
 
 fn paint_clock_gridlines(
@@ -653,67 +566,6 @@ fn paint_clock_gridlines(
                 color,
             ));
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_vertical_marker(
-    bounds: Bounds<Pixels>,
-    x: f32,
-    color: Hsla,
-    pill_label: Option<&str>,
-    mono_font: &Font,
-    pill_text_color: Hsla,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let width_px = f32::from(bounds.size.width);
-    window.paint_quad(fill(
-        Bounds::new(
-            point(bounds.origin.x + px(x), bounds.origin.y),
-            size(px(1.5), bounds.size.height),
-        ),
-        color,
-    ));
-    if let Some(label) = pill_label {
-        let label = SharedString::from(label.to_owned());
-        let run = TextRun {
-            len: label.len(),
-            font: mono_font.clone(),
-            color: pill_text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window
-            .text_system()
-            .shape_line(label, px(10.5), &[run], None);
-        let pill_w = f32::from(shaped.width()) + 8.0;
-        let pill_h = 16.0;
-        let pill_x = (x - pill_w * 0.5).clamp(2.0, (width_px - pill_w - 2.0).max(2.0));
-        let pill_bounds = Bounds::new(
-            point(bounds.origin.x + px(pill_x), bounds.origin.y + px(3.0)),
-            size(px(pill_w), px(pill_h)),
-        );
-        window.paint_quad(quad(
-            pill_bounds,
-            px(3.0),
-            color,
-            px(0.0),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
-        let _ = shaped.paint(
-            point(
-                bounds.origin.x + px(pill_x + 4.0),
-                bounds.origin.y + px(4.5),
-            ),
-            px(13.0),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
     }
 }
 
@@ -1105,60 +957,22 @@ fn paint_analog_trace(
     let width_px = f32::from(row_bounds.size.width);
     let y_top = origin_y + 4.0;
     let y_bot = origin_y + ROW_HEIGHT_PX - 4.0;
-
     let (min_v, max_v) = signal.numeric_range().unwrap_or((0.0, 1.0));
-    let span_v = (max_v - min_v).abs();
-
-    let mut stroke = PathBuilder::stroke(px(1.5));
-    let mut has_stroke = false;
-    let mut prev_y: Option<f32> = None;
-
-    for (i, transition) in slice.iter().enumerate() {
+    let segments = slice.iter().enumerate().map(|(i, transition)| {
         let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
-        if x1 <= x0 {
-            continue;
-        }
-        let Some(val) = transition.value.to_f64(signal.signed) else {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(origin_x + x0), px(y_top)),
-                    size(px(x1 - x0), px(y_bot - y_top)),
-                ),
-                theme.danger.alpha(0.24),
-            ));
-            prev_y = None;
-            continue;
-        };
-        let norm = if span_v < f64::EPSILON {
-            0.5
-        } else {
-            ((val - min_v) / span_v).clamp(0.0, 1.0)
-        };
-        let y = y_bot - (norm as f32) * (y_bot - y_top);
-
-        // Subtle fill under analog step curve
-        if y_bot > y {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(origin_x + x0), px(y)),
-                    size(px(x1 - x0), px(y_bot - y)),
-                ),
-                color.alpha(0.12),
-            ));
-        }
-        if prev_y.is_some() {
-            stroke.line_to(point(px(origin_x + x0), px(y)));
-        } else {
-            stroke.move_to(point(px(origin_x + x0), px(y)));
-        }
-        stroke.line_to(point(px(origin_x + x1), px(y)));
-        has_stroke = true;
-        prev_y = Some(y);
-    }
-
-    if has_stroke && let Ok(path) = stroke.build() {
-        window.paint_path(path, color);
-    }
+        (x0, x1, transition.value.to_f64(signal.signed))
+    });
+    paint_analog_step_segments(
+        origin_x,
+        y_top,
+        y_bot,
+        min_v,
+        max_v,
+        segments,
+        color,
+        theme.danger,
+        window,
+    );
 }
 
 fn elide_monospace(text: &str, max_width_px: f32, char_width_px: f32) -> String {

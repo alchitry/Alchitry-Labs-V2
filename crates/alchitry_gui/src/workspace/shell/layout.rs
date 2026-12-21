@@ -11,8 +11,8 @@ use gpui_kit::{
 
 use crate::{
     panels::{
-        DocumentChanged, DocumentFocusLost, EditorTabPanel, SerialTerminalPanel, SimulationPanel,
-        simulation::find_document_by_path,
+        DocumentChanged, DocumentFocusLost, EditorTabPanel, RegisterInterfacePanel,
+        SerialTerminalPanel, SimulationPanel, simulation::find_document_by_path,
     },
     services::settings::{EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab},
 };
@@ -25,6 +25,8 @@ impl WorkspaceShell {
         self.editor_panels
             .retain(|entry| area.panel(PanelId::from(entry.panel.entity_id())).is_some());
         self.serial_terminals
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        self.register_interfaces
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.simulation_panels
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
@@ -45,6 +47,7 @@ impl WorkspaceShell {
         }
         if self.editor_panels.is_empty()
             && self.serial_terminals.is_empty()
+            && self.register_interfaces.is_empty()
             && self.simulation_panels.is_empty()
         {
             self.ensure_editor_placeholder(window, cx);
@@ -59,6 +62,7 @@ impl WorkspaceShell {
     ) {
         if !self.editor_panels.is_empty()
             || !self.serial_terminals.is_empty()
+            || !self.register_interfaces.is_empty()
             || !self.simulation_panels.is_empty()
         {
             return;
@@ -184,6 +188,12 @@ impl WorkspaceShell {
                             self.serial_terminals.push(panel.clone());
                             Some(panel_handle(panel))
                         }
+                        SavedTab::RegisterInterface => {
+                            let shell = cx.entity().downgrade();
+                            let panel = cx.new(|cx| RegisterInterfacePanel::new(shell, window, cx));
+                            self.register_interfaces.push(panel.clone());
+                            Some(panel_handle(panel))
+                        }
                         SavedTab::Simulation => {
                             let shell = cx.entity().downgrade();
                             let shared = self.shared.clone();
@@ -268,6 +278,8 @@ impl WorkspaceShell {
             panel.read(cx).editor.focus_handle(cx).focus(window, cx);
         } else if let Some(panel) = self.serial_terminals.first() {
             panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self.register_interfaces.first() {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
         true
@@ -301,6 +313,26 @@ impl WorkspaceShell {
     ) {
         let Some(panel) = self
             .serial_terminals
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_register_interface(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .register_interfaces
             .iter()
             .find(|panel| panel.entity_id() == panel_id)
             .cloned()
@@ -445,6 +477,12 @@ impl WorkspaceShell {
                         .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
                 })
                 .or_else(|| {
+                    self.register_interfaces
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
+                .or_else(|| {
                     self.simulation_panels
                         .iter()
                         .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
@@ -489,6 +527,12 @@ impl WorkspaceShell {
                 .focus(window, cx);
         } else if let Some(panel) = self
             .serial_terminals
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self
+            .register_interfaces
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
         {
@@ -583,6 +627,19 @@ impl WorkspaceShell {
             return Some(node);
         }
         if let Some(panel) = self.serial_terminals.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(focused) = self
+            .register_interfaces
+            .iter()
+            .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+            && let Some(node) = tree.find_panel_node(PanelId::from(focused.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(panel) = self.register_interfaces.last()
             && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
         {
             return Some(node);
@@ -764,6 +821,62 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    pub(crate) fn open_register_interface(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prune_closed_editor_panels(cx);
+        if let Some(panel) = self.register_interfaces.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let shell = cx.entity().downgrade();
+        let panel = cx.new(|cx| RegisterInterfacePanel::new(shell, window, cx));
+        let target_group = self.find_editor_target_group(window, cx);
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.register_interfaces.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn split_editor(
         &mut self,
         window: &mut Window,
@@ -872,6 +985,7 @@ fn capture_saved_tab(state: &PanelState) -> Option<SavedTab> {
             Some(SavedTab::File { path: path.into() })
         }
         "SerialTerminalPanel" => Some(SavedTab::SerialTerminal),
+        "RegisterInterfacePanel" => Some(SavedTab::RegisterInterface),
         "SimulationPanel" => Some(SavedTab::Simulation),
         _ => None,
     }

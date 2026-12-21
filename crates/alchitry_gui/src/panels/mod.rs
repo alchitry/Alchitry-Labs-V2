@@ -2,6 +2,7 @@ pub(crate) mod editor;
 pub(crate) mod output;
 pub(crate) mod project;
 pub(crate) mod project_summary;
+pub(crate) mod register_interface;
 pub(crate) mod serial_terminal;
 pub(crate) mod simulation;
 
@@ -13,5 +14,6 @@ pub(crate) use project::ProjectPanel;
 #[cfg(test)]
 pub(crate) use project::SyncIpCores;
 pub(crate) use project_summary::ProjectSummaryPanel;
+pub(crate) use register_interface::RegisterInterfacePanel;
 pub(crate) use serial_terminal::SerialTerminalPanel;
 pub(crate) use simulation::SimulationPanel;

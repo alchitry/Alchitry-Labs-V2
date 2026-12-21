@@ -204,6 +204,12 @@ impl LabsTheme {
             colors.window_border = gpui_kit::transparent_black();
             colors.muted = surface_variant;
             colors.muted_foreground = muted_foreground;
+            colors.switch = sash;
+            colors.switch_thumb = if is_dark {
+                muted_foreground
+            } else {
+                background
+            };
             colors.secondary_foreground = foreground;
             colors.button_foreground = foreground;
             colors.primary = accent;
