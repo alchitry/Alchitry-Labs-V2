@@ -9,7 +9,7 @@ use crate::language::{
     matching_bracket_pair, show_document_handler,
 };
 use crate::ui::{
-    EditorChrome, Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor,
+    EditorChrome, EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor,
     SmoothScrollHandle, fading_tab_close_button, horizontal_only_scrollbar_renderer,
     tab_close_button,
 };
@@ -24,8 +24,8 @@ use gpui_kit::{
             GutterDecoration, GutterDecorationCollection, InputEditorStyle, LineDecoration,
             LineDecorationCollection, LineDecorationProvider, OverviewRulerDecoration,
             OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
-            RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, TextDecoration,
-            TextDecorationCollection,
+            RangeDecorationCollection, RangeDecorationStyle, Replace, RopeExt as _, Search,
+            TextDecoration, TextDecorationCollection,
         },
     },
     component::{
@@ -52,6 +52,7 @@ pub(crate) struct EditorTabPanel {
     pub(crate) shared: SharedWorkspace,
     pub(crate) file: FileId,
     pub(crate) editor: Entity<EditorState>,
+    pub(crate) search_bar: Entity<EditorSearchBar>,
     language_id: &'static str,
     smooth_scroll: SmoothEditorScroll,
     pub(crate) hover_scroll: SmoothScrollHandle,
@@ -235,6 +236,7 @@ impl EditorTabPanel {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(language)
+                .searchable(false)
                 .line_number(true)
                 .folding(true)
                 .indent_guides(true)
@@ -245,6 +247,7 @@ impl EditorTabPanel {
                 })
                 .default_value(document.text.clone())
         });
+        let search_bar = EditorSearchBar::new(&editor, window, cx);
         let provider = Rc::new(WorkspaceLanguageProvider::new(shared.clone(), file));
         let show_document = show_document_handler(shared.clone(), shell.clone());
         let hover_provider = Rc::new(PanelHoverProvider {
@@ -301,6 +304,7 @@ impl EditorTabPanel {
             shared,
             file,
             editor,
+            search_bar,
             language_id: language,
             smooth_scroll,
             hover_scroll: SmoothScrollHandle::default(),
@@ -971,7 +975,9 @@ impl Render for EditorTabPanel {
             }));
         let mut editor_row = div()
             .flex()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .child(div().flex_1().h_full().child(editor_view));
         if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
             editor_row = editor_row.child(
@@ -987,10 +993,21 @@ impl Render for EditorTabPanel {
         div()
             .id(("smooth-scroll-editor", entity_id))
             .test_support()
+            .flex()
+            .flex_col()
             .size_full()
             .bg(editor_background)
             .font_family(mono_font_family)
             .text_size(mono_font_size)
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.search_bar
+                    .update(cx, |bar, cx| bar.open(false, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Replace, window, cx| {
+                this.search_bar
+                    .update(cx, |bar, cx| bar.open(true, window, cx));
+            }))
+            .child(self.search_bar.clone())
             .child(editor_row)
             .children(symbol_hover)
     }

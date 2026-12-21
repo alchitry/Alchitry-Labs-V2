@@ -2720,11 +2720,12 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
             state.set_selected_range(0..0, cx);
             state.set_scroll_y_f64(0.0, cx);
         });
+        let search_bar = shell.read(cx).output_panel.read(cx).search_bar.clone();
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
         window.press(&mod_key("f"), cx);
-        assert!(output_editor.read(cx).search_session().open);
-        assert!(!output_editor.read(cx).search_session().replace_mode);
+        assert!(search_bar.read(cx).is_open());
+        assert!(!search_bar.read(cx).replace_mode());
 
         // Replace shortcut must not enable replace mode on read-only output.
         let replace_shortcut = if cfg!(target_os = "macos") {
@@ -2733,7 +2734,7 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
             "ctrl-h"
         };
         window.press(replace_shortcut, cx);
-        assert!(!output_editor.read(cx).search_session().replace_mode);
+        assert!(!search_bar.read(cx).replace_mode());
 
         window.input("needle", cx);
         window.render_frame(cx);
@@ -2742,26 +2743,19 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
+        let search_bar = shell.read(cx).output_panel.read(cx).search_bar.clone();
         window.render_frame(cx);
-        let session = output_editor.read(cx).search_session().clone();
-        assert_eq!(session.query, "needle");
-        assert_eq!(session.matcher.len(), 2);
-        assert_eq!(session.matcher.current_match_index(), 0);
+        assert_eq!(search_bar.read(cx).query(cx), "needle");
+        assert_eq!(search_bar.read(cx).match_count(), 2);
+        assert_eq!(search_bar.read(cx).current_match_index(), 0);
 
         // Pressing Enter jumps to the second match on line 60 and scrolls down to it.
         window.press("enter", cx);
-        assert_eq!(
-            output_editor
-                .read(cx)
-                .search_session()
-                .matcher
-                .current_match_index(),
-            1
-        );
+        assert_eq!(search_bar.read(cx).current_match_index(), 1);
         assert!(output_editor.read(cx).scroll_y_f64() < -100.0);
 
         window.press("escape", cx);
-        assert!(!output_editor.read(cx).search_session().open);
+        assert!(!search_bar.read(cx).is_open());
 
         // Select All + Copy copies the full output text.
         window.press(&mod_key("a"), cx);
@@ -5981,4 +5975,131 @@ fn scrolling_large_file_with_minimap_stays_fast_and_skips_unrelated_panels(
         elapsed < std::time::Duration::from_secs(2),
         "60 scroll frames took too long: {elapsed:?}"
     );
+}
+
+#[gpui_kit::test]
+fn editor_search_bar_supports_case_whole_word_and_regex_toggles(cx: &mut TestAppContext) {
+    let mod_key = |key: &str| -> String {
+        if cfg!(target_os = "macos") {
+            format!("cmd-{key}")
+        } else {
+            format!("ctrl-{key}")
+        }
+    };
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        "module alchitry_top () {\n    sig foo = 8h01;\n    sig FOO = 8h02;\n    sig foo_bar = 8hFF;\n}\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (editor, search_bar) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            let editor = panel.read(cx).editor.clone();
+            let search_bar = panel.read(cx).search_bar.clone();
+            window.focus(&editor.focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.press(&mod_key("f"), cx);
+            window.render_frame(cx);
+            (editor, search_bar)
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(search_bar.read(cx).is_open());
+
+        let case_btn = window.find("search-case-sensitive");
+        let word_btn = window.find("search-whole-word");
+        let regex_btn = window.find("search-regex");
+        assert!(case_btn.visible());
+        assert!(word_btn.visible());
+        assert!(regex_btn.visible());
+        assert!(window.find_by_label("Match Case").visible());
+        assert!(window.find_by_label("Match Whole Word").visible());
+        assert!(window.find_by_label("Use Regular Expression").visible());
+        assert!(case_btn.bounds().size.width >= px(24.));
+        assert!(word_btn.bounds().size.width >= px(24.));
+        assert!(regex_btn.bounds().size.width >= px(24.));
+
+        window.input("foo", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(search_bar.read(cx).query(cx), "foo");
+        assert_eq!(search_bar.read(cx).match_count(), 3);
+
+        // Toggle Match Case: only lowercase `foo` and `foo_bar`.
+        window.click("search-case-sensitive", cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).is_case_sensitive());
+        assert_eq!(search_bar.read(cx).match_count(), 2);
+
+        // Toggle Match Whole Word: only standalone `foo`.
+        window.click("search-whole-word", cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).is_whole_word());
+        assert_eq!(search_bar.read(cx).match_count(), 1);
+
+        // Toggle Regex and match hex literals `8h([0-9A-F]{2})`.
+        window.click("search-whole-word", cx);
+        window.click("search-regex", cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).is_regex());
+        window.press(&mod_key("f"), cx);
+        window.input(r"8h([0-9A-F]{2})", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(search_bar.read(cx).match_count(), 3);
+        assert!(search_bar.read(cx).regex_error().is_none());
+
+        // Replace All expands regex capture groups.
+        window.click("search-replace-mode", cx);
+        window.render_frame(cx);
+        window.input("16h00$1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("search-replace-all", cx);
+        window.render_frame(cx);
+        let updated = editor.read(cx).value().to_string();
+        assert!(updated.contains("sig foo = 16h0001;"));
+        assert!(updated.contains("sig FOO = 16h0002;"));
+        assert!(updated.contains("sig foo_bar = 16h00FF;"));
+
+        // Invalid regex reports an error without panicking.
+        window.press(&mod_key("f"), cx);
+        window.input("[unclosed", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(search_bar.read(cx).match_count(), 0);
+        assert!(search_bar.read(cx).regex_error().is_some());
+
+        // Escape closes the search bar and returns focus to the editor.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!search_bar.read(cx).is_open());
+        assert!(editor.focus_handle(cx).is_focused(window));
+    })
+    .unwrap();
 }

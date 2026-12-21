@@ -13,9 +13,11 @@ pub(crate) mod form;
 pub(crate) mod frame_rate;
 pub(crate) mod hover_popover;
 pub(crate) mod minimap;
+pub(crate) mod search_bar;
 pub(crate) mod smooth_scroll;
 pub mod svg_image;
 pub(crate) mod tab_close_button;
+pub(crate) mod toggle_icon_button;
 pub(crate) mod toolbar_button;
 pub(crate) mod tree_view;
 
@@ -32,11 +34,14 @@ pub(crate) use form::{PathField, ValidatedInput, form_error, path_input_state, s
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
 pub(crate) use hover_popover::MarkdownHoverPopover;
 pub(crate) use minimap::{Minimap, MinimapState, horizontal_only_scrollbar_renderer};
+pub(crate) use search_bar::EditorSearchBar;
 pub(crate) use smooth_scroll::{
     SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
     smooth_vertical_scroll_region,
 };
 pub(crate) use tab_close_button::{fading_tab_close_button, tab_close_button};
+#[allow(unused_imports)]
+pub(crate) use toggle_icon_button::toggle_icon_button;
 pub(crate) use toolbar_button::{
     titlebar_close_button, toolbar_action_button, toolbar_icon_button,
 };

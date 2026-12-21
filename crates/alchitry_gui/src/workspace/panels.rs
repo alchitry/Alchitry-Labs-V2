@@ -2,7 +2,10 @@ use std::{cell::RefCell, ops::Range, path::Path, rc::Rc};
 
 use alchitry_diagnostics::{Diagnostic, FileId, Severity};
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::{
+        StyledExt, TestSupportExt,
+        input::{Replace, Search},
+    },
     component::{
         ActiveTheme,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
@@ -21,8 +24,8 @@ use super::{
 };
 use crate::settings::ScrollbarStyle;
 use crate::ui::{
-    Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
-    SmoothScrollHandle, horizontal_only_scrollbar_renderer,
+    EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor,
+    SmoothScrollExt, SmoothScrollHandle, horizontal_only_scrollbar_renderer,
 };
 
 pub(crate) struct ProjectSummaryPanel {
@@ -465,6 +468,7 @@ impl Render for ProjectSummaryPanel {
 pub(crate) struct OutputPanel {
     pub(super) shared: SharedWorkspace,
     pub(crate) editor: Entity<EditorState>,
+    pub(crate) search_bar: Entity<EditorSearchBar>,
     smooth_scroll: SmoothEditorScroll,
     minimap_state: Rc<RefCell<MinimapState>>,
     minimap_revision: u64,
@@ -491,15 +495,19 @@ impl OutputPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language("text")
+                .searchable(false)
                 .line_number(false)
                 .folding(false)
                 .indent_guides(false)
                 .soft_wrap(shared.build_log_line_wrap.get())
                 .active_line_only_when_focused(true)
-                .scroll_beyond_last_line(Some(0))
+                .scroll_beyond_last_line(Some(0));
+            state.set_readonly(true, cx);
+            state
         });
+        let search_bar = EditorSearchBar::new(&editor, window, cx);
         let decorations = editor.update(cx, |state, cx| {
             state.create_decorations_collection(Vec::new(), cx)
         });
@@ -507,6 +515,7 @@ impl OutputPanel {
         Self {
             shared,
             editor,
+            search_bar,
             smooth_scroll,
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
             minimap_revision: 0,
@@ -567,7 +576,9 @@ impl OutputPanel {
         if self.last_header_text.is_empty() && self.last_job_text.is_empty() {
             // An empty log is at its bottom, so a fresh build keeps tailing.
             self.editor.update(cx, |state, cx| {
+                state.set_readonly(false, cx);
                 state.set_value(full_text.clone(), window, cx);
+                state.set_readonly(true, cx);
                 let end = state.text().len();
                 state.set_selected_range(end..end, cx);
                 state.set_scroll_y_f64(-1_000_000_000.0, cx);
@@ -810,7 +821,9 @@ impl Render for OutputPanel {
         );
         let mut output_row = div()
             .flex()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .child(div().flex_1().h_full().child(editor_view));
         if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
             output_row = output_row.child(
@@ -825,10 +838,21 @@ impl Render for OutputPanel {
         }
         div()
             .id("output-region")
+            .flex()
+            .flex_col()
             .size_full()
             .font_family(font_family)
             .text_size(font_size)
             .test_support()
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.search_bar
+                    .update(cx, |bar, cx| bar.open(false, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Replace, window, cx| {
+                this.search_bar
+                    .update(cx, |bar, cx| bar.open(true, window, cx));
+            }))
+            .child(self.search_bar.clone())
             .child(output_row)
     }
 }

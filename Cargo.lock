@@ -302,6 +302,7 @@ dependencies = [
  "image",
  "lsp-types",
  "lucid_syntax",
+ "regex",
  "rfd",
  "schemars",
  "serde",

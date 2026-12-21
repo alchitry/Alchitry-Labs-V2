@@ -25,6 +25,7 @@ gpui-kit = { version = "1.0.0", features = ["profiler"] }
 gpui-base = "1.0.0"
 image = { version = "0.25.10", default-features = false }
 lucid_syntax = { path = "../lucid_syntax" }
+regex = "1.13.2"
 rfd = "0.18.0"
 lsp-types.workspace = true
 serde.workspace = true

@@ -12,7 +12,10 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_interface::UsbUtil;
 use gpui_kit::{
-    base::Disableable,
+    base::{
+        Disableable,
+        input::{Replace, Search},
+    },
     component::{
         ActiveTheme, Icon,
         button::{Button, ButtonVariants},
@@ -24,7 +27,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::ui::{fading_tab_close_button, tab_close_button};
+use crate::ui::{EditorSearchBar, fading_tab_close_button, tab_close_button};
 
 use super::{WorkspaceShell, editor::minimal_text_edit};
 
@@ -284,6 +287,7 @@ struct SerialConnection {
 
 pub(crate) struct SerialTerminalPanel {
     pub(crate) editor: Entity<EditorState>,
+    search_bar: Entity<EditorSearchBar>,
     baud_input: Entity<InputState>,
     shell: WeakEntity<WorkspaceShell>,
     devices: Vec<(Board, usize)>,
@@ -390,18 +394,21 @@ impl SerialTerminalPanel {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
+                .searchable(false)
                 .line_number(false)
                 .soft_wrap(true)
                 .default_value("");
             editor.set_readonly(true, cx);
             editor
         });
+        let search_bar = EditorSearchBar::new(&editor, window, cx);
         let baud_input = cx.new(|cx| InputState::new(window, cx).placeholder("Baud rate"));
         baud_input.update(cx, |input, cx| {
             input.set_value(DEFAULT_BAUD_RATE.to_string(), window, cx);
         });
         let mut panel = Self {
             editor,
+            search_bar,
             baud_input,
             shell,
             devices: Vec::new(),
@@ -660,6 +667,16 @@ impl Render for SerialTerminalPanel {
             .on_action(cx.listener(|panel, _: &ClearSerialTerminal, _, cx| {
                 panel.clear_terminal(cx);
             }))
+            .on_action(cx.listener(|panel, _: &Search, window, cx| {
+                panel
+                    .search_bar
+                    .update(cx, |bar, cx| bar.open(false, window, cx));
+            }))
+            .on_action(cx.listener(|panel, _: &Replace, window, cx| {
+                panel
+                    .search_bar
+                    .update(cx, |bar, cx| bar.open(true, window, cx));
+            }))
             .size_full()
             .min_h_0()
             .flex()
@@ -733,6 +750,7 @@ impl Render for SerialTerminalPanel {
                             .child(status),
                     ),
             )
+            .child(self.search_bar.clone())
             .child(
                 div()
                     .id("serial-terminal-text")
