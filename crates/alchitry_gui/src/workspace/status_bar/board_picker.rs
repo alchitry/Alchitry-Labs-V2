@@ -296,9 +296,9 @@ mod tests {
 
     #[test]
     fn board_option_hover_colors_contrast_with_light_popover() {
-        let popover: Hsla = rgb(0xf3f3f3).into();
-        let foreground: Hsla = rgb(0x000000).into();
-        let accent = popover.mix(foreground, 0.12);
+        let popover: Hsla = rgb(0xffffff).into();
+        let foreground: Hsla = rgb(0x1e2024).into();
+        let accent = popover.mix(foreground, 0.09);
         let (enabled, disabled) = board_option_hover_colors(popover, accent);
 
         assert_eq!(enabled, accent);

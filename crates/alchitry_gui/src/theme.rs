@@ -51,6 +51,24 @@ impl Default for SyntaxPalette {
     }
 }
 impl SyntaxPalette {
+    pub(crate) fn light() -> Self {
+        Self {
+            keyword: 0x007b83,
+            declaration: 0x0b63a8,
+            module: 0xa85d08,
+            string: 0x3f7d0a,
+            number: 0x733db8,
+            real: 0x8a38a8,
+            comment: 0x6e7681,
+            type_name: 0xa85d08,
+            function: 0x0a7e63,
+            constant: 0x9e2fa8,
+            namespace: 0xb82d63,
+            operator: 0xc92a2a,
+            punctuation: 0x5c616b,
+        }
+    }
+
     pub(crate) fn style(&self, kind: &str) -> HighlightStyle {
         let color = match kind {
             "keyword" | "default_keyword" | "signed" => self.keyword,
@@ -124,16 +142,16 @@ impl LabsTheme {
         Self {
             mode: ThemeMode::Light,
             background: 0xffffff,
-            foreground: 0x000000,
+            foreground: 0x1e2024,
             surface: 0xffffff,
-            surface_variant: 0xf3f3f3,
-            sash: 0xcccccc,
-            title_bar: 0xf0f0f0,
-            muted_foreground: 0x101010,
-            line_number: 0x9a9a9a,
-            accent: 0xfaac1f,
-            selection: 0xffd68f,
-            syntax: SyntaxPalette::default(),
+            surface_variant: 0xf0f1f4,
+            sash: 0xd4d6db,
+            title_bar: 0xededf0,
+            muted_foreground: 0x5c616b,
+            line_number: 0x868c96,
+            accent: 0xeb9c0f,
+            selection: 0xfde2a8,
+            syntax: SyntaxPalette::light(),
         }
     }
 
@@ -146,18 +164,25 @@ impl LabsTheme {
             theme.font_size = px(APP_FONT_SIZE);
             theme.mono_font_family = SharedString::from(EDITOR_FONT_FAMILY);
             theme.mono_font_size = px(EDITOR_FONT_SIZE);
+            let is_dark = self.mode.is_dark();
             let accent: Hsla = rgb(self.accent).into();
             let background: Hsla = rgb(self.background).into();
             let foreground: Hsla = rgb(self.foreground).into();
-            let popover: Hsla = rgb(self.surface_variant).into();
+            let surface_variant: Hsla = rgb(self.surface_variant).into();
+            let popover = if is_dark { surface_variant } else { background };
+            let muted_foreground: Hsla = rgb(self.muted_foreground).into();
             let sash: Hsla = rgb(self.sash).into();
+            let primary_foreground = foreground;
             let colors = &mut theme.colors;
             colors.background = background;
             colors.foreground = foreground;
+            colors.caret = foreground;
             colors.list = rgb(self.surface).into();
+            colors.list_hover = surface_variant;
+            colors.table_hover = surface_variant;
             colors.popover = popover;
             colors.popover_foreground = foreground;
-            colors.accent = popover.mix(foreground, 0.12);
+            colors.accent = popover.mix(foreground, if is_dark { 0.12 } else { 0.09 });
             colors.accent_foreground = foreground;
             colors.input = sash;
             colors.sidebar = background;
@@ -166,11 +191,7 @@ impl LabsTheme {
             colors.tab = background;
             colors.tab_bar = background;
             colors.tab_active = background;
-            colors.tab_foreground = if self.mode.is_dark() {
-                rgb(0xa1a1a1).into()
-            } else {
-                rgb(0x555555).into()
-            };
+            colors.tab_foreground = muted_foreground;
             colors.tab_active_foreground = foreground;
             colors.title_bar = rgb(self.title_bar).into();
             colors.title_bar_border = sash;
@@ -181,39 +202,57 @@ impl LabsTheme {
             colors.table_active_border = sash;
             colors.table_row_border = sash;
             colors.window_border = gpui_kit::transparent_black();
-            colors.muted = rgb(self.surface_variant).into();
-            colors.muted_foreground = rgb(self.muted_foreground).into();
+            colors.muted = surface_variant;
+            colors.muted_foreground = muted_foreground;
+            colors.secondary_foreground = foreground;
+            colors.button_foreground = foreground;
             colors.primary = accent;
+            colors.primary_foreground = primary_foreground;
             // Primary buttons (e.g. "Save" in dialogs) use the Alchitry accent.
             colors.button_primary = accent;
-            colors.button_primary_hover = accent.lighten(0.12);
-            colors.button_primary_active = accent.darken(0.15);
-            colors.button_primary_foreground = foreground;
+            colors.button_primary_hover = if is_dark {
+                accent.lighten(0.12)
+            } else {
+                accent.darken(0.08)
+            };
+            colors.button_primary_active = if is_dark {
+                accent.darken(0.15)
+            } else {
+                accent.darken(0.16)
+            };
+            colors.button_primary_foreground = primary_foreground;
             colors.ring = accent;
             colors.drag_border = accent;
-            colors.drop_target = accent.alpha(if self.mode.is_dark() { 0.25 } else { 0.28 });
+            colors.drop_target = accent.alpha(if is_dark { 0.25 } else { 0.22 });
             colors.selection = rgb(self.selection).into();
-            colors.progress_bar = rgb(0xe19a1a).into();
-            colors.success = rgb(0x1bc91b).into();
-            colors.warning = rgb(0xcbcb18).into();
-            colors.danger = rgb(0xce1111).into();
+            if is_dark {
+                colors.progress_bar = rgb(0xe19a1a).into();
+                colors.success = rgb(0x1bc91b).into();
+                colors.warning = rgb(0xcbcb18).into();
+                colors.danger = rgb(0xce1111).into();
+                colors.info = rgb(0x29a2cc).into();
+            } else {
+                colors.progress_bar = accent;
+                colors.success = rgb(0x15803d).into();
+                colors.warning = rgb(0xb45309).into();
+                colors.danger = rgb(0xc81e1e).into();
+                colors.info = rgb(0x0369a1).into();
+            }
             colors.red = colors.danger;
             colors.yellow = colors.warning;
-            colors.info = rgb(0x29a2cc).into();
 
             let mut highlight_theme = (*theme.highlight_theme).clone();
             highlight_theme.appearance = self.mode;
             highlight_theme.style.editor_background = Some(background);
             highlight_theme.style.editor_gutter_background = Some(background);
             highlight_theme.style.editor_foreground = Some(foreground);
-            highlight_theme.style.editor_active_line = Some(if self.mode.is_dark() {
+            highlight_theme.style.editor_active_line = Some(if is_dark {
                 rgb(0xffffff).alpha(0.04).into()
             } else {
-                rgb(0x000000).alpha(0.04).into()
+                rgb(0x000000).alpha(0.035).into()
             });
             highlight_theme.style.editor_line_number = Some(rgb(self.line_number).into());
-            highlight_theme.style.editor_active_line_number =
-                Some(rgb(self.muted_foreground).into());
+            highlight_theme.style.editor_active_line_number = Some(muted_foreground);
             theme.highlight_theme = Arc::new(highlight_theme);
         });
         install_code_block_highlighter(cx);
@@ -298,6 +337,55 @@ mod tests {
             Some(rgb(0x123456).into())
         );
         assert_eq!(theme.syntax.style("unknown"), HighlightStyle::default());
+    }
+
+    #[test]
+    fn light_theme_syntax_and_hierarchy_meet_legibility_targets() {
+        fn luminance(hex: u32) -> f64 {
+            let channel = |shift: u32| {
+                let value = f64::from((hex >> shift) & 0xff) / 255.0;
+                if value <= 0.03928 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        fn contrast(a: u32, b: u32) -> f64 {
+            let (l1, l2) = (luminance(a), luminance(b));
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+
+        let light = LabsTheme::light();
+        assert!(contrast(light.foreground, light.background) >= 12.0);
+        assert!(contrast(light.muted_foreground, light.background) >= 4.5);
+        assert!(contrast(light.muted_foreground, light.title_bar) >= 4.5);
+        assert!(luminance(light.muted_foreground) > luminance(light.foreground));
+        assert!(contrast(light.accent, light.foreground) >= 7.0);
+
+        let syntax = light.syntax;
+        for color in [
+            syntax.keyword,
+            syntax.declaration,
+            syntax.module,
+            syntax.string,
+            syntax.number,
+            syntax.real,
+            syntax.comment,
+            syntax.type_name,
+            syntax.function,
+            syntax.constant,
+            syntax.namespace,
+            syntax.operator,
+            syntax.punctuation,
+        ] {
+            assert!(
+                contrast(color, light.background) >= 4.5,
+                "light syntax color #{color:06x} has insufficient contrast on #{:06x}",
+                light.background
+            );
+        }
     }
 
     #[test]

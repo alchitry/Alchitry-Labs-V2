@@ -392,16 +392,20 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
             panel.update_bracket_highlights(cx);
         });
 
-        // Switch to light theme and confirm unified white panels, 0xcccccc sash, and accent drop target.
+        // Switch to light theme and confirm unified white panels, crisp sash, readable muted text,
+        // elevated white popovers, and high-contrast accent colors.
         crate::theme::LabsTheme::light().apply(cx);
         window.render_frame(cx);
 
         let theme = cx.theme();
         let expected_light_bg: gpui_kit::Hsla = gpui_kit::rgb(0xffffff).into();
-        let expected_light_sash: gpui_kit::Hsla = gpui_kit::rgb(0xcccccc).into();
-        let expected_light_title_bar: gpui_kit::Hsla = gpui_kit::rgb(0xf0f0f0).into();
-        let expected_light_accent: gpui_kit::Hsla = gpui_kit::rgb(0xfaac1f).into();
+        let expected_light_sash: gpui_kit::Hsla = gpui_kit::rgb(0xd4d6db).into();
+        let expected_light_title_bar: gpui_kit::Hsla = gpui_kit::rgb(0xededf0).into();
+        let expected_light_accent: gpui_kit::Hsla = gpui_kit::rgb(0xeb9c0f).into();
         assert_eq!(theme.background, expected_light_bg);
+        assert_eq!(theme.popover, expected_light_bg);
+        assert_ne!(theme.muted, theme.popover);
+        assert_ne!(theme.muted_foreground, theme.foreground);
         assert_eq!(theme.font_family, "Ubuntu");
         assert_eq!(theme.font_size, px(18.));
         assert_eq!(theme.mono_font_family, "Ubuntu Mono");
@@ -430,7 +434,7 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
             Some(expected_light_sash)
         );
         assert_eq!(theme.drag_border, expected_light_accent);
-        assert_eq!(theme.drop_target, expected_light_accent.alpha(0.28));
+        assert_eq!(theme.drop_target, expected_light_accent.alpha(0.22));
     })
     .unwrap();
 }

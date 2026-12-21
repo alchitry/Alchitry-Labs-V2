@@ -4,7 +4,7 @@ use gpui_kit::{
         ActiveTheme, Colorize, Icon,
         button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
     },
-    relative,
+    relative, rgb,
 };
 
 /// A titlebar window-control icon button (e.g. minimize, maximize) that fills
@@ -18,6 +18,7 @@ pub(crate) fn toolbar_icon_button(
     let theme = cx.theme();
     let foreground = theme.foreground;
     let (hover, active) = toolbar_button_colors(theme.title_bar, foreground);
+    let control_alpha = if theme.is_dark() { 0.5 } else { 0.75 };
     toolbar_icon_button_with_colors(
         cx,
         id,
@@ -28,7 +29,7 @@ pub(crate) fn toolbar_icon_button(
         active,
         foreground,
     )
-    .text_color(theme.muted_foreground.alpha(0.5))
+    .text_color(theme.muted_foreground.alpha(control_alpha))
 }
 
 /// A full-height square toolbar action button with a larger icon and tooltip.
@@ -47,9 +48,11 @@ pub(crate) fn toolbar_action_button(
 /// The standard titlebar close button with a red hover/active state matching
 /// both the main window and dialog windows.
 pub(crate) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> Button {
-    let danger = cx.theme().danger;
-    let foreground = cx.theme().foreground;
-    let (hover, active) = titlebar_close_button_colors(danger, foreground);
+    let theme = cx.theme();
+    let danger = theme.danger;
+    let hover_foreground: Hsla = rgb(0xffffff).into();
+    let (hover, active) = titlebar_close_button_colors(danger, hover_foreground);
+    let control_alpha = if theme.is_dark() { 0.5 } else { 0.75 };
     toolbar_icon_button_with_colors(
         cx,
         id,
@@ -58,9 +61,9 @@ pub(crate) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> Butto
         "Close",
         hover,
         active,
-        foreground,
+        hover_foreground,
     )
-    .text_color(cx.theme().muted_foreground.alpha(0.5))
+    .text_color(theme.muted_foreground.alpha(control_alpha))
 }
 
 #[allow(clippy::too_many_arguments)]

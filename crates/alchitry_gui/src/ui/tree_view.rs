@@ -454,7 +454,7 @@ impl<V: 'static> TreeView<V> {
                 .border_1()
                 .border_color(cx.theme().muted_foreground)
                 .when(check_state != CheckState::Unchecked, |this| {
-                    this.bg(cx.theme().accent).border_color(cx.theme().accent)
+                    this.bg(cx.theme().primary).border_color(cx.theme().primary)
                 })
                 .when(item.check_locked, |this| {
                     this.bg(cx.theme().muted_foreground)
@@ -464,7 +464,7 @@ impl<V: 'static> TreeView<V> {
                     this.child(Icon::new(icon).xsmall().text_color(if item.check_locked {
                         cx.theme().background
                     } else {
-                        cx.theme().foreground
+                        cx.theme().primary_foreground
                     }))
                 })
                 .when(item.check_locked, |this| this.opacity(0.7))
