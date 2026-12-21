@@ -16,7 +16,7 @@ use crate::ui::{
 static LOGO_SVG: LazyLock<SvgSource> = LazyLock::new(|| {
     SvgSource::from(include_bytes!("../../assets/icons/alchitry_icon.svg").as_slice())
 });
-use alchitry_boards::{BOARDS, Board, FpgaFamily};
+use alchitry_boards::{Board, FpgaFamily};
 use alchitry_library::mig_project;
 use gpui_kit::{
     component::{
@@ -51,7 +51,6 @@ impl WorkspaceShell {
         });
         drop(session);
         let job_running = self.active_job.is_some();
-        let view = cx.entity();
         let component_library_button = toolbar_action_button(
             cx,
             "component-library",
@@ -63,7 +62,7 @@ impl WorkspaceShell {
         let component_library_button = if let Some(board) =
             current_board.filter(|board| board.family() == FpgaFamily::Artix7)
         {
-            let view = view.clone();
+            let view = cx.entity();
             component_library_button
                 .dropdown_menu(move |menu, window, _cx| {
                     menu.item(PopupMenuItem::new("Component Library").on_click(
@@ -154,9 +153,7 @@ impl WorkspaceShell {
                                 .h_10()
                                 .w_10()
                                 .dropdown_menu(
-                                    move |menu, window, cx| {
-                                        let compatible_boards = view.read(cx).compatible_boards();
-                                        let view = view.clone();
+                                    move |menu, _window, _cx| {
                                         menu.menu("New Project", Box::new(NewProject))
                                             .menu("Open Project", Box::new(OpenProject))
                                             .menu("Save Files", Box::new(SaveFiles))
@@ -171,38 +168,6 @@ impl WorkspaceShell {
                                             .menu(
                                                 "New Python Testbench",
                                                 Box::new(NewPythonTestbench),
-                                            )
-                                            .separator()
-                                            .submenu(
-                                                "Board",
-                                                window,
-                                                cx,
-                                                move |submenu, window, _cx| {
-                                                    BOARDS.into_iter().fold(
-                                                        submenu,
-                                                        |submenu, board| {
-                                                            submenu.item(
-                                                                PopupMenuItem::new(board.name())
-                                                                    .checked(
-                                                                        current_board == Some(board),
-                                                                    )
-                                                                    .disabled(
-                                                                        !project_open
-                                                                            || !compatible_boards
-                                                                            .contains(&board),
-                                                                    )
-                                                                    .on_click(window.listener_for(
-                                                                        &view,
-                                                                        move |this, _, window, cx| {
-                                                                            this.request_board_change(
-                                                                                board, window, cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            )
-                                                        },
-                                                    )
-                                                },
                                             )
                                             .separator()
                                             .menu("Settings…", Box::new(OpenSettings))

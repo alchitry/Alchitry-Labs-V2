@@ -149,13 +149,16 @@ impl LabsTheme {
             let accent: Hsla = rgb(self.accent).into();
             let background: Hsla = rgb(self.background).into();
             let foreground: Hsla = rgb(self.foreground).into();
+            let popover: Hsla = rgb(self.surface_variant).into();
             let sash: Hsla = rgb(self.sash).into();
             let colors = &mut theme.colors;
             colors.background = background;
             colors.foreground = foreground;
             colors.list = rgb(self.surface).into();
-            colors.popover = rgb(self.surface_variant).into();
+            colors.popover = popover;
             colors.popover_foreground = foreground;
+            colors.accent = popover.mix(foreground, 0.12);
+            colors.accent_foreground = foreground;
             colors.input = sash;
             colors.sidebar = background;
             colors.sidebar_foreground = foreground;

@@ -3,7 +3,10 @@ use std::fs;
 use alchitry_boards::Board;
 use alchitry_interface::LoadStage;
 use alchitry_project::set_project_board;
-use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+use gpui_kit::{
+    AppContext, InputEvent, MouseMoveEvent, TestAppContext, component::ActiveTheme,
+    test::TestWindowExt,
+};
 
 use crate::{
     services::jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget},
@@ -261,6 +264,65 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
                 "board pill shifted when FPS changed to {fps}"
             );
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn board_picker_options_have_distinct_hover_colors_in_dark_and_light_themes(
+    cx: &mut TestAppContext,
+) {
+    use crate::workspace::board_option_hover_colors;
+
+    let (_directory, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("status-bar-board-pill", cx);
+        window.render_frame(cx);
+
+        let dark_theme = cx.theme();
+        let (dark_hover, dark_disabled_hover) =
+            board_option_hover_colors(dark_theme.popover, dark_theme.accent);
+        assert_eq!(dark_hover, dark_theme.tokens.accent.color);
+        assert_eq!(dark_theme.accent_foreground, dark_theme.popover_foreground);
+        assert_ne!(dark_hover, dark_theme.popover);
+        assert_ne!(dark_disabled_hover, dark_theme.popover);
+        assert!(dark_hover.l > dark_disabled_hover.l);
+        assert!(dark_disabled_hover.l > dark_theme.popover.l);
+
+        let option_bounds = window.find("board-picker-option-au-v2-35t").bounds();
+        window.dispatch_event(
+            InputEvent::to_platform_input(MouseMoveEvent {
+                position: option_bounds.center(),
+                pressed_button: None,
+                modifiers: window.modifiers(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.find("board-picker-option-au-v2-35t").visible());
+
+        crate::theme::LabsTheme::light().apply(cx);
+        window.render_frame(cx);
+
+        let light_theme = cx.theme();
+        let (light_hover, light_disabled_hover) =
+            board_option_hover_colors(light_theme.popover, light_theme.accent);
+        assert_eq!(light_hover, light_theme.tokens.accent.color);
+        assert_eq!(
+            light_theme.accent_foreground,
+            light_theme.popover_foreground
+        );
+        assert_ne!(light_hover, light_theme.popover);
+        assert_ne!(light_disabled_hover, light_theme.popover);
+        assert!(light_hover.l < light_disabled_hover.l);
+        assert!(light_disabled_hover.l < light_theme.popover.l);
     })
     .unwrap();
 }

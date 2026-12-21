@@ -87,6 +87,24 @@ fn ram_button_visible_for_board(cx: &mut TestAppContext, board: Board) -> bool {
 }
 
 #[gpui_kit::test]
+fn application_menu_omits_board_selection(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("application-menu", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("New Project").is_some());
+        assert!(window.try_find_by_label("Settings…").is_some());
+        assert!(window.try_find_by_label("Board").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn ram_toolbar_button_is_hidden_only_on_boards_without_ram_loading(cx: &mut TestAppContext) {
     assert!(ram_button_visible_for_board(cx, Board::Au));
     assert!(!ram_button_visible_for_board(cx, Board::Cu));

@@ -1,6 +1,9 @@
 mod board_picker;
 mod load_popover;
 
+#[cfg(test)]
+pub(crate) use board_picker::board_option_hover_colors;
+
 use gpui_kit::{
     base::TestSupportExt,
     component::{ActiveTheme, tooltip::Tooltip},

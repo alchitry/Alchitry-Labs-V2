@@ -1,7 +1,7 @@
 use alchitry_boards::{BOARD_DISPLAY_ORDER, Board, FpgaFamily};
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
-    component::{ActiveTheme, tooltip::Tooltip},
+    component::{ActiveTheme, Colorize, tooltip::Tooltip},
     prelude::FluentBuilder as _,
     *,
 };
@@ -15,6 +15,10 @@ fn family_label(family: FpgaFamily) -> &'static str {
         FpgaFamily::Artix7 => "Artix-7",
         FpgaFamily::Ice40 => "iCE40",
     }
+}
+
+pub(crate) fn board_option_hover_colors(popover: Hsla, accent: Hsla) -> (Hsla, Hsla) {
+    (accent, popover.mix(accent, 0.35))
 }
 
 impl WorkspaceShell {
@@ -110,7 +114,7 @@ impl WorkspaceShell {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let hover_bg = theme.muted;
+        let (hover_bg, disabled_hover_bg) = board_option_hover_colors(theme.popover, theme.accent);
         let current_board = self
             .shared
             .session
@@ -192,7 +196,7 @@ impl WorkspaceShell {
 
                 if let Some(reason) = disabled_reason.filter(|_| !selected) {
                     base.cursor_default()
-                        .hover(move |row| row.bg(hover_bg.alpha(0.35)))
+                        .hover(move |row| row.bg(disabled_hover_bg))
                         .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
                         .into_any_element()
                 } else {
@@ -268,5 +272,39 @@ pub(crate) fn board_slug(board: Board) -> &'static str {
         Board::CuV2 => "cu-v2",
         Board::PtV2T100 => "pt-v2-100t",
         Board::PtV2T200 => "pt-v2-200t",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::board_option_hover_colors;
+    use gpui_kit::{Hsla, component::Colorize, rgb};
+
+    #[test]
+    fn board_option_hover_colors_contrast_with_dark_popover() {
+        let popover: Hsla = rgb(0x333333).into();
+        let foreground: Hsla = rgb(0xffffff).into();
+        let accent = popover.mix(foreground, 0.12);
+        let (enabled, disabled) = board_option_hover_colors(popover, accent);
+
+        assert_eq!(enabled, accent);
+        assert_ne!(enabled, popover);
+        assert_ne!(disabled, popover);
+        assert!(enabled.l > disabled.l);
+        assert!(disabled.l > popover.l);
+    }
+
+    #[test]
+    fn board_option_hover_colors_contrast_with_light_popover() {
+        let popover: Hsla = rgb(0xf3f3f3).into();
+        let foreground: Hsla = rgb(0x000000).into();
+        let accent = popover.mix(foreground, 0.12);
+        let (enabled, disabled) = board_option_hover_colors(popover, accent);
+
+        assert_eq!(enabled, accent);
+        assert_ne!(enabled, popover);
+        assert_ne!(disabled, popover);
+        assert!(enabled.l < disabled.l);
+        assert!(disabled.l < popover.l);
     }
 }

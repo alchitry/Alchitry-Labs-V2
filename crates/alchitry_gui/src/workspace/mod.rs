@@ -14,3 +14,5 @@ pub(crate) use actions::{
 pub(crate) use shared::{BuildState, SharedWorkspace};
 pub(crate) use shell::{WorkspaceShell, run};
 pub(crate) use shortcuts::validate_shortcut_string;
+#[cfg(test)]
+pub(crate) use status_bar::board_option_hover_colors;
