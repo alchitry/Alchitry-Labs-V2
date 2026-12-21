@@ -105,12 +105,6 @@ impl Toolchain {
         {
             return Ok(toolchain);
         }
-        if let Some(bundled) = Store::bundled()
-            && let Some(installed) = bundled.list().into_iter().next()
-            && let Ok(toolchain) = Self::from_installed(installed)
-        {
-            return Ok(toolchain);
-        }
         let dev = Store::dev();
         if let Some(installed) = dev.active().or_else(|| dev.list().into_iter().next())
             && let Ok(toolchain) = Self::from_installed(installed)

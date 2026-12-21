@@ -267,21 +267,12 @@ pub(super) fn active_oss_cad(stores: &Stores) -> Option<Installed> {
             .ok()
             .map(|toolchain| toolchain.installed);
     }
-    stores
-        .oss_cad_user
-        .active()
-        .or_else(|| {
-            stores
-                .oss_cad_bundled
-                .as_ref()
-                .and_then(|store| store.list().into_iter().next())
-        })
-        .or_else(|| {
-            stores
-                .oss_cad_dev
-                .active()
-                .or_else(|| stores.oss_cad_dev.list().into_iter().next())
-        })
+    stores.oss_cad_user.active().or_else(|| {
+        stores
+            .oss_cad_dev
+            .active()
+            .or_else(|| stores.oss_cad_dev.list().into_iter().next())
+    })
 }
 
 pub(super) fn active_openxc7(stores: &Stores) -> Option<InstalledOpenXc7> {
@@ -289,12 +280,7 @@ pub(super) fn active_openxc7(stores: &Stores) -> Option<InstalledOpenXc7> {
         .use_host_env
         .then(|| std::env::var_os("ALCHITRY_OPENXC7").map(std::path::PathBuf::from))
         .flatten();
-    locate_openxc7_in(
-        env_override,
-        &stores.openxc7_user,
-        stores.openxc7_bundled.as_ref(),
-        &stores.openxc7_dev,
-    )
+    locate_openxc7_in(env_override, &stores.openxc7_user, &stores.openxc7_dev)
 }
 
 fn check_oss_cad_updates(

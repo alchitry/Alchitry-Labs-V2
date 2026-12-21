@@ -118,20 +118,8 @@ fn parse_profiles(value: &str) -> Result<Vec<Profile>, Box<dyn Error>> {
 }
 
 fn dist(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    let mut toolchain_mode = "bundled";
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--toolchain" => {
-                index += 1;
-                toolchain_mode = args.get(index).ok_or("--toolchain needs bundled or none")?;
-                if !matches!(toolchain_mode, "bundled" | "none") {
-                    return Err("--toolchain must be bundled or none".into());
-                }
-            }
-            option => return Err(format!("unknown dist option `{option}`").into()),
-        }
-        index += 1;
+    if let Some(option) = args.first() {
+        return Err(format!("unknown dist option `{option}`").into());
     }
 
     let root = workspace_root();
@@ -160,16 +148,6 @@ fn dist(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     }
     fs::create_dir_all(&dist_dir)?;
     fs::copy(binary, dist_dir.join(binary_name))?;
-
-    if toolchain_mode == "bundled" {
-        let installed = Store::dev()
-            .active()
-            .ok_or("no dev toolchain is installed; run `cargo xtask toolchain` first")?;
-        copy_dir(&installed.root, &dist_dir.join("toolchain"))?;
-        if let Some(openxc7) = OpenXc7Store::dev().active() {
-            copy_dir(&openxc7.root, &dist_dir.join("tools").join("openxc7"))?;
-        }
-    }
 
     let output = root.join("dist").join(if cfg!(windows) {
         format!("{package_name}.zip")
@@ -229,20 +207,6 @@ fn write_zip(directory: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     archive.finish()?;
-    Ok(())
-}
-
-fn copy_dir(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let target = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else if entry.file_type()?.is_file() {
-            fs::copy(entry.path(), target)?;
-        }
-    }
     Ok(())
 }
 

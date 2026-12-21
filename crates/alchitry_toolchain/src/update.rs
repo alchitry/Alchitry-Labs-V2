@@ -103,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn use_switches_back_and_remove_protects_the_active_install() {
+    fn use_switches_back_and_remove_updates_active_install() {
         let store = temp_store("switch");
         install(&store, "first", "2026-12-08");
         install(&store, "second", "2027-01-15");
@@ -117,36 +117,24 @@ mod tests {
         );
         assert!(store.set_active("missing").is_err());
 
-        assert!(
-            store.remove("first").is_err(),
-            "the active install is protected"
-        );
-        store.remove("second").unwrap();
+        // Removing the active install falls back to the newest remaining one.
+        store.remove("first").unwrap();
+        assert_eq!(store.active().unwrap().id, "second");
         assert_eq!(
             store
                 .list()
                 .into_iter()
                 .map(|install| install.id)
                 .collect::<Vec<_>>(),
-            ["first"]
+            ["second"]
         );
+
+        // Removing the last install clears the active selection.
+        store.remove("second").unwrap();
+        assert!(store.list().is_empty());
+        assert!(store.active().is_none());
         assert!(store.remove("second").is_err());
         let _ = fs::remove_dir_all(store.root());
-    }
-
-    #[test]
-    fn bundled_store_is_read_only() {
-        let root = std::env::temp_dir().join(format!("alchitry-bundled-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let writable = Store::at(&root, InstallKind::User);
-        install(&writable, "bundled", "2026-12-08");
-        let bundled = Store::at(&root, InstallKind::Bundled);
-        assert!(bundled.is_read_only());
-        assert_eq!(bundled.list().len(), 1);
-        assert!(bundled.set_active("bundled").is_err());
-        assert!(bundled.remove("bundled").is_err());
-        assert!(bundled.lock().is_err());
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

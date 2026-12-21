@@ -32,20 +32,22 @@ impl PackageId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DownloadSource {
     User,
-    Bundled,
     Dev,
     Env,
     Path,
 }
 
 impl DownloadSource {
-    pub(crate) const fn label(self) -> &'static str {
+    pub(crate) const fn label(self, package: PackageId) -> &'static str {
         match self {
             Self::User => "User",
-            Self::Bundled => "Bundled",
-            Self::Dev => "Dev",
-            Self::Env => "Env override",
-            Self::Path => "PATH",
+            Self::Dev => "Dev (target)",
+            Self::Env => match package {
+                PackageId::OssCad => "Env: ALCHITRY_TOOLCHAIN",
+                PackageId::OpenXc7 => "Env: ALCHITRY_OPENXC7",
+                PackageId::Ty => "Env: ALCHITRY_TY",
+            },
+            Self::Path => "System PATH",
         }
     }
 }
@@ -175,10 +177,8 @@ pub(crate) enum ToolchainEvent {
 #[derive(Clone)]
 pub(crate) struct Stores {
     pub(crate) oss_cad_user: Store,
-    pub(crate) oss_cad_bundled: Option<Store>,
     pub(crate) oss_cad_dev: Store,
     pub(crate) openxc7_user: OpenXc7Store,
-    pub(crate) openxc7_bundled: Option<OpenXc7Store>,
     pub(crate) openxc7_dev: OpenXc7Store,
     pub(crate) ty_user: TyStore,
     /// When false (unit/UI tests), snapshot resolves active tools strictly from the
@@ -190,10 +190,8 @@ impl Stores {
     pub(crate) fn system() -> Self {
         Self {
             oss_cad_user: Store::user(),
-            oss_cad_bundled: Store::bundled(),
             oss_cad_dev: Store::dev(),
             openxc7_user: OpenXc7Store::user(),
-            openxc7_bundled: OpenXc7Store::bundled(),
             openxc7_dev: OpenXc7Store::dev(),
             ty_user: TyStore::user(),
             use_host_env: true,
@@ -353,10 +351,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let stores = Stores {
             oss_cad_user: Store::at(root.join("oss-cad"), InstallKind::User),
-            oss_cad_bundled: None,
             oss_cad_dev: Store::at(root.join("oss-cad-dev"), InstallKind::Dev),
             openxc7_user: OpenXc7Store::at(root.join("openxc7"), InstallKind::User),
-            openxc7_bundled: None,
             openxc7_dev: OpenXc7Store::at(root.join("openxc7-dev"), InstallKind::Dev),
             ty_user: TyStore::at(root.join("ty")),
             use_host_env: false,
@@ -442,7 +438,7 @@ mod tests {
         assert_eq!(snapshot.oss_cad.active_source, Some(DownloadSource::User));
         assert_eq!(snapshot.oss_cad.downloads.len(), 2);
         assert!(snapshot.oss_cad.downloads[0].active);
-        assert!(!snapshot.oss_cad.downloads[0].can_remove);
+        assert!(snapshot.oss_cad.downloads[0].can_remove);
         assert!(snapshot.oss_cad.downloads[1].can_activate);
         assert!(snapshot.oss_cad.downloads[1].can_remove);
         assert!(snapshot.oss_cad.update_available.is_none());
@@ -571,24 +567,36 @@ mod tests {
     }
 
     #[test]
-    fn active_oss_cad_install_cannot_be_removed_and_manager_releases_busy_state() {
+    fn removing_active_and_last_oss_cad_install_succeeds_and_dev_install_cannot_be_removed() {
         let (root, stores) = test_stores("active-remove");
         seed_oss_cad(&stores.oss_cad_user, "active", "2026-12-08");
         stores.oss_cad_user.set_active("active").unwrap();
-        let mut manager = ToolchainManager::with_stores(stores);
+        seed_oss_cad(&stores.oss_cad_dev, "dev-oss", "2026-12-08");
+
+        let snapshot = build_snapshot(&stores, None);
+        let user_row = snapshot
+            .oss_cad
+            .downloads
+            .iter()
+            .find(|download| download.id == "active")
+            .unwrap();
+        assert!(user_row.active);
+        assert!(user_row.can_remove);
+        assert_eq!(user_row.source, DownloadSource::User);
+
+        let dev_row = snapshot
+            .oss_cad
+            .downloads
+            .iter()
+            .find(|download| download.id == "dev-oss")
+            .unwrap();
+        assert!(!dev_row.active);
+        assert!(!dev_row.can_remove);
+        assert_eq!(dev_row.source, DownloadSource::Dev);
+
+        let mut manager = ToolchainManager::with_stores(stores.clone());
         manager
             .start(ToolchainAction::Remove {
-                package: PackageId::OssCad,
-                id: "active".to_owned(),
-            })
-            .unwrap();
-        assert!(matches!(
-            wait_for_result(&manager),
-            ToolchainEvent::Failed { .. }
-        ));
-        manager.finish_operation();
-        manager
-            .start(ToolchainAction::Use {
                 package: PackageId::OssCad,
                 id: "active".to_owned(),
             })
@@ -598,6 +606,22 @@ mod tests {
             ToolchainEvent::Completed { .. }
         ));
         manager.finish_operation();
+        assert!(stores.oss_cad_user.list().is_empty());
+        assert!(stores.oss_cad_user.active().is_none());
+
+        // Attempting to remove a missing/non-user install fails cleanly and releases busy state.
+        manager
+            .start(ToolchainAction::Remove {
+                package: PackageId::OssCad,
+                id: "dev-oss".to_owned(),
+            })
+            .unwrap();
+        assert!(matches!(
+            wait_for_result(&manager),
+            ToolchainEvent::Failed { .. }
+        ));
+        manager.finish_operation();
+
         let _ = fs::remove_dir_all(root);
     }
 }

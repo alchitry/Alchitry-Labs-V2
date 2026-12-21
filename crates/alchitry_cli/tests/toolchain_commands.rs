@@ -85,23 +85,24 @@ fn use_switches_between_side_by_side_installs() {
 }
 
 #[test]
-fn remove_refuses_the_active_install_and_deletes_others() {
+fn remove_deletes_active_and_last_installs() {
     let store = temp_store("remove");
     fake_install(&store, "old", "2026-12-08");
     fake_install(&store, "new", "2027-01-15");
     assert!(alchitry(&store, &["use", "new"]).status.success());
 
-    let refused = alchitry(&store, &["remove", "new"]);
-    assert_eq!(refused.status.code(), Some(2));
-    assert!(
-        stderr(&refused).contains("is active"),
-        "{}",
-        stderr(&refused)
-    );
-    assert!(store.join("new").exists());
+    // Removing the active install falls back to the remaining install.
+    let removed_active = alchitry(&store, &["remove", "new"]);
+    assert!(removed_active.status.success(), "{}", stderr(&removed_active));
+    assert!(!store.join("new").exists());
+    let status = alchitry(&store, &["status", "--json"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(report["active"], "old");
 
-    let removed = alchitry(&store, &["remove", "old"]);
-    assert!(removed.status.success(), "{}", stderr(&removed));
+    // Removing the last install succeeds cleanly.
+    let removed_last = alchitry(&store, &["remove", "old"]);
+    assert!(removed_last.status.success(), "{}", stderr(&removed_last));
     assert!(!store.join("old").exists());
 
     let missing = alchitry(&store, &["use", "old"]);

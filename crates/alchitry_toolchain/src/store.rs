@@ -12,7 +12,6 @@ use crate::{Release, SmokeReport, ToolchainError, platform::Profile};
 #[serde(rename_all = "snake_case")]
 pub enum InstallKind {
     User,
-    Bundled,
     Dev,
     Override,
 }
@@ -33,7 +32,6 @@ pub struct Installed {
 pub struct Store {
     root: PathBuf,
     kind: InstallKind,
-    read_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,17 +85,7 @@ impl Store {
         Self {
             root,
             kind: InstallKind::User,
-            read_only: false,
         }
-    }
-
-    pub fn bundled() -> Option<Self> {
-        let root = std::env::current_exe().ok()?.parent()?.join("toolchain");
-        root.exists().then_some(Self {
-            root,
-            kind: InstallKind::Bundled,
-            read_only: true,
-        })
     }
 
     /// `target/toolchain`, found from `CARGO_TARGET_DIR`, from a binary living in
@@ -106,7 +94,6 @@ impl Store {
         Self {
             root: dev_target_dir().join("toolchain"),
             kind: InstallKind::Dev,
-            read_only: false,
         }
     }
 
@@ -114,7 +101,6 @@ impl Store {
         Self {
             root: root.into(),
             kind,
-            read_only: kind == InstallKind::Bundled,
         }
     }
 
@@ -126,14 +112,7 @@ impl Store {
         self.kind
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     pub fn lock(&self) -> Result<InstallLock, ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         fs::create_dir_all(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
@@ -147,9 +126,6 @@ impl Store {
 
     /// Like [`Store::lock`], but fails with [`ToolchainError::Busy`] instead of waiting.
     pub fn try_lock(&self) -> Result<InstallLock, ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         fs::create_dir_all(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
@@ -164,16 +140,9 @@ impl Store {
         }
     }
 
-    /// Deletes an install. The active install and anything in a read-only (bundled) store are kept.
+    /// Deletes an install. If it was active, switches to the newest remaining install
+    /// (or clears the active selection when none remain).
     pub fn remove(&self, id: &str) -> Result<(), ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
-        if self.active().is_some_and(|active| active.id == id) {
-            return Err(ToolchainError::Unsupported(format!(
-                "toolchain `{id}` is active; switch to another version with `alchitry toolchain use` first"
-            )));
-        }
         let install = self
             .list()
             .into_iter()
@@ -181,6 +150,7 @@ impl Store {
             .ok_or_else(|| {
                 ToolchainError::InvalidConfig(format!("toolchain `{id}` is not installed"))
             })?;
+        let was_active = self.active().is_some_and(|active| active.id == id);
         let _lock = self.lock()?;
         // Move it aside first so a partial delete never leaves a half-valid install behind.
         let doomed = self.staging_dir(&format!("{id}.removing"));
@@ -190,6 +160,18 @@ impl Store {
         fs::create_dir_all(doomed.parent().unwrap_or(&self.root))?;
         fs::rename(&install.root, &doomed).map_err(|error| in_use_error(id, error))?;
         fs::remove_dir_all(&doomed)?;
+        if was_active {
+            if let Some(next) = self.list().into_iter().max_by(|left, right| {
+                left.release
+                    .date
+                    .cmp(&right.release.date)
+                    .then_with(|| left.id.cmp(&right.id))
+            }) {
+                self.set_active(&next.id)?;
+            } else {
+                self.clear_active()?;
+            }
+        }
         Ok(())
     }
 
@@ -224,11 +206,6 @@ impl Store {
     }
 
     pub fn set_active(&self, id: &str) -> Result<(), ToolchainError> {
-        if self.read_only {
-            return Err(ToolchainError::Unsupported(
-                "the bundled toolchain store is read-only".to_owned(),
-            ));
-        }
         let install = self
             .list()
             .into_iter()
@@ -246,11 +223,8 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets the active selection, so locating falls back to the bundled or dev install.
+    /// Forgets the active selection, so locating falls back to the dev install.
     pub fn clear_active(&self) -> Result<(), ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         match fs::remove_file(self.root.join("state.json")) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -271,12 +245,6 @@ impl Store {
             .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
         Ok(())
     }
-}
-
-fn read_only_error() -> ToolchainError {
-    ToolchainError::Unsupported(
-        "the bundled toolchain is read-only; updates are installed to the user store".to_owned(),
-    )
 }
 
 fn in_use_error(id: &str, error: std::io::Error) -> ToolchainError {

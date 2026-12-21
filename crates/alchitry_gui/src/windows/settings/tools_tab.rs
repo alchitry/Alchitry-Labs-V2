@@ -36,7 +36,7 @@ impl SettingsWindow {
                         "Configure the Vivado installation used for Artix-7 boards (Au and Pt). Leave blank to auto-detect or use PATH.",
                         cx,
                     ))
-                    .when(self.au_pt_open_source_build, |form| {
+                    .when(self.base_settings.au_pt_open_source_build, |form| {
                         form.child(section_description(
                             "The open source toolchain is currently selected for Au and Pt builds; the Vivado path is not used by that backend.",
                             cx,
@@ -71,7 +71,7 @@ impl SettingsWindow {
                         "Configure iCEcube2 for the iCE40 board (Cu), including its license file.",
                         cx,
                     ))
-                    .when(self.cu_open_source_build, |form| {
+                    .when(self.base_settings.cu_open_source_build, |form| {
                         form.child(section_description(
                             "The open source toolchain is currently selected for Cu builds; these iCEcube2 paths are not used by that backend.",
                             cx,

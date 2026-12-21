@@ -3,7 +3,6 @@ use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
-        checkbox::Checkbox,
     },
     prelude::FluentBuilder,
     *,
@@ -98,9 +97,6 @@ impl SettingsWindow {
     ) -> impl IntoElement {
         let key = package.key();
         let mut meta_parts = Vec::new();
-        if download.source != DownloadSource::User {
-            meta_parts.push(download.source.label().to_owned());
-        }
         if download.size_bytes > 0 {
             meta_parts.push(format_bytes(download.size_bytes));
         }
@@ -129,6 +125,16 @@ impl SettingsWindow {
 
         if download.active {
             left = left.child(Self::render_status_pill("Active", PillTone::Active, cx));
+        }
+        if download.source != DownloadSource::User {
+            let tag = download.source.label(package);
+            left = left.child(
+                div()
+                    .id(format!("settings-toolchain-{key}-source-{}", download.id))
+                    .test_support()
+                    .aria_label(tag)
+                    .child(Self::render_status_pill(tag, PillTone::Muted, cx)),
+            );
         }
         if !meta_parts.is_empty() {
             left = left.child(
@@ -169,20 +175,21 @@ impl SettingsWindow {
         }
         if download.can_remove {
             let id = download.id.clone();
+            let version = download.version.clone();
             row = row.child(
                 Button::new(format!("settings-toolchain-{key}-remove-{}", download.id))
                     .ghost()
                     .small()
                     .label("Remove")
                     .disabled(self.toolchain_busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_toolchain_action(
-                            ToolchainAction::Remove {
-                                package,
-                                id: id.clone(),
-                            },
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_remove_toolchain(
+                            package,
+                            id.clone(),
+                            version.clone(),
+                            window,
                             cx,
-                        )
+                        );
                     })),
             );
         }
@@ -294,19 +301,24 @@ impl SettingsWindow {
                 && let Some(source) = snapshot.active_source
             {
                 let version = snapshot.active_version.as_deref().unwrap_or("detected");
+                let tag = source.label(meta.id);
                 list = list.child(
                     div()
                         .flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .py_1()
                         .child(div().w_2().h_2().rounded_full().bg(cx.theme().success))
                         .child(div().text_sm().font_medium().child(version.to_owned()))
-                        .child(Self::render_status_pill(
-                            source.label(),
-                            PillTone::Active,
-                            cx,
-                        ))
+                        .child(Self::render_status_pill("Active", PillTone::Active, cx))
+                        .child(
+                            div()
+                                .id(format!("settings-toolchain-{key}-external-source"))
+                                .test_support()
+                                .aria_label(tag)
+                                .child(Self::render_status_pill(tag, PillTone::Muted, cx)),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -363,84 +375,16 @@ impl SettingsWindow {
             );
         }
 
-        let cu_disabled_reason = self.toolchain_snapshot.cu_backend_disabled_reason();
-        let au_pt_disabled_reason = self.toolchain_snapshot.au_pt_backend_disabled_reason();
-
-        let mut cu_backend_row = div().flex().flex_col().gap_0p5().child(
-            Checkbox::new("settings-cu-open-source-build")
-                .label("Use open source toolchain for Cu (iCE40) builds")
-                .checked(self.cu_open_source_build && cu_disabled_reason.is_none())
-                .disabled(cu_disabled_reason.is_some())
-                .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                    if this
-                        .toolchain_snapshot
-                        .cu_backend_disabled_reason()
-                        .is_none()
-                    {
-                        this.cu_open_source_build = *checked;
-                        cx.notify();
-                    }
-                })),
-        );
-        if let Some(reason) = cu_disabled_reason {
-            cu_backend_row = cu_backend_row.child(
-                div()
-                    .id("settings-cu-open-source-disabled-reason")
-                    .test_support()
-                    .aria_label(reason)
-                    .pl_6()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(reason),
-            );
-        }
-
-        let mut au_pt_backend_row = div().flex().flex_col().gap_0p5().child(
-            Checkbox::new("settings-au-pt-open-source-build")
-                .label("Use open source toolchain for Au and Pt (Artix-7) builds")
-                .checked(self.au_pt_open_source_build && au_pt_disabled_reason.is_none())
-                .disabled(au_pt_disabled_reason.is_some())
-                .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                    if this
-                        .toolchain_snapshot
-                        .au_pt_backend_disabled_reason()
-                        .is_none()
-                    {
-                        this.au_pt_open_source_build = *checked;
-                        cx.notify();
-                    }
-                })),
-        );
-        if let Some(reason) = au_pt_disabled_reason {
-            au_pt_backend_row = au_pt_backend_row.child(
-                div()
-                    .id("settings-au-pt-open-source-disabled-reason")
-                    .test_support()
-                    .aria_label(reason)
-                    .pl_6()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(reason),
-            );
-        }
-
         let mut content = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                card(cx)
-                    .child(div().text_sm().font_semibold().child("Build backends"))
-                    .child(cu_backend_row)
-                    .child(au_pt_backend_row),
-            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .pt_1()
                     .child(div().text_sm().font_semibold().child("Packages"))
                     .child(toolbar_actions),
             );

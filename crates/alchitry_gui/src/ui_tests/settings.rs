@@ -19,10 +19,8 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     let directory = TestDirectory::new();
     let stores = Stores {
         oss_cad_user: Store::at(directory.0.join("oss-cad"), InstallKind::User),
-        oss_cad_bundled: None,
         oss_cad_dev: Store::at(directory.0.join("oss-cad-dev"), InstallKind::Dev),
         openxc7_user: OpenXc7Store::at(directory.0.join("openxc7"), InstallKind::User),
-        openxc7_bundled: None,
         openxc7_dev: OpenXc7Store::at(directory.0.join("openxc7-dev"), InstallKind::Dev),
         ty_user: TyStore::at(directory.0.join("ty")),
         use_host_env: false,
@@ -164,8 +162,8 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
         window.input(license.to_string_lossy().as_ref(), cx);
         window.click("settings-section-open-source", cx);
         window.render_frame(cx);
-        window.click("settings-cu-open-source-build", cx);
-        window.click("settings-au-pt-open-source-build", cx);
+        assert!(window.try_find("settings-cu-open-source-build").is_none());
+        assert!(window.try_find("settings-au-pt-open-source-build").is_none());
         window.click("settings-section-stale-build", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-stale-build-ask").is_some());
@@ -192,14 +190,8 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     assert_eq!(config.vivado_path.as_deref(), Some(vivado_dir.as_path()));
     assert_eq!(config.icecube_path.as_deref(), Some(icecube_dir.as_path()));
     assert_eq!(config.icecube_license.as_deref(), Some(license.as_path()));
-    assert_eq!(
-        config.ice40_backend,
-        alchitry_build::Ice40Backend::OpenSource
-    );
-    assert_eq!(
-        config.artix7_backend,
-        alchitry_build::Artix7Backend::OpenSource
-    );
+    assert_eq!(config.ice40_backend, alchitry_build::Ice40Backend::IceCube);
+    assert_eq!(config.artix7_backend, alchitry_build::Artix7Backend::Vivado);
     assert!(reloaded.settings().editor_line_wrap);
     assert_eq!(
         reloaded.settings().stale_build_behavior,
@@ -387,10 +379,8 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     let dir = TestDirectory::new();
     let stores = Stores {
         oss_cad_user: Store::at(dir.0.join("oss-cad"), InstallKind::User),
-        oss_cad_bundled: None,
         oss_cad_dev: Store::at(dir.0.join("oss-cad-dev"), InstallKind::Dev),
         openxc7_user: OpenXc7Store::at(dir.0.join("openxc7"), InstallKind::User),
-        openxc7_bundled: None,
         openxc7_dev: OpenXc7Store::at(dir.0.join("openxc7-dev"), InstallKind::Dev),
         ty_user: TyStore::at(dir.0.join("ty")),
         use_host_env: false,
@@ -502,9 +492,16 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
                 .try_find("settings-toolchain-oss-cad-use-oss-new")
                 .is_some()
         );
+        // Active user-installed OSS CAD Suite downloads can also be removed.
         assert!(
             window
                 .try_find("settings-toolchain-oss-cad-remove-oss-old")
+                .is_some()
+        );
+        // User installs do not show a non-user origin tag.
+        assert!(
+            window
+                .try_find("settings-toolchain-oss-cad-source-oss-old")
                 .is_none()
         );
 
@@ -542,12 +539,41 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
     assert_eq!(stores.oss_cad_user.active().unwrap().id, "oss-new");
 
-    // Remove the older Ty download independently.
+    // Clicking Remove shows a confirmation dialog; cancelling keeps the install untouched.
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-toolchain-ty-remove-1.0.0", cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    let confirm_dialog = cx
+        .update(|cx| settings_view.read(cx).confirm_dialog)
+        .expect("toolchain removal confirmation dialog should open");
+    cx.update_window(confirm_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| settings_view.read(cx).confirm_dialog), None);
+    assert_eq!(stores.ty_user.installed_versions(), ["1.0.0", "1.1.0"]);
+
+    // Confirming removes the older Ty download independently.
+    cx.update_window(settings_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-toolchain-ty-remove-1.0.0", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let confirm_dialog = cx
+        .update(|cx| settings_view.read(cx).confirm_dialog)
+        .expect("toolchain removal confirmation dialog should reopen");
+    cx.update_window(confirm_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
         && std::time::Instant::now() < deadline
@@ -562,12 +588,10 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn build_backend_checkboxes_disable_with_reason_when_required_tools_are_missing(
-    cx: &mut TestAppContext,
-) {
+fn last_user_oss_cad_can_be_removed_and_dev_install_shows_source_tag(cx: &mut TestAppContext) {
     use alchitry_toolchain::{
         InstallKind, Installed, OpenXc7Store, Platform, Profile, Release, SmokeReport, Store,
-        TyStore, supported_profiles,
+        TyStore,
     };
     use gpui_kit::{base::Root, px, size};
 
@@ -579,91 +603,36 @@ fn build_backend_checkboxes_disable_with_reason_when_required_tools_are_missing(
         windows::SettingsWindow,
     };
 
+    cx.executor().allow_parking();
     let host = Platform::host().unwrap();
-    let artix7_supported = supported_profiles(host).unwrap().contains(&Profile::Artix7);
     let (main_window, shell) = workspace(cx);
 
-    // 1. Neither OSS CAD Suite nor openXC7 installed: both checkboxes are disabled with reasons.
-    let empty_dir = TestDirectory::new();
-    let empty_stores = Stores {
-        oss_cad_user: Store::at(empty_dir.0.join("oss-cad"), InstallKind::User),
-        oss_cad_bundled: None,
-        oss_cad_dev: Store::at(empty_dir.0.join("oss-cad-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(empty_dir.0.join("openxc7"), InstallKind::User),
-        openxc7_bundled: None,
-        openxc7_dev: OpenXc7Store::at(empty_dir.0.join("openxc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(empty_dir.0.join("ty")),
+    // 1. A single active user OSS CAD Suite install shows Remove and can be removed completely.
+    let user_dir = TestDirectory::new();
+    let user_stores = Stores {
+        oss_cad_user: Store::at(user_dir.0.join("oss-cad"), InstallKind::User),
+        oss_cad_dev: Store::at(user_dir.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(user_dir.0.join("openxc7"), InstallKind::User),
+        openxc7_dev: OpenXc7Store::at(user_dir.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(user_dir.0.join("ty")),
         use_host_env: false,
     };
-    let shell_weak = shell.downgrade();
-    let main_any = main_window.into();
-    let manager = ToolchainManager::with_stores(empty_stores);
-    let empty_window = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
-        let view = cx.new(|cx| {
-            SettingsWindow::new_with_toolchain(
-                shell_weak,
-                main_any,
-                ToolSettings::default(),
-                manager,
-                window,
-                cx,
-            )
-        });
-        Root::new(view, window, cx)
-    });
-    cx.update_window(empty_window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click("settings-section-open-source", cx);
-        window.render_frame(cx);
-
-        assert_eq!(
-            window
-                .find("settings-cu-open-source-disabled-reason")
-                .label(),
-            Some("Requires OSS CAD Suite to be downloaded.")
-        );
-        if artix7_supported {
-            assert_eq!(
-                window
-                    .find("settings-au-pt-open-source-disabled-reason")
-                    .label(),
-                Some("Requires OSS CAD Suite and openXC7 to be downloaded.")
-            );
-        }
-        // Disabled checkboxes ignore clicks.
-        window.click("settings-cu-open-source-build", cx);
-        window.click("settings-au-pt-open-source-build", cx);
-    })
-    .unwrap();
-
-    // 2. Only OSS CAD Suite installed: Cu is enabled with no reason; Au/Pt explains openXC7 is required.
-    let oss_only_dir = TestDirectory::new();
-    let oss_only_stores = Stores {
-        oss_cad_user: Store::at(oss_only_dir.0.join("oss-cad"), InstallKind::User),
-        oss_cad_bundled: None,
-        oss_cad_dev: Store::at(oss_only_dir.0.join("oss-cad-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(oss_only_dir.0.join("openxc7"), InstallKind::User),
-        openxc7_bundled: None,
-        openxc7_dev: OpenXc7Store::at(oss_only_dir.0.join("openxc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(oss_only_dir.0.join("ty")),
-        use_host_env: false,
-    };
-    let oss_root = oss_only_stores.oss_cad_user.root().join("oss-test");
+    let oss_root = user_stores.oss_cad_user.root().join("oss-only");
     fs::create_dir_all(&oss_root).unwrap();
     let installed = Installed {
-        id: "oss-test".to_owned(),
+        id: "oss-only".to_owned(),
         root: oss_root.clone(),
         kind: InstallKind::User,
         release: Release {
-            id: "oss-test".to_owned(),
+            id: "oss-only".to_owned(),
             date: "2026-12-08".to_owned(),
             platform: host.key().to_owned(),
             url: String::new(),
             sha256: String::new(),
             size: 0,
         },
-        profiles: vec![Profile::Sim, Profile::Ice40, Profile::Artix7],
-        size_bytes: 0,
+        profiles: vec![Profile::Sim, Profile::Ice40],
+        size_bytes: 256 * 1024 * 1024,
         smoke: SmokeReport::default(),
         installed_at: "0".to_owned(),
     };
@@ -672,12 +641,101 @@ fn build_backend_checkboxes_disable_with_reason_when_required_tools_are_missing(
         serde_json::to_vec(&installed).unwrap(),
     )
     .unwrap();
-    oss_only_stores.oss_cad_user.set_active("oss-test").unwrap();
+    user_stores.oss_cad_user.set_active("oss-only").unwrap();
 
     let shell_weak = shell.downgrade();
     let main_any = main_window.into();
-    let manager = ToolchainManager::with_stores(oss_only_stores);
-    let oss_window = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
+    let manager = ToolchainManager::with_stores(user_stores.clone());
+    let mut settings_view = None;
+    let user_window = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new_with_toolchain(
+                shell_weak,
+                main_any,
+                ToolSettings::default(),
+                manager,
+                window,
+                cx,
+            )
+        });
+        settings_view = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let settings_view = settings_view.unwrap();
+
+    cx.update_window(user_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-open-source", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("settings-toolchain-oss-cad-source-oss-only")
+                .is_none()
+        );
+        window.click("settings-toolchain-oss-cad-remove-oss-only", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let confirm_dialog = cx
+        .update(|cx| settings_view.read(cx).confirm_dialog)
+        .expect("OSS CAD removal confirmation dialog should open");
+    cx.update_window(confirm_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
+    assert!(user_stores.oss_cad_user.list().is_empty());
+    assert!(user_stores.oss_cad_user.active().is_none());
+
+    // 2. A dev install shows a tag saying where it came from and cannot be removed.
+    let dev_dir = TestDirectory::new();
+    let dev_stores = Stores {
+        oss_cad_user: Store::at(dev_dir.0.join("oss-cad"), InstallKind::User),
+        oss_cad_dev: Store::at(dev_dir.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(dev_dir.0.join("openxc7"), InstallKind::User),
+        openxc7_dev: OpenXc7Store::at(dev_dir.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(dev_dir.0.join("ty")),
+        use_host_env: false,
+    };
+    let dev_root = dev_stores.oss_cad_dev.root().join("oss-dev");
+    fs::create_dir_all(&dev_root).unwrap();
+    let dev_installed = Installed {
+        id: "oss-dev".to_owned(),
+        root: dev_root.clone(),
+        kind: InstallKind::Dev,
+        release: Release {
+            id: "oss-dev".to_owned(),
+            date: "2026-12-08".to_owned(),
+            platform: host.key().to_owned(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        },
+        profiles: vec![Profile::Sim, Profile::Ice40],
+        size_bytes: 256 * 1024 * 1024,
+        smoke: SmokeReport::default(),
+        installed_at: "0".to_owned(),
+    };
+    fs::write(
+        dev_root.join("toolchain.json"),
+        serde_json::to_vec(&dev_installed).unwrap(),
+    )
+    .unwrap();
+    dev_stores.oss_cad_dev.set_active("oss-dev").unwrap();
+
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let manager = ToolchainManager::with_stores(dev_stores);
+    let dev_window = cx.open_window(size(px(1000.), px(900.)), |window, cx| {
         let view = cx.new(|cx| {
             SettingsWindow::new_with_toolchain(
                 shell_weak,
@@ -690,24 +748,22 @@ fn build_backend_checkboxes_disable_with_reason_when_required_tools_are_missing(
         });
         Root::new(view, window, cx)
     });
-    cx.update_window(oss_window.into(), |_, window, cx| {
+
+    cx.update_window(dev_window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-open-source", cx);
         window.render_frame(cx);
-
+        assert_eq!(
+            window
+                .find("settings-toolchain-oss-cad-source-oss-dev")
+                .label(),
+            Some("Dev (target)")
+        );
         assert!(
             window
-                .try_find("settings-cu-open-source-disabled-reason")
+                .try_find("settings-toolchain-oss-cad-remove-oss-dev")
                 .is_none()
         );
-        if artix7_supported {
-            assert_eq!(
-                window
-                    .find("settings-au-pt-open-source-disabled-reason")
-                    .label(),
-                Some("Requires openXC7 to be downloaded.")
-            );
-        }
     })
     .unwrap();
 }

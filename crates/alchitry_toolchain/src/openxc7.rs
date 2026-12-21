@@ -29,7 +29,6 @@ pub struct InstalledOpenXc7 {
 pub struct OpenXc7Store {
     root: PathBuf,
     kind: InstallKind,
-    read_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,28 +51,13 @@ impl OpenXc7Store {
         Self {
             root,
             kind: InstallKind::User,
-            read_only: false,
         }
-    }
-
-    pub fn bundled() -> Option<Self> {
-        let root = std::env::current_exe()
-            .ok()?
-            .parent()?
-            .join("tools")
-            .join("openxc7");
-        root.exists().then_some(Self {
-            root,
-            kind: InstallKind::Bundled,
-            read_only: true,
-        })
     }
 
     pub fn dev() -> Self {
         Self {
             root: dev_target_dir().join("tools").join("openxc7"),
             kind: InstallKind::Dev,
-            read_only: false,
         }
     }
 
@@ -81,7 +65,6 @@ impl OpenXc7Store {
         Self {
             root: root.into(),
             kind,
-            read_only: kind == InstallKind::Bundled,
         }
     }
 
@@ -93,14 +76,7 @@ impl OpenXc7Store {
         self.kind
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-
     pub fn lock(&self) -> Result<InstallLock, ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         fs::create_dir_all(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
@@ -113,9 +89,6 @@ impl OpenXc7Store {
     }
 
     pub fn try_lock(&self) -> Result<InstallLock, ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         fs::create_dir_all(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
@@ -163,9 +136,6 @@ impl OpenXc7Store {
     }
 
     pub fn set_active(&self, version: &str) -> Result<(), ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         let install = self
             .list()
             .into_iter()
@@ -185,9 +155,6 @@ impl OpenXc7Store {
     }
 
     pub fn clear_active(&self) -> Result<(), ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         match fs::remove_file(self.root.join("state.json")) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -197,9 +164,6 @@ impl OpenXc7Store {
     /// Removes a downloaded openXC7 version. If it was active, switches to the newest
     /// remaining version (or clears the active selection when none remain).
     pub fn remove(&self, version: &str) -> Result<(), ToolchainError> {
-        if self.read_only {
-            return Err(read_only_error());
-        }
         let install = self
             .list()
             .into_iter()
@@ -248,7 +212,6 @@ pub fn locate_openxc7() -> Option<InstalledOpenXc7> {
     locate_openxc7_in(
         std::env::var_os("ALCHITRY_OPENXC7").map(PathBuf::from),
         &OpenXc7Store::user(),
-        OpenXc7Store::bundled().as_ref(),
         &OpenXc7Store::dev(),
     )
 }
@@ -256,20 +219,12 @@ pub fn locate_openxc7() -> Option<InstalledOpenXc7> {
 pub fn locate_openxc7_in(
     env_override: Option<PathBuf>,
     user: &OpenXc7Store,
-    bundled: Option<&OpenXc7Store>,
     dev: &OpenXc7Store,
 ) -> Option<InstalledOpenXc7> {
     if let Some(path) = env_override {
         return load_override(&path);
     }
     if let Some(installed) = user.active() {
-        return Some(installed);
-    }
-    if let Some(bundled) = bundled
-        && let Some(installed) = bundled
-            .active()
-            .or_else(|| bundled.list().into_iter().next())
-    {
         return Some(installed);
     }
     dev.active().or_else(|| dev.list().into_iter().next())
@@ -453,13 +408,6 @@ fn read_installed(root: &Path, kind: InstallKind) -> Option<InstalledOpenXc7> {
     Some(installed)
 }
 
-fn read_only_error() -> ToolchainError {
-    ToolchainError::Unsupported(
-        "the bundled openXC7 store is read-only; updates are installed to the user store"
-            .to_owned(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -572,19 +520,18 @@ mod tests {
     }
 
     #[test]
-    fn locate_openxc7_prefers_override_then_user_then_bundled() {
+    fn locate_openxc7_prefers_override_then_user_then_dev() {
         let root =
             std::env::temp_dir().join(format!("alchitry-openxc7-locate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let user = OpenXc7Store::at(root.join("user"), InstallKind::User);
-        let bundled = OpenXc7Store::at(root.join("bundled"), InstallKind::User);
         let dev = OpenXc7Store::at(root.join("dev"), InstallKind::Dev);
         let globs = openxc7_keep_globs().unwrap();
         let artifact = fixture_openxc7_archive(&root, "openxc7.tgz");
 
         install_openxc7_artifact(
-            &bundled,
+            &dev,
             Platform::LinuxX64,
             "2026-11-01",
             &artifact,
@@ -593,9 +540,8 @@ mod tests {
             &CancelToken::default(),
         )
         .unwrap();
-        let bundled = OpenXc7Store::at(root.join("bundled"), InstallKind::Bundled);
-        let located = locate_openxc7_in(None, &user, Some(&bundled), &dev).unwrap();
-        assert_eq!(located.kind, InstallKind::Bundled);
+        let located = locate_openxc7_in(None, &user, &dev).unwrap();
+        assert_eq!(located.kind, InstallKind::Dev);
         assert_eq!(located.version, "2026-11-01");
 
         install_openxc7_artifact(
@@ -608,17 +554,17 @@ mod tests {
             &CancelToken::default(),
         )
         .unwrap();
-        let located = locate_openxc7_in(None, &user, Some(&bundled), &dev).unwrap();
+        let located = locate_openxc7_in(None, &user, &dev).unwrap();
         assert_eq!(located.kind, InstallKind::User);
         assert_eq!(located.version, "2026-12-15");
 
         user.clear_active().unwrap();
-        let located = locate_openxc7_in(None, &user, Some(&bundled), &dev).unwrap();
-        assert_eq!(located.kind, InstallKind::Bundled);
+        let located = locate_openxc7_in(None, &user, &dev).unwrap();
+        assert_eq!(located.kind, InstallKind::Dev);
 
         let override_dir = root.join("custom");
         fs::create_dir_all(&override_dir).unwrap();
-        let located = locate_openxc7_in(Some(override_dir), &user, Some(&bundled), &dev).unwrap();
+        let located = locate_openxc7_in(Some(override_dir), &user, &dev).unwrap();
         assert_eq!(located.kind, InstallKind::Override);
 
         let _ = fs::remove_dir_all(&root);

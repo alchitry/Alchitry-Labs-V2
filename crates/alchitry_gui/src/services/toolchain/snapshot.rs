@@ -20,18 +20,12 @@ pub(super) fn snapshot_for_stores(
 
 pub(super) fn all_oss_cad_installs(stores: &Stores) -> Vec<Installed> {
     let mut installs = stores.oss_cad_user.list();
-    if let Some(bundled) = &stores.oss_cad_bundled {
-        installs.extend(bundled.list());
-    }
     installs.extend(stores.oss_cad_dev.list());
     installs
 }
 
 pub(super) fn all_openxc7_installs(stores: &Stores) -> Vec<InstalledOpenXc7> {
     let mut installs = stores.openxc7_user.list();
-    if let Some(bundled) = &stores.openxc7_bundled {
-        installs.extend(bundled.list());
-    }
     installs.extend(stores.openxc7_dev.list());
     installs
 }
@@ -79,7 +73,7 @@ fn oss_cad_snapshot(
                 detail,
                 active: is_active,
                 can_activate: !is_active && !env_override && can_activate_kind(installed.kind),
-                can_remove: installed.kind == InstallKind::User && !is_active,
+                can_remove: installed.kind == InstallKind::User,
             }
         })
         .collect::<Vec<_>>();
@@ -266,17 +260,13 @@ pub(super) fn ty_snapshot(stores: &Stores) -> PackageSnapshot {
 fn install_kind_source(kind: InstallKind) -> DownloadSource {
     match kind {
         InstallKind::User => DownloadSource::User,
-        InstallKind::Bundled => DownloadSource::Bundled,
         InstallKind::Dev => DownloadSource::Dev,
         InstallKind::Override => DownloadSource::Env,
     }
 }
 
 fn can_activate_kind(kind: InstallKind) -> bool {
-    matches!(
-        kind,
-        InstallKind::User | InstallKind::Bundled | InstallKind::Dev
-    )
+    matches!(kind, InstallKind::User | InstallKind::Dev)
 }
 
 pub(super) fn version_is_older(version: &str, pinned: &str) -> bool {

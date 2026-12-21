@@ -277,10 +277,9 @@ fn summary(installed: &Installed, active_root: Option<&std::path::Path>) -> Inst
     }
 }
 
-/// Every store that may hold installs, in locate order (user, bundled, dev).
+/// Every store that may hold installs, in locate order (user, dev).
 fn stores() -> Vec<Store> {
     let mut stores = vec![Store::user()];
-    stores.extend(Store::bundled());
     let dev = Store::dev();
     if dev.root().exists() {
         stores.push(dev);
@@ -391,7 +390,7 @@ fn update(args: &[String]) -> Result<i32, Box<dyn Error>> {
         Ok(_) => {}
         Err(error) => eprintln!("warning: could not check OSS CAD Suite releases: {error}"),
     }
-    // A bundled or dev install that is at least as new also counts as up to date.
+    // A dev install that is at least as new also counts as up to date.
     let newest_installed = stores()
         .iter()
         .flat_map(Store::list)
@@ -434,7 +433,7 @@ fn use_install(args: &[String]) -> Result<i32, Box<dyn Error>> {
         println!("Activated {id}");
         return Ok(0);
     }
-    // Bundled and dev installs are used when no user install is active.
+    // Dev installs are used when no user install is active.
     for store in stores().into_iter().skip(1) {
         if store.list().iter().any(|install| &install.id == id) {
             user.clear_active()?;
@@ -453,18 +452,7 @@ fn remove(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let [id] = args else {
         return Err(toolchain_usage_error().into());
     };
-    let user = Store::user();
-    if !user.list().iter().any(|install| &install.id == id)
-        && stores().into_iter().skip(1).any(|store| {
-            store.is_read_only() && store.list().iter().any(|install| &install.id == id)
-        })
-    {
-        return Err(IoError::other(format!(
-            "toolchain `{id}` is bundled with Alchitry and can't be removed"
-        ))
-        .into());
-    }
-    user.remove(id)?;
+    Store::user().remove(id)?;
     println!("Removed {id}");
     Ok(0)
 }

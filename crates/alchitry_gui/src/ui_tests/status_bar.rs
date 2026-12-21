@@ -380,10 +380,8 @@ fn status_bar_backend_pill_switches_backends_and_explains_missing_tools(cx: &mut
     let settings_file = dir.0.join("gui_settings.json");
     let empty_stores = Stores {
         oss_cad_user: Store::at(dir.0.join("empty-oss"), InstallKind::User),
-        oss_cad_bundled: None,
         oss_cad_dev: Store::at(dir.0.join("empty-oss-dev"), InstallKind::Dev),
         openxc7_user: OpenXc7Store::at(dir.0.join("empty-xc7"), InstallKind::User),
-        openxc7_bundled: None,
         openxc7_dev: OpenXc7Store::at(dir.0.join("empty-xc7-dev"), InstallKind::Dev),
         ty_user: TyStore::at(dir.0.join("empty-ty")),
         use_host_env: false,
@@ -430,10 +428,8 @@ fn status_bar_backend_pill_switches_backends_and_explains_missing_tools(cx: &mut
     // Seed OSS CAD Suite and openXC7 so both iCE40 and Artix-7 open source backends are available.
     let seeded_stores = Stores {
         oss_cad_user: Store::at(dir.0.join("seeded-oss"), InstallKind::User),
-        oss_cad_bundled: None,
         oss_cad_dev: Store::at(dir.0.join("seeded-oss-dev"), InstallKind::Dev),
         openxc7_user: OpenXc7Store::at(dir.0.join("seeded-xc7"), InstallKind::User),
-        openxc7_bundled: None,
         openxc7_dev: OpenXc7Store::at(dir.0.join("seeded-xc7-dev"), InstallKind::Dev),
         ty_user: TyStore::at(dir.0.join("seeded-ty")),
         use_host_env: false,

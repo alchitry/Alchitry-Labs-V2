@@ -11,6 +11,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
     },
+    prelude::FluentBuilder,
     *,
 };
 use rfd::AsyncFileDialog;
@@ -21,12 +22,14 @@ use crate::{
             ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings, clean_input_path,
         },
         toolchain::{
-            ToolchainAction, ToolchainEvent, ToolchainManager, ToolchainProgress, ToolchainSnapshot,
+            PackageId, ToolchainAction, ToolchainEvent, ToolchainManager, ToolchainProgress,
+            ToolchainSnapshot,
         },
     },
     ui::{
-        PathField, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
-        path_input_state, smooth_vertical_scroll_region,
+        AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, PathField,
+        SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer, modal_backdrop,
+        open_alchitry_dialog, path_input_state, smooth_vertical_scroll_region,
     },
     workspace::{
         WorkspaceShell,
@@ -91,8 +94,6 @@ pub(crate) struct SettingsWindow {
     recording_error: Option<String>,
     _shortcut_search_subscription: Subscription,
     _shortcut_keystroke_interceptor: Subscription,
-    cu_open_source_build: bool,
-    au_pt_open_source_build: bool,
     stale_build_behavior: StaleBuildBehavior,
     toolchain_manager: ToolchainManager,
     toolchain_snapshot: ToolchainSnapshot,
@@ -100,6 +101,8 @@ pub(crate) struct SettingsWindow {
     toolchain_progress: Option<ToolchainProgress>,
     toolchain_message: Option<String>,
     toolchain_error: Option<String>,
+    pub(crate) confirm_dialog: Option<AnyWindowHandle>,
+    confirm_dialog_pending: bool,
     error: Option<String>,
     browse_pending: bool,
 }
@@ -165,6 +168,18 @@ impl SettingsWindow {
                 if event_window.window_handle().window_id() != settings_window_id {
                     return;
                 }
+                let (blocked, confirm_dialog) = settings_entity_for_keys
+                    .update(cx, |settings, _| {
+                        (settings.confirm_modal_blocked(), settings.confirm_dialog)
+                    })
+                    .unwrap_or_default();
+                if blocked {
+                    cx.stop_propagation();
+                    if let Some(confirm_dialog) = confirm_dialog {
+                        let _ = confirm_dialog.update(cx, |_, window, _| window.activate_window());
+                    }
+                    return;
+                }
                 let handled = settings_entity_for_keys
                     .update(cx, |settings, cx| {
                         settings.handle_recorded_keystroke(&event.keystroke, cx)
@@ -174,6 +189,14 @@ impl SettingsWindow {
                     cx.stop_propagation();
                 }
             });
+        cx.on_release(|settings: &mut SettingsWindow, cx| {
+            if let Some(confirm_dialog) = settings.confirm_dialog.take() {
+                cx.defer(move |cx| {
+                    let _ = confirm_dialog.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+        })
+        .detach();
         let toolchain_snapshot = toolchain_manager.snapshot();
         let toolchain_events = toolchain_manager.events();
         let settings_entity = cx.entity().downgrade();
@@ -207,8 +230,6 @@ impl SettingsWindow {
             recording_error: None,
             _shortcut_search_subscription: shortcut_search_subscription,
             _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
-            cu_open_source_build: settings.cu_open_source_build,
-            au_pt_open_source_build: settings.au_pt_open_source_build,
             stale_build_behavior: settings.stale_build_behavior,
             toolchain_manager,
             toolchain_snapshot,
@@ -216,6 +237,8 @@ impl SettingsWindow {
             toolchain_progress: None,
             toolchain_message: None,
             toolchain_error: None,
+            confirm_dialog: None,
+            confirm_dialog_pending: false,
             error: None,
             browse_pending: false,
         };
@@ -229,14 +252,14 @@ impl SettingsWindow {
             .cu_backend_disabled_reason()
             .is_some()
         {
-            self.cu_open_source_build = false;
+            self.base_settings.cu_open_source_build = false;
         }
         if self
             .toolchain_snapshot
             .au_pt_backend_disabled_reason()
             .is_some()
         {
-            self.au_pt_open_source_build = false;
+            self.base_settings.au_pt_open_source_build = false;
         }
     }
 
@@ -325,6 +348,121 @@ impl SettingsWindow {
     #[cfg(test)]
     pub(crate) fn is_toolchain_busy(&self) -> bool {
         self.toolchain_busy
+    }
+
+    fn confirm_modal_blocked(&self) -> bool {
+        self.confirm_dialog.is_some() || self.confirm_dialog_pending
+    }
+
+    pub(super) fn confirm_remove_toolchain(
+        &mut self,
+        package: PackageId,
+        id: String,
+        version: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.toolchain_busy {
+            return;
+        }
+        if let Some(confirm_dialog) = self.confirm_dialog {
+            if confirm_dialog
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.confirm_dialog = None;
+        }
+        if self.confirm_dialog_pending {
+            return;
+        }
+
+        let package_name = match package {
+            PackageId::OssCad => "OSS CAD Suite",
+            PackageId::OpenXc7 => "openXC7",
+            PackageId::Ty => "Ty",
+        };
+        let prompt = ConfirmationPrompt::new(
+            format!(
+                "Remove {package_name} {version}? You can download it again later from Settings."
+            ),
+            "Remove",
+            "Cancel",
+        )
+        .destructive();
+        let title = format!("Remove {package_name}?");
+
+        self.confirm_dialog_pending = true;
+        cx.notify();
+
+        let settings_entity = cx.entity().downgrade();
+        let settings_entity_on_close = settings_entity.clone();
+        let settings_window = window.window_handle();
+        cx.spawn_in(window, async move |this, cx| {
+            let open_task = this.update_in(cx, |_, parent_window, cx| {
+                open_alchitry_dialog(
+                    AlchitryDialogOptions::new(title),
+                    parent_window,
+                    cx,
+                    move |_window, cx| {
+                        ConfirmationDialog::new(
+                            prompt,
+                            move |confirmed, cx| {
+                                if confirmed {
+                                    let _ = settings_entity.update(cx, |settings, cx| {
+                                        settings.start_toolchain_action(
+                                            ToolchainAction::Remove { package, id },
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                            cx,
+                        )
+                    },
+                    move |handle, cx| {
+                        let is_current = settings_entity_on_close
+                            .update(cx, |settings, cx| {
+                                let is_current =
+                                    settings.confirm_dialog.is_some_and(|dialog_window| {
+                                        dialog_window.window_id() == handle.window_id()
+                                    });
+                                if is_current {
+                                    settings.confirm_dialog = None;
+                                    settings.confirm_dialog_pending = false;
+                                }
+                                cx.notify();
+                                is_current
+                            })
+                            .unwrap_or(false);
+                        if is_current {
+                            let _ =
+                                settings_window.update(cx, |_, window, _| window.activate_window());
+                        }
+                    },
+                )
+            });
+            let result = match open_task {
+                Ok(open_task) => open_task.await,
+                Err(error) => Err(error),
+            };
+            let _ = this.update_in(cx, |settings, window, cx| {
+                settings.confirm_dialog_pending = false;
+                match result {
+                    Ok((handle, _)) => {
+                        settings.confirm_dialog = Some(handle);
+                        window.blur(cx);
+                    }
+                    Err(error) => {
+                        settings.toolchain_error =
+                            Some(format!("Could not open confirmation dialog: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_toolchain_action(&mut self, action: ToolchainAction, cx: &mut Context<Self>) {
@@ -479,8 +617,6 @@ impl SettingsWindow {
             vivado_path: clean_input_path(&self.vivado_path_input.read(cx).value()),
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
-            cu_open_source_build: self.cu_open_source_build,
-            au_pt_open_source_build: self.au_pt_open_source_build,
             stale_build_behavior: self.stale_build_behavior,
             editor_line_wrap: self.editor_line_wrap,
             build_log_line_wrap: self.build_log_line_wrap,
@@ -640,8 +776,10 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let confirm_modal_blocked = self.confirm_modal_blocked();
         div()
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -700,5 +838,17 @@ impl Render for SettingsWindow {
                             ),
                     ),
             )
+            .when(confirm_modal_blocked, |this| {
+                this.child(modal_backdrop(
+                    Corners::all(px(0.)),
+                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(confirm_dialog) = this.confirm_dialog {
+                            let _ =
+                                confirm_dialog.update(cx, |_, window, _| window.activate_window());
+                        }
+                    }),
+                ))
+            })
     }
 }
