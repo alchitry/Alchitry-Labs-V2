@@ -1,6 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
+use alchitry_library::ComponentLibrary;
+use alchitry_sim::Simulator;
 use gpui_kit::{
     base::{Placement, dock::PanelInfo},
     component::dock::{
@@ -11,8 +14,9 @@ use gpui_kit::{
 
 use crate::{
     panels::{
-        DocumentChanged, DocumentFocusLost, EditorTabPanel, RegisterInterfacePanel,
-        SerialTerminalPanel, SimulationPanel, simulation::find_document_by_path,
+        BoardSimulationPanel, DocumentChanged, DocumentFocusLost, EditorTabPanel,
+        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel,
+        simulation::find_document_by_path,
     },
     services::settings::{EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab},
 };
@@ -29,6 +33,8 @@ impl WorkspaceShell {
         self.register_interfaces
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.simulation_panels
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        self.board_simulations
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
     }
 
@@ -49,6 +55,7 @@ impl WorkspaceShell {
             && self.serial_terminals.is_empty()
             && self.register_interfaces.is_empty()
             && self.simulation_panels.is_empty()
+            && self.board_simulations.is_empty()
         {
             self.ensure_editor_placeholder(window, cx);
         }
@@ -64,6 +71,7 @@ impl WorkspaceShell {
             || !self.serial_terminals.is_empty()
             || !self.register_interfaces.is_empty()
             || !self.simulation_panels.is_empty()
+            || !self.board_simulations.is_empty()
         {
             return;
         }
@@ -365,6 +373,126 @@ impl WorkspaceShell {
         self.reconcile_dock_layout(window, cx);
     }
 
+    pub(crate) fn close_board_simulation_panel(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .board_simulations
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_all_board_simulations(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panels = self.board_simulations.drain(..).collect::<Vec<_>>();
+        if panels.is_empty() {
+            return;
+        }
+        self.dock_area.update(cx, |area, cx| {
+            for panel in panels {
+                area.remove_panel(panel, window, cx);
+            }
+        });
+        self.ensure_editor_placeholder(window, cx);
+    }
+
+    pub(crate) fn open_board_simulation_panel(
+        &mut self,
+        project_path: PathBuf,
+        board: Option<Board>,
+        component_library: ComponentLibrary,
+        simulator: Simulator,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<BoardSimulationPanel> {
+        self.prune_closed_editor_panels(cx);
+        if let Some(panel) = self.board_simulations.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.update(cx, |panel, cx| {
+                panel.reload_project(project_path, board, component_library, window, cx);
+            });
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return panel;
+        }
+
+        let shell = cx.entity().downgrade();
+        let panel = cx.new(|cx| {
+            BoardSimulationPanel::new(
+                project_path,
+                board,
+                component_library,
+                simulator,
+                shell,
+                window,
+                cx,
+            )
+        });
+        self.attach_board_simulation_panel(panel.clone(), window, cx);
+        panel
+    }
+
+    pub(crate) fn attach_board_simulation_panel(
+        &mut self,
+        panel: Entity<BoardSimulationPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_group = self.find_editor_target_group(window, cx);
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.board_simulations.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn open_simulation_panel(
         &mut self,
         window: &mut Window,
@@ -488,6 +616,12 @@ impl WorkspaceShell {
                         .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
                         .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
                 })
+                .or_else(|| {
+                    self.board_simulations
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
                 .or_else(|| self.find_editor_target_group(window, cx))
         };
         let Some(node_id) = target_group else {
@@ -539,6 +673,12 @@ impl WorkspaceShell {
             panel.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(panel) = self
             .simulation_panels
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self
+            .board_simulations
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
         {
@@ -645,6 +785,11 @@ impl WorkspaceShell {
             return Some(node);
         }
         if let Some(panel) = self.simulation_panels.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(panel) = self.board_simulations.last()
             && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
         {
             return Some(node);

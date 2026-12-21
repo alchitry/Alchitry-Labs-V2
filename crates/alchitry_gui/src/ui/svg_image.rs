@@ -1,19 +1,23 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     fs,
     future::Future,
     hash::Hash,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
 
 use gpui_kit::{
-    App, Asset, AssetLogger, DevicePixels, Div, ObjectFit, ParentElement, Pixels, RenderImage,
-    SharedString, Size, Styled, SvgSize, canvas, div,
+    App, Asset, AssetLogger, Bounds, DevicePixels, Div, ObjectFit, ParentElement, Pixels,
+    RenderImage, SharedString, Size, Styled, SvgSize, Window, canvas, div,
 };
 
 const MAX_RASTER_SIZE: f32 = 8192.0;
 const RASTER_CACHE_CAPACITY: usize = 32;
+const RESIZE_RASTER_DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// Identifies SVG content from an embedded asset, filesystem path, or in-memory bytes.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -153,6 +157,210 @@ pub fn svg_image_with_options(
     )
 }
 
+/// Reusable SVG layer optimized for large SVGs that are frequently rescaled.
+///
+/// While a window or pane is being resized, this paints the last rasterized GPU
+/// texture stretched smoothly to the new bounds at zero CPU cost. Once resizing
+/// settles (after a short debounce), it re-rasterizes the parsed SVG at the exact
+/// target device-pixel size on a background thread and swaps in the crisp texture,
+/// freeing the superseded GPU image.
+#[derive(Clone)]
+pub struct ScalableSvgLayer {
+    inner: Rc<RefCell<ScalableSvgInner>>,
+}
+
+struct ScalableSvgInner {
+    source: SvgSource,
+    loaded: Option<Arc<LoadedSvg>>,
+    current: Option<(DeviceSize, Arc<RenderImage>)>,
+    pending_size: Option<DeviceSize>,
+    generation: u64,
+    stale_images: Vec<Arc<RenderImage>>,
+}
+
+impl ScalableSvgLayer {
+    pub fn new(source: impl Into<SvgSource>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(ScalableSvgInner {
+                source: source.into(),
+                loaded: None,
+                current: None,
+                pending_size: None,
+                generation: 0,
+                stale_images: Vec::new(),
+            })),
+        }
+    }
+
+    pub fn set_source(&self, source: impl Into<SvgSource>) {
+        let source = source.into();
+        let mut inner = self.inner.borrow_mut();
+        if inner.source == source {
+            return;
+        }
+        inner.source = source;
+        inner.loaded = None;
+        if let Some((_, old)) = inner.current.take() {
+            inner.stale_images.push(old);
+        }
+        inner.pending_size = None;
+        inner.generation = inner.generation.wrapping_add(1);
+    }
+
+    pub fn source(&self) -> SvgSource {
+        self.inner.borrow().source.clone()
+    }
+
+    /// Drops any superseded GPU textures held by this layer.
+    pub fn release_stale_images(&self, window: &mut Window) {
+        let stale = std::mem::take(&mut self.inner.borrow_mut().stale_images);
+        for image in stale {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    /// Paints the SVG fitted into `image_bounds`, scheduling background
+    /// re-rasterization when the target device-pixel size changes.
+    pub fn paint(
+        &self,
+        clip_bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.release_stale_images(window);
+
+        if f32::from(image_bounds.size.width) <= 0.5 || f32::from(image_bounds.size.height) <= 0.5 {
+            return;
+        }
+
+        let svg = {
+            let cached = self.inner.borrow().loaded.clone();
+            match cached {
+                Some(svg) => svg,
+                None => {
+                    let source = self.inner.borrow().source.clone();
+                    let Some(Ok(svg)) = window.use_asset::<AssetLogger<SvgLoader>>(&source, cx)
+                    else {
+                        return;
+                    };
+                    self.inner.borrow_mut().loaded = Some(svg.clone());
+                    svg
+                }
+            }
+        };
+
+        let target_dev_size = device_size(image_bounds.size, window.scale_factor());
+        let target_key = DeviceSize::from(target_dev_size);
+
+        let current_image = {
+            let mut inner = self.inner.borrow_mut();
+            let needs_raster = match &inner.current {
+                None => true,
+                Some((cur, _)) => {
+                    cur.width.abs_diff(target_key.width) > 1
+                        || cur.height.abs_diff(target_key.height) > 1
+                }
+            };
+
+            if !needs_raster {
+                if inner.pending_size.is_some() {
+                    inner.pending_size = None;
+                    inner.generation = inner.generation.wrapping_add(1);
+                }
+            } else if inner.pending_size != Some(target_key) {
+                inner.generation = inner.generation.wrapping_add(1);
+                let generation = inner.generation;
+                inner.pending_size = Some(target_key);
+                let debounce = if inner.current.is_none() {
+                    Duration::ZERO
+                } else {
+                    RESIZE_RASTER_DEBOUNCE
+                };
+                let weak_inner = Rc::downgrade(&self.inner);
+                let svg_renderer = cx.svg_renderer();
+                let window_handle = window.window_handle();
+                let svg = svg.clone();
+
+                cx.spawn(async move |cx| {
+                    if !debounce.is_zero() {
+                        cx.background_executor().timer(debounce).await;
+                    }
+                    let Some(inner_rc) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    if inner_rc.borrow().generation != generation {
+                        return;
+                    }
+
+                    let rendered = cx
+                        .background_executor()
+                        .spawn(async move {
+                            svg_renderer
+                                .render_parsed(&svg.parsed, SvgSize::ExactSize(target_dev_size))
+                                .ok()
+                        })
+                        .await;
+
+                    let Some(inner_rc) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    let mut should_refresh = false;
+                    {
+                        let mut state = inner_rc.borrow_mut();
+                        if state.pending_size == Some(target_key) {
+                            state.pending_size = None;
+                        }
+                        if let Some(image) = rendered {
+                            if state.generation == generation || state.current.is_none() {
+                                if let Some((_, old)) =
+                                    state.current.replace((target_key, image))
+                                {
+                                    state.stale_images.push(old);
+                                }
+                                should_refresh = true;
+                            } else {
+                                state.stale_images.push(image);
+                            }
+                        }
+                    }
+                    if should_refresh {
+                        let _ = window_handle.update(cx, |_, window, _| window.refresh());
+                    }
+                })
+                .detach();
+            }
+
+            inner.current.as_ref().map(|(_, image)| image.clone())
+        };
+
+        if let Some(image) = current_image {
+            let _ = window.paint_image(
+                clip_bounds,
+                image_bounds,
+                Default::default(),
+                image,
+                0,
+                false,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_device_size(&self) -> Option<(u32, u32)> {
+        self.inner
+            .borrow()
+            .current
+            .as_ref()
+            .map(|(size, _)| (size.width, size.height))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+}
+
 #[derive(Clone)]
 struct SvgLoader;
 
@@ -176,6 +384,10 @@ impl Asset for SvgLoader {
                 SvgSource::Embedded(path) => asset_source
                     .load(path.as_ref())
                     .map_err(|error| SharedString::from(error.to_string()))?
+                    .or_else(|| {
+                        crate::theme::embedded_asset_bytes(path.as_ref())
+                            .map(std::borrow::Cow::Borrowed)
+                    })
                     .ok_or_else(|| SharedString::from(format!("SVG asset not found: {path}")))?
                     .into_owned(),
                 SvgSource::File(path) => fs::read(path.as_ref()).map_err(|error| {

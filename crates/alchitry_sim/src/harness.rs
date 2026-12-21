@@ -86,10 +86,13 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
     writeln!(sv, "    longint unsigned total_cycles = 0;").unwrap();
     writeln!(sv, "    longint unsigned batch_cycles = 0;").unwrap();
     writeln!(sv, "    longint unsigned cnt_led[0:7];").unwrap();
+    writeln!(sv, "    reg [7:0] x_led = 8'd0;").unwrap();
     let has_io = binding.io.is_some();
     if has_io {
         writeln!(sv, "    longint unsigned cnt_io_led[0:23];").unwrap();
         writeln!(sv, "    longint unsigned cnt_io_seg[0:31];").unwrap();
+        writeln!(sv, "    reg [23:0] x_io_led = 24'd0;").unwrap();
+        writeln!(sv, "    reg [31:0] x_io_seg = 32'd0;").unwrap();
     }
     writeln!(sv, "    string line;").unwrap();
     writeln!(sv, "    reg [7:0] cmd;").unwrap();
@@ -182,6 +185,11 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
                 "                    if ({expr} === 1'b1) cnt_led[{led_idx}] = cnt_led[{led_idx}] + 1;"
             )
             .unwrap();
+            writeln!(
+                sv,
+                "                    else if ({expr} === 1'bx) x_led[{led_idx}] = 1'b1;"
+            )
+            .unwrap();
         }
     }
 
@@ -194,6 +202,11 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
                     writeln!(
                         sv,
                         "                    if ({expr} === 1'b1) cnt_io_led[{flat}] = cnt_io_led[{flat}] + 1;"
+                    )
+                    .unwrap();
+                    writeln!(
+                        sv,
+                        "                    else if ({expr} === 1'bx) x_io_led[{flat}] = 1'b1;"
                     )
                     .unwrap();
                 }
@@ -215,6 +228,18 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
                         "                        if ({seg_expr} === 1'b0) cnt_io_seg[{flat}] = cnt_io_seg[{flat}] + 1;"
                     )
                     .unwrap();
+                    writeln!(
+                        sv,
+                        "                        else if ({seg_expr} === 1'bx) x_io_seg[{flat}] = 1'b1;"
+                    )
+                    .unwrap();
+                }
+            }
+            writeln!(sv, "                    end else if ({sel_expr} === 1'bx) begin").unwrap();
+            for (seg, seg_slot) in io.segments.iter().enumerate() {
+                if seg_slot.is_some() {
+                    let flat = digit * 8 + seg;
+                    writeln!(sv, "                        x_io_seg[{flat}] = 1'b1;").unwrap();
                 }
             }
             writeln!(sv, "                    end").unwrap();
@@ -250,6 +275,19 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
             "                for (k = 0; k < 32; k = k + 1) begin $write(\" %0x\", cnt_io_seg[k]); cnt_io_seg[k] = 0; end"
         )
         .unwrap();
+        writeln!(
+            sv,
+            "                $write(\" %0x %0x %0x\", x_led, x_io_led, x_io_seg);"
+        )
+        .unwrap();
+        writeln!(
+            sv,
+            "                x_led = 8'd0; x_io_led = 24'd0; x_io_seg = 32'd0;"
+        )
+        .unwrap();
+    } else {
+        writeln!(sv, "                $write(\" %0x\", x_led);").unwrap();
+        writeln!(sv, "                x_led = 8'd0;").unwrap();
     }
     writeln!(sv, "                $write(\"\\n\");").unwrap();
     writeln!(sv, "                $fflush(32'h8000_0001);").unwrap();
