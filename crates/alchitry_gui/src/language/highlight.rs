@@ -960,7 +960,7 @@ pub(super) fn generic_tokens(text: &str, python: bool) -> Vec<(ByteRange<usize>,
         } else if !python && rest.starts_with("/*") {
             offset = rest.find("*/").map_or(text.len(), |end| start + end + 2);
             Some("comment")
-        } else if matches!(character, '\'' | '"') {
+        } else if character == '"' || (python && character == '\'') {
             let quote = character;
             offset += character.len_utf8();
             let mut escaped = false;
@@ -979,14 +979,44 @@ pub(super) fn generic_tokens(text: &str, python: bool) -> Vec<(ByteRange<usize>,
                 }
             }
             Some("string")
-        } else if character.is_ascii_digit() {
+        } else if !python
+            && character == '`'
+            && rest[1..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        {
+            offset += 1;
+            while offset < text.len() {
+                let next = text[offset..]
+                    .chars()
+                    .next()
+                    .expect("offset is a character boundary");
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    offset += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            Some("namespace")
+        } else if character.is_ascii_digit()
+            || (!python
+                && character == '\''
+                && rest[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric()))
+        {
             offset += character.len_utf8();
             while offset < text.len() {
                 let next = text[offset..]
                     .chars()
                     .next()
                     .expect("offset is a character boundary");
-                if next.is_ascii_alphanumeric() || matches!(next, '_' | '.') {
+                if next.is_ascii_alphanumeric()
+                    || matches!(next, '_' | '.')
+                    || (!python && next == '\'')
+                {
                     offset += next.len_utf8();
                 } else {
                     break;
@@ -1077,34 +1107,76 @@ fn is_sv_keyword(word: &str) -> bool {
             | "always_comb"
             | "always_ff"
             | "always_latch"
+            | "assert"
             | "assign"
+            | "automatic"
             | "begin"
+            | "bit"
+            | "break"
+            | "byte"
             | "case"
             | "casex"
             | "casez"
+            | "const"
+            | "continue"
             | "default"
+            | "disable"
             | "else"
             | "end"
             | "endcase"
             | "endfunction"
+            | "endgenerate"
+            | "endinterface"
             | "endmodule"
             | "endpackage"
+            | "endtask"
+            | "enum"
+            | "event"
+            | "export"
+            | "for"
+            | "forever"
+            | "fork"
             | "function"
+            | "generate"
+            | "genvar"
             | "if"
+            | "import"
+            | "initial"
             | "inout"
             | "input"
+            | "int"
             | "integer"
-            | "logic"
+            | "interface"
+            | "join"
+            | "join_any"
+            | "join_none"
             | "localparam"
+            | "logic"
+            | "longint"
             | "module"
+            | "negedge"
             | "output"
             | "package"
             | "parameter"
+            | "posedge"
+            | "real"
+            | "realtime"
+            | "ref"
             | "reg"
+            | "repeat"
+            | "return"
+            | "shortint"
             | "signed"
+            | "static"
+            | "string"
             | "struct"
+            | "task"
+            | "time"
             | "typedef"
             | "unsigned"
+            | "void"
+            | "wait"
+            | "while"
             | "wire"
     )
 }

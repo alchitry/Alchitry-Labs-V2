@@ -23,6 +23,7 @@ pub enum NewFileKind {
     Pcf,
     Sdc,
     PythonTest,
+    SystemVerilogTest,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +43,7 @@ impl NewFileKind {
             Self::Pcf => "pcf",
             Self::Sdc => "sdc",
             Self::PythonTest => "py",
+            Self::SystemVerilogTest => "sv",
         }
     }
 
@@ -49,7 +51,7 @@ impl NewFileKind {
         match self {
             Self::Lucid | Self::SystemVerilog => SOURCE_DIR,
             Self::Acf | Self::Xdc | Self::Pcf | Self::Sdc => CONSTRAINT_DIR,
-            Self::PythonTest => TEST_DIR,
+            Self::PythonTest | Self::SystemVerilogTest => TEST_DIR,
         }
     }
 
@@ -57,7 +59,7 @@ impl NewFileKind {
         match self {
             Self::Lucid | Self::SystemVerilog => "sourceFiles",
             Self::Acf | Self::Xdc | Self::Pcf | Self::Sdc => "constraintFiles",
-            Self::PythonTest => "testFiles",
+            Self::PythonTest | Self::SystemVerilogTest => "testFiles",
         }
     }
 }
@@ -618,8 +620,10 @@ fn validate_relative_file_path(path: &Path, kind: NewFileKind) -> io::Result<Pat
     let extension = path.extension().and_then(|extension| extension.to_str());
     let valid_extension = extension
         .is_some_and(|extension| extension.eq_ignore_ascii_case(kind.extension()))
-        || (kind == NewFileKind::SystemVerilog
-            && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("v")));
+        || (matches!(
+            kind,
+            NewFileKind::SystemVerilog | NewFileKind::SystemVerilogTest
+        ) && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("v")));
     if value.is_empty()
         || value.contains('\\')
         || value.contains(':')

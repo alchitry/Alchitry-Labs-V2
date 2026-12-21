@@ -20,6 +20,7 @@ actions!(
         NewPcfFile,
         NewSdcFile,
         NewPythonTestbench,
+        NewSystemVerilogTestbench,
         BuildProject,
         LoadToRam,
         LoadToFlash,
@@ -48,6 +49,14 @@ pub struct CreateModuleTestbench {
     pub module: SharedString,
 }
 
+#[derive(
+    Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
+)]
+#[action(namespace = alchitry_gui)]
+pub struct CreateSystemVerilogTestbench {
+    pub module: SharedString,
+}
+
 impl WorkspaceShell {
     pub(super) fn bind_actions(&self, element: Div, cx: &mut Context<Self>) -> Div {
         element
@@ -63,7 +72,9 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_new_pcf_file))
             .on_action(cx.listener(Self::on_new_sdc_file))
             .on_action(cx.listener(Self::on_new_python_testbench))
+            .on_action(cx.listener(Self::on_new_system_verilog_testbench))
             .on_action(cx.listener(Self::on_create_module_testbench))
+            .on_action(cx.listener(Self::on_create_system_verilog_testbench))
             .on_action(cx.listener(Self::on_build_project))
             .on_action(cx.listener(Self::on_load_to_ram))
             .on_action(cx.listener(Self::on_load_to_flash))
@@ -160,6 +171,15 @@ impl WorkspaceShell {
         self.create_new_file(NewFileKind::PythonTest, window, cx);
     }
 
+    fn on_new_system_verilog_testbench(
+        &mut self,
+        _: &NewSystemVerilogTestbench,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_new_file(NewFileKind::SystemVerilogTest, window, cx);
+    }
+
     fn on_create_module_testbench(
         &mut self,
         action: &CreateModuleTestbench,
@@ -167,6 +187,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.create_module_testbench(&action.module, window, cx);
+    }
+
+    fn on_create_system_verilog_testbench(
+        &mut self,
+        action: &CreateSystemVerilogTestbench,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_module_sv_testbench(&action.module, window, cx);
     }
 
     fn on_build_project(&mut self, _: &BuildProject, window: &mut Window, cx: &mut Context<Self>) {
@@ -283,6 +312,7 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("New PCF Constraint…", NewPcfFile),
         MenuItem::action("New SDC Constraint…", NewSdcFile),
         MenuItem::action("New Python Testbench…", NewPythonTestbench),
+        MenuItem::action("New SystemVerilog Testbench…", NewSystemVerilogTestbench),
         MenuItem::action("Format Document", FormatDocument),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),

@@ -247,11 +247,25 @@ fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
 #[gpui_kit::test]
 fn editor_displays_testbench_run_bar_only_for_testbench_files(cx: &mut TestAppContext) {
     let (_directory, project_path) = project();
-    let created = create_project_file(
+    let created_py = create_project_file(
         &project_path,
         "testbench/test_demo.py",
         NewFileKind::PythonTest,
         "import cocotb\n\n@cocotb.test()\nasync def first_case(dut):\n    pass\n",
+    )
+    .unwrap();
+    let created_sv = create_project_file(
+        &project_path,
+        "testbench/demo_tb.sv",
+        NewFileKind::SystemVerilogTest,
+        "`timescale 1ns/1ps\nmodule demo_tb; initial $finish; endmodule\n",
+    )
+    .unwrap();
+    let created_v = create_project_file(
+        &project_path,
+        "testbench/legacy_tb.v",
+        NewFileKind::SystemVerilogTest,
+        "`timescale 1ns/1ps\nmodule legacy_tb; initial $finish; endmodule\n",
     )
     .unwrap();
 
@@ -264,22 +278,32 @@ fn editor_displays_testbench_run_bar_only_for_testbench_files(cx: &mut TestAppCo
         // Normal Lucid source file should not show the testbench run bar.
         assert!(window.try_find("editor-testbench-bar").is_none());
 
-        // Open the Python testbench file -> testbench run bar should appear.
-        let tb_id = shell
-            .read(cx)
-            .shared
-            .documents
-            .borrow()
-            .iter()
-            .find(|doc| doc.path == created)
-            .map(|doc| doc.id)
-            .expect("testbench document loaded");
-        shell.update(cx, |shell, cx| {
-            shell.open_file(tb_id, window, cx);
-        });
-        window.render_frame(cx);
-        assert!(window.try_find("editor-testbench-bar").is_some());
-        assert!(window.try_find("editor-run-testbench-file").is_some());
+        // Open Python, SystemVerilog, and Verilog testbench files -> testbench run bar should appear for each.
+        for created in [&created_py, &created_sv, &created_v] {
+            let tb_id = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path == *created)
+                .map(|doc| doc.id)
+                .expect("testbench document loaded");
+            shell.update(cx, |shell, cx| {
+                shell.open_file(tb_id, window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("editor-testbench-bar").is_some(),
+                "missing testbench bar for {}",
+                created.display()
+            );
+            assert!(
+                window.try_find("editor-run-testbench-file").is_some(),
+                "missing run button for {}",
+                created.display()
+            );
+        }
     })
     .unwrap();
 }

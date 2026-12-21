@@ -304,6 +304,71 @@ fn module_testbench_creation_uses_the_module_name_and_generated_template(cx: &mu
         assert!(contents.contains("async def test_unique_module(dut):"));
         assert!(contents.contains("io.in_.value = 0"));
     });
+
+    // Also verify SystemVerilog testbench generation for the same module, plus blank .v testbench creation.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.create_module_sv_testbench("unique_module", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let sv_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("SV module testbench dialog should open");
+    cx.update_window(sv_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("create-project-file", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let sv_testbench = path.parent().unwrap().join("tests/unique_module_tb.sv");
+        let contents = fs::read_to_string(&sv_testbench).unwrap();
+        assert!(contents.contains("`timescale 1ns/1ps"));
+        assert!(contents.contains("module unique_module_tb;"));
+        assert!(contents.contains("unique_module #(.WIDTH(WIDTH)) dut ("));
+        assert!(contents.contains("$finish;"));
+
+        shell.update(cx, |shell, cx| {
+            shell
+                .create_named_project_file(
+                    NewFileKind::SystemVerilogTest,
+                    "manual_tb.v",
+                    window,
+                    cx,
+                )
+                .unwrap();
+        });
+        window.render_frame(cx);
+        {
+            let session = shell.read(cx).shared.session.borrow();
+            let groups = session.as_ref().unwrap().file_groups();
+            let testbenches = groups
+                .iter()
+                .find(|group| group.name == "Testbenches")
+                .unwrap();
+            assert!(
+                testbenches
+                    .files
+                    .iter()
+                    .any(|file| file.label == "unique_module_tb.sv"),
+                "{testbenches:?}"
+            );
+            assert!(
+                testbenches
+                    .files
+                    .iter()
+                    .any(|file| file.label == "manual_tb.v"),
+                "{testbenches:?}"
+            );
+        }
+        window.click("application-menu", cx);
+        assert!(window.try_find_by_label("New SystemVerilog Testbench").is_some());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

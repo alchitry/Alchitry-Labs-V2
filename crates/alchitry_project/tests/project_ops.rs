@@ -102,6 +102,20 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
     .unwrap();
     let testbench =
         create_project_file(&alp, "tests/new_test.py", NewFileKind::PythonTest, "\n").unwrap();
+    let sv_testbench = create_project_file(
+        &alp,
+        "tests/new_tb.sv",
+        NewFileKind::SystemVerilogTest,
+        "module new_tb; initial $finish; endmodule\n",
+    )
+    .unwrap();
+    let v_testbench = create_project_file(
+        &alp,
+        "tests/legacy_tb.v",
+        NewFileKind::SystemVerilogTest,
+        "module legacy_tb; initial $finish; endmodule\n",
+    )
+    .unwrap();
     assert!(
         lucid.is_file()
             && system_verilog.is_file()
@@ -110,13 +124,18 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
             && pcf.is_file()
             && sdc.is_file()
             && testbench.is_file()
+            && sv_testbench.is_file()
+            && v_testbench.is_file()
     );
 
     let json = project_json(&alp);
     let project = &json["project"];
     assert_eq!(project["sourceFiles"].as_array().unwrap().len(), 4);
     assert_eq!(project["constraintFiles"].as_array().unwrap().len(), 5);
+    assert_eq!(project["testFiles"].as_array().unwrap().len(), 3);
     assert_eq!(project["testFiles"][0]["file"]["path"], "tests/new_test.py");
+    assert_eq!(project["testFiles"][1]["file"]["path"], "tests/new_tb.sv");
+    assert_eq!(project["testFiles"][2]["file"]["path"], "tests/legacy_tb.v");
 
     let renamed_xdc = rename_project_file(&alp, &xdc, "custom_pins").unwrap();
     assert_eq!(renamed_xdc, source.join("constraints/custom_pins.xdc"));

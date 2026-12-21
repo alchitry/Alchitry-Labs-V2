@@ -47,7 +47,10 @@ use crate::{
     },
     workspace::{
         SharedWorkspace, WorkspaceShell,
-        actions::{CreateModuleTestbench, FormatDocument, SplitEditorRight, ToggleEditorLineWrap},
+        actions::{
+            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument, SplitEditorRight,
+            ToggleEditorLineWrap,
+        },
         workflows::project::find_module_declaration,
     },
 };
@@ -797,6 +800,7 @@ impl Render for EditorTabPanel {
         let line_severities = self.line_severities.clone();
         let can_scroll = self.can_scroll.clone();
         let shared_for_context_menu = self.shared.clone();
+        let file = self.file;
         let panel = cx.weak_entity();
         let editor_for_bands = self.editor.clone();
         let editor_view = SmoothScrollEditor::new(
@@ -811,17 +815,26 @@ impl Render for EditorTabPanel {
                 .appearance(false)
                 .readonly(read_only)
                 .context_menu(move |menu, _, cx| {
-                    let module = menu_editor.upgrade().and_then(|editor| {
-                        let editor = editor.read(cx);
-                        let text = editor.value().to_string();
-                        let offset = editor
-                            .context_menu_offset()
-                            .unwrap_or_else(|| editor.cursor());
-                        word_at_offset(&text, offset).map(str::to_owned)
-                    });
-                    let module = module.filter(|name| {
-                        find_module_declaration(&shared_for_context_menu, name).is_some()
-                    });
+                    let is_testbench = shared_for_context_menu
+                        .documents
+                        .borrow()
+                        .get(file)
+                        .is_some_and(|doc| doc.role == FileRole::Test);
+                    let module = (!is_testbench)
+                        .then(|| {
+                            menu_editor.upgrade().and_then(|editor| {
+                                let editor = editor.read(cx);
+                                let text = editor.value().to_string();
+                                let offset = editor
+                                    .context_menu_offset()
+                                    .unwrap_or_else(|| editor.cursor());
+                                word_at_offset(&text, offset).map(str::to_owned)
+                            })
+                        })
+                        .flatten()
+                        .filter(|name| {
+                            find_module_declaration(&shared_for_context_menu, name).is_some()
+                        });
                     let menu = match menu_editor.upgrade() {
                         Some(editor) => {
                             default_context_menu(menu, editor.read(cx).context_menu_capabilities())
@@ -836,8 +849,14 @@ impl Render for EditorTabPanel {
                     };
                     let menu = if let Some(module) = module {
                         menu.menu(
-                            format!("Create Testbench for {module}…"),
+                            format!("Create Python Testbench for {module}…"),
                             Box::new(CreateModuleTestbench {
+                                module: module.clone().into(),
+                            }),
+                        )
+                        .menu(
+                            format!("Create SystemVerilog Testbench for {module}…"),
+                            Box::new(CreateSystemVerilogTestbench {
                                 module: module.into(),
                             }),
                         )

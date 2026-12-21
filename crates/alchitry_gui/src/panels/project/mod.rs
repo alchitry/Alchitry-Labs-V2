@@ -28,8 +28,9 @@ use crate::{
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, NewAcfFile, NewLucidFile, NewPcfFile, NewPythonTestbench,
-            NewSdcFile, NewSystemVerilogFile, NewXdcFile,
+            CreateModuleTestbench, CreateSystemVerilogTestbench, NewAcfFile, NewLucidFile,
+            NewPcfFile, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
+            NewSystemVerilogTestbench, NewXdcFile,
         },
         workflows::project::module_names_in_document,
     },
@@ -176,7 +177,11 @@ fn build_new_file_menu(
         Some(CategoryKind::Testbenches) => menu
             .menu("Run All Testbenches", Box::new(RunAllTestbenches))
             .separator()
-            .menu("New Python Testbench…", Box::new(NewPythonTestbench)),
+            .menu("New Python Testbench…", Box::new(NewPythonTestbench))
+            .menu(
+                "New SystemVerilog Testbench…",
+                Box::new(NewSystemVerilogTestbench),
+            ),
         None => {
             let menu = menu
                 .menu("New Lucid File…", Box::new(NewLucidFile))
@@ -184,6 +189,10 @@ fn build_new_file_menu(
                 .menu("New ACF File…", Box::new(NewAcfFile));
             add_native_constraint_menu_items(menu, board_family)
                 .menu("New Python Testbench…", Box::new(NewPythonTestbench))
+                .menu(
+                    "New SystemVerilog Testbench…",
+                    Box::new(NewSystemVerilogTestbench),
+                )
         }
     }
 }
@@ -335,7 +344,12 @@ impl ProjectPanel {
                                     doc.language,
                                     Language::Python | Language::SystemVerilog
                                 );
-                            (module_names_in_document(doc), runnable)
+                            let modules = if doc.role == FileRole::Test {
+                                Vec::new()
+                            } else {
+                                module_names_in_document(doc)
+                            };
+                            (modules, runnable)
                         })
                         .unwrap_or_default();
                     let delete_label = if read_only {
@@ -363,12 +377,19 @@ impl ProjectPanel {
                     if !module_names.is_empty() {
                         menu = menu.separator();
                         for module in module_names {
-                            menu = menu.menu(
-                                format!("Create Testbench for {module}…"),
-                                Box::new(CreateModuleTestbench {
-                                    module: module.into(),
-                                }),
-                            );
+                            menu = menu
+                                .menu(
+                                    format!("Create Python Testbench for {module}…"),
+                                    Box::new(CreateModuleTestbench {
+                                        module: module.clone().into(),
+                                    }),
+                                )
+                                .menu(
+                                    format!("Create SystemVerilog Testbench for {module}…"),
+                                    Box::new(CreateSystemVerilogTestbench {
+                                        module: module.into(),
+                                    }),
+                                );
                         }
                     }
                     let board_family = shared
@@ -384,6 +405,10 @@ impl ProjectPanel {
                         .menu("New ACF File…", Box::new(NewAcfFile));
                     add_native_constraint_menu_items(menu, board_family)
                         .menu("New Python Testbench…", Box::new(NewPythonTestbench))
+                        .menu(
+                            "New SystemVerilog Testbench…",
+                            Box::new(NewSystemVerilogTestbench),
+                        )
                 });
                 match test_badge {
                     Some(TestStatus::Passed | TestStatus::ExpectedFailure) => {

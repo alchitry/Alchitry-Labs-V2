@@ -25,6 +25,6 @@ pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use testbench::{
     ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, module_declarations,
-    python_testbench_template,
+    python_testbench_template, system_verilog_testbench_template,
 };
 pub use workspace::{BuildInputs, FileRole, Language, SimInterface, Workspace, WorkspaceFile};
