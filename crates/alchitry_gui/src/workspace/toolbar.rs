@@ -38,6 +38,15 @@ impl BoardHardwareExt for Board {
     }
 }
 
+fn toolbar_divider(color: Hsla) -> Div {
+    div()
+        .w(px(1.))
+        .h(px(20.))
+        .mx(px(4.))
+        .flex_shrink_0()
+        .bg(color)
+}
+
 impl WorkspaceShell {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.shared.session.borrow();
@@ -53,6 +62,7 @@ impl WorkspaceShell {
         drop(session);
         let job_running = self.active_job.is_some();
         let is_light_theme = !cx.theme().is_dark();
+        let divider_color = cx.theme().title_bar_border;
         let dark_title_bar: Hsla = rgb(LabsTheme::dark().title_bar).into();
         let view = cx.entity();
         let component_library_button = toolbar_action_button(
@@ -212,27 +222,7 @@ impl WorkspaceShell {
                                 ),
                             )
                             .child(component_library_button)
-                            .child(if job_running {
-                                toolbar_action_button(
-                                    cx,
-                                    "cancel-job",
-                                    Icon::default().path("alchitry/icons/cancel.svg"),
-                                    "Cancel",
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))
-                                .into_any_element()
-                            } else {
-                                toolbar_action_button(
-                                    cx,
-                                    "build-project",
-                                    Icon::default().path("alchitry/icons/build.svg"),
-                                    "Build",
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.start_build(window, cx)),
-                                )
-                                .into_any_element()
-                            })
+                            .child(toolbar_divider(divider_color))
                             .child(
                                 toolbar_action_button(
                                     cx,
@@ -255,6 +245,28 @@ impl WorkspaceShell {
                                     this.start_interactive_simulation(window, cx);
                                 })),
                             )
+                            .child(toolbar_divider(divider_color))
+                            .child(if job_running {
+                                toolbar_action_button(
+                                    cx,
+                                    "cancel-job",
+                                    Icon::default().path("alchitry/icons/cancel.svg"),
+                                    "Cancel",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))
+                                .into_any_element()
+                            } else {
+                                toolbar_action_button(
+                                    cx,
+                                    "build-project",
+                                    Icon::default().path("alchitry/icons/build.svg"),
+                                    "Build",
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.start_build(window, cx)),
+                                )
+                                .into_any_element()
+                            })
                             .child(
                                 toolbar_action_button(
                                     cx,
@@ -299,6 +311,7 @@ impl WorkspaceShell {
                                     },
                                 )),
                             )
+                            .child(toolbar_divider(divider_color))
                             .child(
                                 toolbar_action_button(
                                     cx,
