@@ -1,0 +1,495 @@
+use std::path::PathBuf;
+
+use alchitry_project::{NewFileKind, create_project_file};
+use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
+
+use super::support::{open_project_for_ui_test, project, workspace};
+
+#[gpui_kit::test]
+fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let mut last_file_path = None;
+    for index in 0..30 {
+        let relative = PathBuf::from(format!("source/extra_module_{index:02}.luc"));
+        let name = format!("extra_module_{index:02}");
+        let path = create_project_file(
+            &project_path,
+            relative,
+            NewFileKind::Lucid,
+            &format!("module {name} () {{\n}}\n"),
+        )
+        .unwrap();
+        last_file_path = Some(path);
+    }
+    let last_file_path = last_file_path.unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let scroll_handle = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            shell
+                .read(cx)
+                .project_panel
+                .read(cx)
+                .scroll
+                .scroll_handle()
+                .clone()
+        })
+        .unwrap();
+
+    let (panel_center, target_y, max_y) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let max_y = f64::from(f32::from(scroll_handle.max_offset().y));
+            assert!(
+                max_y > 100.0,
+                "expected project panel to overflow vertically, got max_offset.y={max_y}"
+            );
+            assert_eq!(scroll_handle.offset().y, px(0.));
+
+            let bounds = window.find("project-region").bounds();
+            let pos = bounds.center();
+            let line_height = f64::from(f32::from(window.line_height()));
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                    position: pos,
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+
+            let first_y = f64::from(f32::from(scroll_handle.offset().y));
+            let target_y = (-3.0 * line_height).clamp(-max_y, 0.0);
+            assert!(
+                first_y < 0.0 && first_y > target_y + 1.0,
+                "project panel: expected smooth partial first step between 0 and {target_y}, got {first_y}"
+            );
+            (pos, target_y, max_y)
+        })
+        .unwrap();
+
+    let mut prev_y = f64::from(f32::from(scroll_handle.offset().y));
+    let mut saw_intermediate = false;
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let current_y = cx
+            .update_window(window_handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.render_frame(cx);
+                f64::from(f32::from(scroll_handle.offset().y))
+            })
+            .unwrap();
+        assert!(
+            current_y <= prev_y + 0.01,
+            "project panel: scroll moved backwards ({current_y} > {prev_y})"
+        );
+        if current_y < prev_y - 0.5 && current_y > target_y + 0.5 {
+            saw_intermediate = true;
+        }
+        prev_y = current_y;
+        if (current_y - target_y).abs() < 0.3 {
+            break;
+        }
+    }
+    assert!(
+        saw_intermediate,
+        "project panel: expected multiple smooth animation steps"
+    );
+    assert!(
+        (prev_y - target_y).abs() < 0.5,
+        "project panel: expected smooth scroll to settle near {target_y}, got {prev_y}"
+    );
+
+    // Scroll to the bottom, click the last file button, and verify it opens.
+    let last_file_id = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            scroll_handle.set_offset(gpui_kit::point(px(0.), px(-(max_y as f32))));
+            shell.update(cx, |shell, cx| {
+                shell.project_panel.update(cx, |_, cx| cx.notify());
+            });
+            window.render_frame(cx);
+            let last_file_id = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path == last_file_path)
+                .unwrap()
+                .id;
+            let button_id = format!("project-file-{}", last_file_id.0);
+            let button_bounds = window.find(button_id.clone()).bounds();
+            let panel_bounds = window.find("project-region").bounds();
+            assert!(
+                button_bounds.bottom() <= panel_bounds.bottom() + px(1.),
+                "expected bottom project file to scroll into view: button={button_bounds:?}, panel={panel_bounds:?}"
+            );
+            window.click(button_id, cx);
+            window.render_frame(cx);
+            last_file_id
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(last_file_id)
+        );
+
+        // External scroll (e.g., scrollbar drag or jump) cancels active wheel animation cleanly.
+        scroll_handle.set_offset(gpui_kit::point(px(0.), px(0.)));
+        shell.update(cx, |shell, cx| {
+            shell.project_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: panel_center,
+                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)),
+                modifiers: window.modifiers(),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+
+        let external_y = -(max_y as f32 * 0.75);
+        scroll_handle.set_offset(gpui_kit::point(px(0.), px(external_y)));
+        shell.update(cx, |shell, cx| {
+            shell.project_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        let after_jump = f32::from(scroll_handle.offset().y);
+        assert!(
+            (after_jump - external_y).abs() < 1.0,
+            "project panel: expected immediate jump to {external_y}, got {after_jump}"
+        );
+    })
+    .unwrap();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let external_y = -(max_y as f32 * 0.75);
+        let after_tick = f32::from(scroll_handle.offset().y);
+        assert!(
+            (after_tick - external_y).abs() < 1.0,
+            "project panel: expected external scroll to stay at {external_y}, got {after_tick}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &mut TestAppContext) {
+    let (directory, project_path) = project();
+    let extra_luc = create_project_file(
+        &project_path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let (top_id, helper_id, expanded_height) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("project-folder-root").is_some());
+            assert!(window.try_find("project-folder-group:Sources").is_some());
+            assert!(
+                window
+                    .try_find("project-folder-group:Constraints")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("project-folder-group:Testbenches")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("project-folder-group:Sources/Components")
+                    .is_some()
+            );
+            // The Components section starts collapsed, hiding its component files.
+            assert!(
+                shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("group:Sources/Components")
+            );
+            let component_ids: Vec<u32> = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .filter(|doc| {
+                    doc.path
+                        .to_string_lossy()
+                        .starts_with("alchitry-component:")
+                })
+                .map(|doc| doc.id.0)
+                .collect();
+            assert!(
+                !component_ids.is_empty(),
+                "expected the template project to include component files"
+            );
+            for id in component_ids {
+                assert!(
+                    window.try_find(format!("project-file-{id}")).is_none(),
+                    "component file {id} should be hidden while Components is collapsed"
+                );
+            }
+
+            let (top_id, helper_id) = shell.read(cx).shared.documents.borrow().iter().fold(
+                (None, None),
+                |(top, helper), doc| {
+                    if doc.path.ends_with("alchitry_top.luc") {
+                        (Some(doc.id), helper)
+                    } else if doc.path == extra_luc {
+                        (top, Some(doc.id))
+                    } else {
+                        (top, helper)
+                    }
+                },
+            );
+            let (top_id, helper_id) = (top_id.unwrap(), helper_id.unwrap());
+
+            assert!(
+                window
+                    .try_find(format!("project-file-{}", helper_id.0))
+                    .is_some()
+            );
+            let expanded_height = window
+                .find("tree-reveal-group:Sources")
+                .bounds()
+                .size
+                .height;
+            window.click("project-folder-group:Sources", cx);
+            window.render_frame(cx);
+            assert!(
+                shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("group:Sources")
+            );
+            assert!(
+                window
+                    .try_find(format!("project-file-{}", helper_id.0))
+                    .is_some(),
+                "children should remain mounted during collapse"
+            );
+            (top_id, helper_id, expanded_height)
+        })
+        .unwrap();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let reveal = window.find("tree-reveal-group:Sources").bounds();
+        let natural_content = window.find("tree-content-group:Sources").bounds();
+        assert!(
+            reveal.size.height > px(1.) && reveal.size.height < expanded_height - px(1.),
+            "expected an intermediate collapsed height, full={expanded_height:?}, current={:?}",
+            reveal.size.height
+        );
+        assert!(
+            (natural_content.bottom() - reveal.bottom()).abs() <= px(0.5),
+            "collapsing content should remain bottom-aligned: content={natural_content:?}, reveal={reveal:?}"
+        );
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_some(),
+            "children should remain mounted until the collapse settles"
+        );
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_none(),
+            "children should unmount after the collapse settles"
+        );
+        window.click("project-folder-group:Sources", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_some(),
+            "children should mount as soon as expansion starts"
+        );
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("project-folder-group:Sources", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_none(),
+            "reduced motion should collapse children immediately"
+        );
+    })
+    .unwrap();
+
+    // Dirty both top and helper, then rename helper while preserving dirty edits.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_file(helper_id, window, cx);
+            shell
+                .shared
+                .documents
+                .borrow_mut()
+                .update_text(top_id, "// keep dirty top\n".to_owned());
+            shell
+                .shared
+                .documents
+                .borrow_mut()
+                .update_text(helper_id, "module helper_renamed () {\n}\n".to_owned());
+            shell.start_rename_file(helper_id, window, cx);
+        });
+        window.render_frame(cx);
+
+        // Incompatible extension is rejected without losing form state.
+        shell.update(cx, |shell, cx| {
+            shell.rename_input.update(cx, |input, cx| {
+                input.set_value("bad_name.sv", window, cx);
+            });
+            shell.submit_rename_file(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(shell.read(cx).rename_error.is_some());
+        assert!(extra_luc.exists());
+
+        // Valid rename succeeds, moves disk file, and preserves dirty buffers in both files.
+        shell.update(cx, |shell, cx| {
+            shell.rename_input.update(cx, |input, cx| {
+                input.set_value("helper_renamed", window, cx);
+            });
+            shell.submit_rename_file(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(shell.read(cx).rename_target_file.is_none());
+        let renamed_path = directory.0.join("project/source/helper_renamed.luc");
+        assert!(renamed_path.is_file() && !extra_luc.exists());
+
+        let docs = shell.read(cx).shared.documents.borrow();
+        let top_doc = docs
+            .iter()
+            .find(|d| d.path.ends_with("alchitry_top.luc"))
+            .unwrap();
+        let renamed_doc = docs.iter().find(|d| d.path == renamed_path).unwrap();
+        assert!(top_doc.dirty);
+        assert_eq!(top_doc.text, "// keep dirty top\n");
+        assert!(renamed_doc.dirty);
+        assert_eq!(renamed_doc.text, "module helper_renamed () {\n}\n");
+    })
+    .unwrap();
+
+    // Deleting the renamed file removes it from disk and .alp while keeping dirty top edits.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let renamed_path = directory.0.join("project/source/helper_renamed.luc");
+        shell.update(cx, |shell, cx| {
+            shell.delete_project_file_path(project_path, renamed_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(!renamed_path.exists());
+        let docs = shell.read(cx).shared.documents.borrow();
+        assert!(docs.iter().all(|d| d.path != renamed_path));
+        let top_doc = docs
+            .iter()
+            .find(|d| d.path.ends_with("alchitry_top.luc"))
+            .unwrap();
+        assert!(top_doc.dirty);
+        assert_eq!(top_doc.text, "// keep dirty top\n");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_tree_nested_expansion_keeps_parent_stationary_and_uses_full_width(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let (sources_y, sources_width) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let sources_y = window
+                .find("project-folder-group:Sources")
+                .bounds()
+                .origin
+                .y;
+            let sources_width = window.find("tree-reveal-group:Sources").bounds().size.width;
+            window.click("project-folder-group:Sources/Components", cx);
+            window.render_frame(cx);
+            (sources_y, sources_width)
+        })
+        .unwrap();
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let sources = window
+            .find("project-folder-group:Sources")
+            .bounds();
+        let nested_reveal = window
+            .find("tree-reveal-group:Sources/Components")
+            .bounds();
+        assert_eq!(
+            sources.origin.y, sources_y,
+            "the Sources row should remain stationary while a nested folder expands"
+        );
+        assert!(
+            (nested_reveal.size.width - sources_width).abs() <= px(0.5),
+            "nested reveal should use the full Sources width: sources={sources_width:?}, nested={:?}",
+            nested_reveal.size.width
+        );
+    })
+    .unwrap();
+}

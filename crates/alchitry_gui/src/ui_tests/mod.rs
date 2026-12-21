@@ -1,0 +1,16 @@
+//! End-to-end GPUI UI test suite for `alchitry_gui`.
+
+mod dock_layout;
+mod documents;
+mod editor;
+mod ip_cores;
+mod language_features;
+mod output_and_summary;
+mod project_creation;
+mod project_panel;
+mod scrolling_and_minimap;
+mod settings;
+mod shell_chrome;
+mod shortcuts;
+mod support;
+mod toolbar_and_builds;
