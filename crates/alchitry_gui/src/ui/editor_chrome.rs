@@ -120,7 +120,10 @@ impl Element for EditorChrome {
             let editor = self.editor.read(cx);
             for (row, color) in line_bands(cx) {
                 if let Some(row_bounds) = editor.row_bounds(row) {
-                    for extension in band_side_strips(bounds, row_bounds) {
+                    for extension in band_side_strips_array(bounds, row_bounds)
+                        .into_iter()
+                        .flatten()
+                    {
                         window.paint_quad(fill(extension, color));
                     }
                 }
@@ -130,39 +133,46 @@ impl Element for EditorChrome {
     }
 }
 
-pub(crate) fn band_side_strips(
+fn band_side_strips_array(
     outer: Bounds<gpui_kit::Pixels>,
     row_bounds: Bounds<gpui_kit::Pixels>,
-) -> Vec<Bounds<gpui_kit::Pixels>> {
+) -> [Option<Bounds<gpui_kit::Pixels>>; 2] {
     let visible_top = row_bounds.top().max(outer.top());
     let visible_bottom = row_bounds.bottom().min(outer.bottom());
     if visible_bottom <= visible_top
         || row_bounds.right() <= outer.left()
         || row_bounds.left() >= outer.right()
     {
-        return Vec::new();
+        return [None, None];
     }
 
-    let mut strips = Vec::with_capacity(2);
     let left = outer.left();
     let right = outer.right();
     let row_left = row_bounds.left().clamp(left, right);
     let row_right = row_bounds.right().clamp(left, right);
     let height = visible_bottom - visible_top;
 
-    if row_left > left {
-        strips.push(Bounds::new(
-            point(left, visible_top),
-            size(row_left - left, height),
-        ));
-    }
-    if row_right < right {
-        strips.push(Bounds::new(
+    let left_strip = (row_left > left).then(|| {
+        Bounds::new(point(left, visible_top), size(row_left - left, height))
+    });
+    let right_strip = (row_right < right).then(|| {
+        Bounds::new(
             point(row_right, visible_top),
             size(right - row_right, height),
-        ));
-    }
-    strips
+        )
+    });
+    [left_strip, right_strip]
+}
+
+#[cfg(test)]
+pub(crate) fn band_side_strips(
+    outer: Bounds<gpui_kit::Pixels>,
+    row_bounds: Bounds<gpui_kit::Pixels>,
+) -> Vec<Bounds<gpui_kit::Pixels>> {
+    band_side_strips_array(outer, row_bounds)
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]

@@ -1371,6 +1371,7 @@ impl Render for WorkspaceShell {
                 )
                 .child({
                     let fps = self.displayed_fps.label();
+                    let tooltip = self.displayed_fps.tooltip();
                     div()
                         .id("frame-rate-indicator")
                         .test_support()
@@ -1381,6 +1382,10 @@ impl Render for WorkspaceShell {
                             cx.theme().muted_foreground
                         })
                         .aria_label(fps.clone())
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                                .build(window, cx)
+                        })
                         .child(fps)
                 }),
         )

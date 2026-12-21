@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use super::{
     actions::{
         NewAcfFile, NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile,
@@ -7,8 +9,13 @@ use super::{
 };
 use crate::jobs::LoadTarget;
 use crate::ui::{
-    svg_image::svg_image, titlebar_close_button, toolbar_action_button, toolbar_icon_button,
+    svg_image::{SvgSource, svg_image},
+    titlebar_close_button, toolbar_action_button, toolbar_icon_button,
 };
+
+static LOGO_SVG: LazyLock<SvgSource> = LazyLock::new(|| {
+    SvgSource::from(include_bytes!("../../assets/icons/alchitry_icon.svg").as_slice())
+});
 use alchitry_boards::{BOARDS, Board, FpgaFamily};
 use alchitry_library::mig_project;
 use gpui_kit::{
@@ -36,7 +43,6 @@ impl WorkspaceShell {
         let project_open = session.is_some();
         let current_board = session.as_ref().and_then(|session| session.info.board);
         drop(session);
-        let compatible_boards = self.compatible_boards();
         let job_running = self.active_job.is_some();
         let view = cx.entity();
         let component_library_button = toolbar_action_button(
@@ -115,13 +121,7 @@ impl WorkspaceShell {
                                     .test_support()
                                     .flex()
                                     .items_center()
-                                    .child(
-                                        svg_image(
-                                            include_bytes!("../../assets/icons/alchitry_icon.svg")
-                                                .as_slice(),
-                                        )
-                                        .size(relative(0.8)),
-                                    ),
+                                    .child(svg_image(LOGO_SVG.clone()).size(relative(0.8))),
                             )
                             .child(
                                 toolbar_action_button(
@@ -134,7 +134,7 @@ impl WorkspaceShell {
                                 .w_10()
                                 .dropdown_menu(
                                     move |menu, window, cx| {
-                                        let compatible_boards = compatible_boards.clone();
+                                        let compatible_boards = view.read(cx).compatible_boards();
                                         let view = view.clone();
                                         menu.menu("New Project", Box::new(NewProject))
                                             .menu("Open Project", Box::new(OpenProject))

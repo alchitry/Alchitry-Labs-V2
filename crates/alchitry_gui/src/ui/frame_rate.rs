@@ -14,11 +14,23 @@ const WINDOW: Duration = Duration::from_millis(500);
 pub(crate) struct FrameRateSample {
     pub(crate) fps: u32,
     pub(crate) dropped: bool,
+    pub(crate) avg_frame_ms_tenths: u32,
+    pub(crate) budget_ms_tenths: u32,
 }
 
 impl FrameRateSample {
     pub(crate) fn label(self) -> String {
         format!("{} fps", self.fps)
+    }
+
+    pub(crate) fn tooltip(self) -> String {
+        let budget = f64::from(self.budget_ms_tenths) / 10.0;
+        if self.avg_frame_ms_tenths == 0 {
+            format!("Idle · budget {budget:.1} ms")
+        } else {
+            let work = f64::from(self.avg_frame_ms_tenths) / 10.0;
+            format!("Avg frame work (0.5s): {work:.1} ms · budget {budget:.1} ms")
+        }
     }
 }
 
@@ -33,7 +45,7 @@ impl FrameRateMonitor {
         let refresh_interval = window.refresh_interval(cx);
         let mut samples = VecDeque::with_capacity(4);
         samples.push_back((now, window.frame_duration_snapshot()));
-        let current = effective_frame_rate(0, 0, 0, 0, 0, refresh_interval);
+        let current = effective_frame_rate(0.0, 0.0, 0, 0, refresh_interval);
         Self { samples, current }
     }
 
@@ -76,7 +88,8 @@ fn sample_between(
 ) -> FrameRateSample {
     let mut measured_frames = 0u64;
     let mut late_frames = 0u64;
-    let mut worst_work_ns = 0u64;
+    let mut total_work_ns = 0.0;
+    let mut work_samples = 0u64;
 
     for cur in &current.by_refresh_interval {
         let delta = baseline
@@ -87,36 +100,32 @@ fn sample_between(
         measured_frames += delta.frames_on_time + delta.frames_late;
         late_frames += delta.frames_late;
         if !delta.work.is_empty() {
-            worst_work_ns = worst_work_ns.max(delta.work.max());
+            let count = delta.work.len();
+            total_work_ns += delta.work.mean() * count as f64;
+            work_samples += count;
         }
     }
 
+    let avg_work_ns = if work_samples > 0 {
+        total_work_ns / work_samples as f64
+    } else {
+        0.0
+    };
+
     let mut delta_draw = current.draw_duration_histogram.clone();
-    let worst_draw_ns = if delta_draw
+    let avg_draw_ns = if delta_draw
         .subtract(&baseline.draw_duration_histogram)
         .is_ok()
         && !delta_draw.is_empty()
     {
-        delta_draw.max()
+        delta_draw.mean()
     } else {
-        0
-    };
-
-    let mut delta_present = current.present_interval_histogram.clone();
-    let worst_present_ns = if delta_present
-        .subtract(&baseline.present_interval_histogram)
-        .is_ok()
-        && !delta_present.is_empty()
-    {
-        delta_present.max()
-    } else {
-        0
+        0.0
     };
 
     effective_frame_rate(
-        worst_work_ns,
-        worst_draw_ns,
-        worst_present_ns,
+        avg_work_ns,
+        avg_draw_ns,
         measured_frames,
         late_frames,
         refresh_interval,
@@ -124,9 +133,8 @@ fn sample_between(
 }
 
 fn effective_frame_rate(
-    worst_work_ns: u64,
-    worst_draw_ns: u64,
-    worst_present_ns: u64,
+    avg_work_ns: f64,
+    avg_draw_ns: f64,
     measured_frames: u64,
     late_frames: u64,
     refresh_interval: Option<Duration>,
@@ -135,22 +143,23 @@ fn effective_frame_rate(
     let budget = refresh_interval.max(FRAME_BUDGET_FLOOR);
     let max_fps = 1.0 / refresh_interval.as_secs_f64();
 
-    let worst_frame_ns = worst_work_ns.max(worst_draw_ns);
-    let worst_period_ns = worst_frame_ns.max(worst_present_ns);
+    let avg_frame_ns = avg_work_ns.max(avg_draw_ns);
     let dropped = if measured_frames > 0 {
         late_frames > 0
     } else {
-        Duration::from_nanos(worst_draw_ns) > budget
+        avg_frame_ns > budget.as_nanos() as f64
     };
-    let fps = if worst_period_ns == 0 {
+    let fps = if avg_frame_ns <= 0.0 {
         max_fps
     } else {
-        (1e9 / worst_period_ns as f64).min(max_fps)
+        (1e9 / avg_frame_ns).min(max_fps)
     };
 
     FrameRateSample {
         fps: fps.round() as u32,
         dropped,
+        avg_frame_ms_tenths: (avg_frame_ns / 100_000.0).round() as u32,
+        budget_ms_tenths: (refresh_interval.as_nanos() as f64 / 100_000.0).round() as u32,
     }
 }
 
@@ -160,63 +169,53 @@ mod tests {
 
     #[test]
     fn idle_window_reports_display_refresh_rate_without_drops() {
-        let sixty = effective_frame_rate(0, 0, 0, 0, 0, None);
-        assert_eq!(sixty, FrameRateSample { fps: 60, dropped: false });
+        let sixty = effective_frame_rate(0.0, 0.0, 0, 0, None);
+        assert_eq!(sixty.fps, 60);
+        assert!(!sixty.dropped);
         assert_eq!(sixty.label(), "60 fps");
+        assert_eq!(sixty.tooltip(), "Idle · budget 16.7 ms");
 
         let high_refresh =
-            effective_frame_rate(0, 0, 0, 0, 0, Some(Duration::from_nanos(8_333_333)));
-        assert_eq!(
-            high_refresh,
-            FrameRateSample {
-                fps: 120,
-                dropped: false,
-            }
-        );
+            effective_frame_rate(0.0, 0.0, 0, 0, Some(Duration::from_nanos(6_944_444)));
+        assert_eq!(high_refresh.fps, 144);
+        assert!(!high_refresh.dropped);
+        assert_eq!(high_refresh.label(), "144 fps");
     }
 
     #[test]
     fn fast_renders_clamp_to_refresh_rate() {
         let sample = effective_frame_rate(
-            2_000_000,
-            1_500_000,
-            0,
+            2_000_000.0,
+            1_500_000.0,
             5,
             0,
-            Some(Duration::from_nanos(16_666_667)),
+            Some(Duration::from_nanos(6_944_444)),
         );
-        assert_eq!(sample, FrameRateSample { fps: 60, dropped: false });
+        assert_eq!(sample.fps, 144);
+        assert!(!sample.dropped);
+        assert_eq!(
+            sample.tooltip(),
+            "Avg frame work (0.5s): 2.0 ms · budget 6.9 ms"
+        );
     }
 
     #[test]
-    fn slow_frame_work_lowers_fps_and_flags_dropped() {
+    fn slow_average_frame_work_lowers_fps_and_flags_dropped() {
         let sample = effective_frame_rate(
-            40_000_000,
-            35_000_000,
-            0,
+            40_000_000.0,
+            35_000_000.0,
             3,
             1,
             Some(Duration::from_nanos(16_666_667)),
         );
-        assert_eq!(sample, FrameRateSample { fps: 25, dropped: true });
-    }
-
-    #[test]
-    fn animation_present_interval_caps_delivered_fps() {
-        let sample = effective_frame_rate(
-            4_000_000,
-            3_000_000,
-            33_333_333,
-            5,
-            0,
-            Some(Duration::from_nanos(16_666_667)),
-        );
-        assert_eq!(sample, FrameRateSample { fps: 30, dropped: false });
+        assert_eq!(sample.fps, 25);
+        assert!(sample.dropped);
     }
 
     #[test]
     fn unmeasured_slow_draw_still_flags_dropped() {
-        let sample = effective_frame_rate(0, 50_000_000, 0, 0, 0, None);
-        assert_eq!(sample, FrameRateSample { fps: 20, dropped: true });
+        let sample = effective_frame_rate(0.0, 50_000_000.0, 0, 0, None);
+        assert_eq!(sample.fps, 20);
+        assert!(sample.dropped);
     }
 }
