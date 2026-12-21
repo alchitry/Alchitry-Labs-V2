@@ -24,7 +24,7 @@
         <PHYRatio>4:1</PHYRatio>
         <InputClkFreq>100.0</InputClkFreq>
         <UIExtraClocks>0</UIExtraClocks>
-        <MMCM_VCO>649</MMCM_VCO>
+        <MMCM_VCO>800</MMCM_VCO>
         <MMCMClkOut0> 1.000</MMCMClkOut0>
         <MMCMClkOut1>1</MMCMClkOut1>
         <MMCMClkOut2>1</MMCMClkOut2>
@@ -37,7 +37,7 @@
         <Ordering>Strict</Ordering>
         <BankMachineCnt>4</BankMachineCnt>
         <CustomPart>TRUE</CustomPart>
-        <NewPartName>MT41K128M16JT-125:k</NewPartName>
+        <NewPartName>MT41K128M16JT-125:K</NewPartName>
         <RowAddress>14</RowAddress>
         <ColAddress>10</ColAddress>
         <BankAddress>3</BankAddress>
@@ -99,11 +99,11 @@
             <Pin PADName="No connect" Bank="Select Bank" name="tg_compare_error" />
         </System_Control>
         <TimingParameters>
-            <Parameters twtr="10" trrd="7.5" trefi="7.8" tfaw="40" trtp="10" tcke="7.5" trfc="160" trp="13.75" tras="35" trcd="13.75" />
+            <Parameters twtr="10" trrd="10" trefi="7.8" tfaw="40" trtp="10" tcke="7.5" trfc="160" trp="13.75" tras="35" trcd="13.75" />
         </TimingParameters>
         <mrBurstLength name="Burst Length" >8 - Fixed</mrBurstLength>
         <mrBurstType name="Read Burst Type and Length" >Sequential</mrBurstType>
-        <mrCasLatency name="CAS Latency" >5</mrCasLatency>
+        <mrCasLatency name="CAS Latency" >6</mrCasLatency>
         <mrMode name="Mode" >Normal</mrMode>
         <mrDllReset name="DLL Reset" >No</mrDllReset>
         <mrPdMode name="DLL control for precharge PD" >Slow Exit</mrPdMode>
