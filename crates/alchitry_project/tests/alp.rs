@@ -296,7 +296,117 @@ fn native_constraint_formats_join_the_diagnostic_stream_as_info() {
         .unwrap();
     assert_eq!(diagnostic.origin, Origin::Constraint);
     assert_eq!(diagnostic.severity, Severity::Info);
+    assert!(diagnostic.range.is_empty());
     assert!(workspace.format(file).unwrap_err().contains("no formatter"));
+}
+
+#[test]
+fn native_constraints_validate_board_family_and_pin_coverage() {
+    // Pure XDC on Xilinx (Au): no missing-port coverage errors.
+    let mut xilinx = Workspace::new();
+    xilinx
+        .upsert_file(
+            "source/top.luc",
+            "module top (input clk, output led) { always { led = clk } }\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let xdc = xilinx
+        .upsert_file(
+            "constraints/pins.xdc",
+            "set_property PACKAGE_PIN N14 [get_ports {clk}]\nset_property PACKAGE_PIN K13 [get_ports {led}]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    xilinx.set_top(Some("top".to_owned()));
+    xilinx.set_board(Some(Board::Au));
+    let diags = xilinx.diagnostics();
+    assert!(
+        diags.iter().all(|d| d.severity != Severity::Error),
+        "unexpected errors for pure XDC Xilinx project: {diags:#?}"
+    );
+    assert!(diags.iter().any(|d| d.file == xdc && d.code == "C0999"));
+
+    // Adding PCF or SDC to a Xilinx project emits C0998 error.
+    let bad_pcf = xilinx
+        .upsert_file("constraints/wrong.pcf", "set_io clk P7\n", FileRole::Source)
+        .unwrap();
+    let bad_sdc = xilinx
+        .upsert_file(
+            "constraints/wrong.sdc",
+            "create_clock -period 10 [get_ports clk]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let diags = xilinx.diagnostics();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.file == bad_pcf && d.code == "C0998" && d.severity == Severity::Error)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.file == bad_sdc && d.code == "C0998" && d.severity == Severity::Error)
+    );
+
+    // Pure PCF + SDC on Lattice (Cu): no missing-port coverage errors.
+    let mut lattice = Workspace::new();
+    lattice
+        .upsert_file(
+            "source/top.luc",
+            "module top (input clk, output led) { always { led = clk } }\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let pcf = lattice
+        .upsert_file(
+            "constraints/pins.pcf",
+            "set_io clk P7\nset_io led J11\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let sdc = lattice
+        .upsert_file(
+            "constraints/timing.sdc",
+            "create_clock -name clk -period 10 [get_ports clk]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    lattice.set_top(Some("top".to_owned()));
+    lattice.set_board(Some(Board::Cu));
+    let diags = lattice.diagnostics();
+    assert!(
+        diags.iter().all(|d| d.severity != Severity::Error),
+        "unexpected errors for PCF+SDC Lattice project: {diags:#?}"
+    );
+    assert!(diags.iter().any(|d| d.file == pcf && d.code == "C0999"));
+    assert!(diags.iter().any(|d| d.file == sdc && d.code == "C0999"));
+
+    // Removing PCF and leaving only SDC still checks pin coverage (SDC is timing-only).
+    lattice.remove_file("constraints/pins.pcf");
+    let diags = lattice.diagnostics();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "C0501" && d.severity == Severity::Error),
+        "SDC alone should still require pin constraints: {diags:#?}"
+    );
+
+    // Adding XDC to a Lattice project emits C0998 error.
+    let bad_xdc = lattice
+        .upsert_file(
+            "constraints/wrong.xdc",
+            "set_property PACKAGE_PIN N14 [get_ports clk]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let diags = lattice.diagnostics();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.file == bad_xdc && d.code == "C0998" && d.severity == Severity::Error)
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use alchitry_boards::IoStandard;
+use alchitry_boards::{FpgaFamily, IoStandard};
 use alchitry_diagnostics::{Diagnostic, FileId};
 use text_size::TextRange;
 
@@ -19,6 +19,35 @@ impl ConstraintFormat {
             Self::Xdc => "XDC",
             Self::Pcf => "PCF",
             Self::Sdc => "SDC",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Acf => "acf",
+            Self::Xdc => "xdc",
+            Self::Pcf => "pcf",
+            Self::Sdc => "sdc",
+        }
+    }
+
+    pub const fn supports_family(self, family: FpgaFamily) -> bool {
+        match self {
+            Self::Acf => true,
+            Self::Xdc => matches!(family, FpgaFamily::Artix7),
+            Self::Pcf | Self::Sdc => matches!(family, FpgaFamily::Ice40),
+        }
+    }
+
+    pub const fn supports_pin_constraints(self) -> bool {
+        matches!(self, Self::Acf | Self::Xdc | Self::Pcf)
+    }
+
+    pub const fn supported_vendor(self) -> Option<&'static str> {
+        match self {
+            Self::Acf => None,
+            Self::Xdc => Some("Xilinx"),
+            Self::Pcf | Self::Sdc => Some("Lattice"),
         }
     }
 }

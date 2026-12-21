@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use alchitry_boards::Board;
+use alchitry_boards::{Board, FpgaFamily};
 use alchitry_constraints::{
     ConstraintFile, ConstraintFormat, PinConstraint, PortDirection, PortType, TopPort, TopPorts,
-    check_acf, check_coverage, not_checked_diagnostic,
+    check_acf, check_coverage, not_checked_diagnostic, unsupported_format_diagnostic,
 };
 use alchitry_diagnostics::{FileId, Origin, Severity};
 use text_size::{TextRange, TextSize};
@@ -355,6 +355,44 @@ fn native_format_extension_point_emits_an_info_diagnostic() {
     assert_eq!(diagnostic.origin, Origin::Constraint);
     assert_eq!(diagnostic.severity, Severity::Info);
     assert_eq!(diagnostic.message, "XDC constraints are not checked yet.");
+}
+
+#[test]
+fn constraint_formats_report_board_family_compatibility_and_errors() {
+    assert!(ConstraintFormat::Acf.supports_family(FpgaFamily::Artix7));
+    assert!(ConstraintFormat::Acf.supports_family(FpgaFamily::Ice40));
+    assert!(ConstraintFormat::Xdc.supports_family(FpgaFamily::Artix7));
+    assert!(!ConstraintFormat::Xdc.supports_family(FpgaFamily::Ice40));
+    assert!(!ConstraintFormat::Pcf.supports_family(FpgaFamily::Artix7));
+    assert!(ConstraintFormat::Pcf.supports_family(FpgaFamily::Ice40));
+    assert!(!ConstraintFormat::Sdc.supports_family(FpgaFamily::Artix7));
+    assert!(ConstraintFormat::Sdc.supports_family(FpgaFamily::Ice40));
+
+    assert!(ConstraintFormat::Acf.supports_pin_constraints());
+    assert!(ConstraintFormat::Xdc.supports_pin_constraints());
+    assert!(ConstraintFormat::Pcf.supports_pin_constraints());
+    assert!(!ConstraintFormat::Sdc.supports_pin_constraints());
+
+    let xdc_on_cu = unsupported_format_diagnostic(
+        FileId(1),
+        TextRange::empty(TextSize::from(0)),
+        ConstraintFormat::Xdc,
+        Board::Cu,
+    );
+    assert_eq!(xdc_on_cu.severity, Severity::Error);
+    assert_eq!(xdc_on_cu.code, "C0998");
+    assert!(xdc_on_cu.message.contains("Xilinx"));
+    assert!(xdc_on_cu.message.contains("Alchitry Cu"));
+
+    let pcf_on_au = unsupported_format_diagnostic(
+        FileId(2),
+        TextRange::empty(TextSize::from(0)),
+        ConstraintFormat::Pcf,
+        Board::Au,
+    );
+    assert_eq!(pcf_on_au.severity, Severity::Error);
+    assert!(pcf_on_au.message.contains("Lattice"));
+    assert!(pcf_on_au.message.contains("Alchitry Au"));
 }
 
 #[test]

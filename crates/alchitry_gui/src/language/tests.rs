@@ -1,8 +1,9 @@
 use super::{
     brackets::matching_bracket_pair,
-    folding::{lucid_fold_ranges, python_fold_ranges, sv_fold_ranges},
+    folding::{lucid_fold_ranges, python_fold_ranges, sv_fold_ranges, tcl_fold_ranges},
     highlight::{
-        AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block, lucid_tokens,
+        AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block,
+        highlighter_factory, lucid_tokens, pcf_tokens, sdc_tokens, xdc_tokens,
     },
     lsp::{completion_item_with_edit, fuzzy_completion_highlights, is_completion_trigger},
 };
@@ -410,4 +411,130 @@ fn matching_bracket_pair_handles_angle_brackets_on_struct_types_and_ignores_comp
 fn highlight_code_block_colors_lucid_declaration() {
     let styles = highlight_code_block("lucid", "sig count[8]");
     assert!(styles.iter().any(|(_, style)| style.color.is_some()));
+}
+
+#[test]
+fn native_constraint_highlighters_classify_xdc_pcf_and_sdc_tokens() {
+    let factory = highlighter_factory();
+    for language in ["xdc", "pcf", "sdc"] {
+        assert!(
+            factory(language).is_some(),
+            "highlighter factory should support {language}"
+        );
+    }
+
+    let xdc = concat!(
+        "# Clock & pin constraints 😀\n",
+        "set_property -dict { PACKAGE_PIN N14 IOSTANDARD LVCMOS33 } [get_ports {clk}]\n",
+        "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]\n",
+        "create_clock -name \"clk_100\" -period 10.000 [get_ports $clk_port]\n",
+    );
+    let xdc_toks = xdc_tokens(xdc);
+    assert_ranges_cover_text(xdc, xdc_toks.clone());
+    let xdc_kind = |needle: &str| {
+        let start = xdc.find(needle).unwrap();
+        xdc_toks
+            .iter()
+            .find(|(range, _)| range.start == start)
+            .map(|(_, kind)| *kind)
+    };
+    assert_eq!(xdc_kind("# Clock"), Some("comment"));
+    assert_eq!(xdc_kind("set_property"), Some("keyword"));
+    assert_eq!(xdc_kind("-dict"), Some("declaration"));
+    assert_eq!(xdc_kind("PACKAGE_PIN"), Some("type"));
+    assert_eq!(xdc_kind("LVCMOS33"), Some("constant"));
+    assert_eq!(xdc_kind("get_ports"), Some("function"));
+    assert_eq!(xdc_kind("BITSTREAM.GENERAL.COMPRESS"), Some("type"));
+    assert_eq!(xdc_kind("TRUE"), Some("constant"));
+    assert_eq!(xdc_kind("current_design"), Some("function"));
+    assert_eq!(xdc_kind("create_clock"), Some("keyword"));
+    assert_eq!(xdc_kind("\"clk_100\""), Some("string"));
+    assert_eq!(xdc_kind("10.000"), Some("real"));
+    assert_eq!(xdc_kind("$clk_port"), Some("namespace"));
+    assert_eq!(xdc_kind("clk}"), None);
+
+    let pcf = concat!(
+        "# Lattice PCF 😀\n",
+        "set_io --warn-no-port -pullup yes -io_std SB_LVCMOS led[0] J11\n",
+        "set_frequency clk 100.0\n",
+        "set_location my_cell 1 2 0\n",
+    );
+    let pcf_toks = pcf_tokens(pcf);
+    assert_ranges_cover_text(pcf, pcf_toks.clone());
+    let pcf_kind = |needle: &str| {
+        let start = pcf.find(needle).unwrap();
+        pcf_toks
+            .iter()
+            .find(|(range, _)| range.start == start)
+            .map(|(_, kind)| *kind)
+    };
+    assert_eq!(pcf_kind("# Lattice"), Some("comment"));
+    assert_eq!(pcf_kind("set_io"), Some("keyword"));
+    assert_eq!(pcf_kind("--warn-no-port"), Some("declaration"));
+    assert_eq!(pcf_kind("-pullup"), Some("declaration"));
+    assert_eq!(pcf_kind("yes"), Some("constant"));
+    assert_eq!(pcf_kind("SB_LVCMOS"), Some("constant"));
+    assert_eq!(pcf_kind("led"), None);
+    assert_eq!(pcf_kind("J11"), None);
+    assert_eq!(pcf_kind("set_frequency"), Some("keyword"));
+    assert_eq!(pcf_kind("100.0"), Some("real"));
+    assert_eq!(pcf_kind("set_location"), Some("keyword"));
+    assert_eq!(pcf_kind("1 2"), Some("number"));
+
+    let sdc = concat!(
+        "# Timing constraints 😀\n",
+        "create_clock -name clk -period 10.0 [get_ports {clk}]\n",
+        "set_false_path -from [get_ports rst_n] -to [all_registers]\n",
+        "set_input_delay -clock clk -min -0.5 [get_ports data]\n",
+    );
+    let sdc_toks = sdc_tokens(sdc);
+    assert_ranges_cover_text(sdc, sdc_toks.clone());
+    let sdc_kind = |needle: &str| {
+        let start = sdc.find(needle).unwrap();
+        sdc_toks
+            .iter()
+            .find(|(range, _)| range.start == start)
+            .map(|(_, kind)| *kind)
+    };
+    assert_eq!(sdc_kind("# Timing"), Some("comment"));
+    assert_eq!(sdc_kind("create_clock"), Some("keyword"));
+    assert_eq!(sdc_kind("-period"), Some("declaration"));
+    assert_eq!(sdc_kind("10.0"), Some("real"));
+    assert_eq!(sdc_kind("get_ports"), Some("function"));
+    assert_eq!(sdc_kind("set_false_path"), Some("keyword"));
+    assert_eq!(sdc_kind("all_registers"), Some("function"));
+    assert_eq!(sdc_kind("-0.5"), Some("real"));
+
+    for (lang, sample) in [
+        ("xdc", "set_property PACKAGE_PIN N14 [get_ports clk]"),
+        ("pcf", "set_io clk P7"),
+        ("sdc", "create_clock -period 10 [get_ports clk]"),
+    ] {
+        let styles = highlight_code_block(lang, sample);
+        assert!(
+            styles.iter().any(|(_, style)| style.color.is_some()),
+            "expected colored tokens for {lang}"
+        );
+    }
+}
+
+#[test]
+fn native_constraint_bracket_matching_and_tcl_folding_handle_comments_and_blocks() {
+    let xdc = concat!(
+        "# [ignored comment bracket\n",
+        "foreach p [get_ports {led[*]}] {\n",
+        "    set_property IOSTANDARD LVCMOS33 $p\n",
+        "}\n",
+    );
+    let open_bracket = xdc.find("[get_ports").unwrap();
+    let close_bracket = xdc.find("}] {").unwrap() + 1;
+    assert_eq!(
+        matching_bracket_pair("xdc", xdc, open_bracket),
+        Some((open_bracket..open_bracket + 1, close_bracket..close_bracket + 1))
+    );
+    let comment_bracket = xdc.find('[').unwrap();
+    assert_eq!(matching_bracket_pair("xdc", xdc, comment_bracket), None);
+
+    let folds = tcl_fold_ranges(xdc);
+    assert_eq!(folds, vec![FoldRange::new(1, 3)]);
 }

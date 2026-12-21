@@ -255,3 +255,53 @@ pub(super) fn python_fold_ranges(text: &str) -> Vec<FoldRange> {
     folds.dedup_by_key(|fold| fold.start_line);
     folds
 }
+
+pub(super) fn tcl_fold_ranges(text: &str) -> Vec<FoldRange> {
+    let starts = line_starts(text);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut folds = Vec::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'#' => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index = (index + 2).min(bytes.len());
+                    } else if bytes[index] == b'"' {
+                        index += 1;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'\\' => {
+                index = (index + 2).min(bytes.len());
+            }
+            b'{' => {
+                stack.push(line_for_offset(&starts, index));
+                index += 1;
+            }
+            b'}' => {
+                if let Some(start_line) = stack.pop() {
+                    let end_line = line_for_offset(&starts, index);
+                    if end_line.saturating_sub(start_line) >= 2 {
+                        folds.push(FoldRange::new(start_line, end_line));
+                    }
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    folds.sort_by_key(|fold| fold.start_line);
+    folds.dedup_by_key(|fold| fold.start_line);
+    folds
+}

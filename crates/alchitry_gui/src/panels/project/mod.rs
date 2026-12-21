@@ -28,8 +28,8 @@ use crate::{
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, NewAcfFile, NewLucidFile, NewPythonTestbench,
-            NewSystemVerilogFile,
+            CreateModuleTestbench, NewAcfFile, NewLucidFile, NewPcfFile, NewPythonTestbench,
+            NewSdcFile, NewSystemVerilogFile, NewXdcFile,
         },
         workflows::project::module_names_in_document,
     },
@@ -145,9 +145,23 @@ fn severity_color(severity: Option<Severity>, default: Hsla, cx: &App) -> Hsla {
     }
 }
 
+fn add_native_constraint_menu_items(
+    menu: gpui_kit::component::menu::PopupMenu,
+    board_family: Option<FpgaFamily>,
+) -> gpui_kit::component::menu::PopupMenu {
+    match board_family {
+        Some(FpgaFamily::Artix7) => menu.menu("New XDC File…", Box::new(NewXdcFile)),
+        Some(FpgaFamily::Ice40) => menu
+            .menu("New PCF File…", Box::new(NewPcfFile))
+            .menu("New SDC File…", Box::new(NewSdcFile)),
+        None => menu,
+    }
+}
+
 fn build_new_file_menu(
     menu: gpui_kit::component::menu::PopupMenu,
     category: Option<CategoryKind>,
+    board_family: Option<FpgaFamily>,
     action_context: FocusHandle,
 ) -> gpui_kit::component::menu::PopupMenu {
     let menu = menu.action_context(action_context);
@@ -155,16 +169,22 @@ fn build_new_file_menu(
         Some(CategoryKind::Sources) => menu
             .menu("New Lucid File…", Box::new(NewLucidFile))
             .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile)),
-        Some(CategoryKind::Constraints) => menu.menu("New ACF File…", Box::new(NewAcfFile)),
+        Some(CategoryKind::Constraints) => add_native_constraint_menu_items(
+            menu.menu("New ACF File…", Box::new(NewAcfFile)),
+            board_family,
+        ),
         Some(CategoryKind::Testbenches) => menu
             .menu("Run All Testbenches", Box::new(RunAllTestbenches))
             .separator()
             .menu("New Python Testbench…", Box::new(NewPythonTestbench)),
-        None => menu
-            .menu("New Lucid File…", Box::new(NewLucidFile))
-            .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
-            .menu("New ACF File…", Box::new(NewAcfFile))
-            .menu("New Python Testbench…", Box::new(NewPythonTestbench)),
+        None => {
+            let menu = menu
+                .menu("New Lucid File…", Box::new(NewLucidFile))
+                .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
+                .menu("New ACF File…", Box::new(NewAcfFile));
+            add_native_constraint_menu_items(menu, board_family)
+                .menu("New Python Testbench…", Box::new(NewPythonTestbench))
+        }
     }
 }
 
@@ -244,7 +264,18 @@ impl ProjectPanel {
                                         is_artix7 && supports_mig,
                                     )
                             } else {
-                                build_new_file_menu(menu, category_copy, action_context.clone())
+                                let board_family = shared
+                                    .session
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|session| session.info.board)
+                                    .map(|board| board.family());
+                                build_new_file_menu(
+                                    menu,
+                                    category_copy,
+                                    board_family,
+                                    action_context.clone(),
+                                )
                             }
                         });
                 let item = if *is_root { item.no_icon() } else { item };
@@ -340,10 +371,18 @@ impl ProjectPanel {
                             );
                         }
                     }
-                    menu.separator()
+                    let board_family = shared
+                        .session
+                        .borrow()
+                        .as_ref()
+                        .and_then(|session| session.info.board)
+                        .map(|board| board.family());
+                    let menu = menu
+                        .separator()
                         .menu("New Lucid File…", Box::new(NewLucidFile))
                         .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
-                        .menu("New ACF File…", Box::new(NewAcfFile))
+                        .menu("New ACF File…", Box::new(NewAcfFile));
+                    add_native_constraint_menu_items(menu, board_family)
                         .menu("New Python Testbench…", Box::new(NewPythonTestbench))
                 });
                 match test_badge {
@@ -480,6 +519,10 @@ impl Render for ProjectPanel {
             );
         }
         let has_project = session.is_some();
+        let board_family = session
+            .as_ref()
+            .and_then(|session| session.info.board)
+            .map(|board| board.family());
         drop(session);
 
         let action_context = self.focus_handle.clone();
@@ -495,7 +538,7 @@ impl Render for ProjectPanel {
             div()
                 .size_full()
                 .context_menu(move |menu, _, _| {
-                    build_new_file_menu(menu, None, action_context.clone())
+                    build_new_file_menu(menu, None, board_family, action_context.clone())
                 })
                 .child(scroll_area.smooth_scroll(&self.scroll))
                 .into_any_element()

@@ -287,7 +287,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             { scheme: 'alchitry-component', language: 'lucid' },
             { scheme: 'alchitry-component', language: 'verilog' },
             { scheme: 'alchitry-component', language: 'systemverilog' },
-            { scheme: 'alchitry-component', language: 'acf' }
+            { scheme: 'alchitry-component', language: 'acf' },
+            { scheme: 'alchitry-component', language: 'xdc' },
+            { scheme: 'alchitry-component', language: 'pcf' },
+            { scheme: 'alchitry-component', language: 'sdc' }
         ],
         synchronize: {
             configurationSection: 'alchitry',

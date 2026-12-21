@@ -1,3 +1,4 @@
+use alchitry_constraints::ConstraintFormat;
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use text_size::{TextRange, TextSize};
 
@@ -61,9 +62,12 @@ pub fn to_lsp_hover(index: &LineIndex, hover: &WorkspaceHover) -> lsp_types::Hov
         let fence = match declaration.language {
             Language::Lucid => "lucid",
             Language::SystemVerilog | Language::SystemVerilogHeader => "systemverilog",
-            Language::Acf => "acf",
+            Language::Acf | Language::NativeConstraint(ConstraintFormat::Acf) => "acf",
+            Language::NativeConstraint(ConstraintFormat::Xdc) => "xdc",
+            Language::NativeConstraint(ConstraintFormat::Pcf) => "pcf",
+            Language::NativeConstraint(ConstraintFormat::Sdc) => "sdc",
             Language::Python => "python",
-            Language::NativeConstraint(_) | Language::Alp | Language::Xci => "text",
+            Language::Alp | Language::Xci => "text",
         };
         let mut value = format!("```{fence}\n{}\n```", declaration.line);
         if let Some(detail) = &declaration.detail {

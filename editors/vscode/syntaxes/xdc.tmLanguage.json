@@ -1,0 +1,85 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Xilinx Design Constraints",
+  "scopeName": "source.xdc",
+  "fileTypes": ["xdc"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#variables" },
+    { "include": "#options" },
+    { "include": "#commands" },
+    { "include": "#queries" },
+    { "include": "#properties" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "name": "comment.line.number-sign.xdc",
+      "match": "#.*$"
+    },
+    "strings": {
+      "name": "string.quoted.double.xdc",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.xdc", "match": "\\\\." }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        { "name": "variable.other.xdc", "match": "\\$\\{[^}]+\\}" },
+        { "name": "variable.other.xdc", "match": "\\$[A-Za-z0-9_:]+" }
+      ]
+    },
+    "options": {
+      "name": "variable.parameter.option.xdc",
+      "match": "(?<=^|[\\s\\[\\{;])-[A-Za-z][A-Za-z0-9_-]*"
+    },
+    "commands": {
+      "patterns": [
+        {
+          "name": "keyword.control.xdc",
+          "match": "\\b(?:set_property|reset_property|create_clock|create_generated_clock|set_clock_groups|set_clock_latency|set_clock_uncertainty|set_clock_transition|set_clock_sense|set_propagated_clock|set_input_delay|set_output_delay|set_input_transition|set_false_path|set_multicycle_path|set_max_delay|set_min_delay|set_disable_timing|set_case_analysis|set_load|set_max_fanout|set_max_transition|set_max_capacitance|set_min_capacitance|set_max_time_borrow|set_data_check|set_units|set_hierarchy_separator|group_path|create_pblock|add_cells_to_pblock|remove_cells_from_pblock|resize_pblock|delete_pblocks|create_macro|update_macro|delete_macros|create_debug_core|create_debug_port|connect_debug_port|set_external_delay|set_bus_skew|set_max_skew|set_system_jitter|set_input_jitter|set_operating_conditions|config_timing_corners|create_waiver)\\b"
+        },
+        {
+          "name": "keyword.control.tcl.xdc",
+          "match": "\\b(?:set|unset|if|else|elseif|for|foreach|while|switch|proc|return|expr|list|lindex|llength|lappend|concat|split|join|string|regexp|regsub|format|puts|source|incr|append|dict|array|global|variable|namespace|eval|uplevel|upvar|catch|error|break|continue)\\b"
+        }
+      ]
+    },
+    "queries": {
+      "name": "support.function.xdc",
+      "match": "\\b(?:get_ports|get_pins|get_nets|get_cells|get_clocks|get_property|get_bels|get_sites|get_tiles|get_nodes|get_pips|get_iobanks|get_package_pins|get_pblocks|get_clock_regions|get_slrs|get_debug_cores|get_debug_ports|get_ips|get_bd_cells|all_inputs|all_outputs|all_registers|all_clocks|all_fanin|all_fanout|current_design|current_instance|filter)\\b"
+    },
+    "properties": {
+      "patterns": [
+        {
+          "name": "entity.other.attribute-name.xdc",
+          "match": "\\b(?:BITSTREAM|HD|POST_CRC|STARTUP)(?:\\.[A-Z0-9_]+)+\\b"
+        },
+        {
+          "name": "entity.other.attribute-name.xdc",
+          "match": "\\b(?:PACKAGE_PIN|IOSTANDARD|LOC|BEL|SLEW|DRIVE|PULLUP|PULLDOWN|KEEPER|DIFF_TERM|DIFF_TERM_ADV|IN_TERM|OUT_TERM|IOB|ASYNC_REG|DONT_TOUCH|MARK_DEBUG|KEEP_HIERARCHY|MAX_FANOUT|RAM_STYLE|ROM_STYLE|USE_DSP|SHREG_EXTRACT|CLOCK_DEDICATED_ROUTE|CLOCK_BUFFER_TYPE|PROHIBIT|INTERNAL_VREF|CONFIG_VOLTAGE|CFGBVS|CONFIG_MODE|CONTAIN_ROUTING|EXCLUDE_PLACEMENT|IS_SOFT|FIXED_ROUTE|IS_ROUTE_FIXED|IS_BEL_FIXED|IS_LOC_FIXED|ROUTING_MODE)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "name": "constant.language.xdc",
+      "match": "\\b(?:TRUE|FALSE|YES|NO|ON|OFF|FAST|SLOW|HIGH|LOW|NONE|VCCO|GND|LVCMOS33|LVCMOS25|LVCMOS18|LVCMOS15|LVCMOS12|LVTTL|LVDS|LVDS_25|TMDS_33|SSTL135|SSTL15|SSTL18_I|SSTL18_II|HSUL_12|HSTL_I|HSTL_II|HSTL_I_18|HSTL_II_18|DIFF_SSTL135|DIFF_SSTL15|DIFF_HSUL_12|DIFF_HSTL_I|DIFF_HSTL_II|DIFF_HSTL_I_18|DIFF_HSTL_II_18|MOBILE_DDR|PCI33_3|BLVDS_25|MINI_LVDS_25|PPDS_25|RSDS_25|SUB_LVDS|TML_33|BACKBONE|ANY_CMT_COLUMN|ANY_CMT_REGION|SPIx1|SPIx2|SPIx4|BPIx8|BPIx16|UNTUNED_SPLIT_40|UNTUNED_SPLIT_50|UNTUNED_SPLIT_60|BLOCK|DISTRIBUTED|AUTO|REGISTERS|ULTRA)\\b"
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.xdc", "match": "(?<![A-Za-z0-9_])0[xX][0-9a-fA-F]+\\b" },
+        { "name": "constant.numeric.float.xdc", "match": "(?<![A-Za-z0-9_])-?(?:[0-9]+\\.[0-9]+|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![A-Za-z0-9_])" },
+        { "name": "constant.numeric.integer.xdc", "match": "(?<![A-Za-z0-9_])-?[0-9]+(?![A-Za-z0-9_])" }
+      ]
+    },
+    "punctuation": {
+      "name": "punctuation.separator.xdc",
+      "match": "[\\[\\]{}();\\\\]"
+    }
+  }
+}

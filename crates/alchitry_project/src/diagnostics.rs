@@ -6,7 +6,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_constraints::{
     ConstraintFile, ConstraintSet, PortDirection, PortType, TopPort, TopPorts, check_acf,
-    check_coverage, not_checked_diagnostic,
+    check_coverage, not_checked_diagnostic, unsupported_format_diagnostic,
 };
 use alchitry_diagnostics::{Diagnostic, FileId, sort_and_dedup};
 use lucid_analysis::value::{StructType, Width};
@@ -129,16 +129,33 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         let (set, mut diagnostics) = check_acf(&acf_files, self.board, top_ports.as_ref());
+        let mut has_native_pin_constraints = false;
         for file in &constraint_files {
             if let Language::NativeConstraint(format) = file.language {
-                diagnostics.push(not_checked_diagnostic(
-                    file.id,
-                    TextRange::new(TextSize::from(0), TextSize::from(file.text.len() as u32)),
-                    format,
-                ));
+                if let Some(board) = self.board
+                    && !format.supports_family(board.family())
+                {
+                    diagnostics.push(unsupported_format_diagnostic(
+                        file.id,
+                        TextRange::empty(TextSize::from(0)),
+                        format,
+                        board,
+                    ));
+                } else {
+                    if format.supports_pin_constraints() {
+                        has_native_pin_constraints = true;
+                    }
+                    diagnostics.push(not_checked_diagnostic(
+                        file.id,
+                        TextRange::empty(TextSize::from(0)),
+                        format,
+                    ));
+                }
             }
         }
-        if let Some(top_ports) = &top_ports {
+        if !has_native_pin_constraints
+            && let Some(top_ports) = &top_ports
+        {
             diagnostics.extend(check_coverage(&set, top_ports, mig_present));
         }
         self.constraint_cache = Some(ConstraintCache {

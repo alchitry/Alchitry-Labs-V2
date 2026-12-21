@@ -11,6 +11,7 @@ mod testbench;
 mod workspace;
 mod xci;
 
+pub use alchitry_constraints::ConstraintFormat;
 pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hover::{HoverDeclaration, WorkspaceHover};

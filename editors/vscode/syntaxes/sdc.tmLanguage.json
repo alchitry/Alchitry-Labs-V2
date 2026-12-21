@@ -1,0 +1,72 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Synopsys Design Constraints",
+  "scopeName": "source.sdc",
+  "fileTypes": ["sdc"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#variables" },
+    { "include": "#options" },
+    { "include": "#commands" },
+    { "include": "#queries" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "name": "comment.line.number-sign.sdc",
+      "match": "#.*$"
+    },
+    "strings": {
+      "name": "string.quoted.double.sdc",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.sdc", "match": "\\\\." }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        { "name": "variable.other.sdc", "match": "\\$\\{[^}]+\\}" },
+        { "name": "variable.other.sdc", "match": "\\$[A-Za-z0-9_:]+" }
+      ]
+    },
+    "options": {
+      "name": "variable.parameter.option.sdc",
+      "match": "(?<=^|[\\s\\[\\{;])-[A-Za-z][A-Za-z0-9_-]*"
+    },
+    "commands": {
+      "patterns": [
+        {
+          "name": "keyword.control.sdc",
+          "match": "\\b(?:create_clock|create_generated_clock|set_clock_groups|set_clock_latency|set_clock_uncertainty|set_clock_transition|set_clock_sense|set_propagated_clock|set_input_delay|set_output_delay|set_input_transition|set_false_path|set_multicycle_path|set_max_delay|set_min_delay|set_disable_timing|set_case_analysis|set_load|set_driving_cell|set_drive|set_max_fanout|set_max_transition|set_max_capacitance|set_min_capacitance|set_max_area|set_max_time_borrow|set_wire_load_model|set_wire_load_mode|set_operating_conditions|set_ideal_network|set_dont_touch|set_dont_use|set_data_check|set_units|set_hierarchy_separator|group_path|define_clock|define_attribute|define_global_attribute|define_io_standard|define_false_path|define_multicycle_path|define_reg_input_delay|define_reg_output_delay|define_input_delay|define_output_delay|define_clock_delay|define_scope_collection|define_current_design)\\b"
+        },
+        {
+          "name": "keyword.control.tcl.sdc",
+          "match": "\\b(?:set|unset|if|else|elseif|for|foreach|while|switch|proc|return|expr|list|lindex|llength|lappend|concat|split|join|string|regexp|regsub|format|puts|source|incr|append|dict|array|global|variable|namespace|eval|uplevel|upvar|catch|error|break|continue)\\b"
+        }
+      ]
+    },
+    "queries": {
+      "name": "support.function.sdc",
+      "match": "\\b(?:get_ports|get_pins|get_nets|get_cells|get_clocks|get_libs|get_lib_cells|get_lib_pins|get_designs|get_timing_paths|all_inputs|all_outputs|all_registers|all_clocks|all_fanin|all_fanout|current_design|current_instance)\\b"
+    },
+    "constants": {
+      "name": "constant.language.sdc",
+      "match": "\\b(?:TRUE|FALSE|YES|NO|ON|OFF|HIGH|LOW|NONE)\\b"
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.sdc", "match": "(?<![A-Za-z0-9_])0[xX][0-9a-fA-F]+\\b" },
+        { "name": "constant.numeric.float.sdc", "match": "(?<![A-Za-z0-9_])-?(?:[0-9]+\\.[0-9]+|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![A-Za-z0-9_])" },
+        { "name": "constant.numeric.integer.sdc", "match": "(?<![A-Za-z0-9_])-?[0-9]+(?![A-Za-z0-9_])" }
+      ]
+    },
+    "punctuation": {
+      "name": "punctuation.separator.sdc",
+      "match": "[\\[\\]{}();\\\\]"
+    }
+  }
+}

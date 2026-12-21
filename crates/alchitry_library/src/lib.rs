@@ -757,7 +757,7 @@ fn collect_directory(root: &Path, directory: &Path, output: &mut Vec<(String, Pa
 fn is_component_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|extension| extension.to_str()),
-        Some("luc" | "v" | "sv" | "acf")
+        Some("luc" | "v" | "sv" | "acf" | "xdc" | "pcf" | "sdc")
     )
 }
 

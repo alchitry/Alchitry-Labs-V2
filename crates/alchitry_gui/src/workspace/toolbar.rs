@@ -2,8 +2,9 @@ use std::sync::LazyLock;
 
 use super::{
     actions::{
-        LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewProject, NewPythonTestbench,
-        NewSystemVerilogFile, OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
+        LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
+        NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewXdcFile, OpenProject,
+        OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -185,7 +186,8 @@ impl WorkspaceShell {
                                 .w_10()
                                 .dropdown_menu(
                                     move |menu, window, _cx| {
-                                        menu.menu("New Project", Box::new(NewProject))
+                                        let mut menu = menu
+                                            .menu("New Project", Box::new(NewProject))
                                             .menu("Open Project", Box::new(OpenProject))
                                             .menu("Save Files", Box::new(SaveFiles))
                                             .menu("Save Project As", Box::new(SaveProjectCopy))
@@ -195,29 +197,41 @@ impl WorkspaceShell {
                                                 "New SystemVerilog File",
                                                 Box::new(NewSystemVerilogFile),
                                             )
-                                            .menu("New ACF File", Box::new(NewAcfFile))
-                                            .menu(
-                                                "New Python Testbench",
-                                                Box::new(NewPythonTestbench),
-                                            )
-                                            .separator()
-                                            .menu("Run Simulations", Box::new(RunSimulation))
-                                            .menu(
-                                                "Interactive Simulator",
-                                                Box::new(LaunchInteractiveSimulation),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("Open Simulation Results")
-                                                    .disabled(!project_open)
-                                                    .on_click(window.listener_for(
-                                                        &view,
-                                                        |this, _, window, cx| {
-                                                            this.open_simulation_panel(window, cx);
-                                                        },
-                                                    )),
-                                            )
-                                            .separator()
-                                            .menu("Settings…", Box::new(OpenSettings))
+                                            .menu("New ACF File", Box::new(NewAcfFile));
+                                        match current_board.map(Board::family) {
+                                            Some(FpgaFamily::Artix7) => {
+                                                menu = menu
+                                                    .menu("New XDC File", Box::new(NewXdcFile));
+                                            }
+                                            Some(FpgaFamily::Ice40) => {
+                                                menu = menu
+                                                    .menu("New PCF File", Box::new(NewPcfFile))
+                                                    .menu("New SDC File", Box::new(NewSdcFile));
+                                            }
+                                            None => {}
+                                        }
+                                        menu.menu(
+                                            "New Python Testbench",
+                                            Box::new(NewPythonTestbench),
+                                        )
+                                        .separator()
+                                        .menu("Run Simulations", Box::new(RunSimulation))
+                                        .menu(
+                                            "Interactive Simulator",
+                                            Box::new(LaunchInteractiveSimulation),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("Open Simulation Results")
+                                                .disabled(!project_open)
+                                                .on_click(window.listener_for(
+                                                    &view,
+                                                    |this, _, window, cx| {
+                                                        this.open_simulation_panel(window, cx);
+                                                    },
+                                                )),
+                                        )
+                                        .separator()
+                                        .menu("Settings…", Box::new(OpenSettings))
                                     },
                                 ),
                             )
