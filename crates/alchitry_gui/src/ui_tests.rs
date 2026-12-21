@@ -3225,8 +3225,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_region = window.find("output-region").bounds();
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         assert!(
-            (status_bounds.size.height - px(18. * 1.625)).abs() <= px(0.5),
-            "expected a 1.625rem status bar, got {status_bounds:?}"
+            (status_bounds.size.height - px(18. * 2.5)).abs() <= px(0.5),
+            "expected a 2.5rem status bar, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
@@ -3277,8 +3277,8 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
         let output_dock_bounds = shell.read(cx).output_dock_area.read(cx).bounds();
         let output_region = window.find("output-region").bounds();
         assert!(
-            (status_bounds.size.height - px(18. * 1.625)).abs() <= px(0.5),
-            "expected a 1.625rem status bar after resize, got {status_bounds:?}"
+            (status_bounds.size.height - px(18. * 2.5)).abs() <= px(0.5),
+            "expected a 2.5rem status bar after resize, got {status_bounds:?}"
         );
         assert!(
             (status_bounds.bottom() - viewport.height).abs() <= px(0.5),
@@ -6446,9 +6446,7 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         assert!(pill.bounds().top() >= status_bar.top());
         assert!(pill.bounds().bottom() <= status_bar.bottom());
 
-        // Clicking the pill opens the expandable detail popover.
-        window.click("status-bar-load-pill", cx);
-        window.render_frame(cx);
+        // Popover automatically opens when the load starts.
         let popover = window.find("load-status-popover");
         assert!(popover.visible());
         assert!(popover.label().unwrap().contains("Loading to Flash"));
@@ -6465,7 +6463,7 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
     })
     .unwrap();
 
-    // Completing the load updates the pill and still preserves the build log.
+    // Completing the load updates the pill, collapses the popover, and still preserves the build log.
     tx.send_blocking(JobEvent::Load(LoadEvent::Succeeded {
         message: "Loaded Alchitry Au V2 35T to flash.".to_owned(),
     }))
@@ -6481,6 +6479,14 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         window.render_frame(cx);
         let pill = window.find("status-bar-load-pill");
         assert!(pill.label().unwrap().contains("Loaded to flash"));
+        assert!(window.try_find("load-status-popover").is_none());
+
+        // Re-opening the popover shows completion without a Serial Terminal button.
+        window.click("status-bar-load-pill", cx);
+        window.render_frame(cx);
+        assert!(window.find("load-status-popover").visible());
+        assert!(window.try_find("load-popover-serial").is_none());
+
         let output = shell.read(cx).shared.job_output.borrow().clone();
         assert_eq!(output.len(), 2);
         assert_eq!(output[0], "[Vivado] write_bitstream completed");
@@ -6621,6 +6627,20 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
             window.find("status-bar-board-pill").label().as_deref(),
             Some("Target board: Alchitry Au V2 35T")
         );
+
+        // Changing FPS width (1 digit vs 3 digits) must not shift the board pill.
+        let initial_pill_bounds = window.find("status-bar-board-pill").bounds();
+        for fps in [9, 60, 144, 240] {
+            shell.update(cx, |shell, _| {
+                shell.displayed_fps.fps = fps;
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("status-bar-board-pill").bounds(),
+                initial_pill_bounds,
+                "board pill shifted when FPS changed to {fps}"
+            );
+        }
     })
     .unwrap();
 }

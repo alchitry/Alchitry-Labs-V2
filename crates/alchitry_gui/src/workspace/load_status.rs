@@ -86,7 +86,7 @@ impl LoadUiState {
             warnings: Vec::new(),
             log_lines: Vec::new(),
             show_details: false,
-            popover_open: false,
+            popover_open: true,
             animation_phase: 0.0,
         }
     }
@@ -167,6 +167,7 @@ impl LoadUiState {
                 }
                 self.finished_at = Some(Instant::now());
                 self.outcome = LoadOutcome::Succeeded { message };
+                self.popover_open = !self.warnings.is_empty();
             }
             LoadEvent::Failed {
                 kind,
@@ -200,6 +201,7 @@ impl LoadUiState {
                 }
                 self.finished_at = Some(Instant::now());
                 self.outcome = LoadOutcome::Cancelled;
+                self.popover_open = false;
             }
         }
     }
@@ -539,12 +541,14 @@ mod tests {
         });
         assert!(state.stages.iter().all(|s| s.status == StageStatus::Done));
         assert!(matches!(state.outcome, LoadOutcome::Succeeded { .. }));
+        assert!(!state.popover_open);
     }
 
     #[test]
     fn failure_opens_popover_and_marks_active_stage_failed() {
         let mut state = LoadUiState::new_starting(Some(Board::CuV2), LoadTarget::Flash);
-        assert!(!state.popover_open);
+        assert!(state.popover_open);
+        state.popover_open = false;
 
         state.apply_event(LoadEvent::Stage(LoadStage::ErasingFlash {
             sectors: Some(2),

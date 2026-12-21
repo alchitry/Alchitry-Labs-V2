@@ -42,7 +42,7 @@ fn fallback_anchor_bounds(window: &Window, right_offset: Pixels) -> Bounds<Pixel
     Bounds::new(
         point(
             (viewport.width - right_offset).max(px(16.)),
-            (viewport.height - px(28.)).max(px(16.)),
+            (viewport.height - px(44.)).max(px(16.)),
         ),
         size(px(1.), px(1.)),
     )
@@ -61,6 +61,7 @@ impl WorkspaceShell {
         } else {
             cx.theme().muted_foreground
         };
+        let mono_font = cx.theme().mono_font_family.clone();
         let status_bar_border = cx.theme().status_bar_border;
         let status_bar_bg = cx.theme().status_bar;
 
@@ -85,12 +86,12 @@ impl WorkspaceShell {
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .h(rems(1.625))
+            .h(rems(2.5))
             .px_3()
             .border_t_1()
             .border_color(status_bar_border)
             .bg(status_bar_bg)
-            .text_xs()
+            .text_sm()
             .test_support()
             // The status message (e.g. a build summary) can be long or even
             // multi-line; collapse it onto one line and clip it to the bar so
@@ -106,16 +107,30 @@ impl WorkspaceShell {
                     .child(self.shared.status.borrow().replace(['\n', '\r'], " ")),
             )
             .children(load_pill)
-            .children(board_pill)
             .child(
                 div()
-                    .id("frame-rate-indicator")
-                    .test_support()
                     .flex_none()
-                    .text_color(fps_color)
-                    .aria_label(fps.clone())
-                    .tooltip(move |window, cx| Tooltip::new(fps_tooltip.clone()).build(window, cx))
-                    .child(fps),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(board_pill)
+                    .child(
+                        div()
+                            .id("frame-rate-indicator")
+                            .test_support()
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .w(rems(3.75))
+                            .whitespace_nowrap()
+                            .font_family(mono_font)
+                            .text_color(fps_color)
+                            .aria_label(fps.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(fps_tooltip.clone()).build(window, cx)
+                            })
+                            .child(fps),
+                    ),
             )
             .children(load_popover)
             .children(board_popover)
@@ -188,8 +203,8 @@ impl WorkspaceShell {
             .flex()
             .items_center()
             .gap_1p5()
-            .h(rems(1.2))
-            .px_2()
+            .h(rems(1.75))
+            .px_2p5()
             .rounded_sm()
             .border_1()
             .border_color(accent.alpha(if load.popover_open { 0.95 } else { 0.6 }))
@@ -689,29 +704,16 @@ impl WorkspaceShell {
                             })),
                     );
                 }
-                actions = actions
-                    .child(
-                        Button::new("load-popover-dismiss")
-                            .ghost()
-                            .small()
-                            .label("Dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_status = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("load-popover-serial")
-                            .primary()
-                            .small()
-                            .label("Serial Terminal")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(load) = this.load_status.as_mut() {
-                                    load.popover_open = false;
-                                }
-                                this.open_serial_terminal(window, cx);
-                            })),
-                    );
+                actions = actions.child(
+                    Button::new("load-popover-dismiss")
+                        .ghost()
+                        .small()
+                        .label("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_status = None;
+                            cx.notify();
+                        })),
+                );
             }
             LoadOutcome::Failed { kind, .. } => {
                 if matches!(kind, LoadFailureKind::Hardware | LoadFailureKind::Other) {
@@ -852,8 +854,8 @@ impl WorkspaceShell {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .h(rems(1.2))
-                .px_2()
+                .h(rems(1.75))
+                .px_2p5()
                 .rounded_sm()
                 .border_1()
                 .border_color(if self.board_picker_open {

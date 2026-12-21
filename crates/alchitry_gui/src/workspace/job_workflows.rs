@@ -138,14 +138,8 @@ impl WorkspaceShell {
                     cx.notify();
                     return;
                 };
-                let keep_popover_open = shell
-                    .load_status
-                    .as_ref()
-                    .is_some_and(|load| load.popover_open);
                 shell.board_picker_open = false;
-                let mut state = LoadUiState::new_starting(board, target);
-                state.popover_open = keep_popover_open;
-                shell.load_status = Some(state);
+                shell.load_status = Some(LoadUiState::new_starting(board, target));
                 shell.launch_load_job(JobHandle::load(project, target), window, cx);
             },
         );

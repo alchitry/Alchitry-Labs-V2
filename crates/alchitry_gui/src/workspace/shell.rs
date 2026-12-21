@@ -96,7 +96,7 @@ pub(crate) struct WorkspaceShell {
     autosave_task: Option<Task<()>>,
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
-    pub(super) displayed_fps: FrameRateSample,
+    pub(crate) displayed_fps: FrameRateSample,
     project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
 }
 
