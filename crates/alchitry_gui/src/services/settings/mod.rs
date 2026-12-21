@@ -6,7 +6,8 @@ mod validation;
 pub(crate) use schema::WorkspaceLayout;
 pub(crate) use schema::{
     EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
-    SavedWindowBounds, SavedWindowMode, ScrollbarStyle, ThemeMode, ToolSettings,
+    SavedWindowBounds, SavedWindowMode, ScrollbarStyle, StaleBuildBehavior, ThemeMode,
+    ToolSettings,
 };
 pub(crate) use store::SettingsStore;
 pub(crate) use validation::{
@@ -22,8 +23,8 @@ mod tests {
 
     use super::{
         EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
-        SavedWindowBounds, SavedWindowMode, ScrollbarStyle, SettingsStore, ThemeMode, ToolSettings,
-        WorkspaceLayout,
+        SavedWindowBounds, SavedWindowMode, ScrollbarStyle, SettingsStore, StaleBuildBehavior,
+        ThemeMode, ToolSettings, WorkspaceLayout,
     };
 
     #[test]
@@ -62,6 +63,7 @@ mod tests {
             icecube_license: Some(license.clone()),
             cu_open_source_build: true,
             au_pt_open_source_build: true,
+            stale_build_behavior: StaleBuildBehavior::Rebuild,
             last_project: Some(root.join("demo/demo.alp")),
             workspace: None,
             editor_line_wrap: true,
@@ -153,6 +155,7 @@ mod tests {
         assert!(store.line_wrap(LineWrapTarget::BuildLog));
         assert!(!store.settings().cu_open_source_build);
         assert!(!store.settings().au_pt_open_source_build);
+        assert_eq!(store.settings().stale_build_behavior, StaleBuildBehavior::Ask);
         assert_eq!(store.settings().layout, WorkspaceLayout::default());
         assert!(store.settings().editor_layouts.is_empty());
         assert_eq!(
@@ -356,6 +359,47 @@ mod tests {
             Some("not-a-valid-key-combo".to_owned()),
         );
         assert!(store.update(invalid).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_build_behavior_defaults_and_persists() {
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-gui-stale-behavior-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(
+            store.settings().stale_build_behavior,
+            StaleBuildBehavior::Ask
+        );
+
+        store
+            .set_stale_build_behavior(StaleBuildBehavior::Rebuild)
+            .unwrap();
+        assert_eq!(
+            SettingsStore::load_from(settings_path.clone())
+                .settings()
+                .stale_build_behavior,
+            StaleBuildBehavior::Rebuild
+        );
+
+        store
+            .set_stale_build_behavior(StaleBuildBehavior::Skip)
+            .unwrap();
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(
+            reloaded.settings().stale_build_behavior,
+            StaleBuildBehavior::Skip
+        );
+        let serialized = serde_json::to_value(reloaded.settings()).unwrap();
+        assert_eq!(serialized["stale_build_behavior"], "skip");
 
         let _ = fs::remove_dir_all(root);
     }

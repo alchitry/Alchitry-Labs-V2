@@ -1,14 +1,14 @@
 use gpui_kit::{
     base::StyledExt,
-    component::{checkbox::Checkbox, radio::Radio},
+    component::{ActiveTheme, checkbox::Checkbox, radio::Radio},
     prelude::FluentBuilder,
     *,
 };
 
 use crate::{
     services::settings::{
-        ScrollbarStyle, ThemeMode, clean_input_path, icecube_license_status, icecube_status,
-        vivado_status,
+        ScrollbarStyle, StaleBuildBehavior, ThemeMode, clean_input_path, icecube_license_status,
+        icecube_status, vivado_status,
     },
     ui::{form_error, section_description},
 };
@@ -117,6 +117,113 @@ impl SettingsWindow {
             }
             SettingsSection::OpenSource => {
                 form = form.child(self.render_open_source_toolchain(cx));
+            }
+            SettingsSection::StaleBuild => {
+                form = form
+                    .child(section_description(
+                        "Choose what to do when loading a project to a board if its built .bin file is older than the project files.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-stale-build-ask")
+                                            .label("Ask")
+                                            .checked(
+                                                self.stale_build_behavior
+                                                    == StaleBuildBehavior::Ask,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.stale_build_behavior =
+                                                            StaleBuildBehavior::Ask;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Ask whether to rebuild the project or load the stale file.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-stale-build-rebuild")
+                                            .label("Rebuild")
+                                            .checked(
+                                                self.stale_build_behavior
+                                                    == StaleBuildBehavior::Rebuild,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.stale_build_behavior =
+                                                            StaleBuildBehavior::Rebuild;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Automatically rebuild the project before loading.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-stale-build-skip")
+                                            .label("Skip")
+                                            .checked(
+                                                self.stale_build_behavior
+                                                    == StaleBuildBehavior::Skip,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.stale_build_behavior =
+                                                            StaleBuildBehavior::Skip;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Load the stale .bin file without rebuilding."),
+                                    ),
+                            ),
+                    );
             }
             SettingsSection::LineWrap => {
                 form = form

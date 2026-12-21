@@ -1,0 +1,418 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use alchitry_boards::Board;
+use alchitry_project::{FileRole, IpCoreInfo, ProjectInfo};
+
+use crate::{
+    runner::{board_bin_path, sanitized_board_name},
+    stage::{is_absolute_reference, resolve_relative_reference, xci_file_references},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitstreamStatus {
+    /// No `.bin` file exists for the project's currently selected board (or no board is selected).
+    Missing,
+    /// The `.bin` file exists and is up to date with all project build inputs.
+    Fresh,
+    /// The `.bin` file exists, but one or more project build inputs are missing or newer than the build.
+    Stale,
+}
+
+pub(crate) fn build_meta_path(build_dir: impl AsRef<Path>, board: Board) -> PathBuf {
+    build_dir
+        .as_ref()
+        .join(format!("{}.build_meta.json", sanitized_board_name(board)))
+}
+
+pub(crate) fn write_build_meta(
+    build_dir: &Path,
+    board: Board,
+    bin_path: &Path,
+    started_at: SystemTime,
+) {
+    let Ok(bin_meta) = fs::metadata(bin_path) else {
+        return;
+    };
+    let Ok(bin_mtime) = bin_meta.modified() else {
+        return;
+    };
+    let Ok(bin_since_epoch) = bin_mtime.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let Ok(started_since_epoch) = started_at.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "bin_len": bin_meta.len(),
+        "bin_mtime_secs": bin_since_epoch.as_secs(),
+        "bin_mtime_nanos": bin_since_epoch.subsec_nanos(),
+        "started_secs": started_since_epoch.as_secs(),
+        "started_nanos": started_since_epoch.subsec_nanos(),
+    });
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let _ = fs::write(build_meta_path(build_dir, board), text);
+    }
+}
+
+fn read_matching_build_start(
+    build_dir: &Path,
+    board: Board,
+    bin_len: u64,
+    bin_mtime: SystemTime,
+) -> Option<SystemTime> {
+    let bin_since_epoch = bin_mtime.duration_since(UNIX_EPOCH).ok()?;
+    let text = fs::read_to_string(build_meta_path(build_dir, board)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let recorded_len = value.get("bin_len")?.as_u64()?;
+    let recorded_secs = value.get("bin_mtime_secs")?.as_u64()?;
+    let recorded_nanos = u32::try_from(value.get("bin_mtime_nanos")?.as_u64()?).ok()?;
+    if recorded_len != bin_len
+        || recorded_secs != bin_since_epoch.as_secs()
+        || recorded_nanos != bin_since_epoch.subsec_nanos()
+    {
+        return None;
+    }
+    let started_secs = value.get("started_secs")?.as_u64()?;
+    let started_nanos = u32::try_from(value.get("started_nanos")?.as_u64()?).ok()?;
+    UNIX_EPOCH.checked_add(Duration::new(started_secs, started_nanos))
+}
+
+/// Checks whether the built `.bin` file for the project's board is missing, fresh, or stale.
+pub fn bitstream_status(info: &ProjectInfo, build_dir: impl AsRef<Path>) -> BitstreamStatus {
+    let Some(board) = info.board else {
+        return BitstreamStatus::Missing;
+    };
+    let build_dir = build_dir.as_ref();
+    let bin_path = board_bin_path(build_dir, board);
+    let Ok(bin_meta) = fs::metadata(&bin_path) else {
+        return BitstreamStatus::Missing;
+    };
+    if !bin_meta.is_file() {
+        return BitstreamStatus::Missing;
+    }
+    let Ok(bin_mtime) = bin_meta.modified() else {
+        return BitstreamStatus::Stale;
+    };
+    let reference_time = read_matching_build_start(build_dir, board, bin_meta.len(), bin_mtime)
+        .map_or(bin_mtime, |started| bin_mtime.min(started));
+
+    if is_input_newer_or_missing(&info.path, reference_time) {
+        return BitstreamStatus::Stale;
+    }
+
+    for file in &info.files {
+        if matches!(
+            file.role,
+            FileRole::Test | FileRole::Primitive | FileRole::Library
+        ) {
+            continue;
+        }
+        if is_virtual_path(&file.path) {
+            continue;
+        }
+        if is_input_newer_or_missing(&file.path, reference_time) {
+            return BitstreamStatus::Stale;
+        }
+    }
+
+    for core in &info.ip_cores {
+        if is_ip_core_stale(core, reference_time) {
+            return BitstreamStatus::Stale;
+        }
+    }
+
+    BitstreamStatus::Fresh
+}
+
+/// Returns `true` when a `.bin` file exists for the project's board and is older than one or more
+/// build inputs.
+pub fn is_bitstream_stale(info: &ProjectInfo, build_dir: impl AsRef<Path>) -> bool {
+    bitstream_status(info, build_dir) == BitstreamStatus::Stale
+}
+
+fn is_virtual_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with("alchitry-component:") || text.starts_with("alchitry-string:")
+}
+
+fn is_input_newer_or_missing(path: &Path, reference_time: SystemTime) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return true;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return true;
+    };
+    modified > reference_time
+}
+
+fn is_ip_core_stale(core: &IpCoreInfo, reference_time: SystemTime) -> bool {
+    if let Some(xci) = &core.xci {
+        if is_input_newer_or_missing(xci, reference_time) {
+            return true;
+        }
+        if let Some(source_directory) = xci.parent().filter(|parent| {
+            parent.file_name() == xci.file_stem() || parent.file_name() == Some(core.name.as_ref())
+        }) && directory_has_newer_file(source_directory, reference_time)
+        {
+            return true;
+        }
+        if let (Some(source_directory), Ok(xci_text)) = (xci.parent(), fs::read_to_string(xci)) {
+            for reference in xci_file_references(&xci_text) {
+                if is_absolute_reference(&reference) {
+                    continue;
+                }
+                let referenced = resolve_relative_reference(source_directory, &reference);
+                if referenced.is_file() && is_input_newer_or_missing(&referenced, reference_time) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for file in &core.files {
+        if is_virtual_path(file) {
+            continue;
+        }
+        if is_input_newer_or_missing(file, reference_time) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn directory_has_newer_file(directory: &Path, reference_time: SystemTime) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".Xil" | "managed_ip_project" | "ip_user_files")
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if directory_has_newer_file(&path, reference_time) {
+                return true;
+            }
+        } else if path.is_file() && is_input_newer_or_missing(&path, reference_time) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use alchitry_boards::Board;
+    use alchitry_library::ComponentLibrary;
+    use alchitry_project::Workspace;
+
+    use super::{BitstreamStatus, bitstream_status, is_bitstream_stale, write_build_meta};
+    use crate::board_bin_path;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-build-freshness-test-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn time_at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn setup_project(root: &Path) -> (alchitry_project::ProjectInfo, PathBuf) {
+        fs::create_dir_all(root.join("source")).unwrap();
+        fs::create_dir_all(root.join("constraint")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let top = root.join("source/top.luc");
+        let acf = root.join("constraint/alchitry.acf");
+        let test = root.join("tests/test_top.py");
+        let alp = root.join("project.alp");
+        fs::write(&top, "module top (input clk) {}\n").unwrap();
+        fs::write(&acf, "pin clk CLOCK;\n").unwrap();
+        fs::write(&test, "def test_smoke(): pass\n").unwrap();
+        fs::write(
+            &alp,
+            r#"{"project":{"type":"V1.3","projectName":"Freshness","board":"Alchitry Au","sourceFiles":[{"file":{"type":"DiskFile","path":"source/top.luc"},"top":true}],"constraintFiles":[{"file":{"type":"DiskFile","path":"constraint/alchitry.acf"}}],"testFiles":[{"file":{"type":"DiskFile","path":"tests/test_top.py"}}]}}"#,
+        )
+        .unwrap();
+        for file in [&top, &acf, &test, &alp] {
+            set_mtime(file, time_at(1_700_000_000));
+        }
+        let mut workspace = Workspace::new();
+        let info = workspace.load_project(
+            &alp,
+            fs::read_to_string(&alp).unwrap(),
+            &ComponentLibrary::default(),
+        );
+        (info, root.join("build"))
+    }
+
+    fn write_bin(build_dir: &Path, board: Board, mtime: SystemTime) -> PathBuf {
+        let bin = board_bin_path(build_dir, board);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"bitstream").unwrap();
+        set_mtime(&bin, mtime);
+        bin
+    }
+
+    #[test]
+    fn missing_and_fresh_bitstream_statuses_are_detected() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Missing);
+        assert!(!is_bitstream_stale(&info, &build_dir));
+
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+        assert!(!is_bitstream_stale(&info, &build_dir));
+    }
+
+    #[test]
+    fn modified_source_constraint_or_project_file_marks_bitstream_stale() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+
+        set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_200));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+        set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_050));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+
+        set_mtime(&dir.0.join("constraint/alchitry.acf"), time_at(1_700_000_200));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+        set_mtime(&dir.0.join("constraint/alchitry.acf"), time_at(1_700_000_050));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+
+        set_mtime(&dir.0.join("project.alp"), time_at(1_700_000_200));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+    }
+
+    #[test]
+    fn modifying_python_testbench_does_not_mark_bitstream_stale() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+
+        set_mtime(&dir.0.join("tests/test_top.py"), time_at(1_700_000_500));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+    }
+
+    #[test]
+    fn deleted_source_file_marks_bitstream_stale() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+
+        fs::remove_file(dir.0.join("source/top.luc")).unwrap();
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+    }
+
+    #[test]
+    fn edits_made_during_build_are_detected_via_build_meta() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        let bin = write_bin(&build_dir, Board::Au, time_at(1_700_000_200));
+        write_build_meta(&build_dir, Board::Au, &bin, time_at(1_700_000_100));
+
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+
+        // Source modified after build started (100) even though bin was written at 200.
+        set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_150));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+
+        // If the bin is replaced manually later, stale meta no longer matches and falls back to bin mtime.
+        fs::write(&bin, b"replaced bitstream").unwrap();
+        set_mtime(&bin, time_at(1_700_000_300));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+    }
+
+    #[test]
+    fn modified_ip_core_files_and_references_mark_bitstream_stale() {
+        let dir = TestDir::new();
+        let root = &dir.0;
+        let core_dir = root.join("cores/mig_7series_0");
+        let managed_dir = root.join("cores/managed_ip_project");
+        fs::create_dir_all(root.join("source")).unwrap();
+        fs::create_dir_all(&core_dir).unwrap();
+        fs::create_dir_all(&managed_dir).unwrap();
+        let top = root.join("source/top.luc");
+        let stub = core_dir.join("mig_7series_0_stub.v");
+        let xci = core_dir.join("mig_7series_0.xci");
+        let prj = managed_dir.join("mig.prj");
+        let alp = root.join("project.alp");
+        fs::write(&top, "module top () {}\n").unwrap();
+        fs::write(&stub, "module mig_7series_0(); endmodule\n").unwrap();
+        fs::write(
+            &xci,
+            r#"{"parameters":{"XML_INPUT_FILE":[{"value":"../managed_ip_project/mig.prj"}]}}"#,
+        )
+        .unwrap();
+        fs::write(&prj, "<Project/>").unwrap();
+        fs::write(
+            &alp,
+            r#"{"project":{"type":"V1.3","projectName":"IpFresh","board":"Alchitry Au","sourceFiles":[{"file":{"type":"DiskFile","path":"source/top.luc"},"top":true}],"ipCores":[{"name":"mig_7series_0","stub":{"type":"DiskFile","path":"cores/mig_7series_0/mig_7series_0_stub.v"},"files":[{"type":"DiskFile","path":"cores/mig_7series_0/mig_7series_0.xci"}]}]}}"#,
+        )
+        .unwrap();
+        for file in [&top, &stub, &xci, &prj, &alp] {
+            set_mtime(file, time_at(1_700_000_000));
+        }
+
+        let mut workspace = Workspace::new();
+        let info = workspace.load_project(
+            &alp,
+            fs::read_to_string(&alp).unwrap(),
+            &ComponentLibrary::default(),
+        );
+        let build_dir = root.join("build");
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+
+        set_mtime(&prj, time_at(1_700_000_200));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+    }
+}

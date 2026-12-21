@@ -1,10 +1,12 @@
 pub(crate) mod confirmation;
 pub(crate) mod form;
+pub(crate) mod stale_build;
 
 pub(crate) use confirmation::{ConfirmationDialog, ConfirmationPrompt};
 pub(crate) use form::{
     PathField, ValidatedInput, form_error, path_input_state, section_description,
 };
+pub(crate) use stale_build::{StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt};
 
 use std::{cell::Cell, rc::Rc};
 

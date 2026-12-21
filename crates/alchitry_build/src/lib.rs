@@ -1,3 +1,4 @@
+mod freshness;
 mod icecube;
 mod icestorm;
 mod ip;
@@ -16,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::atomic::AtomicBool,
+    time::SystemTime,
 };
 
 use alchitry_boards::Board;
@@ -23,6 +25,7 @@ use alchitry_diagnostics::Severity;
 use alchitry_project::Workspace;
 use lucid_sv::Translation;
 
+pub use freshness::{BitstreamStatus, bitstream_status, is_bitstream_stale};
 pub use ip::{
     create_ip_project_script, generate_mig_core, initialize_template_ip_cores, ip_project_file,
     ip_regeneration_script, mig_core_script, open_ip_catalog, regenerate_ip_cores,
@@ -88,6 +91,7 @@ pub struct PreparedBuild {
     pub sv_top: String,
     pub script: PathBuf,
     pub translation: Translation,
+    pub started_at: SystemTime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

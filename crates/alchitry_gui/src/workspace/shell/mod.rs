@@ -44,6 +44,12 @@ pub(crate) struct EditorTabEntry {
     pub(super) _document_focus_lost_subscription: Subscription,
 }
 
+#[cfg(test)]
+pub(crate) type TestBuildHook = Rc<RefCell<dyn FnMut() -> crate::services::jobs::JobHandle>>;
+#[cfg(test)]
+pub(crate) type TestLoadHook =
+    Rc<RefCell<dyn FnMut(LoadTarget) -> crate::services::jobs::JobHandle>>;
+
 pub(crate) struct WorkspaceShell {
     pub(crate) dock_area: Entity<DockArea>,
     pub(crate) _dock_skin: Rc<DockSkin>,
@@ -97,6 +103,10 @@ pub(crate) struct WorkspaceShell {
     pub(super) project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize, u64, usize)>,
     #[cfg(test)]
     pub(crate) toolchain_stores_override: Option<crate::services::toolchain::Stores>,
+    #[cfg(test)]
+    pub(crate) test_build_hook: Option<TestBuildHook>,
+    #[cfg(test)]
+    pub(crate) test_load_hook: Option<TestLoadHook>,
 }
 
 impl WorkspaceShell {
@@ -316,6 +326,10 @@ impl WorkspaceShell {
             project_panel_cache_key: None,
             #[cfg(test)]
             toolchain_stores_override: None,
+            #[cfg(test)]
+            test_build_hook: None,
+            #[cfg(test)]
+            test_load_hook: None,
             _horizontal_resize_subscription: horizontal_resize_subscription,
             _vertical_resize_subscription: vertical_resize_subscription,
         };

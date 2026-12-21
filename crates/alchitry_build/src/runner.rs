@@ -9,9 +9,10 @@ use alchitry_boards::{Board, FpgaFamily};
 
 use crate::{
     Artix7Backend, BuildConfig, BuildError, BuildResult, Ice40Backend, PreparedBuild,
-    TimingSummary, UtilizationSummary, icecube, icestorm, parse_icecube_timing,
-    parse_icecube_utilization, parse_nextpnr_report, parse_vivado_timing, parse_vivado_utilization,
-    process, tools, xray,
+    TimingSummary, UtilizationSummary,
+    freshness::{build_meta_path, write_build_meta},
+    icecube, icestorm, parse_icecube_timing, parse_icecube_utilization, parse_nextpnr_report,
+    parse_vivado_timing, parse_vivado_utilization, process, tools, xray,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -106,6 +107,7 @@ pub(crate) fn run_prepared(
     } else {
         remove_if_exists(&prepared.directory.join("alchitry_nextpnr.json"))?;
         remove_if_exists(&board_bin_path(&prepared.directory, prepared.board))?;
+        remove_if_exists(&build_meta_path(&prepared.directory, prepared.board))?;
         let icecube_paths = tools::resolve_icecube_paths(config.icecube_path.as_deref())?;
         let license = tools::resolve_icecube_license(config.icecube_license.as_deref())?;
         let mut synthesis =
@@ -159,6 +161,12 @@ pub(crate) fn run_prepared(
                 if bitstream != board_bin_destination {
                     fs::copy(&bitstream, &board_bin_destination)?;
                 }
+                write_build_meta(
+                    &prepared.directory,
+                    prepared.board,
+                    &board_bin_destination,
+                    prepared.started_at,
+                );
                 Ok::<PathBuf, BuildError>(board_bin_destination)
             } else {
                 Ok::<PathBuf, BuildError>(bitstream)
@@ -195,7 +203,7 @@ fn run_tool(
     })
 }
 
-fn sanitized_board_name(board: Board) -> String {
+pub(crate) fn sanitized_board_name(board: Board) -> String {
     board
         .name()
         .to_ascii_lowercase()
@@ -224,6 +232,7 @@ fn remove_stale_open_source_outputs(directory: &Path, board: Board) -> Result<()
         directory.join("alchitry.bit"),
         directory.join("alchitry.bin"),
         board_bin_path(directory, board),
+        build_meta_path(directory, board),
     ] {
         remove_if_exists(&path)?;
     }
@@ -361,6 +370,7 @@ mod tests {
                 name_map: lucid_sv::NameMap::default(),
                 diagnostics: Vec::new(),
             },
+            started_at: std::time::SystemTime::UNIX_EPOCH,
         };
         assert_eq!(
             find_bitstream(&prepared, &stale_copy, false),

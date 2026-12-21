@@ -1,11 +1,19 @@
+use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::time::Duration;
 
+use alchitry_boards::{Board, FpgaFamily};
+use alchitry_build::{BitstreamStatus, bitstream_status, board_bin_path};
+
 use crate::{
     panels::simulation::SimulationRunState,
-    services::jobs::{
-        JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget, SimulationJobConfig,
+    services::{
+        jobs::{
+            JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget, SimulationJobConfig,
+        },
+        settings::StaleBuildBehavior,
     },
+    ui::{StaleBuildChoice, StaleBuildPrompt},
 };
 use gpui_kit::{Context, Window, component::dock::PanelId};
 
@@ -63,12 +71,15 @@ impl WorkspaceShell {
                 let config = shell.settings_store.settings().to_build_config();
                 shell.focus_output_panel(window, cx);
                 *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
-                shell.launch_job(
-                    JobHandle::build(project, config),
-                    "Building project",
-                    window,
-                    cx,
-                );
+                #[cfg(test)]
+                let job = if let Some(hook) = shell.test_build_hook.clone() {
+                    hook.borrow_mut()()
+                } else {
+                    JobHandle::build(project, config)
+                };
+                #[cfg(not(test))]
+                let job = JobHandle::build(project, config);
+                shell.launch_job(job, "Building project", window, cx);
             },
         );
     }
@@ -145,6 +156,25 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_load_inner(target, true, window, cx);
+    }
+
+    fn start_load_without_stale_check(
+        &mut self,
+        target: LoadTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_load_inner(target, false, window, cx);
+    }
+
+    fn start_load_inner(
+        &mut self,
+        target: LoadTarget,
+        check_stale: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_job.is_some() {
             *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
             cx.notify();
@@ -161,23 +191,122 @@ impl WorkspaceShell {
             window,
             cx,
             move |shell, window, cx| {
-                let Some((project, board)) = shell
+                let Some(info) = shell
                     .shared
                     .session
                     .borrow()
                     .as_ref()
-                    .map(|session| (session.info.path.clone(), session.info.board))
+                    .map(|session| session.info.clone())
                 else {
                     *shell.shared.status.borrow_mut() = "Open a project before loading.".to_owned();
                     cx.notify();
                     return;
                 };
-                shell.board_picker_open = false;
-                shell.backend_picker_open = false;
-                shell.load_status = Some(LoadUiState::new_starting(board, target));
-                shell.launch_load_job(JobHandle::load(project, target), window, cx);
+                if check_stale
+                    && target != LoadTarget::Erase
+                    && let Some(board) = info.board
+                    && !(target == LoadTarget::Ram && board.family() == FpgaFamily::Ice40)
+                {
+                    let build_dir = info
+                        .path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("build");
+                    if bitstream_status(&info, &build_dir) == BitstreamStatus::Stale {
+                        match shell.settings_store.settings().stale_build_behavior {
+                            StaleBuildBehavior::Rebuild => {
+                                shell.start_build_and_load(target, window, cx);
+                                return;
+                            }
+                            StaleBuildBehavior::Skip => {}
+                            StaleBuildBehavior::Ask => {
+                                let bin_name = board_bin_path(&build_dir, board)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "bitstream".to_owned());
+                                let project_revision = shell.project_revision;
+                                shell.open_stale_build_dialog(
+                                    "Built file is stale",
+                                    StaleBuildPrompt::new(format!(
+                                        "The built file ({bin_name}) is older than the project files. Would you like to rebuild the project before loading, or load the stale file?"
+                                    )),
+                                    window,
+                                    cx,
+                                    move |shell, choice, remember, window, cx| {
+                                        if shell.project_revision != project_revision
+                                            || shell.active_job.is_some()
+                                        {
+                                            return;
+                                        }
+                                        match choice {
+                                            StaleBuildChoice::Rebuild => {
+                                                if remember
+                                                    && let Err(error) = shell
+                                                        .settings_store
+                                                        .set_stale_build_behavior(
+                                                            StaleBuildBehavior::Rebuild,
+                                                        )
+                                                {
+                                                    *shell.shared.status.borrow_mut() = format!(
+                                                        "Could not save stale build setting: {error}"
+                                                    );
+                                                }
+                                                shell.start_build_and_load(target, window, cx);
+                                            }
+                                            StaleBuildChoice::Skip => {
+                                                if remember
+                                                    && let Err(error) = shell
+                                                        .settings_store
+                                                        .set_stale_build_behavior(
+                                                            StaleBuildBehavior::Skip,
+                                                        )
+                                                {
+                                                    *shell.shared.status.borrow_mut() = format!(
+                                                        "Could not save stale build setting: {error}"
+                                                    );
+                                                }
+                                                shell.begin_load_job(
+                                                    info.path,
+                                                    Some(board),
+                                                    target,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            StaleBuildChoice::Cancel => {}
+                                        }
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+                shell.begin_load_job(info.path, info.board, target, window, cx);
             },
         );
+    }
+
+    fn begin_load_job(
+        &mut self,
+        project: PathBuf,
+        board: Option<Board>,
+        target: LoadTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.board_picker_open = false;
+        self.backend_picker_open = false;
+        self.load_status = Some(LoadUiState::new_starting(board, target));
+        #[cfg(test)]
+        let job = if let Some(hook) = self.test_load_hook.clone() {
+            hook.borrow_mut()(target)
+        } else {
+            JobHandle::load(project, target)
+        };
+        #[cfg(not(test))]
+        let job = JobHandle::load(project, target);
+        self.launch_load_job(job, window, cx);
     }
 
     pub(crate) fn launch_load_job(
@@ -505,7 +634,7 @@ impl WorkspaceShell {
             self.notify_panels(cx);
         }
         if let Some(target) = follow_up_load {
-            self.start_load(target, window, cx);
+            self.start_load_without_stale_check(target, window, cx);
         }
         cx.notify();
     }

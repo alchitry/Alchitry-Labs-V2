@@ -17,7 +17,9 @@ use rfd::AsyncFileDialog;
 
 use crate::{
     services::{
-        settings::{ScrollbarStyle, ThemeMode, ToolSettings, clean_input_path},
+        settings::{
+            ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings, clean_input_path,
+        },
         toolchain::{
             ToolchainAction, ToolchainEvent, ToolchainManager, ToolchainProgress, ToolchainSnapshot,
         },
@@ -39,6 +41,7 @@ pub(super) enum SettingsSection {
     Vivado,
     IceCube,
     OpenSource,
+    StaleBuild,
     LineWrap,
     Scrollbars,
     Theme,
@@ -48,6 +51,7 @@ pub(super) enum SettingsSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SettingsGroup {
     Toolchains,
+    BuildAndLoad,
     Editor,
     Appearance,
     Keyboard,
@@ -57,6 +61,7 @@ impl SettingsGroup {
     fn key(self) -> &'static str {
         match self {
             Self::Toolchains => "settings-group-toolchains",
+            Self::BuildAndLoad => "settings-group-build-and-load",
             Self::Editor => "settings-group-editor",
             Self::Appearance => "settings-group-appearance",
             Self::Keyboard => "settings-group-keyboard",
@@ -88,6 +93,7 @@ pub(crate) struct SettingsWindow {
     _shortcut_keystroke_interceptor: Subscription,
     cu_open_source_build: bool,
     au_pt_open_source_build: bool,
+    stale_build_behavior: StaleBuildBehavior,
     toolchain_manager: ToolchainManager,
     toolchain_snapshot: ToolchainSnapshot,
     toolchain_busy: bool,
@@ -203,6 +209,7 @@ impl SettingsWindow {
             _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
             cu_open_source_build: settings.cu_open_source_build,
             au_pt_open_source_build: settings.au_pt_open_source_build,
+            stale_build_behavior: settings.stale_build_behavior,
             toolchain_manager,
             toolchain_snapshot,
             toolchain_busy: false,
@@ -474,6 +481,7 @@ impl SettingsWindow {
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
             cu_open_source_build: self.cu_open_source_build,
             au_pt_open_source_build: self.au_pt_open_source_build,
+            stale_build_behavior: self.stale_build_behavior,
             editor_line_wrap: self.editor_line_wrap,
             build_log_line_wrap: self.build_log_line_wrap,
             editor_scrollbar: self.editor_scrollbar,
@@ -506,6 +514,7 @@ impl SettingsWindow {
             SettingsSection::Vivado => "settings-section-vivado",
             SettingsSection::IceCube => "settings-section-icecube",
             SettingsSection::OpenSource => "settings-section-open-source",
+            SettingsSection::StaleBuild => "settings-section-stale-build",
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
             SettingsSection::Theme => "settings-section-theme",
@@ -557,6 +566,11 @@ impl SettingsWindow {
                     ],
                 ),
                 self.render_tree_group(
+                    SettingsGroup::BuildAndLoad,
+                    "Build & Load",
+                    vec![self.section_tree_item(SettingsSection::StaleBuild, "Stale Bin Files")],
+                ),
+                self.render_tree_group(
                     SettingsGroup::Editor,
                     "Editor",
                     vec![
@@ -587,6 +601,7 @@ impl SettingsWindow {
             SettingsSection::Vivado => "Vivado",
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::OpenSource => "Open Source Toolchain",
+            SettingsSection::StaleBuild => "Rebuild Stale Bin Files",
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Theme => "Theme",

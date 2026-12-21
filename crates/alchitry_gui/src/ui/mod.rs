@@ -22,9 +22,9 @@ pub(crate) use buttons::{
 };
 pub(crate) use card::{card, selectable_card};
 pub(crate) use dialog::{
-    AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, PathField, ValidatedInput,
-    dialog_footer, form_error, modal_backdrop, open_alchitry_dialog, path_input_state,
-    section_description,
+    AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, PathField, StaleBuildChoice,
+    StaleBuildDialog, StaleBuildPrompt, ValidatedInput, dialog_footer, form_error, modal_backdrop,
+    open_alchitry_dialog, path_input_state, section_description,
 };
 pub(crate) use dock_skin::{AlchitryDockRenderer, TabHoverHandler, sash_handle_appearance};
 #[cfg(test)]

@@ -8,7 +8,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_toolchain::{Platform, Profile, Tool, Toolchain, require, supported_profiles};
 
-use crate::{BuildError, PreparedBuild, board_bin_path, process};
+use crate::{BuildError, PreparedBuild, board_bin_path, freshness::build_meta_path, process};
 
 const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
 
@@ -66,6 +66,7 @@ pub(crate) fn build(
     let frames = prepared.directory.join("alchitry.frames");
     let bitstream = prepared.directory.join("alchitry.bit");
     let board_bin = board_bin_path(&prepared.directory, prepared.board);
+    let build_meta = build_meta_path(&prepared.directory, prepared.board);
     for path in [
         &json,
         &routed_json,
@@ -75,6 +76,7 @@ pub(crate) fn build(
         &frames,
         &bitstream,
         &board_bin,
+        &build_meta,
     ] {
         remove_if_exists(path)?;
     }

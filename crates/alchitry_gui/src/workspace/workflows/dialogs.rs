@@ -8,8 +8,8 @@ use gpui_kit::{
 };
 
 use crate::ui::{
-    AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, SmoothScrollExt, form_error,
-    section_description,
+    AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, SmoothScrollExt,
+    StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt, form_error, section_description,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -74,6 +74,38 @@ impl WorkspaceShell {
                         let _ = main_window.update(cx, |_, main_window, cx| {
                             let _ = shell.update(cx, |shell, cx| {
                                 on_choice(shell, confirmed, main_window, cx);
+                            });
+                        });
+                    },
+                    cx,
+                )
+            },
+        );
+    }
+
+    pub(in crate::workspace) fn open_stale_build_dialog(
+        &mut self,
+        title: impl Into<String>,
+        prompt: StaleBuildPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_choice: impl FnOnce(&mut Self, StaleBuildChoice, bool, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        let title = title.into();
+        let shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new(title),
+            window,
+            cx,
+            move |_window, cx| {
+                StaleBuildDialog::new(
+                    prompt,
+                    move |choice, remember, cx| {
+                        let _ = main_window.update(cx, |_, main_window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                on_choice(shell, choice, remember, main_window, cx);
                             });
                         });
                     },

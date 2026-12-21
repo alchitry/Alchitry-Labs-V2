@@ -1,4 +1,13 @@
+use std::{
+    cell::RefCell,
+    fs,
+    path::Path,
+    rc::Rc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
 use alchitry_boards::Board;
+use alchitry_build::board_bin_path;
 use alchitry_project::set_project_board;
 use gpui_kit::{
     AppContext, TestAppContext,
@@ -8,11 +17,14 @@ use gpui_kit::{
 };
 
 use crate::{
-    services::jobs::{JobEvent, JobHandle},
+    services::{
+        jobs::{JobEvent, JobHandle, LoadTarget},
+        settings::{SettingsStore, StaleBuildBehavior},
+    },
     workspace::BuildState,
 };
 
-use super::support::{open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 
 #[gpui_kit::test]
 fn build_toolbar_button_is_replaced_by_cancel_while_a_job_runs(cx: &mut TestAppContext) {
@@ -224,4 +236,336 @@ fn failed_build_keeps_output_tab_focused(cx: &mut TestAppContext) {
 
     assert!(!summary_visible);
     assert!(output_visible);
+}
+
+fn set_mtime(path: &Path, secs: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+fn write_test_bin(project_path: &Path, board: Board, mtime_secs: u64) {
+    let build_dir = project_path.parent().unwrap().join("build");
+    let bin = board_bin_path(build_dir, board);
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::write(&bin, b"dummy bitstream").unwrap();
+    set_mtime(&bin, mtime_secs);
+}
+
+fn settle_fit_dialog(cx: &mut TestAppContext, dialog: gpui_kit::AnyWindowHandle) {
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let fitted_size = cx
+        .update_window(dialog, |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.simulate_window_resize(dialog, fitted_size);
+    cx.run_until_parked();
+}
+
+type RecordedLoadCalls = Rc<RefCell<Vec<(LoadTarget, async_channel::Sender<JobEvent>)>>>;
+
+#[gpui_kit::test]
+fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+    // Create a bitstream older than the project files so it is stale.
+    write_test_bin(&project_path, Board::Au, 1_000_000_000);
+
+    let settings_dir = TestDirectory::new();
+    let settings_file = settings_dir.0.join("gui_settings.json");
+
+    let build_senders: Rc<RefCell<Vec<async_channel::Sender<JobEvent>>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let load_calls: RecordedLoadCalls = Rc::new(RefCell::new(Vec::new()));
+
+    let (window_handle, shell) = workspace(cx);
+    let build_senders_hook = build_senders.clone();
+    let load_calls_hook = load_calls.clone();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            shell.test_build_hook = Some(Rc::new(RefCell::new(move || {
+                let (tx, job) = JobHandle::for_test();
+                build_senders_hook.borrow_mut().push(tx);
+                job
+            })));
+            shell.test_load_hook = Some(Rc::new(RefCell::new(move |target| {
+                let (tx, job) = JobHandle::for_test();
+                load_calls_hook.borrow_mut().push((target, tx));
+                job
+            })));
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        window.click("load-flash", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // 1. Default ("Ask") opens the stale build prompt. Checking "Remember" + Cancel does neither.
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("stale build dialog should open");
+    settle_fit_dialog(cx, dialog);
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("stale-build-remember").is_some());
+        assert!(window.try_find("stale-build-rebuild").is_some());
+        assert!(window.try_find("stale-build-skip").is_some());
+        assert!(window.try_find("stale-build-cancel").is_some());
+        let remember_bounds = window.find("stale-build-remember").bounds();
+        let cancel_bounds = window.find("stale-build-cancel").bounds();
+        assert!(
+            remember_bounds.bottom() <= cancel_bounds.top(),
+            "remember checkbox ({remember_bounds:?}) must not overlap footer ({cancel_bounds:?})"
+        );
+        window.click("stale-build-remember", cx);
+        window.render_frame(cx);
+        window.click("stale-build-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert!(build_senders.borrow().is_empty());
+    assert!(load_calls.borrow().is_empty());
+    assert_eq!(
+        cx.update(|cx| shell.read(cx).settings_store.settings().stale_build_behavior),
+        StaleBuildBehavior::Ask
+    );
+
+    // 2. Clicking "Load Stale File" without "Remember" loads the stale file and keeps "Ask".
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("load-flash", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("stale build dialog should open again");
+    settle_fit_dialog(cx, dialog);
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("stale-build-skip", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(load_calls.borrow().len(), 1);
+    assert_eq!(load_calls.borrow()[0].0, LoadTarget::Flash);
+    assert!(build_senders.borrow().is_empty());
+    assert_eq!(
+        cx.update(|cx| shell.read(cx).settings_store.settings().stale_build_behavior),
+        StaleBuildBehavior::Ask
+    );
+    load_calls.borrow()[0]
+        .1
+        .send_blocking(JobEvent::Finished {
+            message: "Loaded".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // 3. Checking "Remember my choice" + "Rebuild" persists Rebuild, runs build, then auto-loads
+    //    without re-prompting even if the bin timestamp is still older than sources.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("load-ram", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("stale build dialog should open for RAM load");
+    settle_fit_dialog(cx, dialog);
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("stale-build-remember", cx);
+        window.render_frame(cx);
+        window.click("stale-build-rebuild", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(build_senders.borrow().len(), 1);
+    assert_eq!(load_calls.borrow().len(), 1);
+    assert_eq!(
+        SettingsStore::load_from(settings_file.clone())
+            .settings()
+            .stale_build_behavior,
+        StaleBuildBehavior::Rebuild
+    );
+    build_senders.borrow()[0]
+        .send_blocking(JobEvent::Finished {
+            message: "Build complete".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Follow-up load runs directly without re-opening the stale dialog or looping builds.
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert_eq!(build_senders.borrow().len(), 1);
+    assert_eq!(load_calls.borrow().len(), 2);
+    assert_eq!(load_calls.borrow()[1].0, LoadTarget::Ram);
+    load_calls.borrow()[1]
+        .1
+        .send_blocking(JobEvent::Finished {
+            message: "Loaded".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // 4. Subsequent stale load with remembered "Rebuild" automatically builds without prompting.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("load-flash", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert_eq!(build_senders.borrow().len(), 2);
+    build_senders.borrow()[1]
+        .send_blocking(JobEvent::Cancelled)
+        .unwrap();
+    cx.run_until_parked();
+
+    // 5. Remembered "Skip" loads directly without prompting.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            shell
+                .settings_store
+                .set_stale_build_behavior(StaleBuildBehavior::Ask)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        window.click("load-flash", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("stale build dialog should open after resetting to Ask");
+    settle_fit_dialog(cx, dialog);
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("stale-build-remember", cx);
+        window.render_frame(cx);
+        window.click("stale-build-skip", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        SettingsStore::load_from(settings_file.clone())
+            .settings()
+            .stale_build_behavior,
+        StaleBuildBehavior::Skip
+    );
+    assert_eq!(load_calls.borrow().len(), 3);
+    load_calls.borrow()[2]
+        .1
+        .send_blocking(JobEvent::Finished {
+            message: "Loaded".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("load-flash", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert_eq!(load_calls.borrow().len(), 4);
+    load_calls.borrow()[3]
+        .1
+        .send_blocking(JobEvent::Finished {
+            message: "Loaded".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn fresh_missing_and_erase_loads_do_not_trigger_stale_prompt(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+
+    let load_calls: RecordedLoadCalls = Rc::new(RefCell::new(Vec::new()));
+    let (window_handle, shell) = workspace(cx);
+    let load_calls_hook = load_calls.clone();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.test_load_hook = Some(Rc::new(RefCell::new(move |target| {
+                let (tx, job) = JobHandle::for_test();
+                load_calls_hook.borrow_mut().push((target, tx));
+                job
+            })));
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        // Missing .bin: no stale dialog, proceeds straight to load job.
+        window.click("load-flash", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert_eq!(load_calls.borrow().len(), 1);
+    load_calls.borrow()[0]
+        .1
+        .send_blocking(JobEvent::Finished {
+            message: "Done".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Fresh .bin (newer than project files): no stale dialog.
+    let future_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    write_test_bin(&project_path, Board::Au, future_secs);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("load-flash", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert_eq!(load_calls.borrow().len(), 2);
+    load_calls.borrow()[1]
+        .1
+        .send_blocking(JobEvent::Finished {
+            message: "Done".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Stale .bin + Erase: erase does not load a bitstream, so no stale dialog.
+    write_test_bin(&project_path, Board::Au, 1_000_000_000);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("erase", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert_eq!(load_calls.borrow().len(), 3);
+    assert_eq!(load_calls.borrow()[2].0, LoadTarget::Erase);
 }

@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use alchitry_boards::FpgaFamily;
@@ -22,6 +23,7 @@ pub(crate) fn prepare(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
 ) -> Result<PreparedBuild, BuildError> {
+    let started_at = SystemTime::now();
     let directory = std::path::absolute(directory.as_ref())?;
     let staged = stage_sources(workspace, &directory, StageTarget::Build)?;
     let inputs = workspace.build_inputs();
@@ -113,6 +115,7 @@ pub(crate) fn prepare(
         sv_top,
         script,
         translation,
+        started_at,
     })
 }
 
@@ -375,7 +378,7 @@ fn stage_xci_references(
     Ok(())
 }
 
-fn xci_file_references(text: &str) -> Vec<String> {
+pub(crate) fn xci_file_references(text: &str) -> Vec<String> {
     let mut references = Vec::new();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
         collect_json_xci_references(&value, &mut references);
@@ -456,7 +459,7 @@ fn escape_xml_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn is_absolute_reference(reference: &str) -> bool {
+pub(crate) fn is_absolute_reference(reference: &str) -> bool {
     let bytes = reference.as_bytes();
     Path::new(reference).is_absolute()
         || reference.starts_with('/')
@@ -467,7 +470,7 @@ fn is_absolute_reference(reference: &str) -> bool {
             && matches!(bytes[2], b'/' | b'\\'))
 }
 
-fn resolve_relative_reference(directory: &Path, reference: &str) -> PathBuf {
+pub(crate) fn resolve_relative_reference(directory: &Path, reference: &str) -> PathBuf {
     let mut path = directory.to_path_buf();
     for component in reference.split(['/', '\\']) {
         if !component.is_empty() {

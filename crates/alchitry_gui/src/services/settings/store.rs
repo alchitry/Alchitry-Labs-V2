@@ -5,7 +5,10 @@ use std::{
 
 use alchitry_boards::FpgaFamily;
 
-use super::schema::{EditorLayout, LineWrapTarget, ScrollbarStyle, ToolSettings, WorkspaceLayout};
+use super::schema::{
+    EditorLayout, LineWrapTarget, ScrollbarStyle, StaleBuildBehavior, ToolSettings,
+    WorkspaceLayout,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct SettingsStore {
@@ -173,6 +176,14 @@ impl SettingsStore {
             FpgaFamily::Ice40 => self.settings.cu_open_source_build = enabled,
             FpgaFamily::Artix7 => self.settings.au_pt_open_source_build = enabled,
         }
+        self.write_to_disk(&self.settings)
+    }
+
+    pub fn set_stale_build_behavior(
+        &mut self,
+        behavior: StaleBuildBehavior,
+    ) -> Result<(), String> {
+        self.settings.stale_build_behavior = behavior;
         self.write_to_disk(&self.settings)
     }
 

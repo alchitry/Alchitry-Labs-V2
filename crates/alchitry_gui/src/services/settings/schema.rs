@@ -19,6 +19,8 @@ pub(crate) struct ToolSettings {
     pub cu_open_source_build: bool,
     #[serde(default)]
     pub au_pt_open_source_build: bool,
+    #[serde(default)]
+    pub stale_build_behavior: StaleBuildBehavior,
     pub last_project: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
     pub editor_line_wrap: bool,
@@ -42,6 +44,7 @@ impl Default for ToolSettings {
             icecube_license: None,
             cu_open_source_build: false,
             au_pt_open_source_build: false,
+            stale_build_behavior: StaleBuildBehavior::default(),
             last_project: None,
             workspace: None,
             editor_line_wrap: false,
@@ -176,6 +179,15 @@ pub(crate) enum ScrollbarStyle {
     Minimal,
     #[default]
     Minimap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum StaleBuildBehavior {
+    #[default]
+    Ask,
+    Rebuild,
+    Skip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

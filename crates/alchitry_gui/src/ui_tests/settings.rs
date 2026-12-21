@@ -166,6 +166,12 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
         window.render_frame(cx);
         window.click("settings-cu-open-source-build", cx);
         window.click("settings-au-pt-open-source-build", cx);
+        window.click("settings-section-stale-build", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-stale-build-ask").is_some());
+        assert!(window.try_find("settings-stale-build-rebuild").is_some());
+        assert!(window.try_find("settings-stale-build-skip").is_some());
+        window.click("settings-stale-build-rebuild", cx);
         window.click("save-settings", cx);
     })
     .unwrap();
@@ -195,6 +201,10 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
         alchitry_build::Artix7Backend::OpenSource
     );
     assert!(reloaded.settings().editor_line_wrap);
+    assert_eq!(
+        reloaded.settings().stale_build_behavior,
+        crate::services::settings::StaleBuildBehavior::Rebuild
+    );
 
     // Reopening repopulates saved fields; Clear remains local until Save.
     cx.update_window(main_window.into(), |_, window, cx| {
