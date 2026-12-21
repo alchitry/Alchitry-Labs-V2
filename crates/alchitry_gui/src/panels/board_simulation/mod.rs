@@ -596,7 +596,7 @@ impl BoardSimulationPanel {
                         .hover_foreground(theme.foreground)
                         .active(theme.border),
                 )
-                .xsmall()
+                .small()
                 .label(label)
         };
 
@@ -610,7 +610,7 @@ impl BoardSimulationPanel {
                         .hover_foreground(theme.foreground)
                         .active(theme.border),
                 )
-                .xsmall()
+                .small()
                 .icon(Icon::default().path(icon_path))
                 .tooltip(tooltip)
         };
