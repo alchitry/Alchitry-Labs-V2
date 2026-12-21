@@ -197,10 +197,9 @@ pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCor
         for entry in core_entries {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(
-                name.as_str(),
-                "managed_ip_project" | ".Xil" | "ip_user_files"
-            ) || !entry.file_type()?.is_dir()
+            if name.starts_with('.')
+                || matches!(name.as_str(), "managed_ip_project" | "ip_user_files")
+                || !entry.file_type()?.is_dir()
             {
                 continue;
             }

@@ -10,7 +10,7 @@ use std::{
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_build::{
     BuildConfig, BuildError, TimingSummary, UtilizationSummary, board_bin_path, build,
-    generate_mig_core, open_ip_catalog, regenerate_ip_cores,
+    generate_mig_core, initialize_template_ip_cores, open_ip_catalog, regenerate_ip_cores,
 };
 use alchitry_interface::{
     LogListener, ProgressBarHandle, UsbUtil, erase, load_file, set_log_listener,
@@ -75,6 +75,12 @@ enum JobKind {
     GenerateMigCore {
         board: Board,
         cores_dir: PathBuf,
+        vivado_path: Option<PathBuf>,
+    },
+    InitializeTemplateIpCores {
+        board: Board,
+        cores_dir: PathBuf,
+        requires_mig: bool,
         vivado_path: Option<PathBuf>,
     },
 }
@@ -159,6 +165,24 @@ impl JobHandle {
         )
     }
 
+    pub fn initialize_template_ip_cores(
+        project: PathBuf,
+        board: Board,
+        cores_dir: PathBuf,
+        requires_mig: bool,
+        vivado_path: Option<PathBuf>,
+    ) -> Self {
+        Self::start(
+            project,
+            JobKind::InitializeTemplateIpCores {
+                board,
+                cores_dir,
+                requires_mig,
+                vivado_path,
+            },
+        )
+    }
+
     fn start(project: PathBuf, kind: JobKind) -> Self {
         static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
         let control = JobControl {
@@ -218,6 +242,20 @@ impl JobHandle {
                         &project,
                         board,
                         &cores_dir,
+                        vivado_path.as_deref(),
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
+                    JobKind::InitializeTemplateIpCores {
+                        board,
+                        cores_dir,
+                        requires_mig,
+                        vivado_path,
+                    } => run_template_ip_initialization(
+                        &project,
+                        board,
+                        &cores_dir,
+                        requires_mig,
                         vivado_path.as_deref(),
                         &worker_control.cancelled,
                         &sender,
@@ -522,6 +560,36 @@ fn run_mig_generation(
         &format!("MIG core generated for {board}."),
         "Vivado MIG core generation",
         false,
+    );
+    finish_job(result, cancelled, events);
+}
+
+fn run_template_ip_initialization(
+    project: &Path,
+    board: Board,
+    cores_dir: &Path,
+    requires_mig: bool,
+    vivado_path: Option<&Path>,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) {
+    let result = initialize_template_ip_cores(
+        board,
+        cores_dir,
+        requires_mig,
+        vivado_path,
+        cancelled,
+        |line| {
+            let _ = events.send_blocking(JobEvent::Output(line.to_owned()));
+        },
+    );
+    let result = complete_vivado_ip_job(
+        result,
+        project,
+        events,
+        &format!("Template IP cores generated for {board}."),
+        "Vivado initial IP generation",
+        true,
     );
     finish_job(result, cancelled, events);
 }
