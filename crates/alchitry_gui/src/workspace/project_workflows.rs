@@ -5,7 +5,7 @@ use crate::{
     project::{DocumentOverlay, ProjectSession},
     ui::AlchitryDialogOptions,
 };
-use alchitry_boards::Board;
+use alchitry_boards::{Board, FpgaFamily};
 use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
@@ -163,12 +163,37 @@ impl WorkspaceShell {
             .to_path_buf();
         let session = ProjectSession::create(&template, &name, board, destination)
             .map_err(|error| format!("Could not create project: {error}"))?;
+        let project_path = session.info.path.clone();
         let file_count = session.info.files.len();
         let diagnostic_count = session.diagnostic_count;
         self.set_session(session, window, cx);
         self.settings_store.set_workspace(workspace);
-        *self.shared.status.borrow_mut() =
-            format!("Created {name} · {file_count} files · {diagnostic_count} diagnostics");
+        let cores_dir = project_path
+            .parent()
+            .map(|parent| parent.join("cores"))
+            .unwrap_or_else(|| PathBuf::from("cores"));
+        let needs_initial_ip = board.family() == FpgaFamily::Artix7
+            && (template.requires_mig || cores_dir.join("initial.tcl").is_file());
+        if needs_initial_ip && self.active_job.is_none() {
+            let config = self.settings_store.settings().to_build_config();
+            self.refresh_project_after_job = true;
+            self.focus_output_panel(window, cx);
+            self.launch_job(
+                crate::jobs::JobHandle::initialize_template_ip_cores(
+                    project_path,
+                    board,
+                    cores_dir,
+                    template.requires_mig,
+                    config.vivado_path,
+                ),
+                "Generating template IP cores",
+                window,
+                cx,
+            );
+        } else {
+            *self.shared.status.borrow_mut() =
+                format!("Created {name} · {file_count} files · {diagnostic_count} diagnostics");
+        }
         self.notify_panels(cx);
         cx.notify();
         Ok(())

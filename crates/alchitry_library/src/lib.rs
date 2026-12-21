@@ -73,6 +73,7 @@ pub struct Template {
     pub description: String,
     pub compatible_boards: Vec<Board>,
     pub priority: i64,
+    pub requires_mig: bool,
 }
 
 #[derive(Debug)]
@@ -449,6 +450,10 @@ fn parse_template(id: &str, bytes: &[u8]) -> Result<Template, TemplateError> {
             .get("priority")
             .and_then(serde_json::Value::as_i64)
             .unwrap_or_default(),
+        requires_mig: metadata
+            .get("requiresMig")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
