@@ -1,11 +1,10 @@
 use crate::{jobs::LoadTarget, settings::LineWrapTarget};
 use alchitry_project::NewFileKind;
-use gpui_kit::base::input::ShowCompletions;
 use gpui_kit::*;
 
 use super::shell::WorkspaceShell;
 
-const WORKSPACE_CONTEXT: &str = "AlchitryWorkspace";
+pub(super) const WORKSPACE_CONTEXT: &str = "AlchitryWorkspace";
 
 actions!(
     alchitry_gui,
@@ -25,8 +24,12 @@ actions!(
         RunSimulation,
         CancelJob,
         OpenSettings,
+        OpenComponentLibrary,
+        OpenSerialTerminal,
         FormatDocument,
         SplitEditorRight,
+        NextTab,
+        PreviousTab,
         ToggleEditorLineWrap,
         ToggleBuildLogLineWrap
     ]
@@ -60,8 +63,12 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_run_simulation))
             .on_action(cx.listener(Self::on_cancel_job))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_component_library))
+            .on_action(cx.listener(Self::on_open_serial_terminal))
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_split_editor_right))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_previous_tab))
             .on_action(cx.listener(Self::on_toggle_editor_line_wrap))
             .on_action(cx.listener(Self::on_toggle_build_log_line_wrap))
     }
@@ -173,6 +180,24 @@ impl WorkspaceShell {
         self.open_settings(window, cx);
     }
 
+    fn on_open_component_library(
+        &mut self,
+        _: &OpenComponentLibrary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_component_library(window, cx);
+    }
+
+    fn on_open_serial_terminal(
+        &mut self,
+        _: &OpenSerialTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_serial_terminal(window, cx);
+    }
+
     fn on_format_document(
         &mut self,
         _: &FormatDocument,
@@ -190,57 +215,19 @@ impl WorkspaceShell {
     ) {
         self.split_editor(window, cx);
     }
+
+    fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(1, window, cx);
+    }
+
+    fn on_previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab(-1, window, cx);
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn register_keybindings(cx: &mut App) {
-    let open_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-o", OpenProject, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-o", OpenProject, Some(WORKSPACE_CONTEXT))
-    };
-    let new_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-shift-n", NewProject, Some(WORKSPACE_CONTEXT))
-    };
-    let save_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-s", SaveFiles, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-s", SaveFiles, Some(WORKSPACE_CONTEXT))
-    };
-    let save_copy_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-shift-s", SaveProjectCopy, Some(WORKSPACE_CONTEXT))
-    };
-    let settings_shortcut = if cx.platform_info().is_mac() {
-        KeyBinding::new("cmd-,", OpenSettings, Some(WORKSPACE_CONTEXT))
-    } else {
-        KeyBinding::new("ctrl-,", OpenSettings, Some(WORKSPACE_CONTEXT))
-    };
-    let mut bindings = vec![
-        open_shortcut,
-        new_shortcut,
-        save_shortcut,
-        save_copy_shortcut,
-        settings_shortcut,
-        KeyBinding::new("ctrl-space", ShowCompletions, Some("Input")),
-    ];
-    if cx.platform_info().is_mac() {
-        bindings.push(KeyBinding::new(
-            "cmd-alt-l",
-            FormatDocument,
-            Some(WORKSPACE_CONTEXT),
-        ));
-        bindings.push(KeyBinding::new("cmd-alt-l", FormatDocument, Some("Input")));
-    } else {
-        bindings.push(KeyBinding::new(
-            "ctrl-alt-l",
-            FormatDocument,
-            Some(WORKSPACE_CONTEXT),
-        ));
-    }
-    cx.bind_keys(bindings);
+    super::shortcuts::apply_keybindings(&std::collections::BTreeMap::new(), cx);
 }
 
 pub(super) fn register_menus(cx: &mut App) {

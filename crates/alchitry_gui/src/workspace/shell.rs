@@ -7,7 +7,7 @@ use std::{
 use super::{
     BuildState, DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel, OutputPanel,
     ProjectPanel, ProjectSummaryPanel, SerialTerminalPanel, SharedWorkspace,
-    actions::{register_keybindings, register_menus},
+    shortcuts::apply_keybindings,
 };
 use crate::{
     document::DocumentStore,
@@ -32,7 +32,7 @@ use gpui_kit::{
         ActiveTheme, ResizablePanelEvent, TitleBar,
         dock::{
             DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
-            PanelHandle, PanelId, PanelState, PanelStyle, panel_handle,
+            PaneRef, PanelHandle, PanelId, PanelState, PanelStyle, panel_handle,
         },
         input::InputState,
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
@@ -114,6 +114,7 @@ impl WorkspaceShell {
             ThemeMode::Dark => language::theme::LabsTheme::dark().apply(cx),
             ThemeMode::Light => language::theme::LabsTheme::light().apply(cx),
         }
+        apply_keybindings(&settings_store.settings().shortcuts, cx);
         let shared = SharedWorkspace {
             session: Rc::new(RefCell::new(None)),
             documents: Rc::new(RefCell::new(DocumentStore::default())),
@@ -633,6 +634,79 @@ impl WorkspaceShell {
             area.remove_panel(panel, window, cx);
         });
         self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn switch_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_closed_editor_panels(cx);
+        let target_group = {
+            let area = self.dock_area.read(cx);
+            let Some(tree) = area.layout(DockPlacement::Center) else {
+                return;
+            };
+            self.editor_panels
+                .iter()
+                .find(|entry| {
+                    entry
+                        .panel
+                        .read(cx)
+                        .editor
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                })
+                .and_then(|entry| tree.find_panel_node(PanelId::from(entry.panel.entity_id())))
+                .or_else(|| {
+                    self.serial_terminals
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
+                .or_else(|| self.find_editor_target_group(window, cx))
+        };
+        let Some(node_id) = target_group else {
+            return;
+        };
+        let next_panel = {
+            let area = self.dock_area.read(cx);
+            let Some(tree) = area.layout(DockPlacement::Center) else {
+                return;
+            };
+            let Some(node) = tree.find_node(node_id) else {
+                return;
+            };
+            let PaneRef::Tabs { panels, active_ix } = node.kind() else {
+                return;
+            };
+            if panels.len() <= 1 {
+                return;
+            }
+            let next_ix = (active_ix as isize + delta).rem_euclid(panels.len() as isize) as usize;
+            panels[next_ix]
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.select_panel(next_panel, window, cx);
+        });
+        if let Some(entry) = self
+            .editor_panels
+            .iter()
+            .find(|entry| PanelId::from(entry.panel.entity_id()) == next_panel)
+        {
+            *self.shared.active_file.borrow_mut() = Some(entry.panel.read(cx).file);
+            entry
+                .panel
+                .read(cx)
+                .editor
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else if let Some(panel) = self
+            .serial_terminals
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        self.save_editor_layout(cx);
+        self.notify_panels(cx);
+        cx.notify();
     }
 
     pub(crate) fn reset_editor_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1490,16 +1564,11 @@ pub(crate) fn run() {
         .run(|cx| {
             gpui_kit::init(cx);
             language::theme::LabsTheme::dark().apply(cx);
-            register_keybindings(cx);
-            register_menus(cx);
+            let saved_settings = SettingsStore::load_default();
+            apply_keybindings(&saved_settings.settings().shortcuts, cx);
             let mut window_options = TitleBar::window_options();
             window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
-            if let Some(saved) = SettingsStore::load_default()
-                .settings()
-                .layout
-                .window
-                .clone()
-            {
+            if let Some(saved) = saved_settings.settings().layout.window.clone() {
                 let bounds = Bounds::new(
                     point(px(saved.x), px(saved.y)),
                     Size::new(px(saved.width), px(saved.height)),

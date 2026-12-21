@@ -15,6 +15,7 @@ mod settings_window;
 mod settings_workflows;
 mod shared;
 mod shell;
+mod shortcuts;
 mod symbol_hover;
 mod toolbar;
 
@@ -33,3 +34,4 @@ pub(crate) use project_panel::SyncIpCores;
 pub(crate) use serial_terminal::SerialTerminalPanel;
 pub(crate) use shared::{BuildState, SharedWorkspace};
 pub(crate) use shell::{WorkspaceShell, run};
+pub(crate) use shortcuts::validate_shortcut_string;

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use alchitry_toolchain::InstallKind;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
@@ -5,7 +7,8 @@ use gpui_kit::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::InputState,
+        input::{Input, InputEvent, InputState},
+        kbd::Kbd,
         radio::Radio,
     },
     prelude::FluentBuilder,
@@ -26,7 +29,14 @@ use crate::ui::{
     form_error, path_input_state, section_description, smooth_vertical_scroll_region,
 };
 
-use super::shell::WorkspaceShell;
+use super::{
+    shell::WorkspaceShell,
+    shortcuts::{
+        SHORTCUTS, ShortcutCategory, ShortcutSpec, canonicalize_recorded_keystroke,
+        effective_bindings, effective_keystrokes, find_conflicts, is_modified,
+        set_shortcut_override, shortcut_by_id,
+    },
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingsSection {
@@ -36,6 +46,7 @@ enum SettingsSection {
     LineWrap,
     Scrollbars,
     Theme,
+    Shortcuts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +54,7 @@ enum SettingsGroup {
     Toolchains,
     Editor,
     Appearance,
+    Keyboard,
 }
 
 impl SettingsGroup {
@@ -51,6 +63,7 @@ impl SettingsGroup {
             Self::Toolchains => "settings-group-toolchains",
             Self::Editor => "settings-group-editor",
             Self::Appearance => "settings-group-appearance",
+            Self::Keyboard => "settings-group-keyboard",
         }
     }
 }
@@ -58,6 +71,7 @@ impl SettingsGroup {
 pub(crate) struct SettingsWindow {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
+    focus_handle: FocusHandle,
     content_scroll: SmoothScrollHandle,
     base_settings: ToolSettings,
     selected_section: SettingsSection,
@@ -65,11 +79,17 @@ pub(crate) struct SettingsWindow {
     vivado_path_input: Entity<InputState>,
     icecube_path_input: Entity<InputState>,
     icecube_license_input: Entity<InputState>,
+    shortcut_search_input: Entity<InputState>,
     editor_line_wrap: bool,
     build_log_line_wrap: bool,
     editor_scrollbar: ScrollbarStyle,
     build_log_scrollbar: ScrollbarStyle,
     theme: ThemeMode,
+    shortcuts: BTreeMap<String, Option<String>>,
+    recording_shortcut: Option<&'static str>,
+    recording_error: Option<String>,
+    _shortcut_search_subscription: Subscription,
+    _shortcut_keystroke_interceptor: Subscription,
     cu_open_source_build: bool,
     au_pt_open_source_build: bool,
     toolchain_manager: ToolchainManager,
@@ -118,6 +138,32 @@ impl SettingsWindow {
             window,
             cx,
         );
+        let shortcut_search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Search shortcuts by name or key…"));
+        let shortcut_search_subscription =
+            cx.subscribe(&shortcut_search_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change | InputEvent::Focus) {
+                    this.recording_shortcut = None;
+                    this.recording_error = None;
+                    cx.notify();
+                }
+            });
+        let settings_window_id = window.window_handle().window_id();
+        let settings_entity_for_keys = cx.entity().downgrade();
+        let shortcut_keystroke_interceptor =
+            cx.intercept_keystrokes(move |event, event_window, cx| {
+                if event_window.window_handle().window_id() != settings_window_id {
+                    return;
+                }
+                let handled = settings_entity_for_keys
+                    .update(cx, |settings, cx| {
+                        settings.handle_recorded_keystroke(&event.keystroke, cx)
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                }
+            });
         let toolchain_manager = ToolchainManager::new();
         let toolchain_snapshot = toolchain_manager.snapshot();
         let toolchain_events = toolchain_manager.events();
@@ -133,6 +179,7 @@ impl SettingsWindow {
         Self {
             shell,
             main_window,
+            focus_handle: cx.focus_handle(),
             content_scroll: SmoothScrollHandle::default(),
             base_settings: settings.clone(),
             selected_section: SettingsSection::Vivado,
@@ -140,11 +187,17 @@ impl SettingsWindow {
             vivado_path_input,
             icecube_path_input,
             icecube_license_input,
+            shortcut_search_input,
             editor_line_wrap: settings.editor_line_wrap,
             build_log_line_wrap: settings.build_log_line_wrap,
             editor_scrollbar: settings.editor_scrollbar,
             build_log_scrollbar: settings.build_log_scrollbar,
             theme: settings.theme,
+            shortcuts: settings.shortcuts,
+            recording_shortcut: None,
+            recording_error: None,
+            _shortcut_search_subscription: shortcut_search_subscription,
+            _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
             cu_open_source_build: settings.cu_open_source_build,
             au_pt_open_source_build: settings.au_pt_open_source_build,
             toolchain_manager,
@@ -160,9 +213,84 @@ impl SettingsWindow {
 
     fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.selected_section = section;
+        self.recording_shortcut = None;
+        self.recording_error = None;
         self.content_scroll.reset_to_origin();
         self.error = None;
         cx.notify();
+    }
+
+    fn toggle_record_shortcut(
+        &mut self,
+        shortcut_id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_shortcut == Some(shortcut_id) {
+            self.recording_shortcut = None;
+        } else {
+            self.recording_shortcut = Some(shortcut_id);
+            self.focus_handle.focus(window, cx);
+        }
+        self.recording_error = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn clear_shortcut(&mut self, spec: &'static ShortcutSpec, cx: &mut Context<Self>) {
+        let os = cx.platform_info().os;
+        set_shortcut_override(&mut self.shortcuts, spec, None, os);
+        self.recording_shortcut = None;
+        self.recording_error = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn reset_shortcut(&mut self, spec: &'static ShortcutSpec, cx: &mut Context<Self>) {
+        self.shortcuts.remove(spec.id);
+        self.recording_shortcut = None;
+        self.recording_error = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts.clear();
+        self.recording_shortcut = None;
+        self.recording_error = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn handle_recorded_keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(shortcut_id) = self.recording_shortcut else {
+            return false;
+        };
+        if keystroke.key.is_empty() || keystroke.is_modifier_key() {
+            return true;
+        }
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.recording_shortcut = None;
+            self.recording_error = None;
+            cx.notify();
+            return true;
+        }
+        let os = cx.platform_info().os;
+        match canonicalize_recorded_keystroke(keystroke, os) {
+            Ok(canonical) => {
+                if let Some(spec) = shortcut_by_id(shortcut_id) {
+                    set_shortcut_override(&mut self.shortcuts, spec, Some(canonical), os);
+                }
+                self.recording_shortcut = None;
+                self.recording_error = None;
+                self.error = None;
+            }
+            Err(message) => {
+                self.recording_error = Some(message);
+            }
+        }
+        cx.notify();
+        true
     }
 
     fn start_toolchain_action(&mut self, action: ToolchainAction, cx: &mut Context<Self>) {
@@ -309,6 +437,8 @@ impl SettingsWindow {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording_shortcut = None;
+        self.recording_error = None;
         let updated = ToolSettings {
             vivado_path: clean_input_path(&self.vivado_path_input.read(cx).value()),
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
@@ -320,6 +450,7 @@ impl SettingsWindow {
             editor_scrollbar: self.editor_scrollbar,
             build_log_scrollbar: self.build_log_scrollbar,
             theme: self.theme,
+            shortcuts: self.shortcuts.clone(),
             ..self.base_settings.clone()
         };
         let shell = self.shell.clone();
@@ -349,6 +480,7 @@ impl SettingsWindow {
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
             SettingsSection::Theme => "settings-section-theme",
+            SettingsSection::Shortcuts => "settings-section-shortcuts",
         };
         TreeItem::leaf(id, id, label)
             .no_icon()
@@ -407,6 +539,11 @@ impl SettingsWindow {
                     SettingsGroup::Appearance,
                     "Appearance",
                     vec![self.section_tree_item(SettingsSection::Theme, "Theme")],
+                ),
+                self.render_tree_group(
+                    SettingsGroup::Keyboard,
+                    "Keyboard",
+                    vec![self.section_tree_item(SettingsSection::Shortcuts, "Shortcuts")],
                 ),
             ],
             Self::tree_state_mut,
@@ -1076,12 +1213,277 @@ impl SettingsWindow {
                             ),
                     );
             }
+            SettingsSection::Shortcuts => {
+                form = form.child(self.render_shortcuts_section(cx));
+            }
         }
 
         if let Some(error) = &self.error {
             form = form.child(form_error(error.clone(), cx));
         }
         form
+    }
+
+    fn render_shortcuts_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let os = cx.platform_info().os;
+        let query = self
+            .shortcut_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let conflicts = find_conflicts(&self.shortcuts, os);
+        let has_any_modified = SHORTCUTS
+            .iter()
+            .any(|spec| is_modified(spec, &self.shortcuts, os));
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_description(
+                "Customize keyboard shortcuts for workspace and editor commands. Click a shortcut to record a new key combination, press Esc to cancel, or use Clear to unbind.",
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.shortcut_search_input).id("settings-shortcuts-search")),
+                    )
+                    .child(
+                        Button::new("settings-shortcuts-reset-all")
+                            .outline()
+                            .small()
+                            .label("Reset all to defaults")
+                            .disabled(!has_any_modified)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_all_shortcuts(cx);
+                            })),
+                    ),
+            );
+
+        if let Some(recording_error) = &self.recording_error {
+            content = content.child(
+                div()
+                    .id("settings-shortcut-recording-error")
+                    .test_support()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(recording_error.clone()),
+            );
+        }
+
+        let mut total_matches = 0usize;
+        for &category in ShortcutCategory::ALL {
+            let matching_specs: Vec<&'static ShortcutSpec> = SHORTCUTS
+                .iter()
+                .filter(|spec| spec.category == category)
+                .filter(|spec| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    if spec.label.to_ascii_lowercase().contains(&query)
+                        || spec.category.title().to_ascii_lowercase().contains(&query)
+                        || spec.id.to_ascii_lowercase().contains(&query)
+                    {
+                        return true;
+                    }
+                    let raw_match = effective_bindings(spec, &self.shortcuts, os)
+                        .iter()
+                        .any(|binding| binding.to_ascii_lowercase().contains(&query));
+                    if raw_match {
+                        return true;
+                    }
+                    effective_keystrokes(spec, &self.shortcuts, os)
+                        .iter()
+                        .any(|ks| Kbd::format(ks).to_ascii_lowercase().contains(&query))
+                })
+                .collect();
+            if matching_specs.is_empty() {
+                continue;
+            }
+            total_matches += matching_specs.len();
+
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius)
+                .overflow_hidden();
+
+            for (index, spec) in matching_specs.into_iter().enumerate() {
+                let recording = self.recording_shortcut == Some(spec.id);
+                let modified = is_modified(spec, &self.shortcuts, os);
+                let keystrokes = effective_keystrokes(spec, &self.shortcuts, os);
+                let has_binding = !keystrokes.is_empty();
+                let formatted_label = if recording {
+                    "Press shortcut…".to_owned()
+                } else if has_binding {
+                    keystrokes
+                        .iter()
+                        .map(Kbd::format)
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                } else {
+                    "Not set".to_owned()
+                };
+
+                let mut recorder = div()
+                    .id(format!("settings-shortcut-record-{}", spec.id))
+                    .test_support()
+                    .aria_label(formatted_label.clone())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .min_w(px(148.))
+                    .min_h(px(28.))
+                    .px_2()
+                    .py_1()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .cursor_pointer()
+                    .when(recording, |el| {
+                        el.border_color(cx.theme().primary)
+                            .bg(cx.theme().primary.alpha(0.2))
+                    })
+                    .when(!recording, |el| {
+                        let primary = cx.theme().primary;
+                        el.border_color(cx.theme().border)
+                            .bg(cx.theme().background)
+                            .hover(move |style| style.border_color(primary))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_record_shortcut(spec.id, window, cx);
+                    }));
+
+                if recording {
+                    recorder = recorder.child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child("Press shortcut…"),
+                    );
+                } else if has_binding {
+                    for (stroke_ix, keystroke) in keystrokes.into_iter().enumerate() {
+                        if stroke_ix > 0 {
+                            recorder = recorder.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("/"),
+                            );
+                        }
+                        recorder = recorder.child(Kbd::new(keystroke));
+                    }
+                } else {
+                    recorder = recorder.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Not set"),
+                    );
+                }
+
+                let mut label_col = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_sm().child(spec.label))
+                        .when(modified, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().primary)
+                                    .child("Modified"),
+                            )
+                        }),
+                );
+
+                if let Some(conflicting) = conflicts.get(spec.id) {
+                    label_col = label_col.child(
+                        div()
+                            .id(format!("settings-shortcut-conflict-{}", spec.id))
+                            .test_support()
+                            .text_xs()
+                            .text_color(cx.theme().warning)
+                            .child(format!("Conflicts with {}", conflicting.join(", "))),
+                    );
+                }
+
+                let row = div()
+                    .id(format!("settings-shortcut-row-{}", spec.id))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(cx.theme().border)
+                    })
+                    .child(label_col)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(recorder)
+                            .child(
+                                Button::new(format!("settings-shortcut-clear-{}", spec.id))
+                                    .ghost()
+                                    .small()
+                                    .label("Clear")
+                                    .disabled(!has_binding)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.clear_shortcut(spec, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("settings-shortcut-reset-{}", spec.id))
+                                    .ghost()
+                                    .small()
+                                    .label("Reset")
+                                    .disabled(!modified)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.reset_shortcut(spec, cx);
+                                    })),
+                            ),
+                    );
+                list = list.child(row);
+            }
+
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(div().text_sm().font_semibold().child(category.title()))
+                    .child(list),
+            );
+        }
+
+        if total_matches == 0 {
+            content = content.child(
+                div()
+                    .id("settings-shortcuts-empty")
+                    .test_support()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No shortcuts match your search."),
+            );
+        }
+
+        content
     }
 
     fn section_title(&self) -> &'static str {
@@ -1092,6 +1494,7 @@ impl SettingsWindow {
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Theme => "Theme",
+            SettingsSection::Shortcuts => "Shortcuts",
         }
     }
 
@@ -1126,63 +1529,66 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().flex().flex_col().child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    div()
-                        .id("settings-navigation")
-                        .w(px(208.))
-                        .flex_shrink_0()
-                        .border_r_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().tab_active)
-                        .child(self.render_toolchains_tree(window, cx)),
-                )
-                .child(
-                    div()
-                        .id("settings-content")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(
-                            smooth_vertical_scroll_region(
-                                "settings-scroll-region",
-                                "settings-form-scroll",
-                                &self.content_scroll,
-                                self.render_settings_form(cx),
-                            )
+        div()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("settings-navigation")
+                            .w(px(208.))
+                            .flex_shrink_0()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().tab_active)
+                            .child(self.render_toolchains_tree(window, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("settings-content")
+                            .flex()
+                            .flex_col()
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
-                            .test_support(),
-                        )
-                        .child(
-                            dialog_footer(cx)
-                                .child(
-                                    Button::new("cancel-settings")
-                                        .outline()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|_, _, window, _| {
-                                            window.remove_window();
-                                        })),
+                            .child(
+                                smooth_vertical_scroll_region(
+                                    "settings-scroll-region",
+                                    "settings-form-scroll",
+                                    &self.content_scroll,
+                                    self.render_settings_form(cx),
                                 )
-                                .child(
-                                    Button::new("save-settings")
-                                        .primary()
-                                        .label("Save")
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
+                                .flex_1()
+                                .min_h_0()
+                                .test_support(),
+                            )
+                            .child(
+                                dialog_footer(cx)
+                                    .child(
+                                        Button::new("cancel-settings")
+                                            .outline()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|_, _, window, _| {
+                                                window.remove_window();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("save-settings")
+                                            .primary()
+                                            .label("Save")
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save(window, cx)
-                                            }),
-                                        ),
-                                ),
-                        ),
-                ),
-        )
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
     }
 }
 

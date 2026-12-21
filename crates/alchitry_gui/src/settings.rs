@@ -32,6 +32,8 @@ pub(crate) struct ToolSettings {
     pub layout: WorkspaceLayout,
     #[serde(default)]
     pub editor_layouts: BTreeMap<PathBuf, EditorLayout>,
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, Option<String>>,
 }
 
 impl Default for ToolSettings {
@@ -51,6 +53,7 @@ impl Default for ToolSettings {
             build_log_scrollbar: ScrollbarStyle::Minimap,
             layout: WorkspaceLayout::default(),
             editor_layouts: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -220,6 +223,12 @@ impl ToolSettings {
                     "iCEcube2 license file was not found at `{}`.",
                     license.display()
                 ));
+            }
+        }
+        for (id, binding) in &self.shortcuts {
+            if let Some(binding) = binding {
+                crate::workspace::validate_shortcut_string(binding)
+                    .map_err(|error| format!("Invalid shortcut for `{id}`: {error}"))?;
             }
         }
         Ok(())
@@ -559,6 +568,10 @@ mod tests {
                     active_file: Some(root.join("demo/source/top.luc")),
                 },
             )]),
+            shortcuts: BTreeMap::from([
+                ("build.build_project".to_owned(), Some("f7".to_owned())),
+                ("file.open_project".to_owned(), None),
+            ]),
         };
         store.update(saved.clone()).unwrap();
 
@@ -775,5 +788,37 @@ mod tests {
             settings.to_build_config().artix7_backend,
             Artix7Backend::OpenSource
         );
+    }
+
+    #[test]
+    fn shortcut_overrides_default_persist_and_validate() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-shortcuts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert!(store.settings().shortcuts.is_empty());
+
+        let mut updated = store.settings().clone();
+        updated
+            .shortcuts
+            .insert("build.build_project".to_owned(), Some("ctrl-b".to_owned()));
+        updated.shortcuts.insert("file.save".to_owned(), None);
+        store.update(updated.clone()).unwrap();
+
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(reloaded.settings().shortcuts, updated.shortcuts);
+
+        let mut invalid = reloaded.settings().clone();
+        invalid.shortcuts.insert(
+            "build.build_project".to_owned(),
+            Some("not-a-valid-key-combo".to_owned()),
+        );
+        assert!(store.update(invalid).is_err());
+
+        let _ = fs::remove_dir_all(root);
     }
 }
