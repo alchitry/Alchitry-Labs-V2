@@ -110,13 +110,14 @@ impl JobHandle {
     }
 
     pub fn regenerate_ip_cores(
+        project: PathBuf,
         board: Board,
         cores_dir: PathBuf,
         xci_files: Vec<PathBuf>,
         vivado_path: Option<PathBuf>,
     ) -> Self {
         Self::start(
-            cores_dir.clone(),
+            project,
             JobKind::RegenerateIpCores {
                 board,
                 cores_dir,
@@ -189,6 +190,7 @@ impl JobHandle {
                         xci_files,
                         vivado_path,
                     } => run_ip_regeneration(
+                        &project,
                         board,
                         &cores_dir,
                         &xci_files,
@@ -451,6 +453,7 @@ fn run_build(
 }
 
 fn run_ip_regeneration(
+    project: &Path,
     board: Board,
     cores_dir: &Path,
     xci_files: &[PathBuf],
@@ -467,9 +470,15 @@ fn run_ip_regeneration(
         |line| {
             let _ = events.send_blocking(JobEvent::Output(line.to_owned()));
         },
-    )
-    .map(|_| format!("IP cores regenerated for {board}."))
-    .map_err(|error| error.to_string());
+    );
+    let result = complete_vivado_ip_job(
+        result,
+        project,
+        events,
+        &format!("IP cores regenerated for {board}."),
+        "Vivado IP regeneration",
+        true,
+    );
     finish_job(result, cancelled, events);
 }
 
@@ -490,6 +499,7 @@ fn run_vivado_ip_catalog(
         events,
         "Vivado IP Catalog closed; project IP cores updated.",
         "Vivado IP Catalog",
+        true,
     );
     finish_job(result, cancelled, events);
 }
@@ -511,6 +521,7 @@ fn run_mig_generation(
         events,
         &format!("MIG core generated for {board}."),
         "Vivado MIG core generation",
+        false,
     );
     finish_job(result, cancelled, events);
 }
@@ -521,6 +532,7 @@ fn complete_vivado_ip_job(
     events: &async_channel::Sender<JobEvent>,
     success_message: &str,
     launched_tool_name: &str,
+    sync_on_tool_failure: bool,
 ) -> Result<String, String> {
     match result {
         Ok(_) => {
@@ -528,10 +540,11 @@ fn complete_vivado_ip_job(
             Ok(success_message.to_owned())
         }
         Err(error) => {
-            let process_exited = matches!(
-                &error,
-                BuildError::ToolFailed { tool, .. } if tool == launched_tool_name
-            );
+            let process_exited = sync_on_tool_failure
+                && matches!(
+                    &error,
+                    BuildError::ToolFailed { tool, .. } if tool == launched_tool_name
+                );
             if process_exited {
                 report_ip_core_scan(project, events).map_err(|scan_error| {
                     format!("{error}; additionally failed to sync IP cores: {scan_error}")

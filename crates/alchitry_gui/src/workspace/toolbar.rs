@@ -112,6 +112,13 @@ impl WorkspaceShell {
         let session = self.shared.session.borrow();
         let project_open = session.is_some();
         let current_board = session.as_ref().and_then(|session| session.info.board);
+        let has_regenerable_ip_cores = session.as_ref().is_some_and(|session| {
+            session
+                .info
+                .ip_cores
+                .iter()
+                .any(|core| core.xci.as_ref().is_some_and(|path| path.is_file()))
+        });
         drop(session);
         let compatible_boards = self.compatible_boards();
         let job_running = self.active_job.is_some();
@@ -147,6 +154,20 @@ impl WorkspaceShell {
                             .disabled(!project_open || job_running || mig_project(board).is_none())
                             .on_click(window.listener_for(&view, |this, _, window, cx| {
                                 this.request_mig_core(window, cx);
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new("Regenerate IP Cores")
+                            .disabled(!project_open || job_running || !has_regenerable_ip_cores)
+                            .on_click(window.listener_for(&view, |this, _, window, cx| {
+                                this.regenerate_all_ip_cores(window, cx);
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new("Sync IP Cores")
+                            .disabled(!project_open || job_running)
+                            .on_click(window.listener_for(&view, |this, _, window, cx| {
+                                this.sync_ip_cores(window, cx);
                             })),
                     )
                 })

@@ -1,5 +1,9 @@
+use std::path::PathBuf;
+
 use alchitry_boards::FpgaFamily;
+use alchitry_project::{delete_project_ip_core, sync_project_ip_cores};
 use gpui_kit::{Context, Window};
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use super::shell::WorkspaceShell;
 use crate::jobs::JobHandle;
@@ -86,9 +90,17 @@ impl WorkspaceShell {
             cx.notify();
             return;
         };
-        if has_mig_core || cores_dir.join("mig_7series_0").exists() {
+        if has_mig_core {
             *self.shared.status.borrow_mut() =
-                "The project already contains a MIG core (mig_7series_0).".to_owned();
+                "The project already contains a MIG core (mig_7series_0). Right-click it in the Project panel to regenerate or delete it."
+                    .to_owned();
+            cx.notify();
+            return;
+        }
+        if cores_dir.join("mig_7series_0").exists() {
+            *self.shared.status.borrow_mut() =
+                "A cores/mig_7series_0 folder already exists on disk. Run Sync IP Cores to register or delete it."
+                    .to_owned();
             cx.notify();
             return;
         }
@@ -108,5 +120,264 @@ impl WorkspaceShell {
             window,
             cx,
         );
+    }
+
+    pub(super) fn regenerate_all_ip_cores(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() =
+                "Wait for the current job to finish before regenerating IP cores.".to_owned();
+            cx.notify();
+            return;
+        }
+
+        let Some((project, board, xci_files)) =
+            self.shared.session.borrow().as_ref().and_then(|session| {
+                let board = session.info.board?;
+                let mut xci_files = session
+                    .info
+                    .ip_cores
+                    .iter()
+                    .filter_map(|core| core.xci.clone())
+                    .filter(|path| path.is_file())
+                    .collect::<Vec<_>>();
+                xci_files.sort();
+                xci_files.dedup();
+                Some((session.info.path.clone(), board, xci_files))
+            })
+        else {
+            *self.shared.status.borrow_mut() =
+                "Open a project with an Xilinx board before regenerating IP cores.".to_owned();
+            cx.notify();
+            return;
+        };
+        if board.family() != FpgaFamily::Artix7 {
+            *self.shared.status.borrow_mut() =
+                "IP cores can only be regenerated for Xilinx boards.".to_owned();
+            cx.notify();
+            return;
+        }
+        if xci_files.is_empty() {
+            *self.shared.status.borrow_mut() =
+                "No IP cores with XCI files are available to regenerate.".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(cores_dir) = project.parent().map(|directory| directory.join("cores")) else {
+            *self.shared.status.borrow_mut() =
+                "Could not locate project cores directory.".to_owned();
+            cx.notify();
+            return;
+        };
+
+        let config = self.settings_store.settings().to_build_config();
+        self.refresh_project_after_job = true;
+        self.focus_output_panel(window, cx);
+        self.launch_job(
+            JobHandle::regenerate_ip_cores(
+                project,
+                board,
+                cores_dir,
+                xci_files,
+                config.vivado_path,
+            ),
+            "Regenerating IP cores",
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn regenerate_ip_core(
+        &mut self,
+        core_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() =
+                "Wait for the current job to finish before regenerating IP cores.".to_owned();
+            cx.notify();
+            return;
+        }
+
+        let Some((project, board, xci_file)) =
+            self.shared.session.borrow().as_ref().and_then(|session| {
+                let board = session.info.board?;
+                let xci = session
+                    .info
+                    .ip_cores
+                    .iter()
+                    .find(|core| core.name == core_name)
+                    .and_then(|core| core.xci.clone())
+                    .filter(|path| path.is_file());
+                Some((session.info.path.clone(), board, xci))
+            })
+        else {
+            *self.shared.status.borrow_mut() =
+                "Open a project with an Xilinx board before regenerating IP cores.".to_owned();
+            cx.notify();
+            return;
+        };
+        if board.family() != FpgaFamily::Artix7 {
+            *self.shared.status.borrow_mut() =
+                "IP cores can only be regenerated for Xilinx boards.".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(xci_file) = xci_file else {
+            *self.shared.status.borrow_mut() = format!(
+                "Cannot regenerate `{core_name}` because its XCI file is missing. Delete the IP core and recreate it."
+            );
+            cx.notify();
+            return;
+        };
+        let Some(cores_dir) = project.parent().map(|directory| directory.join("cores")) else {
+            *self.shared.status.borrow_mut() =
+                "Could not locate project cores directory.".to_owned();
+            cx.notify();
+            return;
+        };
+
+        let config = self.settings_store.settings().to_build_config();
+        self.refresh_project_after_job = true;
+        self.focus_output_panel(window, cx);
+        self.launch_job(
+            JobHandle::regenerate_ip_cores(
+                project,
+                board,
+                cores_dir,
+                vec![xci_file],
+                config.vivado_path,
+            ),
+            &format!("Regenerating IP core {core_name}"),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn sync_ip_cores(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() =
+                "Wait for the current job to finish before syncing IP cores.".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(project) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            *self.shared.status.borrow_mut() = "Open a project before syncing IP cores.".to_owned();
+            cx.notify();
+            return;
+        };
+
+        match sync_project_ip_cores(&project) {
+            Ok(scan) => {
+                self.refresh_project_preserving_overlays(window, cx, None);
+                *self.shared.status.borrow_mut() = if scan.found.is_empty() {
+                    "Synced IP cores: no IP cores found.".to_owned()
+                } else if scan.missing_stub.is_empty() {
+                    format!("Synced IP cores: {} found.", scan.found.len())
+                } else {
+                    format!(
+                        "Synced IP cores: {} found ({} missing synthesis stub).",
+                        scan.found.len(),
+                        scan.missing_stub.len()
+                    )
+                };
+            }
+            Err(error) => {
+                *self.shared.status.borrow_mut() = format!("Could not sync IP cores: {error}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn request_delete_ip_core(
+        &mut self,
+        core_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() =
+                "Wait for the current job to finish before deleting an IP core.".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some((project_path, stub_path)) =
+            self.shared.session.borrow().as_ref().map(|session| {
+                let stub_path = session
+                    .info
+                    .ip_cores
+                    .iter()
+                    .find(|core| core.name == core_name)
+                    .and_then(|core| core.stub)
+                    .and_then(|stub_id| {
+                        self.shared
+                            .documents
+                            .borrow()
+                            .get(stub_id)
+                            .map(|doc| doc.path.clone())
+                    });
+                (session.info.path.clone(), stub_path)
+            })
+        else {
+            return;
+        };
+        let deletes_from_disk = project_path
+            .parent()
+            .is_some_and(|root| root.join("cores").join(&core_name).is_dir());
+        let prompt = if deletes_from_disk {
+            format!("Delete IP core `{core_name}` from the project and disk?")
+        } else {
+            format!("Remove IP core `{core_name}` from the project?")
+        };
+        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = AsyncMessageDialog::new()
+                .set_level(MessageLevel::Warning)
+                .set_title("Delete IP core")
+                .set_description(prompt)
+                .set_buttons(MessageButtons::YesNo)
+                .show()
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.dialog_is_current(dialog_id, project_revision) {
+                    return;
+                }
+                shell.finish_dialog(dialog_id);
+                if result != MessageDialogResult::Yes {
+                    return;
+                }
+                shell.delete_ip_core_now(project_path, core_name, stub_path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_ip_core_now(
+        &mut self,
+        project_path: PathBuf,
+        core_name: String,
+        stub_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match delete_project_ip_core(&project_path, &core_name) {
+            Ok(()) => {
+                *self.shared.status.borrow_mut() = format!("Removed IP core {core_name}.");
+                self.refresh_project_with_changes(window, cx, None, None, stub_path);
+            }
+            Err(error) => {
+                *self.shared.status.borrow_mut() =
+                    format!("Could not remove IP core {core_name}: {error}");
+            }
+        }
+        cx.notify();
     }
 }

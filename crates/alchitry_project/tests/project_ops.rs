@@ -8,8 +8,8 @@ use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{
     FileRole, NewFileKind, Workspace, add_project_components, create_project_file,
-    delete_project_file, register_project_file, rename_project_file, save_project_as,
-    set_project_board, sync_project_ip_cores,
+    delete_project_file, delete_project_ip_core, register_project_file, rename_project_file,
+    save_project_as, set_project_board, sync_project_ip_cores,
 };
 use serde_json::{Value, json};
 
@@ -332,4 +332,51 @@ fn save_as_rejects_collisions_self_copy_and_missing_disk_references_without_part
     assert!(save_project_as(&source_alp, &destination).is_err());
     assert!(!destination.exists());
     assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
+}
+
+#[test]
+fn syncing_ip_core_without_stub_omits_stub_field_and_deleting_core_removes_it_from_project_and_disk()
+ {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("mig_broken.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(
+            &json!({"project": {"board": "Alchitry Au V2 (35T)", "sourceFiles": []}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cores = temp.0.join("cores");
+    let mig = cores.join("mig_7series_0");
+    fs::create_dir_all(&mig).unwrap();
+    fs::write(mig.join("mig_7series_0.xci"), "{}").unwrap();
+    fs::create_dir_all(cores.join("managed_ip_project")).unwrap();
+
+    let scan = sync_project_ip_cores(&alp).unwrap();
+    assert_eq!(scan.found, ["mig_7series_0"]);
+    assert_eq!(scan.missing_stub, ["mig_7series_0"]);
+    let project = project_json(&alp)["project"].clone();
+    assert!(project["ipCores"][0].get("stub").is_none());
+
+    let mut workspace = Workspace::new();
+    workspace.load_project(
+        alp.clone(),
+        fs::read_to_string(&alp).unwrap(),
+        &ComponentLibrary::default(),
+    );
+    let diagnostics = workspace.diagnostics();
+    assert!(diagnostics.iter().any(|d| d.code == "P0010"));
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| !d.message.contains("DiskFile is missing its path")),
+        "unexpected DiskFile diagnostic: {diagnostics:#?}"
+    );
+
+    delete_project_ip_core(&alp, "mig_7series_0").unwrap();
+    let project = project_json(&alp)["project"].clone();
+    assert!(project["ipCores"].as_array().unwrap().is_empty());
+    assert!(!mig.exists());
+    assert!(cores.join("managed_ip_project").exists());
 }

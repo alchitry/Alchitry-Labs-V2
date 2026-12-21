@@ -41,6 +41,8 @@ pub(crate) use editor_chrome::band_side_strips;
 pub(crate) use frame_rate::{FrameRateTracker, RenderTimeRecorder};
 pub(crate) use panels::{OutputPanel, ProjectSummaryPanel};
 pub(crate) use project_panel::ProjectPanel;
+#[cfg(test)]
+pub(crate) use project_panel::SyncIpCores;
 pub(crate) use serial_terminal::SerialTerminalPanel;
 pub(crate) use shared::{BuildState, SharedWorkspace};
 pub(crate) use shell::{WorkspaceShell, run};

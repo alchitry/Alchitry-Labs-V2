@@ -149,7 +149,13 @@ impl WorkspaceShell {
             self.refresh_project_after_job = true;
             self.focus_output_panel(window, cx);
             self.launch_job(
-                JobHandle::regenerate_ip_cores(board, cores_dir, xci_files, config.vivado_path),
+                JobHandle::regenerate_ip_cores(
+                    info.path.clone(),
+                    board,
+                    cores_dir,
+                    xci_files,
+                    config.vivado_path,
+                ),
                 "Regenerating IP cores",
                 window,
                 cx,

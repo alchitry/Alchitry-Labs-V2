@@ -110,6 +110,28 @@ fn missing_ip_stub_and_xci_are_reported() {
 }
 
 #[test]
+fn null_ip_stub_does_not_report_disk_file_missing_path() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/missing_ip/missing.alp");
+    let text = r#"{"project":{"type":"V1.3","projectName":"Missing IP","board":"Alchitry Au","ipCores":[{"name":"mig_7series_0","stub":null,"files":[]}]}}"#;
+    let mut workspace = Workspace::new();
+    workspace.load_project(path, text, &ComponentLibrary::default());
+
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P0010")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("DiskFile is missing its path")),
+        "unexpected DiskFile diagnostic: {diagnostics:#?}"
+    );
+}
+
+#[test]
 fn top_port_interface_uses_the_effective_top_override() {
     let mut workspace = Workspace::new();
     workspace
