@@ -150,6 +150,25 @@ fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) 
         let image_size = size(logo.size.width * 0.8, logo.size.height * 0.8);
         let raster_size = device_size_for_test(image_size, window.scale_factor());
         assert!(raster_cache_contains(&source, raster_size));
+        assert!(window.try_find("alchitry-logo-badge").is_none());
+
+        crate::theme::LabsTheme::light().apply(cx);
+        window.render_frame(cx);
+        let logo = window.find("alchitry-logo").bounds();
+        let badge = window
+            .try_find("alchitry-logo-badge")
+            .expect("light theme should render circular badge behind toolbar logo")
+            .bounds();
+        assert_eq!(badge.size.width, badge.size.height);
+        assert!(badge.size.width > px(0.) && badge.size.width < logo.size.width);
+        assert!(badge.left() >= logo.left() && badge.right() <= logo.right());
+        assert!(badge.top() >= logo.top() && badge.bottom() <= logo.bottom());
+        assert!((badge.center().x - logo.center().x).abs() <= px(1.));
+        assert!((badge.center().y - logo.center().y).abs() <= px(1.));
+
+        crate::theme::LabsTheme::dark().apply(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("alchitry-logo-badge").is_none());
     })
     .unwrap();
 }

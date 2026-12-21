@@ -8,6 +8,7 @@ use super::{
     shell::WorkspaceShell,
 };
 use crate::services::jobs::LoadTarget;
+use crate::theme::LabsTheme;
 use crate::ui::{
     svg_image::{SvgSource, svg_image},
     titlebar_close_button, toolbar_action_button, toolbar_icon_button,
@@ -51,6 +52,8 @@ impl WorkspaceShell {
         });
         drop(session);
         let job_running = self.active_job.is_some();
+        let is_light_theme = !cx.theme().is_dark();
+        let dark_title_bar: Hsla = rgb(LabsTheme::dark().title_bar).into();
         let component_library_button = toolbar_action_button(
             cx,
             "component-library",
@@ -141,7 +144,24 @@ impl WorkspaceShell {
                                     .test_support()
                                     .flex()
                                     .items_center()
-                                    .child(svg_image(LOGO_SVG.clone()).size(relative(0.8))),
+                                    .justify_center()
+                                    .child(if is_light_theme {
+                                        div()
+                                            .id("alchitry-logo-badge")
+                                            .test_support()
+                                            .size(relative(0.88))
+                                            .rounded_full()
+                                            .bg(dark_title_bar)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(svg_image(LOGO_SVG.clone()).size(relative(0.9)))
+                                            .into_any_element()
+                                    } else {
+                                        svg_image(LOGO_SVG.clone())
+                                            .size(relative(0.8))
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 toolbar_action_button(
@@ -250,6 +270,19 @@ impl WorkspaceShell {
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.open_serial_terminal(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                toolbar_action_button(
+                                    cx,
+                                    "register-interface",
+                                    Icon::default().path("alchitry/icons/memory.svg"),
+                                    "Register Interface",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        // TODO: Open Register Interface
                                     },
                                 )),
                             ),
