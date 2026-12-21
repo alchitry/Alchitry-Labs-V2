@@ -3,7 +3,7 @@ use std::fs;
 use alchitry_project::{NewFileKind, create_project_file};
 use alchitry_sim::{Layout, PortShape, TestKind, TestReport, TestStatus};
 use gpui_kit::{
-    AppContext, TestAppContext,
+    AppContext, Focusable, TestAppContext,
     test::{TestQueryExt, TestWindowExt},
 };
 
@@ -204,7 +204,37 @@ fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
         );
 
         // Clicking a timestamped console line (`20.00ns`) jumps the waveform cursor to 20 ns.
-        window.click("sim-console-line-1", cx);
+        let console_editor = panel.read(cx).console_editor.clone();
+        let line1_offset = console_editor
+            .read(cx)
+            .value()
+            .find("20.00ns")
+            .expect("expected 20.00ns in console output");
+        let line1_bounds = console_editor
+            .read(cx)
+            .range_to_bounds(&(line1_offset..line1_offset + 1))
+            .expect("expected laid-out bounds for second console line");
+        let click_pos = line1_bounds.center();
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: click_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: click_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
         window.render_frame(cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
@@ -311,15 +341,25 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
         .unwrap();
     cx.run_until_parked();
 
-    let panel = cx
+    let wraps = |editor: &gpui_kit::Entity<gpui_kit::component::input::EditorState>,
+                 end: usize,
+                 cx: &mut gpui_kit::App| {
+        let state = editor.read(cx);
+        let start = state.range_to_bounds(&(0..1)).unwrap();
+        let last = state.range_to_bounds(&(end - 1..end));
+        last.is_none_or(|last| last.top() > start.top() + gpui_kit::px(1.))
+    };
+
+    let (panel, console_editor, line_end) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let panel = shell.read(cx).simulation_panels[0].clone();
+            let console_editor = panel.read(cx).console_editor.clone();
+            let line_end = console_editor.read(cx).value().len();
             assert!(!shell.read(cx).shared.simulation.borrow().console_line_wrap);
-            let max_x_unwrapped = panel.read(cx).console_scroll_handle().max_offset().x;
             assert!(
-                max_x_unwrapped > gpui_kit::px(0.0),
-                "expected horizontal overflow when wrap is off, got {max_x_unwrapped:?}"
+                !wraps(&console_editor, line_end, cx),
+                "expected long console line to stay unwrapped by default"
             );
 
             // Horizontally scroll the console output when line wrap is disabled.
@@ -333,20 +373,37 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
             );
             window.render_frame(cx);
             assert!(
-                panel.read(cx).console_scroll_handle().offset().x < gpui_kit::px(0.0),
-                "expected console to scroll horizontally, got {:?}",
-                panel.read(cx).console_scroll_handle().offset()
+                console_editor.read(cx).scroll_offset().x < gpui_kit::px(0.0),
+                "expected console editor to scroll horizontally, got {:?}",
+                console_editor.read(cx).scroll_offset()
             );
 
-            // Open right-click context menu on the console body.
-            window.right_click("sim-console-body", cx);
-            panel
+            // Select a slice of text and copy it to the clipboard via Ctrl/Cmd+C.
+            window.focus(&console_editor.focus_handle(cx), cx);
+            console_editor.update(cx, |state, cx| {
+                let start = state.value().find("wide_console_segment_").unwrap();
+                state.set_selected_range(start..(start + "wide_console_segment_".len()), cx);
+            });
+            window.render_frame(cx);
+            window.press("secondary-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("wide_console_segment_".to_owned()),
+                "expected selected console text to be copied to clipboard"
+            );
+
+            // Open right-click context menu on the console editor.
+            let editor_id = ("input", console_editor.entity_id());
+            window.right_click(editor_id, cx);
+            (panel, console_editor, line_end)
         })
         .unwrap();
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        assert!(window.try_find_by_label("Copy").is_some());
+        assert!(window.try_find_by_label("Select All").is_some());
         let wrap_item = window.find_by_label("Wrap Lines");
         window.click(wrap_item.path().last().unwrap().clone(), cx);
     })
@@ -357,19 +414,19 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
         window.render_frame(cx);
         assert!(window.try_find("popup-menu").is_none());
         assert!(shell.read(cx).shared.simulation.borrow().console_line_wrap);
-        assert_eq!(
-            panel.read(cx).console_scroll_handle().max_offset().x,
-            gpui_kit::px(0.0),
-            "expected no horizontal overflow when wrap is on"
+        assert!(
+            wraps(&console_editor, line_end, cx),
+            "expected console line to wrap when Wrap Lines is enabled"
         );
         assert_eq!(
-            panel.read(cx).console_scroll_handle().offset().x,
+            console_editor.read(cx).scroll_offset().x,
             gpui_kit::px(0.0),
             "expected horizontal scroll offset to reset when wrap is enabled"
         );
 
         // Toggle Wrap Lines back off via the right-click context menu.
-        window.right_click("sim-console-body", cx);
+        let editor_id = ("input", console_editor.entity_id());
+        window.right_click(editor_id, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -387,9 +444,10 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
         assert!(window.try_find("popup-menu").is_none());
         assert!(!shell.read(cx).shared.simulation.borrow().console_line_wrap);
         assert!(
-            panel.read(cx).console_scroll_handle().max_offset().x > gpui_kit::px(0.0),
-            "expected horizontal overflow again after disabling wrap"
+            !wraps(&console_editor, line_end, cx),
+            "expected console line to unwrap again after disabling Wrap Lines"
         );
+        let _ = panel;
     })
     .unwrap();
 }
