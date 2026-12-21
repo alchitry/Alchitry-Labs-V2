@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use alchitry_boards::FpgaFamily;
-use alchitry_project::{delete_project_ip_core, sync_project_ip_cores};
+use alchitry_project::{CORES_DIR, delete_project_ip_core, sync_project_ip_cores};
 use gpui_kit::{Context, Window};
 
 use crate::services::jobs::JobHandle;
@@ -34,7 +34,7 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
-        let Some(cores_dir) = project.parent().map(|directory| directory.join("cores")) else {
+        let Some(cores_dir) = project.parent().map(|directory| directory.join(CORES_DIR)) else {
             *self.shared.status.borrow_mut() =
                 "Could not locate project cores directory.".to_owned();
             cx.notify();
@@ -84,7 +84,7 @@ impl WorkspaceShell {
             cx.notify();
             return;
         };
-        let Some(cores_dir) = project.parent().map(|directory| directory.join("cores")) else {
+        let Some(cores_dir) = project.parent().map(|directory| directory.join(CORES_DIR)) else {
             *self.shared.status.borrow_mut() =
                 "Could not locate project cores directory.".to_owned();
             cx.notify();
@@ -162,7 +162,7 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
-        let Some(cores_dir) = project.parent().map(|directory| directory.join("cores")) else {
+        let Some(cores_dir) = project.parent().map(|directory| directory.join(CORES_DIR)) else {
             *self.shared.status.borrow_mut() =
                 "Could not locate project cores directory.".to_owned();
             cx.notify();
@@ -296,7 +296,7 @@ impl WorkspaceShell {
             cx.notify();
             return;
         };
-        let Some(cores_dir) = project.parent().map(|directory| directory.join("cores")) else {
+        let Some(cores_dir) = project.parent().map(|directory| directory.join(CORES_DIR)) else {
             *self.shared.status.borrow_mut() =
                 "Could not locate project cores directory.".to_owned();
             cx.notify();
@@ -395,7 +395,7 @@ impl WorkspaceShell {
         };
         let deletes_from_disk = project_path
             .parent()
-            .is_some_and(|root| root.join("cores").join(&core_name).is_dir());
+            .is_some_and(|root| root.join(CORES_DIR).join(&core_name).is_dir());
         let (title, message, confirm_label) = if deletes_from_disk {
             (
                 "Delete IP core",

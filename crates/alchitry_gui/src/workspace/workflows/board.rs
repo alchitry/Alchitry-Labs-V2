@@ -1,5 +1,5 @@
 use alchitry_boards::{BOARDS, Board, FpgaFamily};
-use alchitry_project::set_project_board;
+use alchitry_project::{CORES_DIR, set_project_board};
 use gpui_kit::{Context, Window};
 
 use crate::ui::ConfirmationPrompt;
@@ -233,7 +233,7 @@ impl WorkspaceShell {
 
         self.refresh_project_preserving_overlays(window, cx, None);
         if regenerate_ip {
-            let Some(cores_dir) = info.path.parent().map(|parent| parent.join("cores")) else {
+            let Some(cores_dir) = info.path.parent().map(|parent| parent.join(CORES_DIR)) else {
                 *self.shared.status.borrow_mut() =
                     "Could not locate project IP directory.".to_owned();
                 cx.notify();

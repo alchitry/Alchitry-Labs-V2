@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, path::Path};
 
 use alchitry_boards::BOARD_DISPLAY_ORDER;
 use alchitry_project::{Language, NewFileKind, create_project_file};
@@ -719,10 +719,21 @@ fn native_constraint_files_group_under_constraints_and_respect_board_family(
                 constraints
                     .files
                     .iter()
-                    .any(|file| file.label == "custom_pins.xdc"),
+                    .any(|file| file.path == Path::new("constraint/custom_pins.xdc")
+                        && file.label == "custom_pins.xdc"),
                 "{constraints:?}"
             );
         }
+        assert!(
+            window
+                .try_find("project-folder-group:Constraints/constraint")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("project-folder-group:Constraints/constraints")
+                .is_none()
+        );
         assert!(
             shell
                 .read(cx)
@@ -787,17 +798,29 @@ fn native_constraint_files_group_under_constraints_and_respect_board_family(
                 constraints
                     .files
                     .iter()
-                    .any(|file| file.label == "custom_pins.pcf"),
+                    .any(|file| file.path == Path::new("constraint/custom_pins.pcf")
+                        && file.label == "custom_pins.pcf"),
                 "{constraints:?}"
             );
             assert!(
                 constraints
                     .files
                     .iter()
-                    .any(|file| file.label == "clocks.sdc"),
+                    .any(|file| file.path == Path::new("constraint/clocks.sdc")
+                        && file.label == "clocks.sdc"),
                 "{constraints:?}"
             );
         }
+        assert!(
+            window
+                .try_find("project-folder-group:Constraints/constraint")
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find("project-folder-group:Constraints/constraints")
+                .is_none()
+        );
         assert!(
             shell
                 .read(cx)

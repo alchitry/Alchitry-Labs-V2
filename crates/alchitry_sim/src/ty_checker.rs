@@ -9,7 +9,7 @@ use std::{
 };
 
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
-use alchitry_project::{CompletionKind, PythonChecker, PythonCompletion, PythonSource};
+use alchitry_project::{CompletionKind, PythonChecker, PythonCompletion, PythonSource, TEST_DIR};
 use alchitry_toolchain::{Platform, Profile, Toolchain, TyBinary, locate_ty};
 use serde_json::{Value, json};
 use text_size::{TextRange, TextSize};
@@ -542,7 +542,7 @@ fn write_message(stdin: &mut ChildStdin, message: &Value) -> Result<(), String> 
 
 fn workspace_root(files: &[PythonSource]) -> Option<PathBuf> {
     let parent = files.first()?.path.parent()?;
-    if parent.file_name().is_some_and(|name| name == "tests") {
+    if parent.file_name().is_some_and(|name| name == TEST_DIR) {
         parent.parent().map(Path::to_path_buf)
     } else {
         Some(parent.to_path_buf())

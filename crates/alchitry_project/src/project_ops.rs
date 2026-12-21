@@ -9,6 +9,11 @@ use std::{
 use alchitry_boards::Board;
 use serde_json::{Map, Value};
 
+pub const SOURCE_DIR: &str = "source";
+pub const CONSTRAINT_DIR: &str = "constraint";
+pub const TEST_DIR: &str = "tests";
+pub const CORES_DIR: &str = "cores";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewFileKind {
     Lucid,
@@ -37,6 +42,14 @@ impl NewFileKind {
             Self::Pcf => "pcf",
             Self::Sdc => "sdc",
             Self::PythonTest => "py",
+        }
+    }
+
+    pub const fn default_folder(self) -> &'static str {
+        match self {
+            Self::Lucid | Self::SystemVerilog => SOURCE_DIR,
+            Self::Acf | Self::Xdc | Self::Pcf | Self::Sdc => CONSTRAINT_DIR,
+            Self::PythonTest => TEST_DIR,
         }
     }
 
@@ -189,7 +202,7 @@ pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCor
             "Project file has no parent directory.",
         )
     })?;
-    let cores_dir = project_root.join("cores");
+    let cores_dir = project_root.join(CORES_DIR);
     let mut json = read_project_json(&project_path)?;
     let mut scan = IpCoreScan::default();
     let mut cores = Vec::new();
@@ -423,7 +436,7 @@ pub fn delete_project_ip_core(project_path: impl AsRef<Path>, core_name: &str) -
     write_project_json(&project_path, &json)?;
 
     if is_safe_ip_core_dir_name(core_name) {
-        let relative = Path::new("cores").join(core_name);
+        let relative = Path::new(CORES_DIR).join(core_name);
         if ensure_no_symlink_parents(&project_root, &relative).is_ok() {
             let core_dir = project_root.join(&relative);
             if let Ok(metadata) = fs::symlink_metadata(&core_dir)

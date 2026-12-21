@@ -16,9 +16,10 @@ pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use project_ops::{
-    IpCoreScan, NewFileKind, add_project_components, create_project_file, delete_project_file,
-    delete_project_ip_core, register_project_file, rename_project_file, save_project_as,
-    set_project_board, sync_project_ip_cores,
+    CONSTRAINT_DIR, CORES_DIR, IpCoreScan, NewFileKind, SOURCE_DIR, TEST_DIR,
+    add_project_components, create_project_file, delete_project_file, delete_project_ip_core,
+    register_project_file, rename_project_file, save_project_as, set_project_board,
+    sync_project_ip_cores,
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use symbols::{SymbolKey, SymbolOccurrence};

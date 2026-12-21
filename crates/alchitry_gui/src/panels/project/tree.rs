@@ -4,7 +4,7 @@ use std::{
 };
 
 use alchitry_diagnostics::FileId;
-use alchitry_project::{FileRole, ProjectFileInfo};
+use alchitry_project::{CONSTRAINT_DIR, FileRole, ProjectFileInfo, SOURCE_DIR, TEST_DIR};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CategoryKind {
@@ -24,9 +24,9 @@ impl CategoryKind {
 
     fn default_folder(self) -> &'static str {
         match self {
-            Self::Sources => "source",
-            Self::Constraints => "constraint",
-            Self::Testbenches => "tests",
+            Self::Sources => SOURCE_DIR,
+            Self::Constraints => CONSTRAINT_DIR,
+            Self::Testbenches => TEST_DIR,
         }
     }
 }
@@ -110,6 +110,19 @@ fn finalize_folder(
     nodes
 }
 
+fn component_folders(mut parts: Vec<String>, category: CategoryKind) -> Vec<String> {
+    if category == CategoryKind::Constraints
+        && parts
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(category.title()))
+    {
+        parts.remove(0);
+    }
+    let mut folders = vec!["Components".to_owned()];
+    folders.extend(parts);
+    folders
+}
+
 fn file_tree_segments(
     file: &ProjectFileInfo,
     project_root: &Path,
@@ -124,9 +137,7 @@ fn file_tree_segments(
             .map(str::to_owned)
             .collect();
         let file_name = parts.pop().unwrap_or_else(|| component_path.to_owned());
-        let mut folders = vec!["Components".to_owned()];
-        folders.extend(parts);
-        return (folders, file_name, false);
+        return (component_folders(parts, category), file_name, false);
     }
     if file.role == FileRole::Library
         && let Some(relative) = user_library_dirs
@@ -143,9 +154,7 @@ fn file_tree_segments(
         let file_name = parts
             .pop()
             .unwrap_or_else(|| relative.display().to_string());
-        let mut folders = vec!["Components".to_owned()];
-        folders.extend(parts);
-        return (folders, file_name, false);
+        return (component_folders(parts, category), file_name, false);
     }
     if let Some(virtual_name) = raw.strip_prefix("alchitry-string:/") {
         let file_name = Path::new(virtual_name)
@@ -329,5 +338,114 @@ pub(super) fn collect_default_collapsed_keys(node: &TreeNode, keys: &mut HashSet
             keys.insert(key.clone());
         }
         TreeNode::File(_) | TreeNode::IpCore { stub: None, .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use alchitry_diagnostics::FileId;
+    use alchitry_project::{FileRole, Language, ProjectFileInfo};
+
+    use super::{CategoryKind, file_tree_segments};
+
+    #[test]
+    fn component_constraints_strip_redundant_constraints_folder() {
+        let project_root = Path::new("/project");
+        let builtin = ProjectFileInfo {
+            id: FileId(1),
+            path: PathBuf::from("alchitry-component:/Constraints/alchitry.acf"),
+            language: Language::Acf,
+            role: FileRole::Library,
+        };
+        assert_eq!(
+            file_tree_segments(&builtin, project_root, &[], CategoryKind::Constraints),
+            (vec!["Components".to_owned()], "alchitry.acf".to_owned(), false)
+        );
+
+        let nested_builtin = ProjectFileInfo {
+            id: FileId(2),
+            path: PathBuf::from("alchitry-component:/Constraints/Custom/board.acf"),
+            language: Language::Acf,
+            role: FileRole::Library,
+        };
+        assert_eq!(
+            file_tree_segments(&nested_builtin, project_root, &[], CategoryKind::Constraints),
+            (
+                vec!["Components".to_owned(), "Custom".to_owned()],
+                "board.acf".to_owned(),
+                false
+            )
+        );
+
+        let user_lib = PathBuf::from("/user/components");
+        let user_constraint = ProjectFileInfo {
+            id: FileId(3),
+            path: user_lib.join("Constraints/io.acf"),
+            language: Language::Acf,
+            role: FileRole::Library,
+        };
+        assert_eq!(
+            file_tree_segments(
+                &user_constraint,
+                project_root,
+                &[user_lib],
+                CategoryKind::Constraints,
+            ),
+            (vec!["Components".to_owned()], "io.acf".to_owned(), false)
+        );
+
+        let source_component = ProjectFileInfo {
+            id: FileId(4),
+            path: PathBuf::from("alchitry-component:/Conditioning/reset_conditioner.luc"),
+            language: Language::Lucid,
+            role: FileRole::Library,
+        };
+        assert_eq!(
+            file_tree_segments(&source_component, project_root, &[], CategoryKind::Sources),
+            (
+                vec!["Components".to_owned(), "Conditioning".to_owned()],
+                "reset_conditioner.luc".to_owned(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn local_files_strip_category_default_folder() {
+        let project_root = Path::new("/project");
+        let source = ProjectFileInfo {
+            id: FileId(1),
+            path: project_root.join("source/top.luc"),
+            language: Language::Lucid,
+            role: FileRole::Source,
+        };
+        assert_eq!(
+            file_tree_segments(&source, project_root, &[], CategoryKind::Sources),
+            (Vec::new(), "top.luc".to_owned(), true)
+        );
+
+        let constraint = ProjectFileInfo {
+            id: FileId(2),
+            path: project_root.join("constraint/pins.acf"),
+            language: Language::Acf,
+            role: FileRole::Source,
+        };
+        assert_eq!(
+            file_tree_segments(&constraint, project_root, &[], CategoryKind::Constraints),
+            (Vec::new(), "pins.acf".to_owned(), true)
+        );
+
+        let test = ProjectFileInfo {
+            id: FileId(3),
+            path: project_root.join("tests/test_top.py"),
+            language: Language::Python,
+            role: FileRole::Test,
+        };
+        assert_eq!(
+            file_tree_segments(&test, project_root, &[], CategoryKind::Testbenches),
+            (Vec::new(), "test_top.py".to_owned(), true)
+        );
     }
 }

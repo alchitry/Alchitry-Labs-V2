@@ -6,6 +6,7 @@ use std::{
 };
 
 use alchitry_boards::Board;
+use alchitry_project::SOURCE_DIR;
 use alchitry_toolchain::{Platform, Profile, Tool, Toolchain, require, supported_profiles};
 
 use crate::{BuildError, PreparedBuild, board_bin_path, freshness::build_meta_path, process};
@@ -291,10 +292,11 @@ fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
 }
 
 fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
-    let mut script = format!("read_slang -top {top} -I source");
+    let mut script = format!("read_slang -top {top} -I {SOURCE_DIR}");
     for input in inputs {
         script.push(' ');
-        script.push_str("source/");
+        script.push_str(SOURCE_DIR);
+        script.push('/');
         script.push_str(&yosys_escape(
             &input.file_name().unwrap_or_default().to_string_lossy(),
         ));

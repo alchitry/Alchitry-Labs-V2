@@ -9,9 +9,9 @@ use alchitry_boards::{Board, FpgaFamily};
 use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
-    Language, ModuleDeclaration, NewFileKind, add_project_components, create_project_file,
-    delete_project_file, module_declarations, python_testbench_template, rename_project_file,
-    save_project_as,
+    CORES_DIR, Language, ModuleDeclaration, NewFileKind, add_project_components,
+    create_project_file, delete_project_file, module_declarations, python_testbench_template,
+    rename_project_file, save_project_as,
 };
 use gpui_kit::{Context, Focusable as _, Size, Window, px};
 use rfd::AsyncFileDialog;
@@ -181,8 +181,8 @@ impl WorkspaceShell {
         self.settings_store.set_workspace(workspace);
         let cores_dir = project_path
             .parent()
-            .map(|parent| parent.join("cores"))
-            .unwrap_or_else(|| PathBuf::from("cores"));
+            .map(|parent| parent.join(CORES_DIR))
+            .unwrap_or_else(|| PathBuf::from(CORES_DIR));
         let needs_initial_ip = board.family() == FpgaFamily::Artix7
             && (template.requires_mig || cores_dir.join("initial.tcl").is_file());
         if needs_initial_ip && self.active_job.is_none() {
@@ -912,12 +912,7 @@ fn check_new_file_board_compatibility(
 }
 
 fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
-    let folder = match kind {
-        NewFileKind::Lucid | NewFileKind::SystemVerilog => "source",
-        NewFileKind::Acf | NewFileKind::Xdc | NewFileKind::Pcf | NewFileKind::Sdc => "constraints",
-        NewFileKind::PythonTest => "tests",
-    };
-    Path::new(folder).join(name)
+    Path::new(kind.default_folder()).join(name)
 }
 
 pub(crate) fn module_names_in_document(document: &DocumentModel) -> Vec<String> {
@@ -1009,19 +1004,19 @@ mod tests {
         );
         assert_eq!(
             project_relative_file_path(NewFileKind::Acf, "board.acf"),
-            Path::new("constraints/board.acf")
+            Path::new("constraint/board.acf")
         );
         assert_eq!(
             project_relative_file_path(NewFileKind::Xdc, "board.xdc"),
-            Path::new("constraints/board.xdc")
+            Path::new("constraint/board.xdc")
         );
         assert_eq!(
             project_relative_file_path(NewFileKind::Pcf, "board.pcf"),
-            Path::new("constraints/board.pcf")
+            Path::new("constraint/board.pcf")
         );
         assert_eq!(
             project_relative_file_path(NewFileKind::Sdc, "timing.sdc"),
-            Path::new("constraints/timing.sdc")
+            Path::new("constraint/timing.sdc")
         );
         assert_eq!(
             project_relative_file_path(NewFileKind::PythonTest, "test.py"),

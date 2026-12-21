@@ -7,7 +7,7 @@ use std::{
 
 use alchitry_build::{Artix7Backend, BuildConfig, Ice40Backend, build as build_project};
 use alchitry_library::ComponentLibrary;
-use alchitry_project::Workspace;
+use alchitry_project::{SOURCE_DIR, Workspace};
 
 use super::{has_error_diagnostics, print_project_diagnostics};
 use crate::cli::{
@@ -95,7 +95,7 @@ pub(crate) fn run_translate(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("build")
-            .join("source")
+            .join(SOURCE_DIR)
     });
     fs::create_dir_all(&directory)?;
     for file in &translation.files {

@@ -8,7 +8,7 @@ use std::{
 use alchitry_boards::FpgaFamily;
 use alchitry_constraints::{to_pcf, to_sdc, to_xdc};
 use alchitry_diagnostics::Severity;
-use alchitry_project::{Language, Workspace};
+use alchitry_project::{CONSTRAINT_DIR, CORES_DIR, Language, SOURCE_DIR, Workspace};
 
 use crate::{BuildError, PreparedBuild, StageTarget, StagedSources, scripts};
 
@@ -41,12 +41,12 @@ pub(crate) fn prepare(
         .map(|module| module.sv_module.clone())
         .unwrap_or_else(|| top.clone());
     let source_directory = staged.source_directory;
-    let constraint_directory = directory.join("constraint");
+    let constraint_directory = directory.join(CONSTRAINT_DIR);
     reset_directory(&constraint_directory)?;
     let mut source_list = staged.sources;
 
     let mut xci_files = Vec::new();
-    let cores_directory = directory.join("cores");
+    let cores_directory = directory.join(CORES_DIR);
     if cores_directory.exists() {
         fs::remove_dir_all(&cores_directory)?;
     }
@@ -162,7 +162,7 @@ pub fn stage_sources(
     }
 
     let directory = directory.as_ref();
-    let source_directory = directory.join("source");
+    let source_directory = directory.join(SOURCE_DIR);
     reset_directory(&source_directory)?;
     let mut sources = Vec::new();
     for file in &inputs.source_files {

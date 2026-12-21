@@ -226,6 +226,11 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
                     .try_find("project-folder-group:Sources/Components")
                     .is_some()
             );
+            assert!(
+                window
+                    .try_find("project-folder-group:Constraints/Components")
+                    .is_some()
+            );
             // The Components section starts collapsed, hiding its component files.
             assert!(
                 shell
@@ -233,6 +238,13 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
                     .project_panel
                     .read(cx)
                     .is_folder_collapsed("group:Sources/Components")
+            );
+            assert!(
+                shell
+                    .read(cx)
+                    .project_panel
+                    .read(cx)
+                    .is_folder_collapsed("group:Constraints/Components")
             );
             let component_ids: Vec<u32> = shell
                 .read(cx)
@@ -574,4 +586,56 @@ fn delete_project_file_uses_alchitry_confirmation_dialog(cx: &mut TestAppContext
                 .all(|doc| doc.path != helper_path)
         );
     });
+}
+
+#[gpui_kit::test]
+fn project_tree_constraint_components_omit_redundant_constraints_folder(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let alchitry_acf_id = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|doc| {
+                doc.path
+                    .to_string_lossy()
+                    .ends_with("Constraints/alchitry.acf")
+            })
+            .expect("expected template project to include Constraints/alchitry.acf")
+            .id;
+
+        assert!(
+            window
+                .try_find(format!("project-file-{}", alchitry_acf_id.0))
+                .is_none(),
+            "component constraint should be hidden while Constraints/Components is collapsed"
+        );
+
+        window.click("project-folder-group:Constraints/Components", cx);
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .try_find("project-folder-group:Constraints/Components/Constraints")
+                .is_none(),
+            "redundant Constraints subfolder should not exist under Constraints/Components"
+        );
+        assert!(
+            window
+                .try_find(format!("project-file-{}", alchitry_acf_id.0))
+                .is_some(),
+            "alchitry.acf should appear directly under Constraints/Components"
+        );
+    })
+    .unwrap();
 }
