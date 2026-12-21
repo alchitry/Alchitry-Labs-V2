@@ -1,0 +1,233 @@
+use std::{collections::BTreeMap, path::PathBuf};
+
+use alchitry_build::{
+    Artix7Backend, BuildConfig, Ice40Backend, resolve_icecube_paths, resolve_vivado_executable,
+};
+use serde::{Deserialize, Serialize};
+
+use super::validation::clean_path;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ToolSettings {
+    #[serde(default)]
+    pub theme: ThemeMode,
+    pub vivado_path: Option<PathBuf>,
+    pub icecube_path: Option<PathBuf>,
+    pub icecube_license: Option<PathBuf>,
+    #[serde(default)]
+    pub cu_open_source_build: bool,
+    #[serde(default)]
+    pub au_pt_open_source_build: bool,
+    pub last_project: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
+    pub editor_line_wrap: bool,
+    pub build_log_line_wrap: bool,
+    pub editor_scrollbar: ScrollbarStyle,
+    pub build_log_scrollbar: ScrollbarStyle,
+    #[serde(default)]
+    pub layout: WorkspaceLayout,
+    #[serde(default)]
+    pub editor_layouts: BTreeMap<PathBuf, EditorLayout>,
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, Option<String>>,
+}
+
+impl Default for ToolSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            vivado_path: None,
+            icecube_path: None,
+            icecube_license: None,
+            cu_open_source_build: false,
+            au_pt_open_source_build: false,
+            last_project: None,
+            workspace: None,
+            editor_line_wrap: false,
+            build_log_line_wrap: true,
+            editor_scrollbar: ScrollbarStyle::Minimap,
+            build_log_scrollbar: ScrollbarStyle::Minimap,
+            layout: WorkspaceLayout::default(),
+            editor_layouts: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SavedWindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedWindowBounds {
+    pub mode: SavedWindowMode,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for SavedWindowBounds {
+    fn default() -> Self {
+        Self {
+            mode: SavedWindowMode::Windowed,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct WorkspaceLayout {
+    pub window: Option<SavedWindowBounds>,
+    pub project_panel_width: Option<f32>,
+    pub output_panel_height: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SavedPaneAxis {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SavedPane {
+    Split {
+        #[serde(default)]
+        axis: SavedPaneAxis,
+        #[serde(default)]
+        children: Vec<SavedPaneChild>,
+    },
+    Tabs {
+        #[serde(default)]
+        tabs: Vec<SavedTab>,
+        #[serde(default)]
+        active: usize,
+    },
+}
+
+impl Default for SavedPane {
+    fn default() -> Self {
+        Self::Tabs {
+            tabs: Vec::new(),
+            active: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SavedPaneChild {
+    pub pane: SavedPane,
+    pub size: Option<f32>,
+}
+
+impl Default for SavedPaneChild {
+    fn default() -> Self {
+        Self {
+            pane: SavedPane::default(),
+            size: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum SavedTab {
+    File {
+        #[serde(default)]
+        path: PathBuf,
+    },
+    SerialTerminal,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct EditorLayout {
+    pub center: SavedPane,
+    pub active_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ScrollbarStyle {
+    Minimal,
+    #[default]
+    Minimap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineWrapTarget {
+    Editor,
+    BuildLog,
+}
+
+impl ToolSettings {
+    pub fn to_build_config(&self) -> BuildConfig {
+        BuildConfig {
+            vivado_path: clean_path(self.vivado_path.as_deref()),
+            icecube_path: clean_path(self.icecube_path.as_deref()),
+            icecube_license: clean_path(self.icecube_license.as_deref()),
+            ice40_backend: if self.cu_open_source_build {
+                Ice40Backend::OpenSource
+            } else {
+                Ice40Backend::IceCube
+            },
+            artix7_backend: if self.au_pt_open_source_build {
+                Artix7Backend::OpenSource
+            } else {
+                Artix7Backend::Vivado
+            },
+            jobs: std::thread::available_parallelism().map_or(1, usize::from),
+        }
+    }
+
+    pub fn validate_for_save(&self) -> Result<(), String> {
+        if !self.au_pt_open_source_build
+            && let Some(vivado) = clean_path(self.vivado_path.as_deref())
+        {
+            resolve_vivado_executable(Some(&vivado)).map_err(|error| error.to_string())?;
+        }
+        if !self.cu_open_source_build {
+            if let Some(icecube) = clean_path(self.icecube_path.as_deref()) {
+                resolve_icecube_paths(Some(&icecube)).map_err(|error| error.to_string())?;
+            }
+            if let Some(license) = clean_path(self.icecube_license.as_deref())
+                && !license.is_file()
+            {
+                return Err(format!(
+                    "iCEcube2 license file was not found at `{}`.",
+                    license.display()
+                ));
+            }
+        }
+        for (id, binding) in &self.shortcuts {
+            if let Some(binding) = binding {
+                crate::workspace::validate_shortcut_string(binding)
+                    .map_err(|error| format!("Invalid shortcut for `{id}`: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+}

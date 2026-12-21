@@ -68,8 +68,7 @@ impl FrameRateMonitor {
         refresh_interval: Option<Duration>,
     ) -> FrameRateSample {
         self.samples.push_back((now, snapshot));
-        while self.samples.len() >= 2
-            && now.saturating_duration_since(self.samples[1].0) >= WINDOW
+        while self.samples.len() >= 2 && now.saturating_duration_since(self.samples[1].0) >= WINDOW
         {
             self.samples.pop_front();
         }

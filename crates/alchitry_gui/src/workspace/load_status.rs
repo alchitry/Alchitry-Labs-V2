@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_interface::LoadStage;
 
-use crate::jobs::{LoadEvent, LoadFailureKind, LoadTarget};
+use crate::services::jobs::{LoadEvent, LoadFailureKind, LoadTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadStageKind {
@@ -431,9 +431,10 @@ fn describe_stage(stage: &LoadStage, target: LoadTarget) -> (String, Option<Stri
                 Some(format_bytes(total)),
             )
         }
-        LoadStage::ErasingFlash { .. } => {
-            ("Erase entire flash".to_owned(), Some("Bulk erase".to_owned()))
-        }
+        LoadStage::ErasingFlash { .. } => (
+            "Erase entire flash".to_owned(),
+            Some("Bulk erase".to_owned()),
+        ),
         LoadStage::ProgrammingFlash { total_bytes } => (
             "Program flash".to_owned(),
             (*total_bytes > 0).then(|| format_bytes(*total_bytes)),
@@ -486,8 +487,10 @@ mod tests {
     use alchitry_boards::Board;
     use alchitry_interface::LoadStage;
 
-    use super::{LoadOutcome, LoadStageKind, LoadUiState, StageStatus, format_bytes, format_flash_id};
-    use crate::jobs::{LoadEvent, LoadFailureKind, LoadTarget};
+    use super::{
+        LoadOutcome, LoadStageKind, LoadUiState, StageStatus, format_bytes, format_flash_id,
+    };
+    use crate::services::jobs::{LoadEvent, LoadFailureKind, LoadTarget};
 
     #[test]
     fn xilinx_flash_stage_progression_marks_previous_done_and_updates_progress() {

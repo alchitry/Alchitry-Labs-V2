@@ -7,7 +7,7 @@ use super::{
     },
     shell::WorkspaceShell,
 };
-use crate::jobs::LoadTarget;
+use crate::services::jobs::LoadTarget;
 use crate::ui::{
     svg_image::{SvgSource, svg_image},
     titlebar_close_button, toolbar_action_button, toolbar_icon_button,

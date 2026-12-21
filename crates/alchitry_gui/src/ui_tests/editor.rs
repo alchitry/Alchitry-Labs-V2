@@ -7,7 +7,7 @@ use gpui_kit::{
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::workspace::code_gutter_style;
+use crate::panels::code_gutter_style;
 
 use super::support::{open_project_for_ui_test, project, workspace};
 

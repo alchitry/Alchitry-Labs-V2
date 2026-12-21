@@ -1,0 +1,430 @@
+use std::{fs, path::PathBuf};
+
+use alchitry_boards::{BOARD_DISPLAY_ORDER, Board};
+use alchitry_library::Template;
+use gpui_kit::{
+    base::{Disableable, StyledExt, TestSupportExt},
+    component::{
+        ActiveTheme,
+        button::{Button, ButtonVariants},
+        input::{InputEvent, InputState},
+        scroll::ScrollableElement,
+    },
+    *,
+};
+use rfd::AsyncFileDialog;
+
+use crate::ui::{
+    PathField, SmoothScrollExt, SmoothScrollHandle, ValidatedInput, dialog_footer, selectable_card,
+    smooth_vertical_scroll_region,
+};
+
+use crate::workspace::WorkspaceShell;
+
+fn project_name_error(name: &str, workspace_text: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("Enter a project name.".to_owned());
+    }
+    if alchitry_library::validate_project_name(name).is_err() {
+        return Some(format!("'{name}' isn't a valid project name."));
+    }
+    let workspace = workspace_text.trim();
+    if !workspace.is_empty() && fs::symlink_metadata(PathBuf::from(workspace).join(name)).is_ok() {
+        return Some(format!(
+            "A folder named '{name}' already exists in this workspace."
+        ));
+    }
+    None
+}
+
+pub(crate) struct NewProjectDialog {
+    shell: WeakEntity<WorkspaceShell>,
+    main_window: AnyWindowHandle,
+    templates: Vec<Template>,
+    selected_template: Option<usize>,
+    selected_board: Board,
+    scroll: SmoothScrollHandle,
+    template_scroll: SmoothScrollHandle,
+    name_input: Entity<InputState>,
+    workspace_input: Entity<InputState>,
+    auto_name: String,
+    name_error: Option<String>,
+    error: Option<String>,
+    browse_pending: bool,
+    _name_subscription: Subscription,
+    _workspace_subscription: Subscription,
+}
+
+impl NewProjectDialog {
+    pub(crate) fn new(
+        shell: WeakEntity<WorkspaceShell>,
+        main_window: AnyWindowHandle,
+        templates: Vec<Template>,
+        workspace: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected_board = BOARD_DISPLAY_ORDER
+            .into_iter()
+            .find(|board| {
+                templates
+                    .iter()
+                    .any(|template| template.compatible_boards.contains(board))
+            })
+            .unwrap_or(BOARD_DISPLAY_ORDER[0]);
+        let selected_template = templates
+            .iter()
+            .position(|template| template.compatible_boards.contains(&selected_board));
+        let auto_name = selected_template
+            .and_then(|index| templates.get(index))
+            .map(|template| template.name.clone())
+            .unwrap_or_default();
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        if !auto_name.is_empty() {
+            name_input.update(cx, |input, cx| {
+                input.set_value(auto_name.clone(), window, cx);
+            });
+        }
+        let workspace_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Workspace folder"));
+        workspace_input.update(cx, |input, cx| {
+            input.set_value(workspace.display().to_string(), window, cx);
+        });
+        let name_subscription = cx.subscribe_in(
+            &name_input,
+            window,
+            |_, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let dialog_entity = cx.entity().downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = dialog_entity.update(cx, |dialog, cx| dialog.validate_name(cx));
+                    });
+                }
+            },
+        );
+        let workspace_subscription = cx.subscribe_in(
+            &workspace_input,
+            window,
+            |_, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let dialog_entity = cx.entity().downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = dialog_entity.update(cx, |dialog, cx| dialog.validate_name(cx));
+                    });
+                }
+            },
+        );
+        let dialog = Self {
+            shell,
+            main_window,
+            templates,
+            selected_template,
+            selected_board,
+            scroll: SmoothScrollHandle::default(),
+            template_scroll: SmoothScrollHandle::default(),
+            name_input,
+            workspace_input,
+            auto_name,
+            name_error: None,
+            error: None,
+            browse_pending: false,
+            _name_subscription: name_subscription,
+            _workspace_subscription: workspace_subscription,
+        };
+        let dialog_entity = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            let _ = dialog_entity.update(cx, |dialog, cx| dialog.validate_name(cx));
+        });
+        dialog
+    }
+
+    fn validate_name(&mut self, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value().to_string();
+        let workspace = self.workspace_input.read(cx).value().to_string();
+        let error = project_name_error(&name, &workspace);
+        if self.name_error != error {
+            self.name_error = error;
+            cx.notify();
+        }
+    }
+
+    fn update_auto_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_name = self.name_input.read(cx).value().to_string();
+        if current_name != self.auto_name {
+            return;
+        }
+        let next_name = self
+            .selected_template
+            .and_then(|index| self.templates.get(index))
+            .map(|template| template.name.clone())
+            .unwrap_or_default();
+        self.name_input.update(cx, |input, cx| {
+            input.set_value(next_name.clone(), window, cx);
+        });
+        self.auto_name = next_name;
+    }
+
+    fn select_template(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .templates
+            .get(index)
+            .is_none_or(|template| !template.compatible_boards.contains(&self.selected_board))
+        {
+            return;
+        }
+        self.selected_template = Some(index);
+        self.update_auto_name(window, cx);
+        self.error = None;
+        cx.notify();
+    }
+
+    fn select_board(&mut self, board: Board, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_board = board;
+        if self
+            .selected_template
+            .and_then(|index| self.templates.get(index))
+            .is_none_or(|template| !template.compatible_boards.contains(&board))
+        {
+            self.selected_template = self
+                .templates
+                .iter()
+                .position(|template| template.compatible_boards.contains(&board));
+            self.update_auto_name(window, cx);
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    fn choose_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browse_pending {
+            return;
+        }
+        self.browse_pending = true;
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let parent = AsyncFileDialog::new()
+                .set_title("Choose project destination")
+                .pick_folder()
+                .await
+                .map(|folder| folder.path().to_path_buf());
+            let _ = this.update_in(cx, |dialog, window, cx| {
+                dialog.browse_pending = false;
+                if let Some(parent) = parent {
+                    dialog.workspace_input.update(cx, |input, cx| {
+                        input.set_value(parent.display().to_string(), window, cx);
+                    });
+                    dialog.error = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value().to_string();
+        let workspace_text = self.workspace_input.read(cx).value().to_string();
+        if let Some(error) = project_name_error(&name, &workspace_text) {
+            self.name_error = Some(error);
+            cx.notify();
+            return;
+        }
+        self.name_error = None;
+        let workspace = PathBuf::from(workspace_text.trim());
+        if workspace.as_os_str().is_empty() {
+            self.error = Some("Choose a workspace folder first.".to_owned());
+            cx.notify();
+            return;
+        }
+        if !workspace.is_dir() {
+            self.error = Some("Choose an existing workspace folder.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(template) = self
+            .selected_template
+            .and_then(|index| self.templates.get(index))
+            .filter(|template| template.compatible_boards.contains(&self.selected_board))
+            .cloned()
+        else {
+            self.error = Some("Select a compatible project template.".to_owned());
+            cx.notify();
+            return;
+        };
+        let board = self.selected_board;
+
+        let result = self.main_window.update(cx, |_, main_window, cx| {
+            self.shell.update(cx, |shell, cx| {
+                shell.create_project_from_template(
+                    template,
+                    name,
+                    board,
+                    workspace,
+                    main_window,
+                    cx,
+                )
+            })
+        });
+        match result {
+            Ok(Ok(Ok(()))) => window.remove_window(),
+            Ok(Ok(Err(error))) => self.error = Some(error),
+            Ok(Err(error)) => self.error = Some(error.to_string()),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for NewProjectDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut board_rows = div().flex().flex_col().gap_2();
+        for (row_index, row_boards) in BOARD_DISPLAY_ORDER.chunks(4).enumerate() {
+            // Rows wrap so narrow windows stack the board buttons instead of clipping them.
+            let mut row = div().flex().flex_wrap().gap_2();
+            for (column_index, board) in row_boards.iter().copied().enumerate() {
+                let index = row_index * 4 + column_index;
+                let mut button =
+                    Button::new(format!("new-project-board-{index}")).label(board.name());
+                button = if board == self.selected_board {
+                    // Match the outline border so selecting a board never changes the row width.
+                    button.primary().border_1().border_color(cx.theme().primary)
+                } else {
+                    button.outline()
+                };
+                row =
+                    row.child(button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_board(board, window, cx)
+                    })));
+            }
+            board_rows = board_rows.child(row);
+        }
+
+        let mut template_list = div()
+            .id("new-project-templates")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .left_0()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis();
+        let mut template_count = 0;
+        for (index, template) in self.templates.iter().enumerate() {
+            if !template.compatible_boards.contains(&self.selected_board) {
+                continue;
+            }
+            template_count += 1;
+            let selected = self.selected_template == Some(index);
+            let row = selectable_card(format!("new-project-template-{index}"), selected, cx)
+                .test_support()
+                .aria_label(template.name.clone())
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.select_template(index, window, cx)),
+                );
+            template_list = template_list.child(
+                row.child(div().text_sm().font_medium().child(template.name.clone()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(template.description.clone()),
+                    ),
+            );
+        }
+        if template_count == 0 {
+            template_list = template_list.child(
+                div()
+                    .p_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No templates for this board"),
+            );
+        }
+        let template_list = div()
+            .id("new-project-template-region")
+            .test_support()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .flex_basis(px(240.))
+            .min_h(px(160.))
+            .relative()
+            .overflow_hidden()
+            .child(template_list.smooth_scroll(&self.template_scroll))
+            .vertical_scrollbar(self.template_scroll.scroll_handle());
+
+        let has_name_error = self.name_error.is_some();
+        // The error only takes up space while it is shown.
+        let name_group = ValidatedInput::new("new-project-name-input", &self.name_input)
+            .error(self.name_error.clone())
+            .error_id("new-project-name-error")
+            .render(cx);
+        let workspace_field = PathField::new("new-project-workspace-input", &self.workspace_input)
+            .browse_button(
+                "choose-destination",
+                self.browse_pending,
+                cx.listener(|this, _, window, cx| this.choose_destination(window, cx)),
+            )
+            .render(cx);
+        let form = div()
+            .min_h_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_6()
+            .child(div().text_xl().font_semibold().child("Create a project"))
+            .child(div().text_sm().child("Project name"))
+            .child(name_group)
+            .child(div().text_sm().child("Workspace"))
+            .child(workspace_field)
+            .child(div().text_sm().child("Board"))
+            .child(board_rows)
+            .child(div().text_sm().child("Template"))
+            .child(template_list);
+        let mut footer_message = div().flex_1().min_w_0();
+        if let Some(error) = &self.error {
+            footer_message = footer_message.child(
+                div()
+                    .id("new-project-error")
+                    .test_support()
+                    .aria_label(error.clone())
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                smooth_vertical_scroll_region(
+                    "new-project-scroll-region",
+                    "new-project-form-scroll",
+                    &self.scroll,
+                    form,
+                )
+                .flex_1()
+                .min_h_0(),
+            )
+            .child(
+                dialog_footer(cx)
+                    .child(footer_message)
+                    .child(
+                        Button::new("cancel-create")
+                            .outline()
+                            .label("Cancel")
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+                    .child(
+                        Button::new("create-project")
+                            .primary()
+                            .label("Create")
+                            .disabled(has_name_error)
+                            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+                    ),
+            )
+    }
+}

@@ -1,0 +1,515 @@
+mod build;
+mod ip;
+mod load;
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+};
+
+use alchitry_boards::Board;
+use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary};
+use alchitry_interface::LoadStage;
+
+use build::{run_build, run_simulation};
+use ip::{
+    run_ip_regeneration, run_mig_generation, run_template_ip_initialization, run_vivado_ip_catalog,
+};
+use load::run_load;
+
+#[derive(Clone)]
+pub(crate) struct JobControl {
+    pub id: u64,
+    pub(super) cancelled: Arc<AtomicBool>,
+}
+
+impl JobControl {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) struct JobHandle {
+    pub control: JobControl,
+    pub events: async_channel::Receiver<JobEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadFailureKind {
+    NoBoard,
+    MissingBitstream,
+    UnsupportedRam,
+    NoBoardSelected,
+    Hardware,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LoadEvent {
+    Started {
+        board: Option<Board>,
+        target: LoadTarget,
+        file_name: Option<String>,
+        total_bytes: Option<u64>,
+    },
+    Stage(LoadStage),
+    Progress {
+        current: u64,
+        total: u64,
+    },
+    FlashId(u32),
+    Warning(String),
+    LogLine(String),
+    Succeeded {
+        message: String,
+    },
+    Failed {
+        kind: LoadFailureKind,
+        title: String,
+        summary: String,
+        detail: Option<String>,
+    },
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum JobEvent {
+    Output(String),
+    Load(LoadEvent),
+    TestReport(alchitry_sim::TestReport),
+    BuildReport {
+        timing: Option<TimingSummary>,
+        utilization: Option<UtilizationSummary>,
+    },
+    Finished {
+        message: String,
+        success: bool,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+enum JobKind {
+    Build(BuildConfig),
+    Load(LoadTarget),
+    Simulation,
+    RegenerateIpCores {
+        board: Board,
+        cores_dir: PathBuf,
+        xci_files: Vec<PathBuf>,
+        vivado_path: Option<PathBuf>,
+    },
+    VivadoIpCatalog {
+        board: Board,
+        cores_dir: PathBuf,
+        vivado_path: Option<PathBuf>,
+    },
+    GenerateMigCore {
+        board: Board,
+        cores_dir: PathBuf,
+        vivado_path: Option<PathBuf>,
+    },
+    InitializeTemplateIpCores {
+        board: Board,
+        cores_dir: PathBuf,
+        requires_mig: bool,
+        vivado_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadTarget {
+    Ram,
+    Flash,
+    Erase,
+}
+
+impl JobHandle {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (async_channel::Sender<JobEvent>, Self) {
+        let (sender, events) = async_channel::unbounded();
+        let control = JobControl {
+            id: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        (sender, Self { control, events })
+    }
+
+    pub fn build(project: PathBuf, config: BuildConfig) -> Self {
+        Self::start(project, JobKind::Build(config))
+    }
+
+    pub fn simulation(project: PathBuf) -> Self {
+        Self::start(project, JobKind::Simulation)
+    }
+
+    pub fn load(project: PathBuf, target: LoadTarget) -> Self {
+        Self::start(project, JobKind::Load(target))
+    }
+
+    pub fn regenerate_ip_cores(
+        project: PathBuf,
+        board: Board,
+        cores_dir: PathBuf,
+        xci_files: Vec<PathBuf>,
+        vivado_path: Option<PathBuf>,
+    ) -> Self {
+        Self::start(
+            project,
+            JobKind::RegenerateIpCores {
+                board,
+                cores_dir,
+                xci_files,
+                vivado_path,
+            },
+        )
+    }
+
+    pub fn open_ip_catalog(
+        project: PathBuf,
+        board: Board,
+        cores_dir: PathBuf,
+        vivado_path: Option<PathBuf>,
+    ) -> Self {
+        Self::start(
+            project,
+            JobKind::VivadoIpCatalog {
+                board,
+                cores_dir,
+                vivado_path,
+            },
+        )
+    }
+
+    pub fn generate_mig_core(
+        project: PathBuf,
+        board: Board,
+        cores_dir: PathBuf,
+        vivado_path: Option<PathBuf>,
+    ) -> Self {
+        Self::start(
+            project,
+            JobKind::GenerateMigCore {
+                board,
+                cores_dir,
+                vivado_path,
+            },
+        )
+    }
+
+    pub fn initialize_template_ip_cores(
+        project: PathBuf,
+        board: Board,
+        cores_dir: PathBuf,
+        requires_mig: bool,
+        vivado_path: Option<PathBuf>,
+    ) -> Self {
+        Self::start(
+            project,
+            JobKind::InitializeTemplateIpCores {
+                board,
+                cores_dir,
+                requires_mig,
+                vivado_path,
+            },
+        )
+    }
+
+    fn start(project: PathBuf, kind: JobKind) -> Self {
+        static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+        let control = JobControl {
+            id: NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let (sender, events) = async_channel::unbounded();
+        let worker_control = control.clone();
+        thread::Builder::new()
+            .name("alchitry-project-job".to_owned())
+            .spawn(move || {
+                if worker_control.cancelled.load(Ordering::Acquire) {
+                    let _ = sender.send_blocking(JobEvent::Cancelled);
+                    return;
+                }
+                match kind {
+                    JobKind::Build(config) => {
+                        run_build(&project, &config, &worker_control.cancelled, &sender)
+                    }
+                    JobKind::Load(target) => {
+                        run_load(&project, target, &worker_control.cancelled, &sender)
+                    }
+                    JobKind::Simulation => {
+                        run_simulation(&project, &worker_control.cancelled, &sender)
+                    }
+                    JobKind::RegenerateIpCores {
+                        board,
+                        cores_dir,
+                        xci_files,
+                        vivado_path,
+                    } => run_ip_regeneration(
+                        &project,
+                        board,
+                        &cores_dir,
+                        &xci_files,
+                        vivado_path.as_deref(),
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
+                    JobKind::VivadoIpCatalog {
+                        board,
+                        cores_dir,
+                        vivado_path,
+                    } => run_vivado_ip_catalog(
+                        &project,
+                        board,
+                        &cores_dir,
+                        vivado_path.as_deref(),
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
+                    JobKind::GenerateMigCore {
+                        board,
+                        cores_dir,
+                        vivado_path,
+                    } => run_mig_generation(
+                        &project,
+                        board,
+                        &cores_dir,
+                        vivado_path.as_deref(),
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
+                    JobKind::InitializeTemplateIpCores {
+                        board,
+                        cores_dir,
+                        requires_mig,
+                        vivado_path,
+                    } => run_template_ip_initialization(
+                        &project,
+                        board,
+                        &cores_dir,
+                        requires_mig,
+                        vivado_path.as_deref(),
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
+                }
+            })
+            .expect("start project job worker");
+        Self { control, events }
+    }
+}
+
+pub(super) fn finish_job(
+    result: Result<String, String>,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) {
+    match result {
+        Ok(message) => {
+            let _ = events.send_blocking(JobEvent::Finished {
+                message,
+                success: true,
+            });
+        }
+        Err(_) if cancelled.load(Ordering::Acquire) => {
+            let _ = events.send_blocking(JobEvent::Cancelled);
+        }
+        Err(error) => {
+            let _ = events.send_blocking(JobEvent::Failed(error));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use alchitry_build::BuildConfig;
+    use alchitry_library::{create_project, list_templates};
+
+    use alchitry_boards::Board;
+
+    use super::{JobEvent, JobHandle, LoadTarget};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-gui-load-job-test-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn create_cu_project(root: &Path) -> PathBuf {
+        let template = list_templates()
+            .unwrap()
+            .into_iter()
+            .find(|template| template.compatible_boards.contains(&Board::Cu))
+            .expect("a project template compatible with the Cu board");
+        create_project(&template.id, "LoadJobTest", Board::Cu, root.join("project")).unwrap()
+    }
+
+    fn terminal_event(job: JobHandle) -> JobEvent {
+        while let Ok(event) = job.events.recv_blocking() {
+            if matches!(
+                event,
+                JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
+            ) {
+                return event;
+            }
+        }
+        panic!("job ended without a terminal event");
+    }
+
+    #[test]
+    fn build_job_reports_missing_project_and_cancel_control_is_shared() {
+        let project = std::env::temp_dir().join(format!(
+            "alchitry-gui-missing-job-{}.alp",
+            std::process::id()
+        ));
+        assert!(!project.exists());
+        let job = JobHandle::build(project, BuildConfig::default());
+        let control = job.control.clone();
+        control.cancel();
+        assert!(control.cancelled.load(Ordering::Acquire));
+        assert!(matches!(
+            job.events.recv_blocking(),
+            Ok(JobEvent::Cancelled | JobEvent::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn simulation_job_reports_project_open_errors_as_events() {
+        let project = PathBuf::from("/path/that/does/not/exist/alchitry-gui-job.alp");
+        let job = JobHandle::simulation(project);
+        assert!(matches!(
+            job.events.recv_blocking(),
+            Ok(JobEvent::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn load_job_reports_missing_project_as_failed() {
+        let temp = TestDirectory::new();
+        let job = JobHandle::load(temp.0.join("missing.alp"), LoadTarget::Flash);
+        assert!(matches!(terminal_event(job), JobEvent::Failed(_)));
+    }
+
+    #[test]
+    fn load_job_without_bitstream_suggests_building_first() {
+        let temp = TestDirectory::new();
+        let project = create_cu_project(&temp.0);
+        let job = JobHandle::load(project, LoadTarget::Flash);
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected a failed load job");
+        };
+        assert!(
+            error.contains("Build the project first"),
+            "error was: {error}"
+        );
+    }
+
+    #[test]
+    fn cu_ram_load_is_rejected_with_flash_guidance_before_hardware_access() {
+        let temp = TestDirectory::new();
+        let project = create_cu_project(&temp.0);
+        let bin_path =
+            alchitry_build::board_bin_path(project.parent().unwrap().join("build"), Board::Cu);
+        fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+        fs::write(&bin_path, b"dummy bitstream").unwrap();
+
+        let job = JobHandle::load(project, LoadTarget::Ram);
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected a failed load job");
+        };
+        assert!(error.contains("flash"), "error was: {error}");
+    }
+
+    #[test]
+    fn load_job_reports_project_without_board() {
+        let temp = TestDirectory::new();
+        let project = create_cu_project(&temp.0);
+        let mut contents: serde_json::Value =
+            serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+        contents["project"].as_object_mut().unwrap().remove("board");
+        fs::write(&project, serde_json::to_vec_pretty(&contents).unwrap()).unwrap();
+
+        let job = JobHandle::load(project, LoadTarget::Erase);
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected a failed load job");
+        };
+        assert!(
+            error.contains("board must be selected"),
+            "error was: {error}"
+        );
+    }
+
+    #[test]
+    fn build_job_uses_configured_tool_path_and_reports_actionable_missing_tool_error() {
+        use alchitry_library::{create_project, list_templates};
+
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-build-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let template = list_templates()
+            .unwrap()
+            .into_iter()
+            .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
+            .unwrap();
+        let board = template
+            .compatible_boards
+            .iter()
+            .copied()
+            .find(|board| board.family() == alchitry_boards::FpgaFamily::Artix7)
+            .unwrap();
+        let alp = create_project(&template.id, "BuildCfgTest", board, root.join("proj")).unwrap();
+
+        let missing_vivado = root.join("missing-vivado");
+        let config = BuildConfig {
+            vivado_path: Some(missing_vivado.clone()),
+            ..BuildConfig::default()
+        };
+        let job = JobHandle::build(alp, config);
+        let mut events = Vec::new();
+        while let Ok(event) = job.events.recv_blocking() {
+            let terminal = matches!(
+                event,
+                JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
+            );
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        let Some(JobEvent::Failed(error)) = events.last() else {
+            panic!("expected Failed event, got {events:?}");
+        };
+        assert!(error.contains("Vivado"), "error was: {error}");
+        assert!(
+            error.contains(&missing_vivado.display().to_string()),
+            "error was: {error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

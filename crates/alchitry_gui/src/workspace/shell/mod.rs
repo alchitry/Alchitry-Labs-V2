@@ -1,0 +1,540 @@
+mod documents;
+mod layout;
+mod session;
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+
+use alchitry_diagnostics::FileId;
+use alchitry_library::{Template, list_templates};
+use gpui_kit::{
+    component::{
+        ActiveTheme, ResizablePanelEvent, TitleBar,
+        dock::{DockArea, DockEvent, DockLayout, DockSkin, PanelHandle, PanelStyle, panel_handle},
+        input::InputState,
+        resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+
+use crate::{
+    panels::{
+        EditorTabPanel, EmptyEditorPanel, OutputPanel, ProjectPanel, ProjectSummaryPanel,
+        SerialTerminalPanel,
+    },
+    services::{
+        document::DocumentStore,
+        jobs::{JobControl, LoadTarget},
+        settings::{LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode},
+    },
+    ui::{
+        AlchitryDockRenderer, FrameRateMonitor, FrameRateSample, SmoothScrollHandle,
+        TabHoverHandler, modal_backdrop, sash_handle_appearance,
+    },
+    workspace::{SharedWorkspace, load_status::LoadUiState, shortcuts::apply_keybindings},
+};
+
+pub(crate) struct EditorTabEntry {
+    pub(crate) panel: Entity<EditorTabPanel>,
+    pub(super) _document_changed_subscription: Subscription,
+    pub(super) _document_focus_lost_subscription: Subscription,
+}
+
+pub(crate) struct WorkspaceShell {
+    pub(crate) dock_area: Entity<DockArea>,
+    pub(crate) _dock_skin: Rc<DockSkin>,
+    pub(crate) output_dock_area: Entity<DockArea>,
+    pub(crate) _output_dock_skin: Rc<DockSkin>,
+    pub(crate) horizontal_resizable: Entity<ResizableState>,
+    pub(crate) vertical_resizable: Entity<ResizableState>,
+    pub(crate) project_panel: Entity<ProjectPanel>,
+    pub(crate) empty_editor_panel: Entity<EmptyEditorPanel>,
+    pub(crate) editor_panels: Vec<EditorTabEntry>,
+    pub(crate) serial_terminals: Vec<Entity<SerialTerminalPanel>>,
+    pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
+    pub(crate) output_panel: Entity<OutputPanel>,
+    pub(crate) shared: SharedWorkspace,
+    pub(crate) templates: Vec<Template>,
+    pub(crate) rename_target_file: Option<FileId>,
+    pub(crate) rename_input: Entity<InputState>,
+    pub(crate) rename_scroll: SmoothScrollHandle,
+    pub(crate) rename_error: Option<String>,
+    pub(crate) settings_store: SettingsStore,
+    pub(crate) dialog_window: Option<AnyWindowHandle>,
+    pub(crate) dialog_window_pending: bool,
+    pub(crate) template_error: Option<String>,
+    pub(crate) _dock_subscription: Subscription,
+    _horizontal_resize_subscription: Subscription,
+    _vertical_resize_subscription: Subscription,
+    _keystroke_interceptor: Subscription,
+    pub(crate) active_job: Option<JobControl>,
+    pub(crate) active_job_is_build: bool,
+    pub(crate) active_job_is_load: bool,
+    pub(crate) load_status: Option<LoadUiState>,
+    pub(crate) load_animation_task: Option<Task<()>>,
+    pub(crate) pending_load_after_build: Option<LoadTarget>,
+    pub(crate) board_picker_open: bool,
+    pub(crate) load_pill_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) board_pill_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) refresh_project_after_job: bool,
+    pub(crate) external_tool_running: bool,
+    pub(crate) pending_dialog: Option<u64>,
+    pub(crate) next_dialog_id: u64,
+    pub(crate) project_revision: u64,
+    pub(super) autosave_task: Option<Task<()>>,
+    _activation_subscription: Subscription,
+    frame_rate: FrameRateMonitor,
+    pub(crate) displayed_fps: FrameRateSample,
+    pub(super) project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
+}
+
+impl WorkspaceShell {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (templates, template_error) = match list_templates() {
+            Ok(templates) => (templates, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let settings_store = {
+            #[cfg(test)]
+            {
+                SettingsStore::in_memory(Default::default())
+            }
+            #[cfg(not(test))]
+            {
+                SettingsStore::load_default()
+            }
+        };
+        match settings_store.settings().theme {
+            ThemeMode::Dark => crate::theme::LabsTheme::dark().apply(cx),
+            ThemeMode::Light => crate::theme::LabsTheme::light().apply(cx),
+        }
+        apply_keybindings(&settings_store.settings().shortcuts, cx);
+        let shared = SharedWorkspace {
+            session: Rc::new(RefCell::new(None)),
+            documents: Rc::new(RefCell::new(DocumentStore::default())),
+            active_file: Rc::new(RefCell::new(None)),
+            generation: Rc::new(Cell::new(0)),
+            diagnostics: Rc::new(RefCell::new(Vec::new())),
+            status: Rc::new(RefCell::new("Ready".to_owned())),
+            job_output: Rc::new(RefCell::new(Vec::new())),
+            last_build: Rc::new(RefCell::new(None)),
+            editor_line_wrap: Rc::new(Cell::new(settings_store.line_wrap(LineWrapTarget::Editor))),
+            build_log_line_wrap: Rc::new(Cell::new(
+                settings_store.line_wrap(LineWrapTarget::BuildLog),
+            )),
+            editor_scrollbar: Rc::new(Cell::new(
+                settings_store.scrollbar_style(LineWrapTarget::Editor),
+            )),
+            build_log_scrollbar: Rc::new(Cell::new(
+                settings_store.scrollbar_style(LineWrapTarget::BuildLog),
+            )),
+        };
+        let shell_weak = cx.entity().downgrade();
+        let shell_for_keystrokes = shell_weak.clone();
+        let main_window_handle = window.window_handle();
+        let keystroke_interceptor = cx.intercept_keystrokes(move |_, event_window, cx| {
+            if event_window.window_handle().window_id() != main_window_handle.window_id() {
+                return;
+            }
+            let (blocked, dialog_window) = shell_for_keystrokes
+                .update(cx, |shell, _| {
+                    (shell.dialog_modal_blocked(), shell.dialog_window)
+                })
+                .unwrap_or_default();
+            if blocked {
+                cx.stop_propagation();
+                if let Some(dialog_window) = dialog_window {
+                    let _ = dialog_window.update(cx, |_, window, _| window.activate_window());
+                }
+            }
+        });
+        let project_panel =
+            cx.new(|cx| ProjectPanel::new(cx.focus_handle(), shared.clone(), shell_weak.clone()));
+        let empty_editor_panel = cx.new(|cx| EmptyEditorPanel {
+            focus_handle: cx.focus_handle(),
+            shared: shared.clone(),
+        });
+        let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
+        let summary_panel = cx.new(|cx| ProjectSummaryPanel {
+            focus_handle: cx.focus_handle(),
+            shared: shared.clone(),
+            shell: shell_weak,
+            scroll: SmoothScrollHandle::default(),
+        });
+        let tab_hover_handler: TabHoverHandler = Rc::new(|panel, is_hovered, window, cx| {
+            let changed = if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<EditorTabPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<SerialTerminalPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else {
+                return;
+            };
+            if changed {
+                window.refresh();
+            }
+        });
+        let (dock_area, dock_skin) = AlchitryDockRenderer::dock_area_with_tab_hover(
+            "alchitry-editors",
+            Some(1),
+            Some(tab_hover_handler),
+            window,
+            cx,
+        );
+        dock_skin.set_panel_style(PanelStyle::TabBar, cx);
+        dock_skin.set_close_button_visible(false, cx);
+        dock_area.update(cx, |area, cx| {
+            area.set_center(
+                DockLayout::tabs().panel_view(panel_handle(empty_editor_panel.clone()), cx),
+                window,
+                cx,
+            );
+        });
+        let (output_dock_area, output_dock_skin) =
+            AlchitryDockRenderer::dock_area("alchitry-output", Some(1), window, cx);
+        output_dock_skin.set_panel_style(PanelStyle::TabBar, cx);
+        let output_tabs = DockLayout::tabs()
+            .panel_view(panel_handle(summary_panel.clone()), cx)
+            .panel_view(panel_handle(output_panel.clone()), cx);
+        output_dock_area.update(cx, |area, cx| {
+            area.set_locked(true, window, cx);
+            area.set_center(output_tabs, window, cx);
+        });
+        let horizontal_resizable = cx.new(|_| ResizableState::default());
+        let vertical_resizable = cx.new(|_| ResizableState::default());
+        let horizontal_resize_subscription = cx.subscribe_in(
+            &horizontal_resizable,
+            window,
+            |_, _, event: &ResizablePanelEvent, window, cx| {
+                if matches!(event, ResizablePanelEvent::Resized) {
+                    let shell = cx.entity().downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.save_panel_sizes(cx));
+                    });
+                }
+            },
+        );
+        let vertical_resize_subscription = cx.subscribe_in(
+            &vertical_resizable,
+            window,
+            |_, _, event: &ResizablePanelEvent, window, cx| {
+                if matches!(event, ResizablePanelEvent::Resized) {
+                    let shell = cx.entity().downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.save_panel_sizes(cx));
+                    });
+                }
+            },
+        );
+        let dock_subscription =
+            cx.subscribe_in(&dock_area, window, |_, _, event: &DockEvent, window, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    let shell = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.reconcile_dock_layout(window, cx);
+                            shell.save_editor_layout(cx);
+                        });
+                    });
+                }
+            });
+        let activation_subscription = cx.observe_window_activation(window, |shell, window, cx| {
+            shell.observe_window_activation(window, cx);
+        });
+
+        let frame_rate = FrameRateMonitor::new(window, cx);
+        let displayed_fps = frame_rate.current();
+
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut shell = Self {
+            dock_area,
+            _dock_skin: dock_skin,
+            output_dock_area,
+            _output_dock_skin: output_dock_skin,
+            horizontal_resizable,
+            vertical_resizable,
+            project_panel,
+            empty_editor_panel,
+            editor_panels: Vec::new(),
+            serial_terminals: Vec::new(),
+            summary_panel,
+            output_panel,
+            shared,
+            templates,
+            rename_target_file: None,
+            rename_input: cx.new(|cx| InputState::new(window, cx).placeholder("New file name")),
+            rename_scroll: SmoothScrollHandle::default(),
+            rename_error: None,
+            settings_store,
+            dialog_window: None,
+            dialog_window_pending: false,
+            template_error,
+            _dock_subscription: dock_subscription,
+            _keystroke_interceptor: keystroke_interceptor,
+            active_job: None,
+            active_job_is_build: false,
+            active_job_is_load: false,
+            load_status: None,
+            load_animation_task: None,
+            pending_load_after_build: None,
+            board_picker_open: false,
+            load_pill_bounds: Rc::new(Cell::new(Bounds::default())),
+            board_pill_bounds: Rc::new(Cell::new(Bounds::default())),
+            refresh_project_after_job: false,
+            external_tool_running: false,
+            pending_dialog: None,
+            next_dialog_id: 0,
+            project_revision: 0,
+            autosave_task: None,
+            _activation_subscription: activation_subscription,
+            frame_rate,
+            displayed_fps,
+            project_panel_cache_key: None,
+            _horizontal_resize_subscription: horizontal_resize_subscription,
+            _vertical_resize_subscription: vertical_resize_subscription,
+        };
+        let weak_shell = cx.entity().downgrade();
+        let fps_window = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let updated = fps_window.update(cx, |_, window, cx| {
+                    weak_shell.update(cx, |shell, cx| {
+                        let sample = shell.frame_rate.sample(window, cx);
+                        if sample != shell.displayed_fps {
+                            shell.displayed_fps = sample;
+                            cx.notify();
+                        }
+                    })
+                });
+                if !matches!(updated, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        #[cfg(not(test))]
+        {
+            let weak_shell = cx.entity().downgrade();
+            let window_handle = window.window_handle();
+            cx.spawn(async move |_, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let updated = window_handle.update(cx, |_, window, cx| {
+                        weak_shell.update(cx, |shell, cx| {
+                            shell.check_external_changes(window, cx);
+                        })
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(test))]
+        if let Some(last_project) = shell.settings_store.settings().last_project.clone() {
+            shell.open_project_path(last_project, window, cx);
+        }
+        shell
+    }
+
+    pub(super) fn dialog_modal_blocked(&self) -> bool {
+        self.dialog_window.is_some() || self.dialog_window_pending || self.external_tool_running
+    }
+
+    pub(in crate::workspace) fn notify_panels(&self, cx: &mut Context<Self>) {
+        self.project_panel.update(cx, |_, cx| cx.notify());
+        for entry in &self.editor_panels {
+            entry.panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+        }
+        self.empty_editor_panel.update(cx, |_, cx| cx.notify());
+        self.summary_panel.update(cx, |_, cx| cx.notify());
+        self.output_panel.update(cx, |_, cx| cx.notify());
+        for panel in &self.serial_terminals {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
+impl Render for WorkspaceShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cache_key = (
+            *self.shared.active_file.borrow(),
+            self.shared.generation.get(),
+            self.project_revision,
+            self.shared.diagnostics.borrow().len(),
+        );
+        let project_panel_changed = self.project_panel_cache_key != Some(cache_key);
+        self.project_panel_cache_key = Some(cache_key);
+        let project_panel = if project_panel_changed {
+            self.project_panel.clone().into_any_element()
+        } else {
+            self.project_panel
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        };
+        let dock_area = self
+            .dock_area
+            .clone()
+            .cached(StyleRefinement::default().size_full());
+        let output_dock_area = self
+            .output_dock_area
+            .clone()
+            .cached(StyleRefinement::default().size_full());
+        let body = self.render_active_dialog(cx).unwrap_or_else(|| {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    v_resizable("workspace-vertical")
+                        .with_state(&self.vertical_resizable)
+                        .with_handle_appearance(sash_handle_appearance())
+                        .child(
+                            resizable_panel().child(
+                                h_resizable("workspace-horizontal")
+                                    .with_state(&self.horizontal_resizable)
+                                    .with_handle_appearance(sash_handle_appearance())
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(self
+                                                .settings_store
+                                                .settings()
+                                                .layout
+                                                .project_panel_width
+                                                .unwrap_or(260.)))
+                                            .fixed()
+                                            .child(project_panel),
+                                    )
+                                    .child(resizable_panel().child(dock_area)),
+                            ),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(self
+                                    .settings_store
+                                    .settings()
+                                    .layout
+                                    .output_panel_height
+                                    .unwrap_or(220.)))
+                                .child(output_dock_area),
+                        ),
+                )
+                .into_any_element()
+        });
+
+        let (top, right, bottom, left) = match window.window_decorations() {
+            Decorations::Client { tiling } => (
+                if tiling.top { px(0.) } else { px(-1.) },
+                if tiling.right { px(0.) } else { px(-1.) },
+                if tiling.bottom { px(0.) } else { px(-1.) },
+                if tiling.left { px(0.) } else { px(-1.) },
+            ),
+            _ => (px(0.), px(0.), px(0.), px(0.)),
+        };
+        let radii = gpui_kit::component::window_corner_radii(window, cx);
+        let dialog_modal_blocked = self.dialog_modal_blocked();
+        self.bind_actions(
+            div()
+                .absolute()
+                .top(top)
+                .right(right)
+                .bottom(bottom)
+                .left(left)
+                .flex()
+                .flex_col()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .rounded_bl(radii.bottom_left)
+                .rounded_br(radii.bottom_right),
+            cx,
+        )
+        .child(self.render_titlebar(cx))
+        .child(body)
+        .child(self.render_status_bar(window, cx))
+        .when(dialog_modal_blocked, |this| {
+            this.child(modal_backdrop(
+                radii,
+                cx,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(dialog_window) = this.dialog_window {
+                        let _ = dialog_window.update(cx, |_, window, _| window.activate_window());
+                    }
+                }),
+            ))
+        })
+    }
+}
+
+pub(super) fn saved_window_bounds(bounds: WindowBounds) -> SavedWindowBounds {
+    let (mode, bounds) = match bounds {
+        WindowBounds::Windowed(bounds) => (SavedWindowMode::Windowed, bounds),
+        WindowBounds::Maximized(bounds) => (SavedWindowMode::Maximized, bounds),
+        WindowBounds::Fullscreen(bounds) => (SavedWindowMode::Fullscreen, bounds),
+    };
+    SavedWindowBounds {
+        mode,
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
+}
+
+pub(crate) fn run() {
+    application()
+        .with_assets(crate::theme::LabsAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::LabsTheme::dark().apply(cx);
+            let saved_settings = SettingsStore::load_default();
+            apply_keybindings(&saved_settings.settings().shortcuts, cx);
+            let mut window_options = TitleBar::window_options();
+            window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
+            if let Some(saved) = saved_settings.settings().layout.window.clone() {
+                let bounds = Bounds::new(
+                    point(px(saved.x), px(saved.y)),
+                    Size::new(px(saved.width), px(saved.height)),
+                );
+                let visible = cx.displays().iter().any(|display| {
+                    let intersection = bounds.intersect(&display.bounds());
+                    intersection.size.width > px(0.) && intersection.size.height > px(0.)
+                });
+                if saved.width >= 800. && saved.height >= 600. && visible {
+                    window_options.window_bounds = Some(match saved.mode {
+                        SavedWindowMode::Windowed => WindowBounds::Windowed(bounds),
+                        SavedWindowMode::Maximized => WindowBounds::Maximized(bounds),
+                        SavedWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
+                    });
+                }
+            }
+            open_window(window_options, cx, |window, cx| {
+                let shell = cx.new(|cx| WorkspaceShell::new(window, cx));
+                let weak_shell = shell.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak_shell
+                        .update(cx, |shell, cx| shell.request_close(window, cx))
+                        .unwrap_or(true)
+                });
+                shell
+            })
+            .detach_and_log_err(cx);
+        });
+}

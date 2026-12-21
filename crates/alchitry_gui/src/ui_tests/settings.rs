@@ -9,7 +9,7 @@ use super::support::{TestDirectory, open_project_for_ui_test, project, workspace
 
 #[gpui_kit::test]
 fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAppContext) {
-    use crate::settings::SettingsStore;
+    use crate::services::settings::SettingsStore;
 
     let directory = TestDirectory::new();
     let vivado_dir = directory.0.join("Vivado");
@@ -190,10 +190,11 @@ fn last_project_setting_persists_and_clears_invalid_path(cx: &mut TestAppContext
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.settings_store = crate::settings::SettingsStore::load_from(settings_file.clone());
+            shell.settings_store =
+                crate::services::settings::SettingsStore::load_from(settings_file.clone());
             open_project_for_ui_test(shell, project_path.clone(), window, cx);
         });
-        let reloaded = crate::settings::SettingsStore::load_from(settings_file.clone());
+        let reloaded = crate::services::settings::SettingsStore::load_from(settings_file.clone());
         assert_eq!(
             reloaded.settings().last_project.as_ref(),
             Some(&project_path)

@@ -238,7 +238,7 @@ fn install_code_block_highlighter(cx: &mut App) {
             let Some(language) = block.lang() else {
                 return Vec::new();
             };
-            super::highlight_code_block(language.as_ref(), block.code().as_ref())
+            crate::language::highlight_code_block(language.as_ref(), block.code().as_ref())
         })
         .install(cx);
 }

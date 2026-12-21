@@ -6,7 +6,7 @@ use alchitry_project::set_project_board;
 use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
 
 use crate::{
-    jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget},
+    services::jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget},
     workspace::load_status::LoadUiState,
 };
 

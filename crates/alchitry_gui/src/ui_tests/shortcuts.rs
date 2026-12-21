@@ -3,7 +3,7 @@ use gpui_kit::{
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::settings::SettingsStore;
+use crate::services::settings::SettingsStore;
 
 use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 

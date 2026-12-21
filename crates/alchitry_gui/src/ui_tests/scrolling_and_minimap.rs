@@ -7,7 +7,7 @@ use gpui_kit::{
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::settings::{ScrollbarStyle, SettingsStore};
+use crate::services::settings::{ScrollbarStyle, SettingsStore};
 
 use super::support::{open_project_for_ui_test, project, workspace};
 
@@ -372,7 +372,7 @@ fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppC
 #[gpui_kit::test]
 fn line_wrap_toggles_for_editor_and_build_log_and_persists(cx: &mut TestAppContext) {
     use crate::{
-        settings::LineWrapTarget,
+        services::settings::LineWrapTarget,
         workspace::{ToggleBuildLogLineWrap, ToggleEditorLineWrap},
     };
 

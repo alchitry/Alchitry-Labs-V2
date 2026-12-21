@@ -374,7 +374,7 @@ fn theme_unifies_panel_backgrounds_sashes_and_accent_drop_colors(cx: &mut TestAp
         });
 
         // Switch to light theme and confirm unified white panels, 0xcccccc sash, and accent drop target.
-        crate::language::theme::LabsTheme::light().apply(cx);
+        crate::theme::LabsTheme::light().apply(cx);
         window.render_frame(cx);
 
         let theme = cx.theme();

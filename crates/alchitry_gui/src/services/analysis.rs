@@ -1,0 +1,395 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+use alchitry_diagnostics::{Diagnostic, FileId};
+use alchitry_project::{FileRole, Workspace, WorkspaceCompletion, WorkspaceHover};
+use text_size::{TextRange, TextSize};
+
+pub(crate) struct AnalysisController {
+    sender: mpsc::Sender<AnalysisRequest>,
+    events: Option<async_channel::Receiver<AnalysisEvent>>,
+    diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
+    generation: u64,
+    sequence: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) struct AnalysisEvent {
+    pub generation: u64,
+    pub sequence: u64,
+    pub diagnostics: Vec<Diagnostic>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DefinitionTarget {
+    pub path: PathBuf,
+    pub text: String,
+    pub range: TextRange,
+    pub origin_range: Option<TextRange>,
+}
+
+enum AnalysisRequest {
+    Update {
+        file: FileId,
+        path: PathBuf,
+        text: String,
+        role: FileRole,
+        revision: u64,
+        sequence: u64,
+    },
+    Completion {
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+        reply: async_channel::Sender<Result<Vec<WorkspaceCompletion>, String>>,
+    },
+    Hover {
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+        reply: async_channel::Sender<Result<Option<WorkspaceHover>, String>>,
+    },
+    Definition {
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+        reply: async_channel::Sender<Result<Option<DefinitionTarget>, String>>,
+    },
+    Format {
+        file: FileId,
+        revision: u64,
+        reply: async_channel::Sender<Result<String, String>>,
+    },
+}
+
+impl AnalysisController {
+    pub fn new(
+        workspace: Workspace,
+        files: impl IntoIterator<Item = FileId>,
+        initial_diagnostics: Vec<Diagnostic>,
+    ) -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel();
+        let (event_sender, events) = async_channel::unbounded();
+        let diagnostics = Arc::new(Mutex::new(initial_diagnostics));
+        let worker_diagnostics = diagnostics.clone();
+        let sequence = Arc::new(AtomicU64::new(0));
+        let revisions = files.into_iter().map(|file| (file, 0)).collect();
+        thread::Builder::new()
+            .name("alchitry-workspace-analysis".to_owned())
+            .spawn(move || {
+                run_worker(
+                    workspace,
+                    revisions,
+                    receiver,
+                    event_sender,
+                    worker_diagnostics,
+                    generation,
+                );
+            })
+            .expect("start workspace analysis worker");
+        Self {
+            sender,
+            events: Some(events),
+            diagnostics,
+            generation,
+            sequence,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn current_sequence(&self) -> u64 {
+        self.sequence.load(Ordering::Acquire)
+    }
+
+    pub fn take_events(&mut self) -> Option<async_channel::Receiver<AnalysisEvent>> {
+        self.events.take()
+    }
+
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        self.diagnostics
+            .lock()
+            .map(|diagnostics| diagnostics.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn update_document(
+        &self,
+        file: FileId,
+        path: PathBuf,
+        text: String,
+        role: FileRole,
+        revision: u64,
+    ) -> Result<u64, String> {
+        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sender
+            .send(AnalysisRequest::Update {
+                file,
+                path,
+                text,
+                role,
+                revision,
+                sequence,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(sequence)
+    }
+
+    pub fn completions(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Vec<WorkspaceCompletion>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::Completion {
+            file,
+            offset,
+            revision,
+            reply,
+        });
+        receiver
+    }
+
+    pub fn hover(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Option<WorkspaceHover>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::Hover {
+            file,
+            offset,
+            revision,
+            reply,
+        });
+        receiver
+    }
+
+    pub fn definition(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Option<DefinitionTarget>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::Definition {
+            file,
+            offset,
+            revision,
+            reply,
+        });
+        receiver
+    }
+
+    pub fn format(
+        &self,
+        file: FileId,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<String, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::Format {
+            file,
+            revision,
+            reply,
+        });
+        receiver
+    }
+}
+
+fn run_worker(
+    mut workspace: Workspace,
+    mut revisions: HashMap<FileId, u64>,
+    receiver: mpsc::Receiver<AnalysisRequest>,
+    events: async_channel::Sender<AnalysisEvent>,
+    diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
+    generation: u64,
+) {
+    while let Ok(request) = receiver.recv() {
+        match request {
+            AnalysisRequest::Update {
+                file,
+                path,
+                text,
+                role,
+                revision,
+                sequence: request_sequence,
+            } => {
+                if revision <= revisions.get(&file).copied().unwrap_or_default() {
+                    continue;
+                }
+                let result = workspace.upsert_file(path, text, role).map(|updated| {
+                    if updated == file {
+                        revisions.insert(file, revision);
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "workspace changed file identity from {file:?} to {updated:?}"
+                        ))
+                    }
+                });
+                let error = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(error) => Some(error.to_string()),
+                };
+                let latest_diagnostics = workspace.diagnostics();
+                if let Ok(mut current) = diagnostics.lock() {
+                    *current = latest_diagnostics.clone();
+                }
+                let _ = events.send_blocking(AnalysisEvent {
+                    generation,
+                    sequence: request_sequence,
+                    diagnostics: latest_diagnostics,
+                    error,
+                });
+            }
+            AnalysisRequest::Completion {
+                file,
+                offset,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace.completions(file, offset);
+                let _ = reply.send_blocking(Ok(result));
+            }
+            AnalysisRequest::Hover {
+                file,
+                offset,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace.hover(file, offset);
+                let _ = reply.send_blocking(Ok(result));
+            }
+            AnalysisRequest::Definition {
+                file,
+                offset,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let origin_range = workspace
+                    .occurrence_at(file, offset)
+                    .map(|occurrence| occurrence.range);
+                let result = workspace.definition(file, offset).and_then(|definition| {
+                    workspace
+                        .file(definition.file)
+                        .map(|target| DefinitionTarget {
+                            path: target.path.clone(),
+                            text: target.text.clone(),
+                            range: definition.range,
+                            origin_range,
+                        })
+                });
+                let _ = reply.send_blocking(Ok(result));
+            }
+            AnalysisRequest::Format {
+                file,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace.format(file);
+                let _ = reply.send_blocking(result);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use alchitry_project::{FileRole, Workspace};
+    use text_size::TextSize;
+
+    use super::AnalysisController;
+
+    #[test]
+    fn worker_serializes_revisions_answers_queries_and_discards_stale_results() {
+        let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", text, FileRole::Source)
+            .unwrap();
+        let mut controller = AnalysisController::new(workspace, [file], Vec::new());
+        let offset = text.find("ready =").unwrap() + 3;
+
+        let completions = controller
+            .completions(file, TextSize::from(offset as u32), 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(
+            completions
+                .iter()
+                .any(|completion| completion.label == "ready")
+        );
+        let definition = controller
+            .definition(file, TextSize::from(offset as u32), 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(definition.path, PathBuf::from("top.luc"));
+        assert_eq!(
+            &definition.text[u32::from(definition.range.start()) as usize
+                ..u32::from(definition.range.end()) as usize],
+            "ready"
+        );
+
+        let sequence = controller
+            .update_document(
+                file,
+                "top.luc".into(),
+                format!("{text}// changed\n"),
+                FileRole::Source,
+                1,
+            )
+            .unwrap();
+        let event = controller.take_events().unwrap().recv_blocking().unwrap();
+        assert_eq!(event.generation, controller.generation());
+        assert_eq!(event.sequence, sequence);
+
+        assert!(
+            controller
+                .completions(file, TextSize::from(offset as u32), 0)
+                .recv_blocking()
+                .is_err()
+        );
+        assert!(
+            controller
+                .completions(file, TextSize::from(offset as u32), 1)
+                .recv_blocking()
+                .unwrap()
+                .is_ok()
+        );
+    }
+}

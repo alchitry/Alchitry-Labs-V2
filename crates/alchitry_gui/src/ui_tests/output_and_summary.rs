@@ -8,7 +8,7 @@ use gpui_kit::{
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::{project::ProjectSession, workspace::BuildState};
+use crate::{services::project::ProjectSession, workspace::BuildState};
 
 use super::support::{open_project_for_ui_test, project, workspace};
 

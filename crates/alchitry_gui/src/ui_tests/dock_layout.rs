@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    settings::{EditorLayout, SavedPane, SavedTab},
+    services::settings::{EditorLayout, SavedPane, SavedTab},
     workspace::SplitEditorRight,
 };
 

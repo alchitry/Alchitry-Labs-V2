@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use lsp_types::{Position, Range, ShowDocumentParams};
 
-use crate::{language, project::ProjectSession};
+use crate::{language, services::project::ProjectSession};
 
 use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 

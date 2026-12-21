@@ -16,11 +16,7 @@ pub(crate) fn card(cx: &App) -> Div {
 
 /// A selectable bordered card (such as a template or preset choice) that
 /// highlights its border and background when selected.
-pub(crate) fn selectable_card(
-    id: impl Into<ElementId>,
-    selected: bool,
-    cx: &App,
-) -> Stateful<Div> {
+pub(crate) fn selectable_card(id: impl Into<ElementId>, selected: bool, cx: &App) -> Stateful<Div> {
     let mut item = div()
         .id(id)
         .flex()

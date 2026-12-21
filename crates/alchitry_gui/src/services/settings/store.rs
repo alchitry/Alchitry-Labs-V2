@@ -1,0 +1,192 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::schema::{EditorLayout, LineWrapTarget, ScrollbarStyle, ToolSettings, WorkspaceLayout};
+
+#[derive(Clone, Debug)]
+pub(crate) struct SettingsStore {
+    settings: ToolSettings,
+    path: Option<PathBuf>,
+}
+
+impl SettingsStore {
+    pub fn default_path() -> PathBuf {
+        dirs::config_dir()
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("alchitry")
+            .join("gui_settings.json")
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn load_default() -> Self {
+        Self::load_from(Self::default_path())
+    }
+
+    pub fn load_from(path: PathBuf) -> Self {
+        let settings = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<ToolSettings>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            settings,
+            path: Some(path),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn in_memory(settings: ToolSettings) -> Self {
+        Self {
+            settings,
+            path: None,
+        }
+    }
+
+    pub fn settings(&self) -> &ToolSettings {
+        &self.settings
+    }
+
+    pub fn update(&mut self, settings: ToolSettings) -> Result<(), String> {
+        settings.validate_for_save()?;
+        self.write_to_disk(&settings)?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    pub fn set_last_project(&mut self, path: Option<PathBuf>) {
+        let workspace = path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        if self.settings.last_project == path
+            && workspace
+                .as_ref()
+                .is_none_or(|workspace| self.settings.workspace.as_ref() == Some(workspace))
+        {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.last_project = path;
+        if let Some(workspace) = workspace {
+            updated.workspace = Some(workspace);
+        }
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn set_workspace_layout(&mut self, layout: WorkspaceLayout) {
+        if self.settings.layout == layout {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.layout = layout;
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn set_editor_layout(&mut self, project: PathBuf, layout: Option<EditorLayout>) {
+        if self.settings.editor_layouts.get(&project) == layout.as_ref() {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        if let Some(layout) = layout {
+            updated.editor_layouts.insert(project, layout);
+        } else {
+            updated.editor_layouts.remove(&project);
+        }
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn editor_layout(&self, project: &Path) -> Option<&EditorLayout> {
+        self.settings.editor_layouts.get(project)
+    }
+
+    pub fn default_workspace(&self) -> PathBuf {
+        self.settings
+            .workspace
+            .clone()
+            .or_else(|| {
+                self.settings
+                    .last_project
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("alchitry")
+            })
+    }
+
+    pub fn set_workspace(&mut self, workspace: PathBuf) {
+        if self.settings.workspace.as_ref() == Some(&workspace) {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.workspace = Some(workspace);
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn line_wrap(&self, target: LineWrapTarget) -> bool {
+        match target {
+            LineWrapTarget::Editor => self.settings.editor_line_wrap,
+            LineWrapTarget::BuildLog => self.settings.build_log_line_wrap,
+        }
+    }
+
+    pub fn scrollbar_style(&self, target: LineWrapTarget) -> ScrollbarStyle {
+        match target {
+            LineWrapTarget::Editor => self.settings.editor_scrollbar,
+            LineWrapTarget::BuildLog => self.settings.build_log_scrollbar,
+        }
+    }
+
+    /// Persist a line-wrap preference; the in-memory value changes even when the
+    /// settings file cannot be written so the toggle still takes effect.
+    pub fn set_line_wrap(&mut self, target: LineWrapTarget, wrap: bool) -> Result<(), String> {
+        match target {
+            LineWrapTarget::Editor => self.settings.editor_line_wrap = wrap,
+            LineWrapTarget::BuildLog => self.settings.build_log_line_wrap = wrap,
+        }
+        self.write_to_disk(&self.settings)
+    }
+
+    fn write_to_disk(&self, settings: &ToolSettings) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "Could not create settings directory `{}`: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+        let json = serde_json::to_string_pretty(settings)
+            .map_err(|error| format!("Could not serialize settings: {error}"))?;
+        let temp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&temp, json).map_err(|error| {
+            format!(
+                "Could not write settings file `{}`: {error}",
+                path.display()
+            )
+        })?;
+        fs::rename(&temp, path).map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            format!("Could not save settings file `{}`: {error}", path.display())
+        })?;
+        Ok(())
+    }
+}

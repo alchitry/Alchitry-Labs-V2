@@ -5,7 +5,7 @@ use gpui_kit::{
     size, test::TestWindowExt,
 };
 
-use crate::project::ProjectSession;
+use crate::services::project::ProjectSession;
 
 use super::support::{TestDirectory, open_project_for_ui_test, workspace};
 
@@ -368,7 +368,7 @@ fn broken_ip_core_can_be_synced_or_deleted_to_clear_errors(cx: &mut TestAppConte
         .unwrap();
         let project_focus = shell.read(cx).project_panel.read(cx).focus_handle(cx);
         window.focus(&project_focus, cx);
-        window.dispatch_action(Box::new(crate::workspace::SyncIpCores), cx);
+        window.dispatch_action(Box::new(crate::panels::SyncIpCores), cx);
     })
     .unwrap();
     cx.run_until_parked();

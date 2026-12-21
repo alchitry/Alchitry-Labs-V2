@@ -3,7 +3,10 @@ use std::{
     rc::Rc,
 };
 
-use crate::{document::DocumentStore, project::ProjectSession, settings::ScrollbarStyle};
+use crate::{
+    services::document::DocumentStore, services::project::ProjectSession,
+    services::settings::ScrollbarStyle,
+};
 use alchitry_build::{TimingSummary, UtilizationSummary};
 use alchitry_diagnostics::{Diagnostic, FileId};
 

@@ -1,0 +1,362 @@
+mod schema;
+mod store;
+mod validation;
+
+#[cfg(test)]
+pub(crate) use schema::WorkspaceLayout;
+pub(crate) use schema::{
+    EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
+    SavedWindowBounds, SavedWindowMode, ScrollbarStyle, ThemeMode, ToolSettings,
+};
+pub(crate) use store::SettingsStore;
+pub(crate) use validation::{
+    clean_input_path, icecube_license_status, icecube_status, vivado_status,
+};
+
+#[cfg(test)]
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::PathBuf};
+
+    use alchitry_build::{Artix7Backend, Ice40Backend};
+
+    use super::{
+        EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
+        SavedWindowBounds, SavedWindowMode, ScrollbarStyle, SettingsStore, ThemeMode, ToolSettings,
+        WorkspaceLayout,
+    };
+
+    #[test]
+    fn settings_store_round_trips_and_validates_paths() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vivado_dir = root.join("Vivado");
+        let vivado_exe = vivado_dir.join("bin").join(if cfg!(windows) {
+            "vivado.bat"
+        } else {
+            "vivado"
+        });
+        fs::create_dir_all(vivado_exe.parent().unwrap()).unwrap();
+        fs::write(&vivado_exe, "").unwrap();
+
+        let icecube_dir = root.join("iCEcube2");
+        let synpwrap = if cfg!(windows) {
+            icecube_dir.join("sbt_backend/bin/win32/opt/synpwrap/synpwrap.exe")
+        } else {
+            icecube_dir.join("sbt_backend/bin/linux/opt/synpwrap/synpwrap")
+        };
+        fs::create_dir_all(synpwrap.parent().unwrap()).unwrap();
+        fs::write(&synpwrap, "").unwrap();
+        fs::create_dir_all(icecube_dir.join("synpbase")).unwrap();
+
+        let license = root.join("license.dat");
+        fs::write(&license, "FEATURE").unwrap();
+
+        let settings_path = root.join("config").join("gui_settings.json");
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        let saved = ToolSettings {
+            theme: ThemeMode::Light,
+            vivado_path: Some(vivado_dir.clone()),
+            icecube_path: Some(icecube_dir.clone()),
+            icecube_license: Some(license.clone()),
+            cu_open_source_build: true,
+            au_pt_open_source_build: true,
+            last_project: Some(root.join("demo/demo.alp")),
+            workspace: None,
+            editor_line_wrap: true,
+            build_log_line_wrap: false,
+            editor_scrollbar: ScrollbarStyle::Minimal,
+            build_log_scrollbar: ScrollbarStyle::Minimap,
+            layout: WorkspaceLayout {
+                window: Some(SavedWindowBounds {
+                    mode: SavedWindowMode::Maximized,
+                    x: 50.0,
+                    y: 75.0,
+                    width: 1200.0,
+                    height: 800.0,
+                }),
+                project_panel_width: Some(300.0),
+                output_panel_height: Some(240.0),
+            },
+            editor_layouts: BTreeMap::from([(
+                root.join("demo/demo.alp"),
+                EditorLayout {
+                    center: SavedPane::Split {
+                        axis: SavedPaneAxis::Horizontal,
+                        children: vec![
+                            SavedPaneChild {
+                                pane: SavedPane::Tabs {
+                                    tabs: vec![SavedTab::File {
+                                        path: root.join("demo/source/top.luc"),
+                                    }],
+                                    active: 0,
+                                },
+                                size: Some(500.0),
+                            },
+                            SavedPaneChild {
+                                pane: SavedPane::Tabs {
+                                    tabs: vec![SavedTab::SerialTerminal],
+                                    active: 0,
+                                },
+                                size: Some(700.0),
+                            },
+                        ],
+                    },
+                    active_file: Some(root.join("demo/source/top.luc")),
+                },
+            )]),
+            shortcuts: BTreeMap::from([
+                ("build.build_project".to_owned(), Some("f7".to_owned())),
+                ("file.open_project".to_owned(), None),
+            ]),
+        };
+        store.update(saved.clone()).unwrap();
+
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(reloaded.settings(), &saved);
+        let build_config = reloaded.settings().to_build_config();
+        assert_eq!(build_config.vivado_path, Some(vivado_dir));
+        assert_eq!(build_config.icecube_path, Some(icecube_dir));
+        assert_eq!(build_config.icecube_license, Some(license));
+        assert_eq!(build_config.ice40_backend, Ice40Backend::OpenSource);
+        assert_eq!(build_config.artix7_backend, Artix7Backend::OpenSource);
+
+        let invalid = ToolSettings {
+            vivado_path: Some(root.join("does-not-exist")),
+            ..Default::default()
+        };
+        assert!(store.update(invalid).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn line_wrap_preferences_default_and_persist() {
+        let root = std::env::temp_dir().join(format!("alchitry-gui-wrap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let settings_path = root.join("gui_settings.json");
+
+        // Older settings files without wrap fields keep their paths and use defaults.
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &settings_path,
+            r#"{"last_project":"/tmp/demo.alp","tclsh_path":"/usr/bin/tclsh"}"#,
+        )
+        .unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(
+            store.settings().last_project,
+            Some(PathBuf::from("/tmp/demo.alp"))
+        );
+        assert!(!store.line_wrap(LineWrapTarget::Editor));
+        assert!(store.line_wrap(LineWrapTarget::BuildLog));
+        assert!(!store.settings().cu_open_source_build);
+        assert!(!store.settings().au_pt_open_source_build);
+        assert_eq!(store.settings().layout, WorkspaceLayout::default());
+        assert!(store.settings().editor_layouts.is_empty());
+        assert_eq!(
+            store.settings().to_build_config().ice40_backend,
+            Ice40Backend::IceCube
+        );
+        assert_eq!(
+            store.settings().to_build_config().artix7_backend,
+            Artix7Backend::Vivado
+        );
+
+        store.set_line_wrap(LineWrapTarget::Editor, true).unwrap();
+        store
+            .set_line_wrap(LineWrapTarget::BuildLog, false)
+            .unwrap();
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert!(reloaded.line_wrap(LineWrapTarget::Editor));
+        assert!(!reloaded.line_wrap(LineWrapTarget::BuildLog));
+        assert_eq!(
+            reloaded.settings().last_project,
+            Some(PathBuf::from("/tmp/demo.alp"))
+        );
+        assert_eq!(reloaded.settings().theme, ThemeMode::Dark);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_and_editor_layout_setters_persist() {
+        let root = std::env::temp_dir().join(format!("alchitry-gui-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+        let project = root.join("Demo").join("Demo.alp");
+        let layout = WorkspaceLayout {
+            window: Some(SavedWindowBounds {
+                mode: SavedWindowMode::Windowed,
+                x: 25.0,
+                y: 40.0,
+                width: 1100.0,
+                height: 750.0,
+            }),
+            project_panel_width: Some(280.0),
+            output_panel_height: Some(210.0),
+        };
+        let editor_layout = EditorLayout {
+            center: SavedPane::Tabs {
+                tabs: vec![SavedTab::File {
+                    path: root.join("Demo").join("top.luc"),
+                }],
+                active: 0,
+            },
+            active_file: Some(root.join("Demo").join("top.luc")),
+        };
+
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        store.set_workspace_layout(layout.clone());
+        store.set_editor_layout(project.clone(), Some(editor_layout.clone()));
+        let reloaded = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(reloaded.settings().layout, layout);
+        assert_eq!(reloaded.editor_layout(&project), Some(&editor_layout));
+
+        store.set_editor_layout(project.clone(), None);
+        assert!(
+            SettingsStore::load_from(settings_path)
+                .editor_layout(&project)
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_tracks_last_project_and_defaults_for_older_settings() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-workspace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        let workspace = root.join("projects");
+        let project_file = workspace.join("Demo").join("Demo.alp");
+
+        store.set_last_project(Some(project_file.clone()));
+        assert_eq!(store.settings().workspace, Some(workspace.clone()));
+        assert_eq!(store.default_workspace(), workspace);
+        assert_eq!(
+            SettingsStore::load_from(settings_path.clone())
+                .settings()
+                .workspace,
+            Some(root.join("projects"))
+        );
+
+        store.set_workspace(root.join("saved-workspace"));
+        assert_eq!(store.default_workspace(), root.join("saved-workspace"));
+
+        fs::write(
+            &settings_path,
+            r#"{"last_project":"/tmp/projects/Demo/Demo.alp"}"#,
+        )
+        .unwrap();
+        let legacy = SettingsStore::load_from(settings_path);
+        assert_eq!(legacy.default_workspace(), PathBuf::from("/tmp/projects"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scrollbar_styles_default_for_old_settings_and_persist() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-scrollbar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(
+            store.scrollbar_style(LineWrapTarget::Editor),
+            ScrollbarStyle::Minimap
+        );
+        assert_eq!(
+            store.scrollbar_style(LineWrapTarget::BuildLog),
+            ScrollbarStyle::Minimap
+        );
+
+        let mut updated = store.settings().clone();
+        updated.editor_scrollbar = ScrollbarStyle::Minimal;
+        updated.build_log_scrollbar = ScrollbarStyle::Minimal;
+        store.update(updated).unwrap();
+
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(
+            reloaded.scrollbar_style(LineWrapTarget::Editor),
+            ScrollbarStyle::Minimal
+        );
+        assert_eq!(
+            reloaded.scrollbar_style(LineWrapTarget::BuildLog),
+            ScrollbarStyle::Minimal
+        );
+        let serialized = serde_json::to_value(reloaded.settings()).unwrap();
+        assert_eq!(serialized["editor_scrollbar"], "minimal");
+        assert_eq!(serialized["build_log_scrollbar"], "minimal");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn open_source_cu_build_does_not_require_icecube_installation_or_license() {
+        let settings = ToolSettings {
+            cu_open_source_build: true,
+            icecube_path: Some(PathBuf::from("missing-icecube")),
+            icecube_license: Some(PathBuf::from("missing-license.dat")),
+            ..Default::default()
+        };
+        assert!(settings.validate_for_save().is_ok());
+        assert_eq!(
+            settings.to_build_config().ice40_backend,
+            Ice40Backend::OpenSource
+        );
+    }
+
+    #[test]
+    fn open_source_au_pt_build_does_not_require_vivado() {
+        let settings = ToolSettings {
+            au_pt_open_source_build: true,
+            vivado_path: Some(PathBuf::from("missing-vivado")),
+            ..Default::default()
+        };
+        assert!(settings.validate_for_save().is_ok());
+        assert_eq!(
+            settings.to_build_config().artix7_backend,
+            Artix7Backend::OpenSource
+        );
+    }
+
+    #[test]
+    fn shortcut_overrides_default_persist_and_validate() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-shortcuts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert!(store.settings().shortcuts.is_empty());
+
+        let mut updated = store.settings().clone();
+        updated
+            .shortcuts
+            .insert("build.build_project".to_owned(), Some("ctrl-b".to_owned()));
+        updated.shortcuts.insert("file.save".to_owned(), None);
+        store.update(updated.clone()).unwrap();
+
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(reloaded.settings().shortcuts, updated.shortcuts);
+
+        let mut invalid = reloaded.settings().clone();
+        invalid.shortcuts.insert(
+            "build.build_project".to_owned(),
+            Some("not-a-valid-key-combo".to_owned()),
+        );
+        assert!(store.update(invalid).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

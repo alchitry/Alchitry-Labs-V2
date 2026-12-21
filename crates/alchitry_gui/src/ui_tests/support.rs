@@ -12,7 +12,7 @@ use gpui_kit::{
     px, size,
 };
 
-use crate::{language, project::ProjectSession, workspace::WorkspaceShell};
+use crate::{services::project::ProjectSession, workspace::WorkspaceShell};
 
 pub(super) struct TestDirectory(pub(super) PathBuf);
 
@@ -38,7 +38,7 @@ impl Drop for TestDirectory {
 pub(super) fn workspace(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<WorkspaceShell>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
-        language::theme::LabsTheme::dark().apply(cx);
+        crate::theme::LabsTheme::dark().apply(cx);
         crate::workspace::register_keybindings(cx);
     });
     workspace_with_width(cx, 1400.)

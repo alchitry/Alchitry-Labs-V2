@@ -1,0 +1,728 @@
+use alchitry_diagnostics::FileId;
+use gpui_kit::{
+    base::{Placement, dock::PanelInfo},
+    component::dock::{
+        DockLayout, DockPlacement, InsertTarget, NodeId, PaneRef, PanelId, PanelState, panel_handle,
+    },
+    *,
+};
+
+use crate::{
+    panels::{DocumentChanged, DocumentFocusLost, EditorTabPanel, SerialTerminalPanel},
+    services::settings::{EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab},
+};
+
+use super::{EditorTabEntry, WorkspaceShell, saved_window_bounds};
+
+impl WorkspaceShell {
+    pub(crate) fn prune_closed_editor_panels(&mut self, cx: &App) {
+        let area = self.dock_area.read(cx);
+        self.editor_panels
+            .retain(|entry| area.panel(PanelId::from(entry.panel.entity_id())).is_some());
+        self.serial_terminals
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+    }
+
+    pub(super) fn reconcile_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_closed_editor_panels(cx);
+        let active_valid = (*self.shared.active_file.borrow()).is_some_and(|active| {
+            self.editor_panels
+                .iter()
+                .any(|entry| entry.panel.read(cx).file == active)
+        });
+        if !active_valid {
+            *self.shared.active_file.borrow_mut() = self
+                .editor_panels
+                .last()
+                .map(|entry| entry.panel.read(cx).file);
+        }
+        if self.editor_panels.is_empty() && self.serial_terminals.is_empty() {
+            self.ensure_editor_placeholder(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn ensure_editor_placeholder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editor_panels.is_empty() || !self.serial_terminals.is_empty() {
+            return;
+        }
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        if self.dock_area.read(cx).panel(empty_id).is_some() {
+            return;
+        }
+        let empty_panel = self.empty_editor_panel.clone();
+        self.dock_area.update(cx, |area, cx| {
+            area.set_center(
+                DockLayout::tabs().panel_view(panel_handle(empty_panel), cx),
+                window,
+                cx,
+            );
+        });
+    }
+
+    pub(crate) fn capture_editor_layout(&self, cx: &App) -> Option<EditorLayout> {
+        let center = capture_saved_pane(&self.dock_area.read(cx).dump(cx).center)?;
+        let active_file = self.shared.active_file.borrow().and_then(|file| {
+            self.shared
+                .documents
+                .borrow()
+                .get(file)
+                .map(|document| document.path.clone())
+        });
+        Some(EditorLayout {
+            center,
+            active_file,
+        })
+    }
+
+    pub(super) fn save_editor_layout(&mut self, cx: &App) {
+        let project_path = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone());
+        if let Some(project_path) = project_path {
+            let layout = self.capture_editor_layout(cx);
+            self.settings_store.set_editor_layout(project_path, layout);
+        }
+    }
+
+    pub(super) fn save_panel_sizes(&mut self, cx: &App) {
+        let mut layout = self.settings_store.settings().layout.clone();
+        if let Some(width) = self.horizontal_resizable.read(cx).sizes().first() {
+            layout.project_panel_width = Some(f32::from(*width));
+        }
+        if let Some(height) = self.vertical_resizable.read(cx).sizes().get(1) {
+            layout.output_panel_height = Some(f32::from(*height));
+        }
+        self.settings_store.set_workspace_layout(layout);
+    }
+
+    pub(super) fn save_workspace_state(&mut self, window: &Window, cx: &App) {
+        let mut layout = self.settings_store.settings().layout.clone();
+        layout.window = Some(saved_window_bounds(window.window_bounds()));
+        if let Some(width) = self.horizontal_resizable.read(cx).sizes().first() {
+            layout.project_panel_width = Some(f32::from(*width));
+        }
+        if let Some(height) = self.vertical_resizable.read(cx).sizes().get(1) {
+            layout.output_panel_height = Some(f32::from(*height));
+        }
+        self.settings_store.set_workspace_layout(layout);
+        self.save_editor_layout(cx);
+    }
+
+    fn restore_saved_pane(
+        &mut self,
+        saved: &SavedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DockLayout> {
+        match saved {
+            SavedPane::Split { axis, children } => {
+                let mut restored = Vec::new();
+                for child in children {
+                    if let Some(pane) = self.restore_saved_pane(&child.pane, window, cx) {
+                        let size = child
+                            .size
+                            .filter(|size| size.is_finite() && *size > 0.0)
+                            .map(px);
+                        restored.push((pane, size));
+                    }
+                }
+                if restored.is_empty() {
+                    return None;
+                }
+                if restored.len() == 1 {
+                    return restored.pop().map(|(pane, _)| pane);
+                }
+                let mut split = match axis {
+                    SavedPaneAxis::Horizontal => DockLayout::h_split(),
+                    SavedPaneAxis::Vertical => DockLayout::v_split(),
+                };
+                for (pane, size) in restored {
+                    split = split.child(pane, size);
+                }
+                Some(split)
+            }
+            SavedPane::Tabs { tabs, active } => {
+                let mut panels = Vec::new();
+                let mut restored_active = None;
+                for (index, tab) in tabs.iter().enumerate() {
+                    let panel = match tab {
+                        SavedTab::File { path } => {
+                            let file = self
+                                .shared
+                                .documents
+                                .borrow()
+                                .iter()
+                                .find(|document| document.path.as_path() == path.as_path())
+                                .map(|document| document.id);
+                            file.and_then(|file| self.create_editor_panel(file, window, cx))
+                                .map(|panel| panel_handle(panel))
+                        }
+                        SavedTab::SerialTerminal => {
+                            let shell = cx.entity().downgrade();
+                            let panel = cx.new(|cx| SerialTerminalPanel::new(shell, window, cx));
+                            self.serial_terminals.push(panel.clone());
+                            Some(panel_handle(panel))
+                        }
+                    };
+                    if let Some(panel) = panel {
+                        if index == *active {
+                            restored_active = Some(panels.len());
+                        }
+                        panels.push(panel);
+                    }
+                }
+                if panels.is_empty() {
+                    return None;
+                }
+                let active = restored_active.unwrap_or_else(|| (*active).min(panels.len() - 1));
+                let mut group = DockLayout::tabs();
+                for panel in panels {
+                    group = group.panel_view(panel, cx);
+                }
+                Some(group.active_index(active))
+            }
+        }
+    }
+
+    pub(crate) fn restore_editor_layout(
+        &mut self,
+        layout: &EditorLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(center) = self.restore_saved_pane(&layout.center, window, cx) else {
+            self.reset_editor_tabs(window, cx);
+            return false;
+        };
+        let empty_panel = self.empty_editor_panel.clone();
+        self.dock_area.update(cx, |area, cx| {
+            area.set_center(center, window, cx);
+            let empty_id = PanelId::from(empty_panel.entity_id());
+            if area.panel(empty_id).is_some() {
+                area.remove_panel(empty_panel, window, cx);
+            }
+        });
+        self.prune_closed_editor_panels(cx);
+
+        let active = layout
+            .active_file
+            .as_deref()
+            .and_then(|path| {
+                self.shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|document| document.path.as_path() == path)
+                    .map(|document| document.id)
+            })
+            .filter(|file| {
+                self.editor_panels
+                    .iter()
+                    .any(|entry| entry.panel.read(cx).file == *file)
+            })
+            .or_else(|| {
+                self.editor_panels
+                    .first()
+                    .map(|entry| entry.panel.read(cx).file)
+            });
+        *self.shared.active_file.borrow_mut() = active;
+        if let Some(file) = active
+            && let Some(panel) = self
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == file)
+                .map(|entry| entry.panel.clone())
+        {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self.serial_terminals.first() {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn close_editor_panel(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.entity_id() == panel_id)
+            .map(|entry| entry.panel.clone())
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_serial_terminal(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .serial_terminals
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn switch_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_closed_editor_panels(cx);
+        let target_group = {
+            let area = self.dock_area.read(cx);
+            let Some(tree) = area.layout(DockPlacement::Center) else {
+                return;
+            };
+            self.editor_panels
+                .iter()
+                .find(|entry| {
+                    entry
+                        .panel
+                        .read(cx)
+                        .editor
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                })
+                .and_then(|entry| tree.find_panel_node(PanelId::from(entry.panel.entity_id())))
+                .or_else(|| {
+                    self.serial_terminals
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
+                .or_else(|| self.find_editor_target_group(window, cx))
+        };
+        let Some(node_id) = target_group else {
+            return;
+        };
+        let next_panel = {
+            let area = self.dock_area.read(cx);
+            let Some(tree) = area.layout(DockPlacement::Center) else {
+                return;
+            };
+            let Some(node) = tree.find_node(node_id) else {
+                return;
+            };
+            let PaneRef::Tabs { panels, active_ix } = node.kind() else {
+                return;
+            };
+            if panels.len() <= 1 {
+                return;
+            }
+            let next_ix = (active_ix as isize + delta).rem_euclid(panels.len() as isize) as usize;
+            panels[next_ix]
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.select_panel(next_panel, window, cx);
+        });
+        if let Some(entry) = self
+            .editor_panels
+            .iter()
+            .find(|entry| PanelId::from(entry.panel.entity_id()) == next_panel)
+        {
+            *self.shared.active_file.borrow_mut() = Some(entry.panel.read(cx).file);
+            entry
+                .panel
+                .read(cx)
+                .editor
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else if let Some(panel) = self
+            .serial_terminals
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        self.save_editor_layout(cx);
+        self.notify_panels(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_editor_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panels = self
+            .editor_panels
+            .drain(..)
+            .map(|entry| entry.panel)
+            .collect::<Vec<_>>();
+        self.dock_area.update(cx, |area, cx| {
+            for panel in panels {
+                area.remove_panel(panel, window, cx);
+            }
+        });
+        self.ensure_editor_placeholder(window, cx);
+    }
+
+    pub(super) fn active_editor_panel(
+        &mut self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<EditorTabPanel>> {
+        self.prune_closed_editor_panels(cx);
+        if let Some(focused) = self.editor_panels.iter().find(|entry| {
+            entry
+                .panel
+                .read(cx)
+                .editor
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        }) {
+            return Some(focused.panel.clone());
+        }
+        if let Some(active) = *self.shared.active_file.borrow()
+            && let Some(entry) = self
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == active)
+        {
+            return Some(entry.panel.clone());
+        }
+        self.editor_panels.last().map(|entry| entry.panel.clone())
+    }
+
+    fn find_editor_target_group(&self, window: &Window, cx: &App) -> Option<NodeId> {
+        let area = self.dock_area.read(cx);
+        let tree = area.layout(DockPlacement::Center)?;
+        if let Some(focused) = self.editor_panels.iter().find(|entry| {
+            entry
+                .panel
+                .read(cx)
+                .editor
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        }) && let Some(node) = tree.find_panel_node(PanelId::from(focused.panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(active) = *self.shared.active_file.borrow()
+            && let Some(entry) = self
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == active)
+            && let Some(node) = tree.find_panel_node(PanelId::from(entry.panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(entry) = self.editor_panels.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(entry.panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(focused) = self
+            .serial_terminals
+            .iter()
+            .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+            && let Some(node) = tree.find_panel_node(PanelId::from(focused.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(panel) = self.serial_terminals.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
+        {
+            return Some(node);
+        }
+        tree.find_panel_node(PanelId::from(self.empty_editor_panel.entity_id()))
+    }
+
+    fn create_editor_panel(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorTabPanel>> {
+        let panel = EditorTabPanel::create(
+            self.shared.clone(),
+            file,
+            cx.entity().downgrade(),
+            window,
+            cx,
+        )?;
+        let document_changed_subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &DocumentChanged, window, cx| {
+                this.schedule_autosave(window, cx);
+                this.sync_document_views(event.file, window, cx);
+                this.notify_panels(cx);
+            },
+        );
+        let document_focus_lost_subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &DocumentFocusLost, window, cx| {
+                this.focus_lost(event.file, window, cx);
+            },
+        );
+        self.editor_panels.push(EditorTabEntry {
+            panel: panel.clone(),
+            _document_changed_subscription: document_changed_subscription,
+            _document_focus_lost_subscription: document_focus_lost_subscription,
+        });
+        Some(panel)
+    }
+
+    pub(crate) fn open_file(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorTabPanel>> {
+        self.prune_closed_editor_panels(cx);
+        *self.shared.active_file.borrow_mut() = Some(file);
+        if let Some(existing) = self
+            .editor_panels
+            .iter()
+            .find(|entry| {
+                entry.panel.read(cx).file == file
+                    && entry
+                        .panel
+                        .read(cx)
+                        .editor
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+            })
+            .or_else(|| {
+                self.editor_panels
+                    .iter()
+                    .find(|entry| entry.panel.read(cx).file == file)
+            })
+            .map(|entry| entry.panel.clone())
+        {
+            let panel_id = PanelId::from(existing.entity_id());
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(panel_id, window, cx);
+            });
+            existing.read(cx).editor.focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return Some(existing);
+        }
+
+        let target_group = self.find_editor_target_group(window, cx);
+        let panel = self.create_editor_panel(file, window, cx)?;
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        Some(panel)
+    }
+
+    pub(crate) fn open_serial_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_closed_editor_panels(cx);
+        if let Some(panel) = self.serial_terminals.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let shell = cx.entity().downgrade();
+        let panel = cx.new(|cx| SerialTerminalPanel::new(shell, window, cx));
+        let target_group = self.find_editor_target_group(window, cx);
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.serial_terminals.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn split_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_panel) = self.active_editor_panel(window, cx) else {
+            return;
+        };
+        let file = active_panel.read(cx).file;
+        let source_node = self
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .and_then(|tree| tree.find_panel_node(PanelId::from(active_panel.entity_id())));
+        let Some(source_node) = source_node else {
+            return;
+        };
+        let Some(panel) = self.create_editor_panel(file, window, cx) else {
+            return;
+        };
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                panel_handle(panel.clone()),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
+            area.move_panel(
+                panel_id,
+                InsertTarget::Split {
+                    node: source_node,
+                    placement: Placement::Right,
+                    size: None,
+                },
+                window,
+                cx,
+            );
+        });
+        *self.shared.active_file.borrow_mut() = Some(file);
+        panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+}
+
+fn capture_saved_pane(state: &PanelState) -> Option<SavedPane> {
+    match state.panel_name.as_str() {
+        "StackPanel" => {
+            let axis = match state.info.axis()? {
+                Axis::Horizontal => SavedPaneAxis::Horizontal,
+                Axis::Vertical => SavedPaneAxis::Vertical,
+            };
+            let mut children = state
+                .children
+                .iter()
+                .enumerate()
+                .filter_map(|(index, child)| {
+                    let pane = capture_saved_pane(child)?;
+                    let size = state
+                        .info
+                        .sizes()
+                        .and_then(|sizes| sizes.get(index))
+                        .map(|size| f32::from(*size))
+                        .filter(|size| size.is_finite() && *size > 0.0);
+                    Some(SavedPaneChild { pane, size })
+                })
+                .collect::<Vec<_>>();
+            match children.len() {
+                0 => None,
+                1 => children.pop().map(|child| child.pane),
+                _ => Some(SavedPane::Split { axis, children }),
+            }
+        }
+        "TabPanel" => {
+            let active_index = state.info.active_index().unwrap_or_default();
+            let tabs = state
+                .children
+                .iter()
+                .enumerate()
+                .filter_map(|(index, child)| Some((index, capture_saved_tab(child)?)))
+                .collect::<Vec<_>>();
+            if tabs.is_empty() {
+                return None;
+            }
+            let active = tabs
+                .iter()
+                .position(|(index, _)| *index == active_index)
+                .unwrap_or_else(|| active_index.min(tabs.len() - 1));
+            Some(SavedPane::Tabs {
+                tabs: tabs.into_iter().map(|(_, tab)| tab).collect(),
+                active,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn capture_saved_tab(state: &PanelState) -> Option<SavedTab> {
+    match state.panel_name.as_str() {
+        "EditorTabPanel" => {
+            let PanelInfo::Panel(info) = &state.info else {
+                return None;
+            };
+            let path = info.get("path")?.as_str()?;
+            Some(SavedTab::File { path: path.into() })
+        }
+        "SerialTerminalPanel" => Some(SavedTab::SerialTerminal),
+        _ => None,
+    }
+}

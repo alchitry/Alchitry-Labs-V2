@@ -1,0 +1,954 @@
+use std::path::{Path, PathBuf};
+
+use crate::{
+    services::document::DocumentModel,
+    services::project::{DocumentOverlay, ProjectSession},
+    ui::AlchitryDialogOptions,
+};
+use alchitry_boards::{Board, FpgaFamily};
+use alchitry_diagnostics::FileId;
+use alchitry_library::Template;
+use alchitry_project::{
+    Language, ModuleDeclaration, NewFileKind, add_project_components, create_project_file,
+    delete_project_file, module_declarations, python_testbench_template, rename_project_file,
+    save_project_as,
+};
+use gpui_kit::{Context, Focusable as _, Size, Window, px};
+use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
+
+use crate::windows::{
+    new_file::{NewFileDialog, NewFileDialogDefaults},
+    new_project::NewProjectDialog,
+};
+
+use crate::workspace::{SharedWorkspace, WorkspaceShell};
+
+impl WorkspaceShell {
+    pub(in crate::workspace) fn open_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let path = AsyncFileDialog::new()
+                .add_filter("Alchitry Project", &["alp"])
+                .pick_file()
+                .await
+                .map(|file| file.path().to_path_buf());
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.dialog_is_current(dialog_id, project_revision) {
+                    return;
+                }
+                shell.finish_dialog(dialog_id);
+                let Some(path) = path else {
+                    return;
+                };
+                shell.with_unsaved_confirmation(
+                    "open another project".to_owned(),
+                    true,
+                    window,
+                    cx,
+                    move |shell, window, cx| shell.open_project_path(path, window, cx),
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_project_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ProjectSession::open(&path) {
+            Ok(session) => {
+                let name = session.info.name.clone();
+                let file_count = session.info.files.len();
+                let diagnostic_count = session.diagnostic_count;
+                self.set_session(session, window, cx);
+                *self.shared.status.borrow_mut() =
+                    format!("Opened {name} · {file_count} files · {diagnostic_count} diagnostics");
+                self.notify_panels(cx);
+            }
+            Err(error) => {
+                if self
+                    .settings_store
+                    .settings()
+                    .last_project
+                    .as_ref()
+                    .is_some_and(|saved| saved == &path)
+                {
+                    self.settings_store.set_last_project(None);
+                }
+                *self.shared.status.borrow_mut() = format!("Could not open project: {error}");
+                self.notify_panels(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn begin_create_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.templates.is_empty() {
+            *self.shared.status.borrow_mut() = self
+                .template_error
+                .clone()
+                .unwrap_or_else(|| "No bundled project templates are available.".to_owned());
+            cx.notify();
+            return;
+        }
+        let templates = self.templates.clone();
+        let workspace = self.settings_store.default_workspace();
+        let dialog_shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new("New Project").min_size(Size {
+                width: px(500.),
+                height: px(400.),
+            }),
+            window,
+            cx,
+            move |window, cx| {
+                NewProjectDialog::new(dialog_shell, main_window, templates, workspace, window, cx)
+            },
+        );
+    }
+
+    pub(crate) fn create_project_from_template(
+        &mut self,
+        template: Template,
+        name: String,
+        board: Board,
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let destination = parent.join(&name);
+        if self.shared.documents.borrow().has_unsaved_changes() {
+            self.with_unsaved_confirmation(
+                "create a new project".to_owned(),
+                true,
+                window,
+                cx,
+                move |shell, window, cx| {
+                    if let Err(error) = shell.create_project_from_template_now(
+                        template,
+                        name,
+                        board,
+                        destination,
+                        window,
+                        cx,
+                    ) {
+                        *shell.shared.status.borrow_mut() = error;
+                        cx.notify();
+                    }
+                },
+            );
+            return Ok(());
+        }
+        self.create_project_from_template_now(template, name, board, destination, window, cx)
+    }
+
+    fn create_project_from_template_now(
+        &mut self,
+        template: Template,
+        name: String,
+        board: Board,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let workspace = destination
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let session = ProjectSession::create(&template, &name, board, destination)
+            .map_err(|error| format!("Could not create project: {error}"))?;
+        let project_path = session.info.path.clone();
+        let file_count = session.info.files.len();
+        let diagnostic_count = session.diagnostic_count;
+        self.set_session(session, window, cx);
+        self.settings_store.set_workspace(workspace);
+        let cores_dir = project_path
+            .parent()
+            .map(|parent| parent.join("cores"))
+            .unwrap_or_else(|| PathBuf::from("cores"));
+        let needs_initial_ip = board.family() == FpgaFamily::Artix7
+            && (template.requires_mig || cores_dir.join("initial.tcl").is_file());
+        if needs_initial_ip && self.active_job.is_none() {
+            let config = self.settings_store.settings().to_build_config();
+            self.refresh_project_after_job = true;
+            self.focus_output_panel(window, cx);
+            self.launch_job(
+                crate::services::jobs::JobHandle::initialize_template_ip_cores(
+                    project_path,
+                    board,
+                    cores_dir,
+                    template.requires_mig,
+                    config.vivado_path,
+                ),
+                "Generating template IP cores",
+                window,
+                cx,
+            );
+        } else {
+            *self.shared.status.borrow_mut() =
+                format!("Created {name} · {file_count} files · {diagnostic_count} diagnostics");
+        }
+        self.notify_panels(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(in crate::workspace) fn save_project_copy(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_unsaved_confirmation(
+            "save a project copy".to_owned(),
+            false,
+            window,
+            cx,
+            |shell, window, cx| shell.choose_copy_destination(window, cx),
+        );
+    }
+
+    fn choose_copy_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, name)) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| (session.info.path.clone(), session.info.name.clone()))
+        else {
+            *self.shared.status.borrow_mut() = "Open a project before saving a copy.".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let parent = AsyncFileDialog::new()
+                .set_title("Choose where to save the project copy")
+                .pick_folder()
+                .await
+                .map(|folder| folder.path().to_path_buf());
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.dialog_is_current(dialog_id, project_revision) {
+                    return;
+                }
+                shell.finish_dialog(dialog_id);
+                let Some(parent) = parent else {
+                    return;
+                };
+                shell.create_project_copy(source, name, parent, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn create_project_copy(
+        &mut self,
+        source: PathBuf,
+        name: String,
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let destination = parent.join(format!("{name} Copy"));
+        match save_project_as(&source, &destination)
+            .and_then(|path| ProjectSession::open(path).map_err(std::io::Error::other))
+        {
+            Ok(session) => {
+                let new_name = session.info.name.clone();
+                self.set_session(session, window, cx);
+                *self.shared.status.borrow_mut() = format!("Created independent copy: {new_name}");
+                self.notify_panels(cx);
+            }
+            Err(error) => {
+                *self.shared.status.borrow_mut() = format!("Could not save project copy: {error}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn create_new_file(
+        &mut self,
+        kind: NewFileKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shared.session.borrow().is_none() {
+            *self.shared.status.borrow_mut() = "Open a project before adding files.".to_owned();
+            cx.notify();
+            return;
+        }
+        let dialog_shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new("New File"),
+            window,
+            cx,
+            move |window, cx| NewFileDialog::new(dialog_shell, main_window, kind, window, cx),
+        );
+    }
+
+    pub(crate) fn create_module_testbench(
+        &mut self,
+        module: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shared.session.borrow().is_none() {
+            *self.shared.status.borrow_mut() = "Open a project before adding files.".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(declaration) = find_module_declaration(&self.shared, module) else {
+            *self.shared.status.borrow_mut() =
+                format!("Could not find module `{module}` in the open project.");
+            cx.notify();
+            return;
+        };
+        let contents = python_testbench_template(&declaration);
+        let title = format!("New testbench for {module}");
+        let default_name = format!("test_{module}");
+        let dialog_shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new(title.clone()),
+            window,
+            cx,
+            move |window, cx| {
+                NewFileDialog::new_with_defaults(
+                    dialog_shell,
+                    main_window,
+                    NewFileKind::PythonTest,
+                    NewFileDialogDefaults {
+                        title: Some(title),
+                        default_name: Some(default_name),
+                        contents: Some(contents),
+                    },
+                    window,
+                    cx,
+                )
+            },
+        );
+    }
+
+    pub(crate) fn create_named_project_file(
+        &mut self,
+        kind: NewFileKind,
+        file_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.create_named_project_file_with_contents(kind, file_name, None, window, cx)
+    }
+
+    pub(crate) fn create_named_project_file_with_contents(
+        &mut self,
+        kind: NewFileKind,
+        file_name: &str,
+        contents_override: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let name = self.validate_new_file_name(kind, file_name)?;
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return Err("Open a project before adding files.".to_owned());
+        };
+        let relative = project_relative_file_path(kind, &name);
+        let module_name = Path::new(&name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("new_module");
+        let contents = contents_override.map(str::to_owned).unwrap_or_else(|| match kind {
+            NewFileKind::Lucid => format!("module {module_name} () {{\n}}\n"),
+            NewFileKind::SystemVerilog => format!("module {module_name};\nendmodule\n"),
+            NewFileKind::Acf => "// Pin and clock constraints\n".to_owned(),
+            NewFileKind::PythonTest => {
+                "import cocotb\n\n\n@cocotb.test()\nasync def test_placeholder(dut):\n    assert dut is not None\n".to_owned()
+            }
+        });
+        let path = create_project_file(&project_path, relative, kind, &contents)
+            .map_err(|error| format!("Could not create project file: {error}"))?;
+        *self.shared.status.borrow_mut() = format!("Created {}", path.display());
+        self.refresh_project_preserving_overlays(window, cx, Some(path));
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn add_library_components(
+        &mut self,
+        component_paths: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return Err("Open a project before adding components.".to_owned());
+        };
+        add_project_components(&project_path, component_paths)
+            .map_err(|error| format!("Could not add components: {error}"))?;
+        *self.shared.status.borrow_mut() = format!("Added {} components.", component_paths.len());
+        self.refresh_project_preserving_overlays(window, cx, None);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn validate_new_file_name(
+        &self,
+        kind: NewFileKind,
+        file_name: &str,
+    ) -> Result<String, String> {
+        let name = normalize_new_file_name(file_name, kind)?;
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return Err("Open a project before adding files.".to_owned());
+        };
+        let relative = project_relative_file_path(kind, &name);
+        if project_path
+            .parent()
+            .is_some_and(|root| root.join(&relative).exists())
+        {
+            return Err(format!("A file named '{name}' already exists."));
+        }
+        let module_name = Path::new(&name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("new_module");
+        if matches!(kind, NewFileKind::Lucid)
+            && self.shared.documents.borrow().iter().any(|document| {
+                matches!(document.language, Language::Lucid | Language::SystemVerilog)
+                    && declared_module_names(&document.text)
+                        .iter()
+                        .any(|name| name == module_name)
+            })
+        {
+            return Err(format!(
+                "A module named '{module_name}' already exists in the project."
+            ));
+        }
+        Ok(name)
+    }
+
+    pub(crate) fn start_rename_file(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.shared.documents.borrow().get(file).cloned() else {
+            return;
+        };
+        if doc.read_only {
+            *self.shared.status.borrow_mut() =
+                "Read-only component files cannot be renamed.".to_owned();
+            cx.notify();
+            return;
+        }
+        let current_name = doc
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        self.rename_target_file = Some(file);
+        self.rename_error = None;
+        self.rename_scroll.reset_to_origin();
+        self.rename_input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
+        });
+        self.rename_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_rename_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.rename_target_file else {
+            return;
+        };
+        let new_name = self.rename_input.read(cx).value().to_string();
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            self.rename_target_file = None;
+            cx.notify();
+            return;
+        };
+        let Some(old_path) = self
+            .shared
+            .documents
+            .borrow()
+            .get(file)
+            .map(|doc| doc.path.clone())
+        else {
+            self.rename_target_file = None;
+            cx.notify();
+            return;
+        };
+        match rename_project_file(&project_path, &old_path, &new_name) {
+            Ok(new_path) => {
+                *self.shared.status.borrow_mut() = format!("Renamed to {}", new_path.display());
+                self.rename_target_file = None;
+                self.rename_error = None;
+                self.refresh_project_with_changes(
+                    window,
+                    cx,
+                    Some(new_path.clone()),
+                    Some((old_path, new_path)),
+                    None,
+                );
+            }
+            Err(error) => {
+                self.rename_error = Some(format!("Could not rename file: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn cancel_rename_file(&mut self, cx: &mut Context<Self>) {
+        self.rename_target_file = None;
+        self.rename_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn request_delete_file(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.shared.documents.borrow().get(file).cloned() else {
+            return;
+        };
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return;
+        };
+        let file_name = doc
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| doc.path.display().to_string());
+        let project_root = project_path.parent();
+        let deletes_from_disk =
+            !doc.read_only && project_root.is_some_and(|root| doc.path.starts_with(root));
+        let prompt = if deletes_from_disk {
+            format!("Delete `{file_name}` from the project and disk?")
+        } else {
+            format!("Remove `{file_name}` from the project?")
+        };
+        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
+            return;
+        };
+        let target_path = doc.path;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = AsyncMessageDialog::new()
+                .set_level(MessageLevel::Warning)
+                .set_title("Delete project file")
+                .set_description(prompt)
+                .set_buttons(MessageButtons::YesNo)
+                .show()
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.dialog_is_current(dialog_id, project_revision) {
+                    return;
+                }
+                shell.finish_dialog(dialog_id);
+                if result != MessageDialogResult::Yes {
+                    return;
+                }
+                shell.delete_project_file_path(project_path, target_path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_project_file_path(
+        &mut self,
+        project_path: PathBuf,
+        target_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match delete_project_file(&project_path, &target_path) {
+            Ok(()) => {
+                *self.shared.status.borrow_mut() = format!("Removed {}", target_path.display());
+                self.refresh_project_with_changes(window, cx, None, None, Some(target_path));
+            }
+            Err(error) => {
+                *self.shared.status.borrow_mut() = format!("Could not remove file: {error}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::workspace) fn refresh_project_preserving_overlays(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        newly_created: Option<PathBuf>,
+    ) {
+        self.refresh_project_with_changes(window, cx, newly_created, None, None);
+    }
+
+    pub(in crate::workspace) fn refresh_project_with_changes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        focus_path: Option<PathBuf>,
+        renamed: Option<(PathBuf, PathBuf)>,
+        removed: Option<PathBuf>,
+    ) {
+        self.prune_closed_editor_panels(cx);
+        let remap_path = |path: PathBuf| -> Option<PathBuf> {
+            if removed
+                .as_ref()
+                .is_some_and(|removed_path| *removed_path == path)
+            {
+                return None;
+            }
+            if let Some((old_path, new_path)) = &renamed
+                && *old_path == path
+            {
+                return Some(new_path.clone());
+            }
+            Some(path)
+        };
+        let (project_path, overlays, open_paths, active_path) = {
+            let session = self.shared.session.borrow();
+            let Some(session) = session.as_ref() else {
+                return;
+            };
+            let overlays = self
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .filter(|document| document.dirty)
+                .filter_map(|document| {
+                    let path = remap_path(document.path.clone())?;
+                    Some(DocumentOverlay {
+                        path,
+                        text: document.text.clone(),
+                        role: document.role,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let documents = self.shared.documents.borrow();
+            let mut open_paths = Vec::new();
+            for entry in &self.editor_panels {
+                let file_id = entry.panel.read(cx).file;
+                if let Some(document) = documents.get(file_id)
+                    && let Some(mapped) = remap_path(document.path.clone())
+                    && !open_paths.contains(&mapped)
+                {
+                    open_paths.push(mapped);
+                }
+            }
+            let active_path = focus_path.clone().or_else(|| {
+                self.shared.active_file.borrow().and_then(|id| {
+                    documents
+                        .get(id)
+                        .and_then(|document| remap_path(document.path.clone()))
+                })
+            });
+            if let Some(path) = focus_path.as_ref()
+                && !open_paths.contains(path)
+            {
+                open_paths.push(path.clone());
+            }
+            (session.info.path.clone(), overlays, open_paths, active_path)
+        };
+        let session = match ProjectSession::open_with_overlays(project_path, overlays) {
+            Ok(session) => session,
+            Err(error) => {
+                *self.shared.status.borrow_mut() = format!("Could not refresh project: {error}");
+                return;
+            }
+        };
+        self.set_session_with_initial(session, false, window, cx);
+        if !open_paths.is_empty() {
+            let ids = open_paths
+                .iter()
+                .filter_map(|path| {
+                    self.shared
+                        .documents
+                        .borrow()
+                        .iter()
+                        .find(|document| document.path == *path)
+                        .map(|document| document.id)
+                })
+                .collect::<Vec<_>>();
+            let active = active_path.and_then(|path| {
+                self.shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|document| document.path == path)
+                    .map(|document| document.id)
+            });
+            for id in ids {
+                self.open_file(id, window, cx);
+            }
+            if let Some(active) = active {
+                self.open_file(active, window, cx);
+            }
+        }
+        self.notify_panels(cx);
+    }
+}
+
+fn normalize_new_file_name(value: &str, kind: NewFileKind) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("Enter a file name.".to_owned());
+    }
+    if value.contains(['/', '\\']) || value.contains([':', '<', '>', '"', '|', '?', '*']) {
+        return Err("Enter a file name without path separators or reserved characters.".to_owned());
+    }
+    if value.ends_with(['.', ' ']) || value.chars().any(char::is_control) {
+        return Err("File names cannot end with a dot or space.".to_owned());
+    }
+    let extension = match kind {
+        NewFileKind::Lucid => "luc",
+        NewFileKind::SystemVerilog => "sv",
+        NewFileKind::Acf => "acf",
+        NewFileKind::PythonTest => "py",
+    };
+    let stem = match value.rsplit_once('.') {
+        Some((stem, supplied_extension)) if supplied_extension.eq_ignore_ascii_case(extension) => {
+            stem
+        }
+        Some((_, supplied_extension)) if !supplied_extension.is_empty() => {
+            return Err(format!(
+                "This file type requires the .{extension} extension."
+            ));
+        }
+        _ => value,
+    };
+    if stem.is_empty()
+        || !stem
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        || stem
+            .chars()
+            .next()
+            .is_some_and(|character| !character.is_ascii_alphabetic() && character != '_')
+    {
+        return Err("Use a name starting with a letter or underscore, followed by letters, digits, or underscores.".to_owned());
+    }
+    if matches!(kind, NewFileKind::Lucid)
+        && !stem
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_lowercase())
+    {
+        return Err("Lucid module names must start with a lowercase letter.".to_owned());
+    }
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err("This name is reserved by Windows.".to_owned());
+    }
+    Ok(format!("{stem}.{extension}"))
+}
+
+fn declared_module_names(text: &str) -> Vec<String> {
+    fn is_start(byte: u8) -> bool {
+        byte.is_ascii_alphabetic() || byte == b'_'
+    }
+    fn is_character(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    let bytes = text.as_bytes();
+    let mut names = Vec::new();
+    let mut previous = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        match (bytes[index], bytes.get(index + 1)) {
+            (b'/', Some(b'/')) => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                previous = None;
+            }
+            (b'/', Some(b'*')) => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                previous = None;
+            }
+            (b'"', _) => {
+                index += 1;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => index += 2,
+                        b'"' => {
+                            index += 1;
+                            break;
+                        }
+                        _ => index += 1,
+                    }
+                }
+                previous = None;
+            }
+            _ if is_start(bytes[index]) => {
+                let start = index;
+                while index < bytes.len() && is_character(bytes[index]) {
+                    index += 1;
+                }
+                let word = &text[start..index];
+                match previous {
+                    Some("module") => {
+                        names.push(word.to_owned());
+                        previous = None;
+                    }
+                    _ => previous = Some(word),
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    names
+}
+
+fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
+    let folder = match kind {
+        NewFileKind::Lucid | NewFileKind::SystemVerilog => "source",
+        NewFileKind::Acf => "constraints",
+        NewFileKind::PythonTest => "tests",
+    };
+    Path::new(folder).join(name)
+}
+
+pub(crate) fn module_names_in_document(document: &DocumentModel) -> Vec<String> {
+    module_declarations(document.language, &document.path, &document.text)
+        .into_iter()
+        .map(|module| module.name)
+        .collect()
+}
+
+pub(crate) fn find_module_declaration(
+    shared: &SharedWorkspace,
+    name: &str,
+) -> Option<ModuleDeclaration> {
+    shared.documents.borrow().iter().find_map(|document| {
+        module_declarations(document.language, &document.path, &document.text)
+            .into_iter()
+            .find(|module| module.name == name)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{declared_module_names, normalize_new_file_name, project_relative_file_path};
+    use alchitry_project::NewFileKind;
+    use std::path::Path;
+
+    #[test]
+    fn new_file_names_are_validated_and_receive_the_kind_extension() {
+        assert_eq!(
+            normalize_new_file_name("counter", NewFileKind::Lucid).unwrap(),
+            "counter.luc"
+        );
+        assert!(normalize_new_file_name("Counter", NewFileKind::Lucid).is_err());
+        assert!(normalize_new_file_name("_counter", NewFileKind::Lucid).is_err());
+        assert!(normalize_new_file_name("Counter", NewFileKind::SystemVerilog).is_ok());
+        assert_eq!(
+            normalize_new_file_name("counter.sv", NewFileKind::SystemVerilog).unwrap(),
+            "counter.sv"
+        );
+        assert!(normalize_new_file_name("", NewFileKind::Acf).is_err());
+        assert!(normalize_new_file_name("../bad", NewFileKind::Lucid).is_err());
+        assert!(normalize_new_file_name("9bad", NewFileKind::SystemVerilog).is_err());
+        assert!(normalize_new_file_name("bad.txt", NewFileKind::Acf).is_err());
+        assert!(normalize_new_file_name("CON", NewFileKind::PythonTest).is_err());
+    }
+
+    #[test]
+    fn declared_module_names_skips_comments_and_strings() {
+        let text =
+            "// module commented_out\nmodule real_name (input clk) {\n    /* module hidden */\n}\n";
+        assert_eq!(declared_module_names(text), vec!["real_name".to_owned()]);
+        assert!(declared_module_names("module \"hidden\" (input clk) {}").is_empty());
+    }
+
+    #[test]
+    fn new_files_use_the_folder_for_their_project_role() {
+        assert_eq!(
+            project_relative_file_path(NewFileKind::Lucid, "module.luc"),
+            Path::new("source/module.luc")
+        );
+        assert_eq!(
+            project_relative_file_path(NewFileKind::Acf, "board.acf"),
+            Path::new("constraints/board.acf")
+        );
+        assert_eq!(
+            project_relative_file_path(NewFileKind::PythonTest, "test.py"),
+            Path::new("tests/test.py")
+        );
+    }
+}

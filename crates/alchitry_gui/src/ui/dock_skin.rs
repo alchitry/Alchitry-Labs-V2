@@ -22,8 +22,7 @@ use super::smooth_scroll::{SmoothScrollExt, SmoothScrollHandle};
 const TAB_SELECTOR: &str = "dock-tab";
 
 /// Optional callback invoked when pointer hover enters or leaves a dock tab.
-pub(crate) type TabHoverHandler =
-    Rc<dyn Fn(&Arc<dyn BasePanelView>, bool, &mut Window, &mut App)>;
+pub(crate) type TabHoverHandler = Rc<dyn Fn(&Arc<dyn BasePanelView>, bool, &mut Window, &mut App)>;
 
 struct DragTabPreview {
     panel: Arc<dyn BasePanelView>,

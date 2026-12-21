@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    jobs::{JobEvent, JobHandle},
+    services::jobs::{JobEvent, JobHandle},
     workspace::BuildState,
 };
 

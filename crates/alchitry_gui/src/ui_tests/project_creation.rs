@@ -12,7 +12,7 @@ use gpui_kit::{
     test::{TestEventExt, TestQueryExt, TestWindowExt},
 };
 
-use crate::settings::ThemeMode;
+use crate::services::settings::ThemeMode;
 
 use super::support::{
     TestDirectory, open_project_for_ui_test, project, tab_group_panels, workspace,

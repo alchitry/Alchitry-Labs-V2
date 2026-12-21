@@ -1,4 +1,4 @@
-use crate::{jobs::LoadTarget, settings::LineWrapTarget};
+use crate::{services::jobs::LoadTarget, services::settings::LineWrapTarget};
 use alchitry_project::NewFileKind;
 use gpui_kit::*;
 
