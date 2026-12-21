@@ -588,11 +588,6 @@ impl<'db> CheckContext<'db> {
         };
         let struct_path = width.struct_type();
         let dimensions: Vec<_> = width.array_sizes().collect();
-        for size in &dimensions {
-            if let Some(expression) = size.expr() {
-                self.record_reads(&expression);
-            }
-        }
         let is_struct = struct_path.is_some();
         let mut result = if let Some(struct_path) = &struct_path {
             let path: Vec<_> = struct_path.names().map(|name| name.text()).collect();
@@ -632,8 +627,9 @@ impl<'db> CheckContext<'db> {
         result
     }
 
-    pub(crate) fn resolve_dimension(&self, size: &ast::ArraySize) -> Option<u32> {
+    pub(crate) fn resolve_dimension(&mut self, size: &ast::ArraySize) -> Option<u32> {
         let expression = size.expr()?;
+        self.record_reads(&expression);
         let value = self.evaluate(&expression);
         if value.is_poisoned() || matches!(value.value, Value::Undefined(_)) {
             return None;

@@ -718,7 +718,9 @@ impl CheckContext<'_> {
             ast::AlwaysStat::Repeat(repeat) => self.check_repeat(repeat),
             ast::AlwaysStat::Function(function) => {
                 if let Some(call) = function.call() {
-                    let _ = self.evaluate(&ast::Expr::FunctionCall(call));
+                    let expr = ast::Expr::FunctionCall(call);
+                    let _ = self.evaluate(&expr);
+                    self.record_reads(&expr);
                 }
             }
             ast::AlwaysStat::Sig(signal) => self.check_sig(signal),

@@ -179,6 +179,11 @@ impl CheckContext<'_> {
                         );
                         continue;
                     }
+                    if let Some(ast::Expr::Signal(signal)) = &connection.value {
+                        for expression in crate::eval::select::signal_selection_exprs(signal) {
+                            self.record_reads(&expression);
+                        }
+                    }
                     let target = connection.value.as_ref().and_then(|expr| match expr {
                         ast::Expr::Signal(signal) => signal.names().next().map(|name| name.text()),
                         _ => None,
@@ -210,7 +215,7 @@ impl CheckContext<'_> {
         }
 
         if let Some(initializer) = params.get("INIT") {
-            let actual = self.dff_connection_value("INIT", initializer, false);
+            let actual = self.dff_connection_value("INIT", initializer, true);
             if !actual.is_poisoned() {
                 if actual.constness != crate::value::Constness::Constant {
                     self.emit(
@@ -255,7 +260,7 @@ impl CheckContext<'_> {
         read: bool,
     ) -> crate::value::ExprInfo {
         if let Some(value) = &connection.value {
-            if read && matches!(value, ast::Expr::Signal(_)) {
+            if read {
                 self.record_reads(value);
             }
             return self.evaluate(value);
@@ -272,6 +277,15 @@ impl CheckContext<'_> {
             return crate::value::ExprInfo::poison();
         }
         if let Some(value) = self.scope.resolve_signal(&[name.to_owned()]) {
+            if read && self.widths.contains_key(name) {
+                self.facts.reads.push(super::SignalAccess {
+                    name: name.to_owned(),
+                    start: u32::from(connection.range.start()),
+                    end: u32::from(connection.range.end()),
+                    source: self.current_source,
+                });
+                self.mark_instance_port_connected(name);
+            }
             return value;
         }
         self.emit(

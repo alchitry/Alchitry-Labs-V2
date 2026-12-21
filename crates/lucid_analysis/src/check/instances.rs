@@ -162,6 +162,7 @@ impl CheckContext<'_> {
             let connected = param_connections.get(&parameter.name);
             let value = if let Some(connection) = connected {
                 explicit_parameters.insert(parameter.name.clone(), connection.range);
+                self.record_connection_reads(connection);
                 self.connection_value(connection)
             } else if let Some(default) = &parameter.default {
                 if parameter.test_only {
@@ -435,18 +436,14 @@ impl CheckContext<'_> {
                         Vec::new(),
                     );
                 }
+                if let Some(ast::Expr::Signal(signal)) = &connection.value {
+                    for expression in crate::eval::select::signal_selection_exprs(signal) {
+                        self.record_reads(&expression);
+                    }
+                }
                 self.record_write(&signal_name, connection.range);
             } else {
-                if let Some(expression) = &connection.value {
-                    self.record_reads(expression);
-                } else if self.widths.contains_key(&connection.name) {
-                    self.facts.reads.push(super::SignalAccess {
-                        name: connection.name.clone(),
-                        start: u32::from(connection.range.start()),
-                        end: u32::from(connection.range.end()),
-                        source: self.current_source,
-                    });
-                }
+                self.record_connection_reads(connection);
                 if port.direction == Direction::InOut {
                     self.record_write(&signal_name, connection.range);
                     let port_name = format!("{instance_text}.{}", port.name);
@@ -620,7 +617,21 @@ impl CheckContext<'_> {
         ExprInfo::poison()
     }
 
-    fn resolve_instance_array(&self, instance: &ast::ModuleInst) -> Vec<u32> {
+    fn record_connection_reads(&mut self, connection: &ConnectionEntry) {
+        if let Some(expression) = &connection.value {
+            self.record_reads(expression);
+        } else if !connection.has_parens && self.widths.contains_key(&connection.name) {
+            self.facts.reads.push(super::SignalAccess {
+                name: connection.name.clone(),
+                start: u32::from(connection.range.start()),
+                end: u32::from(connection.range.end()),
+                source: self.current_source,
+            });
+            self.mark_instance_port_connected(&connection.name);
+        }
+    }
+
+    fn resolve_instance_array(&mut self, instance: &ast::ModuleInst) -> Vec<u32> {
         instance
             .array_sizes()
             .filter_map(|size| self.resolve_dimension(&size))
