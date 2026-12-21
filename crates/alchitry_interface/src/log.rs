@@ -2,6 +2,27 @@ use std::io::Write;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadStage {
+    DetectingBoard,
+    CheckingIdcode,
+    LoadingBridge {
+        total_bytes: u64,
+    },
+    ReadingFlashId,
+    ErasingFlash {
+        sectors: Option<usize>,
+        sector_size_bytes: Option<u64>,
+    },
+    ProgrammingFlash {
+        total_bytes: u64,
+    },
+    LoadingRam {
+        total_bytes: u64,
+    },
+    ResettingFpga,
+}
+
 pub trait ProgressBarHandle: Send {
     fn step(&mut self);
     fn step_by(&mut self, n: u64);
@@ -14,6 +35,11 @@ pub trait LogListener: Send + Sync {
     fn on_error(&self, message: &str);
     fn on_success(&self, message: &str);
     fn start_progress(&self, task_name: &str, total: u64) -> Box<dyn ProgressBarHandle>;
+    fn on_stage(&self, _stage: LoadStage) {}
+    fn on_flash_id(&self, _id: u32) {}
+    fn on_warning(&self, message: &str) {
+        self.on_error(message);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -177,6 +203,18 @@ impl Log {
 
     pub fn success(message: impl AsRef<str>) {
         log_listener().on_success(message.as_ref());
+    }
+
+    pub fn warning(message: impl AsRef<str>) {
+        log_listener().on_warning(message.as_ref());
+    }
+
+    pub fn stage(stage: LoadStage) {
+        log_listener().on_stage(stage);
+    }
+
+    pub fn flash_id(id: u32) {
+        log_listener().on_flash_id(id);
     }
 
     pub fn progress_bar<F, R>(name: &str, max: u64, f: F) -> R

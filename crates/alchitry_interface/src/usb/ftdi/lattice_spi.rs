@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::error::{InterfaceError, Result};
-use crate::log::Log;
+use crate::log::{LoadStage, Log};
 use crate::usb::board_loader::BoardLoader;
 use crate::usb::ftdi::Ftdi;
 use crate::usb::ftdi::enums::{FlashCommand, MpsseCommand};
@@ -26,6 +26,11 @@ impl FlashChip {
             Self::W25q32jv => [0xEF, 0x40, 0x16],
             Self::Sst26vf032b => [0xBF, 0x26, 0x42],
         }
+    }
+
+    const fn jedec_id_u32(self) -> u32 {
+        let [a, b, c] = self.id();
+        ((a as u32) << 16) | ((b as u32) << 8) | (c as u32)
     }
 
     const fn page_program_time(self) -> Duration {
@@ -303,16 +308,23 @@ impl LatticeSpi {
 
 impl BoardLoader for LatticeSpi {
     fn erase_flash(&mut self) -> Result<()> {
+        Log::stage(LoadStage::ReadingFlashId);
         Log::println("Resetting...");
         self.flash_chip_deselect()?;
         std::thread::sleep(Duration::from_millis(250));
-        Log::println("Erasing flash...");
         self.flash_reset()?;
         self.flash_power_up()?;
-        self.flash_read_id()?;
+        let chip = self.flash_read_id()?;
+        Log::flash_id(chip.jedec_id_u32());
+        Log::stage(LoadStage::ErasingFlash {
+            sectors: None,
+            sector_size_bytes: None,
+        });
+        Log::println("Erasing flash...");
         self.flash_write_enable()?;
         self.flash_bulk_erase()?;
         self.flash_wait()?;
+        Log::stage(LoadStage::ResettingFpga);
         self.flash_power_down()?;
         self.flash_release_reset()?;
         std::thread::sleep(Duration::from_millis(250));
@@ -326,14 +338,20 @@ impl BoardLoader for LatticeSpi {
                 "Lattice chips only support programming the Flash".into(),
             ));
         }
+        Log::stage(LoadStage::ReadingFlashId);
         Log::println("Resetting...");
         self.flash_chip_deselect()?;
         std::thread::sleep(Duration::from_millis(250));
         self.flash_reset()?;
         self.flash_power_up()?;
         let chip = self.flash_read_id()?;
+        Log::flash_id(chip.jedec_id_u32());
         match chip {
             FlashChip::Sst26vf032b => {
+                Log::stage(LoadStage::ErasingFlash {
+                    sectors: None,
+                    sector_size_bytes: None,
+                });
                 Log::println("Erasing...");
                 self.flash_write_enable()?;
                 self.flash_unlock()?;
@@ -343,6 +361,11 @@ impl BoardLoader for LatticeSpi {
             }
             FlashChip::W25q32jv => {
                 let end_addr = (bin_data.len() + 0xFFFF) & !0xFFFF;
+                let sectors = end_addr / 0x10000;
+                Log::stage(LoadStage::ErasingFlash {
+                    sectors: Some(sectors),
+                    sector_size_bytes: Some(0x10000),
+                });
                 Log::progress_bar("Erase  ", end_addr as u64, |bar| -> Result<()> {
                     for addr in (0..end_addr).step_by(0x10000) {
                         self.flash_write_enable()?;
@@ -355,6 +378,9 @@ impl BoardLoader for LatticeSpi {
             }
         }
 
+        Log::stage(LoadStage::ProgrammingFlash {
+            total_bytes: bin_data.len() as u64,
+        });
         Log::progress_bar("Program", bin_data.len() as u64, |bar| -> Result<()> {
             for (idx, chunk) in bin_data.chunks(256).enumerate() {
                 let offset = idx * 256;
@@ -366,6 +392,7 @@ impl BoardLoader for LatticeSpi {
             Ok(())
         })?;
 
+        Log::stage(LoadStage::ResettingFpga);
         Log::println("Resetting...");
         self.flash_power_down()?;
         self.flash_release_reset()?;

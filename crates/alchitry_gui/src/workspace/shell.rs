@@ -7,11 +7,12 @@ use std::{
 use super::{
     BuildState, DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel, OutputPanel,
     ProjectPanel, ProjectSummaryPanel, SerialTerminalPanel, SharedWorkspace,
+    load_status::LoadUiState,
     shortcuts::apply_keybindings,
 };
 use crate::{
     document::DocumentStore,
-    jobs::JobControl,
+    jobs::{JobControl, LoadTarget},
     language,
     project::ProjectSession,
     settings::{
@@ -41,8 +42,6 @@ use gpui_kit::{
     *,
 };
 
-/// A dull red that flags the frame time indicator when a frame was dropped.
-const DROPPED_FRAME_COLOR: Hsla = hsla(0.0, 0.45, 0.45, 1.0);
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 const RELOAD_FROM_DISK: &str = "Reload from Disk";
 const KEEP_EDITOR_CHANGES: &str = "Keep Editor Changes";
@@ -82,6 +81,13 @@ pub(crate) struct WorkspaceShell {
     _keystroke_interceptor: Subscription,
     pub(crate) active_job: Option<JobControl>,
     pub(crate) active_job_is_build: bool,
+    pub(crate) active_job_is_load: bool,
+    pub(crate) load_status: Option<LoadUiState>,
+    pub(crate) load_animation_task: Option<Task<()>>,
+    pub(crate) pending_load_after_build: Option<LoadTarget>,
+    pub(crate) board_picker_open: bool,
+    pub(crate) load_pill_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) board_pill_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) refresh_project_after_job: bool,
     pub(crate) external_tool_running: bool,
     pub(crate) pending_dialog: Option<u64>,
@@ -90,7 +96,7 @@ pub(crate) struct WorkspaceShell {
     autosave_task: Option<Task<()>>,
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
-    displayed_fps: FrameRateSample,
+    pub(super) displayed_fps: FrameRateSample,
     project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
 }
 
@@ -282,6 +288,13 @@ impl WorkspaceShell {
             _keystroke_interceptor: keystroke_interceptor,
             active_job: None,
             active_job_is_build: false,
+            active_job_is_load: false,
+            load_status: None,
+            load_animation_task: None,
+            pending_load_after_build: None,
+            board_picker_open: false,
+            load_pill_bounds: Rc::new(Cell::new(Bounds::default())),
+            board_pill_bounds: Rc::new(Cell::new(Bounds::default())),
             refresh_project_after_job: false,
             external_tool_running: false,
             pending_dialog: None,
@@ -1203,6 +1216,10 @@ impl WorkspaceShell {
         }
         self.project_revision = self.project_revision.wrapping_add(1);
         self.pending_dialog = None;
+        self.board_picker_open = false;
+        self.load_status = None;
+        self.load_animation_task = None;
+        self.pending_load_after_build = None;
         let documents = std::mem::take(&mut session.documents);
         let initial_diagnostics = session.analysis.diagnostics();
         let active_file = if open_initial_file {
@@ -1417,52 +1434,7 @@ impl Render for WorkspaceShell {
         )
         .child(self.render_titlebar(cx))
         .child(body)
-        .child(
-            div()
-                .id("workspace-status-bar")
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .h(rems(1.625))
-                .px_3()
-                .border_t_1()
-                .border_color(cx.theme().status_bar_border)
-                .bg(cx.theme().status_bar)
-                .text_xs()
-                .test_support()
-                // The status message (e.g. a build summary) can be long or even
-                // multi-line; collapse it onto one line and clip it to the bar so
-                // it can never wrap or paint out of the fixed-height status bar.
-                .child(
-                    div()
-                        .id("status-bar-message")
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(self.shared.status.borrow().replace(['\n', '\r'], " ")),
-                )
-                .child({
-                    let fps = self.displayed_fps.label();
-                    let tooltip = self.displayed_fps.tooltip();
-                    div()
-                        .id("frame-rate-indicator")
-                        .test_support()
-                        .flex_none()
-                        .text_color(if self.displayed_fps.dropped {
-                            DROPPED_FRAME_COLOR
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .aria_label(fps.clone())
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
-                                .build(window, cx)
-                        })
-                        .child(fps)
-                }),
-        )
+        .child(self.render_status_bar(window, cx))
         .when(dialog_modal_blocked, |this| {
             this.child(modal_backdrop(
                 radii,

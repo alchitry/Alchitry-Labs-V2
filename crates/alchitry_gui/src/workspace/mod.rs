@@ -5,6 +5,7 @@ mod dialogs;
 mod editor;
 mod ip_workflows;
 mod job_workflows;
+pub(crate) mod load_status;
 mod new_file_dialog;
 mod new_project_dialog;
 mod panels;
@@ -16,6 +17,7 @@ mod settings_workflows;
 mod shared;
 mod shell;
 mod shortcuts;
+mod status_bar;
 mod symbol_hover;
 mod toolbar;
 

@@ -1,6 +1,10 @@
-use crate::jobs::{JobEvent, JobHandle, LoadTarget};
+#[cfg(not(test))]
+use std::time::Duration;
+
+use crate::jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget};
 use gpui_kit::{Context, Window, component::dock::PanelId};
 
+use super::load_status::LoadUiState;
 use super::shared::BuildState;
 use super::shell::WorkspaceShell;
 
@@ -54,6 +58,16 @@ impl WorkspaceShell {
                 );
             },
         );
+    }
+
+    pub(super) fn start_build_and_load(
+        &mut self,
+        target: LoadTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_load_after_build = Some(target);
+        self.start_build(window, cx);
     }
 
     pub(super) fn start_simulation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -113,26 +127,83 @@ impl WorkspaceShell {
             window,
             cx,
             move |shell, window, cx| {
-                let Some(project) = shell
+                let Some((project, board)) = shell
                     .shared
                     .session
                     .borrow()
                     .as_ref()
-                    .map(|session| session.info.path.clone())
+                    .map(|session| (session.info.path.clone(), session.info.board))
                 else {
                     *shell.shared.status.borrow_mut() = "Open a project before loading.".to_owned();
                     cx.notify();
                     return;
                 };
-                shell.focus_output_panel(window, cx);
-                let title = match target {
-                    LoadTarget::Ram => "Loading project to RAM",
-                    LoadTarget::Flash => "Loading project to flash",
-                    LoadTarget::Erase => "Erasing board flash",
-                };
-                shell.launch_job(JobHandle::load(project, target), title, window, cx);
+                let keep_popover_open = shell
+                    .load_status
+                    .as_ref()
+                    .is_some_and(|load| load.popover_open);
+                shell.board_picker_open = false;
+                let mut state = LoadUiState::new_starting(board, target);
+                state.popover_open = keep_popover_open;
+                shell.load_status = Some(state);
+                shell.launch_load_job(JobHandle::load(project, target), window, cx);
             },
         );
+    }
+
+    pub(crate) fn launch_load_job(
+        &mut self,
+        job: JobHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_job_is_build = false;
+        self.active_job_is_load = true;
+        let id = job.control.id;
+        self.active_job = Some(job.control);
+        let events = job.events;
+        cx.spawn_in(window, async move |shell, cx| {
+            while let Ok(event) = events.recv().await {
+                let finished = matches!(
+                    event,
+                    JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
+                );
+                let _ = shell.update_in(cx, |shell, window, cx| {
+                    shell.handle_job_event(id, event, window, cx)
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+        #[cfg(not(test))]
+        {
+            self.load_animation_task = Some(cx.spawn_in(window, async move |shell, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(40))
+                        .await;
+                    let keep_going = shell
+                        .update(cx, |shell, cx| {
+                            let Some(load) = shell.load_status.as_mut() else {
+                                return false;
+                            };
+                            if !load.is_running() {
+                                return false;
+                            }
+                            load.advance_animation(0.035);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
     }
 
     pub(crate) fn launch_job(
@@ -148,6 +219,7 @@ impl WorkspaceShell {
             self.shared.last_build.borrow().as_ref(),
             Some(BuildState::Running)
         );
+        self.active_job_is_load = false;
         let id = job.control.id;
         self.active_job = Some(job.control);
         let events = job.events;
@@ -173,8 +245,10 @@ impl WorkspaceShell {
     pub(super) fn cancel_job(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = &self.active_job {
             job.cancel();
-            *self.shared.status.borrow_mut() = "Cancelling job…".to_owned();
-            self.notify_panels(cx);
+            if !self.active_job_is_load {
+                *self.shared.status.borrow_mut() = "Cancelling job…".to_owned();
+                self.notify_panels(cx);
+            }
             cx.notify();
         }
     }
@@ -193,8 +267,20 @@ impl WorkspaceShell {
             event,
             JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
         );
+        let is_load = self.active_job_is_load;
+        let mut follow_up_load: Option<LoadTarget> = None;
+
         match event {
             JobEvent::Output(output) => self.append_job_output(&output),
+            JobEvent::Load(load_event) => {
+                if let Some(load) = self.load_status.as_mut() {
+                    load.apply_event(load_event);
+                } else {
+                    let mut state = LoadUiState::new_starting(None, LoadTarget::Flash);
+                    state.apply_event(load_event);
+                    self.load_status = Some(state);
+                }
+            }
             JobEvent::TestReport(report) => {
                 self.append_job_output(&format!(
                     "{} · {} · {:?}",
@@ -225,55 +311,115 @@ impl WorkspaceShell {
                 }
             }
             JobEvent::Finished { message, success } => {
-                let is_build = self.active_job_is_build;
-                if matches!(
-                    self.shared.last_build.borrow().as_ref(),
-                    Some(BuildState::Running)
-                ) {
-                    *self.shared.last_build.borrow_mut() = Some(if success {
-                        BuildState::Succeeded {
-                            timing: None,
-                            utilization: None,
+                if is_load {
+                    if let Some(load) = self.load_status.as_mut()
+                        && load.is_running()
+                    {
+                        if success {
+                            load.apply_event(LoadEvent::Succeeded {
+                                message: message.clone(),
+                            });
+                        } else {
+                            load.apply_event(LoadEvent::Failed {
+                                kind: LoadFailureKind::Other,
+                                title: "Load failed".to_owned(),
+                                summary: message.clone(),
+                                detail: None,
+                            });
                         }
-                    } else {
-                        BuildState::Failed(message.clone())
-                    });
+                    }
+                    self.load_animation_task = None;
+                    self.active_job = None;
+                    self.active_job_is_build = false;
+                    self.active_job_is_load = false;
+                } else {
+                    let is_build = self.active_job_is_build;
+                    if matches!(
+                        self.shared.last_build.borrow().as_ref(),
+                        Some(BuildState::Running)
+                    ) {
+                        *self.shared.last_build.borrow_mut() = Some(if success {
+                            BuildState::Succeeded {
+                                timing: None,
+                                utilization: None,
+                            }
+                        } else {
+                            BuildState::Failed(message.clone())
+                        });
+                    }
+                    *self.shared.status.borrow_mut() = message.clone();
+                    self.append_job_output(&message);
+                    if !success {
+                        *self.shared.status.borrow_mut() =
+                            format!("Job finished with failures: {message}");
+                        self.pending_load_after_build = None;
+                    }
+                    if success && is_build {
+                        self.focus_summary_panel(window, cx);
+                        follow_up_load = self.pending_load_after_build.take();
+                    }
+                    self.active_job = None;
+                    self.active_job_is_build = false;
+                    self.active_job_is_load = false;
                 }
-                *self.shared.status.borrow_mut() = message.clone();
-                self.append_job_output(&message);
-                if !success {
-                    *self.shared.status.borrow_mut() =
-                        format!("Job finished with failures: {message}");
-                }
-                if success && is_build {
-                    self.focus_summary_panel(window, cx);
-                }
-                self.active_job = None;
-                self.active_job_is_build = false;
             }
             JobEvent::Failed(error) => {
-                if matches!(
-                    self.shared.last_build.borrow().as_ref(),
-                    Some(BuildState::Running)
-                ) {
-                    *self.shared.last_build.borrow_mut() = Some(BuildState::Failed(error.clone()));
+                if is_load {
+                    if let Some(load) = self.load_status.as_mut()
+                        && load.is_running()
+                    {
+                        load.apply_event(LoadEvent::Failed {
+                            kind: LoadFailureKind::Other,
+                            title: "Load failed".to_owned(),
+                            summary: error,
+                            detail: None,
+                        });
+                    }
+                    self.load_animation_task = None;
+                    self.active_job = None;
+                    self.active_job_is_build = false;
+                    self.active_job_is_load = false;
+                } else {
+                    if matches!(
+                        self.shared.last_build.borrow().as_ref(),
+                        Some(BuildState::Running)
+                    ) {
+                        *self.shared.last_build.borrow_mut() =
+                            Some(BuildState::Failed(error.clone()));
+                    }
+                    *self.shared.status.borrow_mut() = format!("Job failed: {error}");
+                    self.append_job_output(&error);
+                    self.pending_load_after_build = None;
+                    self.active_job = None;
+                    self.active_job_is_build = false;
+                    self.active_job_is_load = false;
                 }
-                *self.shared.status.borrow_mut() = format!("Job failed: {error}");
-                self.append_job_output(&error);
-                self.active_job = None;
-                self.active_job_is_build = false;
             }
             JobEvent::Cancelled => {
-                if matches!(
-                    self.shared.last_build.borrow().as_ref(),
-                    Some(BuildState::Running)
-                ) {
-                    *self.shared.last_build.borrow_mut() = Some(BuildState::Cancelled);
+                if is_load {
+                    if let Some(load) = self.load_status.as_mut()
+                        && load.is_running()
+                    {
+                        load.apply_event(LoadEvent::Cancelled);
+                    }
+                    self.load_animation_task = None;
+                    self.active_job = None;
+                    self.active_job_is_build = false;
+                    self.active_job_is_load = false;
+                } else {
+                    if matches!(
+                        self.shared.last_build.borrow().as_ref(),
+                        Some(BuildState::Running)
+                    ) {
+                        *self.shared.last_build.borrow_mut() = Some(BuildState::Cancelled);
+                    }
+                    *self.shared.status.borrow_mut() = "Job cancelled.".to_owned();
+                    self.append_job_output("Job cancelled.");
+                    self.pending_load_after_build = None;
+                    self.active_job = None;
+                    self.active_job_is_build = false;
+                    self.active_job_is_load = false;
                 }
-                *self.shared.status.borrow_mut() = "Job cancelled.".to_owned();
-                self.append_job_output("Job cancelled.");
-                self.active_job = None;
-                self.active_job_is_build = false;
             }
         }
         if terminal && self.external_tool_running {
@@ -293,7 +439,12 @@ impl WorkspaceShell {
                 *self.shared.status.borrow_mut() = status;
             }
         }
-        self.notify_panels(cx);
+        if !is_load {
+            self.notify_panels(cx);
+        }
+        if let Some(target) = follow_up_load {
+            self.start_load(target, window, cx);
+        }
         cx.notify();
     }
 

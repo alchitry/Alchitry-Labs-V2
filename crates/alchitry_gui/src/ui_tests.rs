@@ -6390,3 +6390,237 @@ fn scrolling_large_file_with_minimap_stays_fast_and_skips_unrelated_panels(
         "60 scroll frames took too long: {elapsed:?}"
     );
 }
+
+#[gpui_kit::test]
+fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestAppContext) {
+    use crate::jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget};
+    use alchitry_interface::LoadStage;
+
+    let (_directory, project_path) = project();
+    set_project_board(&project_path, Board::AuV2T35).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    let (tx, job) = JobHandle::for_test();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.job_output.borrow_mut() = vec![
+                "[Vivado] write_bitstream completed".to_owned(),
+                "Timing constraints met".to_owned(),
+            ];
+            shell.load_status = Some(crate::workspace::load_status::LoadUiState::new_starting(
+                Some(Board::AuV2T35),
+                LoadTarget::Flash,
+            ));
+            shell.launch_load_job(job, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    tx.send_blocking(JobEvent::Load(LoadEvent::Started {
+        board: Some(Board::AuV2T35),
+        target: LoadTarget::Flash,
+        file_name: Some("au_v2_35t.bin".to_owned()),
+        total_bytes: Some(1024 * 1024),
+    }))
+    .unwrap();
+    tx.send_blocking(JobEvent::Load(LoadEvent::Stage(LoadStage::ProgrammingFlash {
+        total_bytes: 1024 * 1024,
+    })))
+    .unwrap();
+    tx.send_blocking(JobEvent::Load(LoadEvent::Progress {
+        current: 512 * 1024,
+        total: 1024 * 1024,
+    }))
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let status_bar = window.find("workspace-status-bar").bounds();
+        let pill = window.find("status-bar-load-pill");
+        assert!(pill.visible());
+        assert!(pill.label().unwrap().contains("Program flash"));
+        assert!(pill.label().unwrap().contains("50%"));
+        assert!(pill.bounds().top() >= status_bar.top());
+        assert!(pill.bounds().bottom() <= status_bar.bottom());
+
+        // Clicking the pill opens the expandable detail popover.
+        window.click("status-bar-load-pill", cx);
+        window.render_frame(cx);
+        let popover = window.find("load-status-popover");
+        assert!(popover.visible());
+        assert!(popover.label().unwrap().contains("Loading to Flash"));
+
+        // Existing build log lines remain completely untouched.
+        let output = shell.read(cx).shared.job_output.borrow().clone();
+        assert_eq!(
+            output,
+            vec![
+                "[Vivado] write_bitstream completed".to_owned(),
+                "Timing constraints met".to_owned(),
+            ]
+        );
+    })
+    .unwrap();
+
+    // Completing the load updates the pill and still preserves the build log.
+    tx.send_blocking(JobEvent::Load(LoadEvent::Succeeded {
+        message: "Loaded Alchitry Au V2 35T to flash.".to_owned(),
+    }))
+    .unwrap();
+    tx.send_blocking(JobEvent::Finished {
+        message: "Loaded Alchitry Au V2 35T to flash.".to_owned(),
+        success: true,
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let pill = window.find("status-bar-load-pill");
+        assert!(pill.label().unwrap().contains("Loaded to flash"));
+        let output = shell.read(cx).shared.job_output.borrow().clone();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0], "[Vivado] write_bitstream completed");
+    })
+    .unwrap();
+
+    // A failure automatically opens the popover with actionable recovery and does not touch the build log.
+    let (fail_tx, fail_job) = JobHandle::for_test();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.load_status = Some(crate::workspace::load_status::LoadUiState::new_starting(
+                Some(Board::AuV2T35),
+                LoadTarget::Flash,
+            ));
+            shell.launch_load_job(fail_job, window, cx);
+        });
+    })
+    .unwrap();
+    fail_tx
+        .send_blocking(JobEvent::Load(LoadEvent::Failed {
+            kind: LoadFailureKind::MissingBitstream,
+            title: "No bitstream built".to_owned(),
+            summary: "Build the project first.".to_owned(),
+            detail: None,
+        }))
+        .unwrap();
+    fail_tx
+        .send_blocking(JobEvent::Failed("Build the project first.".to_owned()))
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("load-status-popover").visible());
+        assert!(
+            window
+                .find("status-bar-load-pill")
+                .label()
+                .unwrap()
+                .contains("Build required")
+        );
+        let output = shell.read(cx).shared.job_output.borrow().clone();
+        assert_eq!(output.len(), 2);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+
+    // Register a Vivado IP core so iCE40 boards become incompatible with a clear reason.
+    let project_dir = project_path.parent().unwrap();
+    fs::create_dir_all(project_dir.join("ip")).unwrap();
+    fs::write(
+        project_dir.join("ip/clk_wiz_0.luc"),
+        "module clk_wiz_0 (input clk_in1, output clk_out1) {\n    always {\n        clk_out1 = clk_in1\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(project_dir.join("ip/clk_wiz_0.xci"), "<ipxact:component/>").unwrap();
+    let mut alp: serde_json::Value =
+        serde_json::from_slice(&fs::read(&project_path).unwrap()).unwrap();
+    alp["project"]["ipCores"] = serde_json::json!([
+        {
+            "name": "clk_wiz_0",
+            "stub": { "type": "DiskFile", "path": "ip/clk_wiz_0.luc" },
+            "files": [ { "path": "ip/clk_wiz_0.xci" } ]
+        }
+    ]);
+    fs::write(&project_path, serde_json::to_vec_pretty(&alp).unwrap()).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+
+        let status_bar = window.find("workspace-status-bar").bounds();
+        let pill = window.find("status-bar-board-pill");
+        assert!(pill.visible());
+        assert_eq!(pill.label().as_deref(), Some("Target board: Alchitry Au"));
+        assert!(pill.bounds().top() >= status_bar.top());
+        assert!(pill.bounds().bottom() <= status_bar.bottom());
+
+        // Clicking opens the target board picker popup.
+        window.click("status-bar-board-pill", cx);
+        window.render_frame(cx);
+        assert!(window.find("board-picker-popover").visible());
+
+        // Disabled iCE40 board explains why it is incompatible and ignores clicks.
+        let cu_v2 = window.find("board-picker-option-cu-v2");
+        let cu_label = cu_v2.label().unwrap();
+        assert!(
+            cu_label.contains("clk_wiz_0") && cu_label.contains("iCE40"),
+            "unexpected disabled board label: {cu_label}"
+        );
+        window.click("board-picker-option-cu-v2", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|session| session.info.board),
+            Some(Board::Au)
+        );
+    })
+    .unwrap();
+
+    // On a project without IP cores, clicking a compatible board switches immediately.
+    let (_plain_dir, plain_project) = project();
+    set_project_board(&plain_project, Board::Au).unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, plain_project, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("status-bar-board-pill", cx);
+        window.render_frame(cx);
+        window.click("board-picker-option-au-v2-35t", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("board-picker-popover").is_none());
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|session| session.info.board),
+            Some(Board::AuV2T35)
+        );
+        assert_eq!(
+            window.find("status-bar-board-pill").label().as_deref(),
+            Some("Target board: Alchitry Au V2 35T")
+        );
+    })
+    .unwrap();
+}
