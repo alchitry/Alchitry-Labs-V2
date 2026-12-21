@@ -16,6 +16,9 @@ actions!(
         NewLucidFile,
         NewSystemVerilogFile,
         NewAcfFile,
+        NewXdcFile,
+        NewPcfFile,
+        NewSdcFile,
         NewPythonTestbench,
         BuildProject,
         LoadToRam,
@@ -56,6 +59,9 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_new_lucid_file))
             .on_action(cx.listener(Self::on_new_system_verilog_file))
             .on_action(cx.listener(Self::on_new_acf_file))
+            .on_action(cx.listener(Self::on_new_xdc_file))
+            .on_action(cx.listener(Self::on_new_pcf_file))
+            .on_action(cx.listener(Self::on_new_sdc_file))
             .on_action(cx.listener(Self::on_new_python_testbench))
             .on_action(cx.listener(Self::on_create_module_testbench))
             .on_action(cx.listener(Self::on_build_project))
@@ -131,6 +137,18 @@ impl WorkspaceShell {
 
     fn on_new_acf_file(&mut self, _: &NewAcfFile, window: &mut Window, cx: &mut Context<Self>) {
         self.create_new_file(NewFileKind::Acf, window, cx);
+    }
+
+    fn on_new_xdc_file(&mut self, _: &NewXdcFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_new_file(NewFileKind::Xdc, window, cx);
+    }
+
+    fn on_new_pcf_file(&mut self, _: &NewPcfFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_new_file(NewFileKind::Pcf, window, cx);
+    }
+
+    fn on_new_sdc_file(&mut self, _: &NewSdcFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_new_file(NewFileKind::Sdc, window, cx);
     }
 
     fn on_new_python_testbench(
@@ -261,6 +279,9 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("New Lucid File…", NewLucidFile),
         MenuItem::action("New SystemVerilog File…", NewSystemVerilogFile),
         MenuItem::action("New ACF Constraint…", NewAcfFile),
+        MenuItem::action("New XDC Constraint…", NewXdcFile),
+        MenuItem::action("New PCF Constraint…", NewPcfFile),
+        MenuItem::action("New SDC Constraint…", NewSdcFile),
         MenuItem::action("New Python Testbench…", NewPythonTestbench),
         MenuItem::action("Format Document", FormatDocument),
         MenuItem::action("Build Project", BuildProject),

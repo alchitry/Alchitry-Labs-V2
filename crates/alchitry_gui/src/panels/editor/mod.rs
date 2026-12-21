@@ -469,7 +469,9 @@ impl EditorTabPanel {
                     Severity::Warning => warning_color,
                     Severity::Info => info_color,
                 };
-                if raw_end > raw_start {
+                if raw_end > raw_start
+                    && !(diagnostic.severity == Severity::Info && diagnostic.range.is_empty())
+                {
                     text_decorations.push(TextDecoration::new(
                         raw_start..raw_end,
                         HighlightStyle {

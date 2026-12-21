@@ -291,8 +291,18 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shared.session.borrow().is_none() {
-            *self.shared.status.borrow_mut() = "Open a project before adding files.".to_owned();
+        let board = {
+            let session = self.shared.session.borrow();
+            let Some(session) = session.as_ref() else {
+                *self.shared.status.borrow_mut() =
+                    "Open a project before adding files.".to_owned();
+                cx.notify();
+                return;
+            };
+            session.info.board
+        };
+        if let Err(message) = check_new_file_board_compatibility(kind, board) {
+            *self.shared.status.borrow_mut() = message;
             cx.notify();
             return;
         }
@@ -368,15 +378,16 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let name = self.validate_new_file_name(kind, file_name)?;
-        let Some(project_path) = self
+        let Some((project_path, board)) = self
             .shared
             .session
             .borrow()
             .as_ref()
-            .map(|session| session.info.path.clone())
+            .map(|session| (session.info.path.clone(), session.info.board))
         else {
             return Err("Open a project before adding files.".to_owned());
         };
+        check_new_file_board_compatibility(kind, board)?;
         let relative = project_relative_file_path(kind, &name);
         let module_name = Path::new(&name)
             .file_stem()
@@ -386,6 +397,9 @@ impl WorkspaceShell {
             NewFileKind::Lucid => format!("module {module_name} () {{\n}}\n"),
             NewFileKind::SystemVerilog => format!("module {module_name};\nendmodule\n"),
             NewFileKind::Acf => "// Pin and clock constraints\n".to_owned(),
+            NewFileKind::Xdc => "# Xilinx Design Constraints\n".to_owned(),
+            NewFileKind::Pcf => "# Physical Constraints File\n".to_owned(),
+            NewFileKind::Sdc => "# Synopsys Design Constraints\n".to_owned(),
             NewFileKind::PythonTest => {
                 "import cocotb\n\n\n@cocotb.test()\nasync def test_placeholder(dut):\n    assert dut is not None\n".to_owned()
             }
@@ -752,12 +766,7 @@ fn normalize_new_file_name(value: &str, kind: NewFileKind) -> Result<String, Str
     if value.ends_with(['.', ' ']) || value.chars().any(char::is_control) {
         return Err("File names cannot end with a dot or space.".to_owned());
     }
-    let extension = match kind {
-        NewFileKind::Lucid => "luc",
-        NewFileKind::SystemVerilog => "sv",
-        NewFileKind::Acf => "acf",
-        NewFileKind::PythonTest => "py",
-    };
+    let extension = kind.extension();
     let stem = match value.rsplit_once('.') {
         Some((stem, supplied_extension)) if supplied_extension.eq_ignore_ascii_case(extension) => {
             stem
@@ -881,10 +890,31 @@ fn declared_module_names(text: &str) -> Vec<String> {
     names
 }
 
+fn check_new_file_board_compatibility(
+    kind: NewFileKind,
+    board: Option<Board>,
+) -> Result<(), String> {
+    let Some(board) = board else {
+        return Ok(());
+    };
+    match (kind, board.family()) {
+        (NewFileKind::Xdc, FpgaFamily::Ice40) => {
+            Err("XDC constraint files are only supported on Xilinx boards.".to_owned())
+        }
+        (NewFileKind::Pcf, FpgaFamily::Artix7) => {
+            Err("PCF constraint files are only supported on Lattice boards.".to_owned())
+        }
+        (NewFileKind::Sdc, FpgaFamily::Artix7) => {
+            Err("SDC constraint files are only supported on Lattice boards.".to_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
     let folder = match kind {
         NewFileKind::Lucid | NewFileKind::SystemVerilog => "source",
-        NewFileKind::Acf => "constraints",
+        NewFileKind::Acf | NewFileKind::Xdc | NewFileKind::Pcf | NewFileKind::Sdc => "constraints",
         NewFileKind::PythonTest => "tests",
     };
     Path::new(folder).join(name)
@@ -910,7 +940,11 @@ pub(crate) fn find_module_declaration(
 
 #[cfg(test)]
 mod tests {
-    use super::{declared_module_names, normalize_new_file_name, project_relative_file_path};
+    use super::{
+        check_new_file_board_compatibility, declared_module_names, normalize_new_file_name,
+        project_relative_file_path,
+    };
+    use alchitry_boards::Board;
     use alchitry_project::NewFileKind;
     use std::path::Path;
 
@@ -927,11 +961,36 @@ mod tests {
             normalize_new_file_name("counter.sv", NewFileKind::SystemVerilog).unwrap(),
             "counter.sv"
         );
+        assert_eq!(
+            normalize_new_file_name("pins", NewFileKind::Xdc).unwrap(),
+            "pins.xdc"
+        );
+        assert_eq!(
+            normalize_new_file_name("pins.pcf", NewFileKind::Pcf).unwrap(),
+            "pins.pcf"
+        );
+        assert_eq!(
+            normalize_new_file_name("timing", NewFileKind::Sdc).unwrap(),
+            "timing.sdc"
+        );
+        assert!(normalize_new_file_name("pins.pcf", NewFileKind::Xdc).is_err());
         assert!(normalize_new_file_name("", NewFileKind::Acf).is_err());
         assert!(normalize_new_file_name("../bad", NewFileKind::Lucid).is_err());
         assert!(normalize_new_file_name("9bad", NewFileKind::SystemVerilog).is_err());
         assert!(normalize_new_file_name("bad.txt", NewFileKind::Acf).is_err());
         assert!(normalize_new_file_name("CON", NewFileKind::PythonTest).is_err());
+    }
+
+    #[test]
+    fn native_constraint_creation_enforces_board_family_compatibility() {
+        assert!(check_new_file_board_compatibility(NewFileKind::Xdc, Some(Board::Au)).is_ok());
+        assert!(check_new_file_board_compatibility(NewFileKind::Xdc, Some(Board::Cu)).is_err());
+        assert!(check_new_file_board_compatibility(NewFileKind::Pcf, Some(Board::Cu)).is_ok());
+        assert!(check_new_file_board_compatibility(NewFileKind::Pcf, Some(Board::Au)).is_err());
+        assert!(check_new_file_board_compatibility(NewFileKind::Sdc, Some(Board::CuV2)).is_ok());
+        assert!(check_new_file_board_compatibility(NewFileKind::Sdc, Some(Board::AuV2T35)).is_err());
+        assert!(check_new_file_board_compatibility(NewFileKind::Acf, Some(Board::Au)).is_ok());
+        assert!(check_new_file_board_compatibility(NewFileKind::Acf, Some(Board::Cu)).is_ok());
     }
 
     #[test]
@@ -951,6 +1010,18 @@ mod tests {
         assert_eq!(
             project_relative_file_path(NewFileKind::Acf, "board.acf"),
             Path::new("constraints/board.acf")
+        );
+        assert_eq!(
+            project_relative_file_path(NewFileKind::Xdc, "board.xdc"),
+            Path::new("constraints/board.xdc")
+        );
+        assert_eq!(
+            project_relative_file_path(NewFileKind::Pcf, "board.pcf"),
+            Path::new("constraints/board.pcf")
+        );
+        assert_eq!(
+            project_relative_file_path(NewFileKind::Sdc, "timing.sdc"),
+            Path::new("constraints/timing.sdc")
         );
         assert_eq!(
             project_relative_file_path(NewFileKind::PythonTest, "test.py"),

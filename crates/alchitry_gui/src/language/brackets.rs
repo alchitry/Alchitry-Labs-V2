@@ -140,28 +140,36 @@ fn collect_brackets(language: &str, text: &str) -> Vec<BracketToken> {
             }
             out
         }
-        _ => collect_generic_brackets(text, language == "python"),
+        _ => collect_generic_brackets(
+            text,
+            matches!(language, "python" | "xdc" | "pcf" | "sdc"),
+            language == "python",
+        ),
     }
 }
 
-fn collect_generic_brackets(text: &str, python: bool) -> Vec<BracketToken> {
+fn collect_generic_brackets(
+    text: &str,
+    hash_comments: bool,
+    single_quoted_strings: bool,
+) -> Vec<BracketToken> {
     let bytes = text.as_bytes();
     let mut index = 0;
     let mut out = Vec::new();
     while index < bytes.len() {
-        if python && bytes[index] == b'#' {
+        if hash_comments && bytes[index] == b'#' {
             while index < bytes.len() && bytes[index] != b'\n' {
                 index += 1;
             }
             continue;
         }
-        if !python && bytes[index..].starts_with(b"//") {
+        if !hash_comments && bytes[index..].starts_with(b"//") {
             while index < bytes.len() && bytes[index] != b'\n' {
                 index += 1;
             }
             continue;
         }
-        if !python && bytes[index..].starts_with(b"/*") {
+        if !hash_comments && bytes[index..].starts_with(b"/*") {
             index += 2;
             while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
                 index += 1;
@@ -169,7 +177,7 @@ fn collect_generic_brackets(text: &str, python: bool) -> Vec<BracketToken> {
             index = (index + 2).min(bytes.len());
             continue;
         }
-        if bytes[index] == b'"' || (python && bytes[index] == b'\'') {
+        if bytes[index] == b'"' || (single_quoted_strings && bytes[index] == b'\'') {
             let quote = bytes[index];
             index += 1;
             while index < bytes.len() {

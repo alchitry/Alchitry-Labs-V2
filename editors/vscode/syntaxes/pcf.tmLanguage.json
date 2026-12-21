@@ -1,0 +1,51 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Lattice Physical Constraints",
+  "scopeName": "source.pcf",
+  "fileTypes": ["pcf"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#options" },
+    { "include": "#commands" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "name": "comment.line.number-sign.pcf",
+      "match": "#.*$"
+    },
+    "strings": {
+      "name": "string.quoted.double.pcf",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.pcf", "match": "\\\\." }
+      ]
+    },
+    "options": {
+      "name": "variable.parameter.option.pcf",
+      "match": "(?<=^|[\\s;])--?[A-Za-z][A-Za-z0-9_-]*"
+    },
+    "commands": {
+      "name": "keyword.control.pcf",
+      "match": "\\b(?:set_io|set_io_ff|set_location|set_frequency|set_io_bank|set_global_buf|set_glb_netwk)\\b"
+    },
+    "constants": {
+      "name": "constant.language.pcf",
+      "match": "\\b(?:yes|no|true|false|on|off|YES|NO|TRUE|FALSE|ON|OFF|SB_LVCMOS|SB_LVDS_INPUT|SB_MDDR|SB_SUBLVDS_INPUT|SB_SSTL2_CLASS_2|SB_SSTL2_CLASS_1|SB_SSTL18_FULL|SB_SSTL18_HALF|SB_MDDR10|SB_MDDR8|SB_MDDR4|SB_MDDR2|LVCMOS33|LVCMOS25|LVCMOS18|LVCMOS15|LVCMOS12|LVTTL|LVDS)\\b"
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.float.pcf", "match": "(?<![A-Za-z0-9_])[0-9]+\\.[0-9]+(?![A-Za-z0-9_])" },
+        { "name": "constant.numeric.integer.pcf", "match": "(?<![A-Za-z0-9_])[0-9]+(?![A-Za-z0-9_])" }
+      ]
+    },
+    "punctuation": {
+      "name": "punctuation.separator.pcf",
+      "match": "[\\[\\]{}(),;\\\\]"
+    }
+  }
+}

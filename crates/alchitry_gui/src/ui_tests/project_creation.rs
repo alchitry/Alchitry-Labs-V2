@@ -677,3 +677,143 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
         );
     });
 }
+
+#[gpui_kit::test]
+fn native_constraint_files_group_under_constraints_and_respect_board_family(
+    cx: &mut TestAppContext,
+) {
+    use alchitry_boards::Board;
+    use alchitry_library::list_templates;
+    use alchitry_project::set_project_board;
+
+    // 1. Xilinx (Artix-7) project supports XDC and rejects PCF/SDC.
+    let (_au_dir, au_path) = project();
+    set_project_board(&au_path, Board::Au).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, au_path.clone(), window, cx);
+            assert!(
+                shell
+                    .create_named_project_file(NewFileKind::Pcf, "wrong", window, cx)
+                    .is_err()
+            );
+            assert!(
+                shell
+                    .create_named_project_file(NewFileKind::Sdc, "wrong", window, cx)
+                    .is_err()
+            );
+            shell
+                .create_named_project_file(NewFileKind::Xdc, "custom_pins", window, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        {
+            let session = shell.read(cx).shared.session.borrow();
+            let groups = session.as_ref().unwrap().file_groups();
+            let constraints = groups
+                .iter()
+                .find(|group| group.name == "Constraints")
+                .unwrap();
+            assert!(
+                constraints
+                    .files
+                    .iter()
+                    .any(|file| file.label == "custom_pins.xdc"),
+                "{constraints:?}"
+            );
+        }
+        assert!(
+            shell
+                .read(cx)
+                .project_board_incompatibility_reason(Board::Cu)
+                .is_some_and(|reason| reason.contains("XDC"))
+        );
+        assert!(
+            shell
+                .read(cx)
+                .project_board_incompatibility_reason(Board::AuV2T35)
+                .is_none()
+        );
+        window.click("application-menu", cx);
+        assert!(window.try_find_by_label("New XDC File").is_some());
+        assert!(window.try_find_by_label("New PCF File").is_none());
+        assert!(window.try_find_by_label("New SDC File").is_none());
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 2. Lattice (iCE40) project supports PCF and SDC and rejects XDC.
+    let cu_dir = TestDirectory::new();
+    let template = list_templates()
+        .unwrap()
+        .into_iter()
+        .find(|template| {
+            template.id.contains("Base Project") && template.compatible_boards.contains(&Board::Cu)
+        })
+        .unwrap();
+    let cu_path = alchitry_library::create_project(
+        &template.id,
+        "Cu Native",
+        Board::Cu,
+        cu_dir.0.join("Cu Native"),
+    )
+    .unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, cu_path.clone(), window, cx);
+            assert!(
+                shell
+                    .create_named_project_file(NewFileKind::Xdc, "wrong", window, cx)
+                    .is_err()
+            );
+            shell
+                .create_named_project_file(NewFileKind::Pcf, "custom_pins", window, cx)
+                .unwrap();
+            shell
+                .create_named_project_file(NewFileKind::Sdc, "clocks", window, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        {
+            let session = shell.read(cx).shared.session.borrow();
+            let groups = session.as_ref().unwrap().file_groups();
+            let constraints = groups
+                .iter()
+                .find(|group| group.name == "Constraints")
+                .unwrap();
+            assert!(
+                constraints
+                    .files
+                    .iter()
+                    .any(|file| file.label == "custom_pins.pcf"),
+                "{constraints:?}"
+            );
+            assert!(
+                constraints
+                    .files
+                    .iter()
+                    .any(|file| file.label == "clocks.sdc"),
+                "{constraints:?}"
+            );
+        }
+        assert!(
+            shell
+                .read(cx)
+                .project_board_incompatibility_reason(Board::Au)
+                .is_some_and(|reason| reason.contains("Lattice"))
+        );
+        assert!(
+            shell
+                .read(cx)
+                .project_board_incompatibility_reason(Board::CuV2)
+                .is_none()
+        );
+        window.click("application-menu", cx);
+        assert!(window.try_find_by_label("New PCF File").is_some());
+        assert!(window.try_find_by_label("New SDC File").is_some());
+        assert!(window.try_find_by_label("New XDC File").is_none());
+    })
+    .unwrap();
+}

@@ -70,7 +70,9 @@ impl NewFileDialog {
         let default_name = defaults.default_name.unwrap_or_else(|| {
             match kind {
                 NewFileKind::Lucid | NewFileKind::SystemVerilog => "new_module",
-                NewFileKind::Acf => "new_constraints",
+                NewFileKind::Acf | NewFileKind::Xdc | NewFileKind::Pcf | NewFileKind::Sdc => {
+                    "new_constraints"
+                }
                 NewFileKind::PythonTest => "new_test",
             }
             .to_owned()
@@ -152,7 +154,10 @@ impl Render for NewFileDialog {
         let (default_title, extension) = match self.kind {
             NewFileKind::Lucid => ("New Lucid source", ".luc"),
             NewFileKind::SystemVerilog => ("New SystemVerilog source", ".sv"),
-            NewFileKind::Acf => ("New constraint file", ".acf"),
+            NewFileKind::Acf => ("New ACF constraint file", ".acf"),
+            NewFileKind::Xdc => ("New XDC constraint file", ".xdc"),
+            NewFileKind::Pcf => ("New PCF constraint file", ".pcf"),
+            NewFileKind::Sdc => ("New SDC constraint file", ".sdc"),
             NewFileKind::PythonTest => ("New Python testbench", ".py"),
         };
         let title = self.title.as_deref().unwrap_or(default_title);

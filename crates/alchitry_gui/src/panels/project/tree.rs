@@ -4,7 +4,7 @@ use std::{
 };
 
 use alchitry_diagnostics::FileId;
-use alchitry_project::{FileRole, Language, ProjectFileInfo};
+use alchitry_project::{FileRole, ProjectFileInfo};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CategoryKind {
@@ -208,7 +208,7 @@ pub(super) fn build_project_tree(session: &crate::services::project::ProjectSess
         }
         let category = match file.role {
             FileRole::Test => CategoryKind::Testbenches,
-            _ if file.language == Language::Acf => CategoryKind::Constraints,
+            _ if file.language.is_constraint() => CategoryKind::Constraints,
             _ => CategoryKind::Sources,
         };
         let (folders, name, renamable) =

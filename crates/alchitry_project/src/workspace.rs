@@ -40,6 +40,19 @@ pub enum Language {
     Xci,
 }
 
+impl Language {
+    pub const fn is_constraint(self) -> bool {
+        matches!(self, Self::Acf | Self::NativeConstraint(_))
+    }
+
+    pub const fn native_constraint_format(self) -> Option<ConstraintFormat> {
+        match self {
+            Self::NativeConstraint(format) => Some(format),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileRole {
     Source,

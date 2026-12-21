@@ -79,17 +79,53 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
     .unwrap();
     let constraint =
         create_project_file(&alp, "constraints/new_pins.acf", NewFileKind::Acf, "\n").unwrap();
+    let xdc = create_project_file(
+        &alp,
+        "constraints/board.xdc",
+        NewFileKind::Xdc,
+        "# xdc\n",
+    )
+    .unwrap();
+    let pcf = create_project_file(
+        &alp,
+        "constraints/board.pcf",
+        NewFileKind::Pcf,
+        "# pcf\n",
+    )
+    .unwrap();
+    let sdc = create_project_file(
+        &alp,
+        "constraints/timing.sdc",
+        NewFileKind::Sdc,
+        "# sdc\n",
+    )
+    .unwrap();
     let testbench =
         create_project_file(&alp, "tests/new_test.py", NewFileKind::PythonTest, "\n").unwrap();
     assert!(
-        lucid.is_file() && system_verilog.is_file() && constraint.is_file() && testbench.is_file()
+        lucid.is_file()
+            && system_verilog.is_file()
+            && constraint.is_file()
+            && xdc.is_file()
+            && pcf.is_file()
+            && sdc.is_file()
+            && testbench.is_file()
     );
 
     let json = project_json(&alp);
     let project = &json["project"];
     assert_eq!(project["sourceFiles"].as_array().unwrap().len(), 4);
-    assert_eq!(project["constraintFiles"].as_array().unwrap().len(), 2);
+    assert_eq!(project["constraintFiles"].as_array().unwrap().len(), 5);
     assert_eq!(project["testFiles"][0]["file"]["path"], "tests/new_test.py");
+
+    let renamed_xdc = rename_project_file(&alp, &xdc, "custom_pins").unwrap();
+    assert_eq!(renamed_xdc, source.join("constraints/custom_pins.xdc"));
+    assert!(renamed_xdc.is_file() && !xdc.exists());
+    assert!(rename_project_file(&alp, &renamed_xdc, "bad.pcf").is_err());
+    delete_project_file(&alp, &renamed_xdc).unwrap();
+    assert!(!renamed_xdc.exists());
+    delete_project_file(&alp, &pcf).unwrap();
+    delete_project_file(&alp, &sdc).unwrap();
 
     let mut workspace = Workspace::new();
     let info = workspace.load_project(

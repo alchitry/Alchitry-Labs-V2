@@ -9,7 +9,7 @@ use crate::services::jobs::JobHandle;
 use crate::workspace::WorkspaceShell;
 
 impl WorkspaceShell {
-    pub(in crate::workspace) fn project_board_incompatibility_reason(
+    pub(crate) fn project_board_incompatibility_reason(
         &self,
         board: Board,
     ) -> Option<String> {
@@ -35,6 +35,46 @@ impl WorkspaceShell {
             } else {
                 reasons.push(format!(
                     "Uses Vivado IP cores ({list}), which are not supported on iCE40 boards."
+                ));
+            }
+        }
+        let mut incompatible_constraints = session
+            .info
+            .files
+            .iter()
+            .filter_map(|file| {
+                let format = file.language.native_constraint_format()?;
+                (!format.supports_family(board.family())).then(|| {
+                    let name = file
+                        .path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| file.path.display().to_string());
+                    (format, name)
+                })
+            })
+            .collect::<Vec<_>>();
+        incompatible_constraints.sort_by(|left, right| left.1.cmp(&right.1));
+        incompatible_constraints.dedup();
+        if !incompatible_constraints.is_empty() {
+            let vendor = incompatible_constraints[0]
+                .0
+                .supported_vendor()
+                .unwrap_or("compatible");
+            let names = incompatible_constraints
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if incompatible_constraints.len() == 1 {
+                let format = incompatible_constraints[0].0.name();
+                reasons.push(format!(
+                    "Uses {format} constraint file ({names}), which is only supported on {vendor} boards."
+                ));
+            } else {
+                reasons.push(format!(
+                    "Uses native constraint files ({names}), which are only supported on {vendor} boards."
                 ));
             }
         }

@@ -15,6 +15,9 @@
     "onLanguage:verilog",
     "onLanguage:systemverilog",
     "onLanguage:acf",
+    "onLanguage:xdc",
+    "onLanguage:pcf",
+    "onLanguage:sdc",
     "workspaceContains:**/*.alp",
     "onCommand:alchitry.openProject",
     "onCommand:alchitry.build",
@@ -28,6 +31,7 @@
     "language-configuration.json",
     "verilog-language-configuration.json",
     "acf-language-configuration.json",
+    "constraint-language-configuration.json",
     "README.md"
   ],
   "scripts": {
@@ -93,29 +97,35 @@
       {
         "id": "xdc",
         "aliases": [
-          "Xilinx Constraints"
+          "Xilinx Constraints",
+          "XDC"
         ],
         "extensions": [
           ".xdc"
-        ]
+        ],
+        "configuration": "./constraint-language-configuration.json"
       },
       {
         "id": "pcf",
         "aliases": [
-          "PCF Constraints"
+          "PCF Constraints",
+          "PCF"
         ],
         "extensions": [
           ".pcf"
-        ]
+        ],
+        "configuration": "./constraint-language-configuration.json"
       },
       {
         "id": "sdc",
         "aliases": [
-          "SDC Constraints"
+          "SDC Constraints",
+          "SDC"
         ],
         "extensions": [
           ".sdc"
-        ]
+        ],
+        "configuration": "./constraint-language-configuration.json"
       },
       {
         "id": "alchitry-project",
@@ -147,6 +157,21 @@
         "language": "acf",
         "scopeName": "source.acf",
         "path": "./syntaxes/acf.tmLanguage.json"
+      },
+      {
+        "language": "xdc",
+        "scopeName": "source.xdc",
+        "path": "./syntaxes/xdc.tmLanguage.json"
+      },
+      {
+        "language": "pcf",
+        "scopeName": "source.pcf",
+        "path": "./syntaxes/pcf.tmLanguage.json"
+      },
+      {
+        "language": "sdc",
+        "scopeName": "source.sdc",
+        "path": "./syntaxes/sdc.tmLanguage.json"
       }
     ],
     "configuration": {

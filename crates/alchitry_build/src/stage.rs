@@ -71,12 +71,15 @@ pub(crate) fn prepare(
         )?;
     }
     for file in &inputs.constraint_files {
-        if let Language::NativeConstraint(_) = file.language {
+        if let Language::NativeConstraint(format) = file.language {
+            if !format.supports_family(board.family()) {
+                continue;
+            }
             let extension = file
                 .path
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .unwrap_or("sdc");
+                .unwrap_or_else(|| format.extension());
             fs::write(
                 constraint_directory.join(staged_name(file.id.0, &file.path, extension)),
                 &file.text,
@@ -1038,5 +1041,76 @@ mod tests {
                 .is_some_and(|name| name.to_string_lossy().contains("simple_core_sim_netlist"))
         }));
         std::fs::remove_dir_all(project_root).unwrap();
+    }
+
+    #[test]
+    fn prepare_stages_native_xdc_for_xilinx_and_pcf_sdc_for_lattice_without_acf() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("build-native-constraints-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Xilinx project constrained purely with XDC.
+        let mut xilinx = Workspace::new();
+        xilinx
+            .upsert_file(
+                "top.luc",
+                "module top (input clk, output led) { always { led = clk } }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        xilinx
+            .upsert_file(
+                "constraints/board.xdc",
+                "set_property PACKAGE_PIN N14 [get_ports {clk}]\nset_property PACKAGE_PIN K13 [get_ports {led}]\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        xilinx.set_top(Some("top".to_owned()));
+        xilinx.set_board(Some(Board::Au));
+        let prepared_au = prepare(&mut xilinx, root.join("au")).unwrap();
+        let script = std::fs::read_to_string(&prepared_au.script).unwrap();
+        assert!(script.contains("board.xdc"), "{script}");
+
+        // Lattice project constrained purely with PCF + SDC.
+        let mut lattice = Workspace::new();
+        lattice
+            .upsert_file(
+                "top.luc",
+                "module top (input clk, output led) { always { led = clk } }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        lattice
+            .upsert_file(
+                "constraints/board.pcf",
+                "set_io clk P7\nset_io led J11\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        lattice
+            .upsert_file(
+                "constraints/timing.sdc",
+                "create_clock -name clk -period 10.0 [get_ports clk]\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        lattice.set_top(Some("top".to_owned()));
+        lattice.set_board(Some(Board::Cu));
+        let prepared_cu = prepare(&mut lattice, root.join("cu")).unwrap();
+        let prj = std::fs::read_to_string(&prepared_cu.script).unwrap();
+        assert!(prj.contains("timing.sdc"), "{prj}");
+        assert!(
+            std::fs::read_dir(&prepared_cu.constraint_directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains("board.pcf"))
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

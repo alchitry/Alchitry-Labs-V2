@@ -14,6 +14,9 @@ pub enum NewFileKind {
     Lucid,
     SystemVerilog,
     Acf,
+    Xdc,
+    Pcf,
+    Sdc,
     PythonTest,
 }
 
@@ -25,11 +28,14 @@ pub struct IpCoreScan {
 }
 
 impl NewFileKind {
-    fn extension(self) -> &'static str {
+    pub const fn extension(self) -> &'static str {
         match self {
             Self::Lucid => "luc",
             Self::SystemVerilog => "sv",
             Self::Acf => "acf",
+            Self::Xdc => "xdc",
+            Self::Pcf => "pcf",
+            Self::Sdc => "sdc",
             Self::PythonTest => "py",
         }
     }
@@ -37,7 +43,7 @@ impl NewFileKind {
     fn list_key(self) -> &'static str {
         match self {
             Self::Lucid | Self::SystemVerilog => "sourceFiles",
-            Self::Acf => "constraintFiles",
+            Self::Acf | Self::Xdc | Self::Pcf | Self::Sdc => "constraintFiles",
             Self::PythonTest => "testFiles",
         }
     }
@@ -130,11 +136,12 @@ pub fn add_project_components(
     for path in component_paths {
         let path = normalize_component_path(path)?;
         if registered.insert(path.clone()) {
-            let list_key = if Path::new(&path)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                == Some("acf")
-            {
+            let list_key = if matches!(
+                Path::new(&path)
+                    .extension()
+                    .and_then(|extension| extension.to_str()),
+                Some("acf" | "xdc" | "pcf" | "sdc")
+            ) {
                 "constraintFiles"
             } else {
                 "sourceFiles"
@@ -299,7 +306,7 @@ fn normalize_component_path(path: &str) -> io::Result<String> {
             .any(|component| !matches!(component, Component::Normal(_)))
         || !matches!(
             parsed.extension().and_then(|extension| extension.to_str()),
-            Some("luc" | "v" | "sv" | "acf")
+            Some("luc" | "v" | "sv" | "acf" | "xdc" | "pcf" | "sdc")
         )
     {
         return Err(io::Error::new(

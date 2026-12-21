@@ -33,6 +33,7 @@ pub(super) const UNKNOWN_PORT: &str = "C0304";
 pub(super) const NATIVE_SUBSTITUTION: &str = "C0401";
 const COVERAGE: &str = "C0501";
 const PARTIAL_COVERAGE: &str = "C0502";
+const NATIVE_UNSUPPORTED: &str = "C0998";
 const NATIVE_UNCHECKED: &str = "C0999";
 
 pub(super) struct Checker<'a> {
@@ -133,6 +134,26 @@ pub fn check_coverage(
         }
     }
     diagnostics
+}
+
+pub fn unsupported_format_diagnostic(
+    file: FileId,
+    range: TextRange,
+    format: ConstraintFormat,
+    board: Board,
+) -> Diagnostic {
+    let vendor = format.supported_vendor().unwrap_or("compatible");
+    diagnostic(
+        Severity::Error,
+        NATIVE_UNSUPPORTED,
+        format!(
+            "{} constraint files are only supported on {vendor} boards, not {}.",
+            format.name(),
+            board.name()
+        ),
+        file,
+        range,
+    )
 }
 
 pub fn not_checked_diagnostic(

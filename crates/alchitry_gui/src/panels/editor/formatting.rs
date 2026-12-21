@@ -1,4 +1,4 @@
-use alchitry_project::Language;
+use alchitry_project::{ConstraintFormat, Language};
 
 pub(crate) fn minimal_text_edit(
     current: &str,
@@ -95,8 +95,11 @@ pub(super) fn editor_language(language: Language) -> &'static str {
         Language::Lucid => "lucid",
         Language::SystemVerilog | Language::SystemVerilogHeader => "verilog",
         Language::Python => "python",
-        Language::Acf => "acf",
-        Language::NativeConstraint(_) | Language::Xci => "text",
+        Language::Acf | Language::NativeConstraint(ConstraintFormat::Acf) => "acf",
+        Language::NativeConstraint(ConstraintFormat::Xdc) => "xdc",
+        Language::NativeConstraint(ConstraintFormat::Pcf) => "pcf",
+        Language::NativeConstraint(ConstraintFormat::Sdc) => "sdc",
+        Language::Xci => "text",
         Language::Alp => "json",
     }
 }

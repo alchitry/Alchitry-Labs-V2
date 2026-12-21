@@ -10,7 +10,7 @@ use alchitry_diagnostics::FileId;
 use alchitry_library::{ComponentLibrary, Template, create_project};
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
 #[cfg(test)]
-use alchitry_project::{Language, ProjectFileInfo};
+use alchitry_project::ProjectFileInfo;
 use alchitry_sim::TyChecker;
 
 use super::{analysis::AnalysisController, document::DocumentStore};
@@ -160,7 +160,7 @@ impl ProjectSession {
             let entry = project_file_entry(file, root);
             match file.role {
                 FileRole::Test => tests.push(entry),
-                _ if file.language == Language::Acf => constraints.push(entry),
+                _ if file.language.is_constraint() => constraints.push(entry),
                 _ => sources.push(entry),
             }
         }
