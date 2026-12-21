@@ -63,7 +63,7 @@ pub fn to_lsp_hover(index: &LineIndex, hover: &WorkspaceHover) -> lsp_types::Hov
             Language::SystemVerilog | Language::SystemVerilogHeader => "systemverilog",
             Language::Acf => "acf",
             Language::Python => "python",
-            Language::NativeConstraint(_) | Language::Alp => "text",
+            Language::NativeConstraint(_) | Language::Alp | Language::Xci => "text",
         };
         let mut value = format!("```{fence}\n{}\n```", declaration.line);
         if let Some(detail) = &declaration.detail {

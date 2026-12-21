@@ -25,7 +25,7 @@ const TOP_WITHOUT_MODULE: &str = "P0008";
 const UNKNOWN_TOP: &str = "P0009";
 const MISSING_IP_STUB: &str = "P0010";
 const MISSING_IP_XCI: &str = "P0011";
-const IP_PART_MISMATCH: &str = "P0012";
+pub const IP_PART_MISMATCH: &str = "P0012";
 const INVALID_XCI: &str = "P0013";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +41,7 @@ pub struct IpCoreInfo {
     pub name: String,
     pub stub: Option<FileId>,
     pub xci: Option<PathBuf>,
+    pub xci_file: Option<FileId>,
     pub files: Vec<PathBuf>,
     pub vlnv: Option<String>,
     pub part: Option<String>,
@@ -250,6 +251,7 @@ impl Workspace {
 
                 let mut core_files = Vec::new();
                 let mut xci = None;
+                let mut xci_file = None;
                 let mut vlnv = None;
                 let mut part = None;
                 if let Some(stub) = core.get("stub")
@@ -281,22 +283,29 @@ impl Workspace {
                 }
                 if let Some(xci_path) = &xci {
                     match fs::read_to_string(xci_path) {
-                        Ok(xci_text) => match super::xci::parse(&xci_text) {
-                            Ok(metadata) => {
-                                vlnv = metadata.vlnv;
-                                part = metadata.part;
+                        Ok(xci_text) => {
+                            xci_file = self
+                                .upsert_file(xci_path.clone(), xci_text.clone(), FileRole::IpCore)
+                                .ok();
+                            match super::xci::parse(&xci_text) {
+                                Ok(metadata) => {
+                                    vlnv = metadata.vlnv;
+                                    part = metadata.part;
+                                }
+                                Err(error) => {
+                                    self.project_load_diagnostics.push(project_diagnostic(
+                                        Severity::Error,
+                                        INVALID_XCI,
+                                        format!(
+                                            "Unable to parse IP core XCI {}: {error}",
+                                            xci_path.display()
+                                        ),
+                                        alp_file,
+                                        reference_path_range_for_path(&text, base, xci_path),
+                                    ))
+                                }
                             }
-                            Err(error) => self.project_load_diagnostics.push(project_diagnostic(
-                                Severity::Error,
-                                INVALID_XCI,
-                                format!(
-                                    "Unable to parse IP core XCI {}: {error}",
-                                    xci_path.display()
-                                ),
-                                alp_file,
-                                reference_path_range_for_path(&text, base, xci_path),
-                            )),
-                        },
+                        }
                         Err(error) => self.project_load_diagnostics.push(project_diagnostic(
                             Severity::Error,
                             MISSING_FILE,
@@ -355,6 +364,7 @@ impl Workspace {
                     name,
                     stub,
                     xci,
+                    xci_file,
                     files: core_files,
                     vlnv,
                     part,
@@ -367,6 +377,7 @@ impl Workspace {
         let keep = files
             .iter()
             .map(|file| file.path.clone())
+            .chain(ip_cores.iter().filter_map(|core| core.xci.clone()))
             .chain(std::iter::once(path.clone()))
             .collect::<std::collections::HashSet<_>>();
         self.prune_project_files(&keep);
@@ -490,7 +501,9 @@ impl Workspace {
         let loaded = match kind.as_deref() {
             Some("Component") => {
                 let role = match default_role {
-                    FileRole::Extern | FileRole::IpStub | FileRole::Primitive => default_role,
+                    FileRole::Extern | FileRole::IpStub | FileRole::IpCore | FileRole::Primitive => {
+                        default_role
+                    }
                     FileRole::Test => FileRole::Test,
                     FileRole::Source | FileRole::Library => FileRole::Library,
                 };
@@ -674,20 +687,29 @@ impl Workspace {
             .iter()
             .filter_map(|core| {
                 let part = core.part.as_deref()?;
+                let (file, range) = core
+                    .xci_file
+                    .and_then(|id| self.file(id))
+                    .map(|xci| (xci.id, xci_part_range(&xci.text, part)))
+                    .unwrap_or_else(|| {
+                        (
+                            alp_file,
+                            core.xci
+                                .as_deref()
+                                .map(|path| reference_path_range_for_path(alp_text, base, path))
+                                .unwrap_or_else(|| string_value_range(alp_text, &core.name)),
+                        )
+                    });
                 (!same_part(board.fpga_part(), part)).then(|| Diagnostic {
-                    severity: Severity::Warning,
+                    severity: Severity::Error,
                     code: IP_PART_MISMATCH,
                     message: format!(
                         "IP core \"{}\" targets FPGA part \"{part}\", but the selected board uses \"{}\".",
                         core.name,
                         board.fpga_part()
                     ),
-                    file: alp_file,
-                    range: core
-                        .xci
-                        .as_deref()
-                        .map(|path| reference_path_range_for_path(alp_text, base, path))
-                        .unwrap_or_else(|| string_value_range(alp_text, &core.name)),
+                    file,
+                    range,
                     labels: Vec::new(),
                     notes: Vec::new(),
                     origin: Origin::Project,
@@ -735,6 +757,23 @@ fn resolve_path(base: &Path, path: &str) -> PathBuf {
 fn reference_path_range_for_path(text: &str, base: &Path, path: &Path) -> TextRange {
     let path = path.strip_prefix(base).unwrap_or(path).to_string_lossy();
     string_value_range(text, &path)
+}
+
+fn xci_part_range(text: &str, part: &str) -> TextRange {
+    let quoted = format!("\"{part}\"");
+    if let Some(start) = text.find(&quoted) {
+        return TextRange::new(
+            TextSize::from((start + 1) as u32),
+            TextSize::from((start + 1 + part.len()) as u32),
+        );
+    }
+    if let Some(start) = text.find(part) {
+        return TextRange::new(
+            TextSize::from(start as u32),
+            TextSize::from((start + part.len()) as u32),
+        );
+    }
+    TextRange::empty(TextSize::from(0))
 }
 
 fn same_part(board_part: &str, core_part: &str) -> bool {

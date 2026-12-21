@@ -329,13 +329,15 @@ impl ProjectPanel {
                 key,
                 name,
                 stub,
+                xci_file,
                 has_xci,
                 status_note,
             } => {
+                let severity = xci_file.and_then(|id| file_severities.get(&id).copied());
                 let text_color = if status_note.is_some() {
                     cx.theme().danger
                 } else {
-                    cx.theme().foreground
+                    severity_color(severity, cx.theme().foreground, cx)
                 };
                 let target_ip_cell = self.context_target_ip_core.clone();
                 let action_context = self.focus_handle.clone();

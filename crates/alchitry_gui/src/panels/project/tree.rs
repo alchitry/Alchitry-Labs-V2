@@ -60,6 +60,7 @@ pub(super) enum TreeNode {
         key: String,
         name: String,
         stub: Option<FileNodeData>,
+        xci_file: Option<FileId>,
         has_xci: bool,
         status_note: Option<&'static str>,
     },
@@ -256,6 +257,7 @@ pub(super) fn build_project_tree(session: &crate::services::project::ProjectSess
                     key: format!("ip:{index}:{}", core.name),
                     name: core.name.clone(),
                     stub,
+                    xci_file: core.xci_file,
                     has_xci,
                     status_note,
                 }

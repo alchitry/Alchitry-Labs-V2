@@ -144,7 +144,7 @@ impl Workspace {
                 "wire",
             ],
             Language::Acf => &[],
-            Language::Python | Language::NativeConstraint(_) | Language::Alp => &[],
+            Language::Python | Language::NativeConstraint(_) | Language::Alp | Language::Xci => &[],
         };
         let mut candidates = HashMap::<String, (CompletionKind, String)>::new();
         for keyword in keywords {

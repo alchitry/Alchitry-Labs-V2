@@ -80,11 +80,16 @@ fn v2_project_loads_disk_component_constraint_and_ip_files() {
     );
 
     workspace.set_board(Some(Board::Cu));
-    assert!(
-        workspace
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| diagnostic.code == "P0012")
+    let mismatch = workspace
+        .diagnostics()
+        .into_iter()
+        .find(|diagnostic| diagnostic.code == alchitry_project::IP_PART_MISMATCH)
+        .expect("expected IP core part mismatch diagnostic");
+    assert_eq!(mismatch.severity, Severity::Error);
+    assert_eq!(Some(mismatch.file), info.ip_cores[0].xci_file);
+    assert_eq!(
+        workspace.file(mismatch.file).unwrap().path,
+        path.parent().unwrap().join("ip/clk_wiz_0.xci")
     );
 }
 

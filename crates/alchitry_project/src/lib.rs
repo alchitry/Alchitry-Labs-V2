@@ -11,7 +11,7 @@ mod testbench;
 mod workspace;
 mod xci;
 
-pub use alp::{IpCoreInfo, ProjectFileInfo, ProjectInfo};
+pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use project_ops::{

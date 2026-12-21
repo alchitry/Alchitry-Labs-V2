@@ -3,7 +3,7 @@ mod ip;
 mod load;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,15 +21,38 @@ use ip::{
 };
 use load::run_load;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum IpRegenerationTarget {
+    #[default]
+    None,
+    All,
+    XciFiles(Vec<PathBuf>),
+    CoreNames(Vec<String>),
+}
+
 #[derive(Clone)]
 pub(crate) struct JobControl {
     pub id: u64,
     pub(super) cancelled: Arc<AtomicBool>,
+    regenerating_ip: IpRegenerationTarget,
 }
 
 impl JobControl {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_regenerating_ip_core(&self, core_name: &str, xci_path: Option<&Path>) -> bool {
+        match &self.regenerating_ip {
+            IpRegenerationTarget::None => false,
+            IpRegenerationTarget::All => true,
+            IpRegenerationTarget::XciFiles(files) => {
+                xci_path.is_some_and(|path| files.iter().any(|candidate| candidate == path))
+            }
+            IpRegenerationTarget::CoreNames(names) => {
+                names.iter().any(|candidate| candidate == core_name)
+            }
+        }
     }
 }
 
@@ -135,6 +158,25 @@ impl JobHandle {
         let control = JobControl {
             id: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
+            regenerating_ip: IpRegenerationTarget::None,
+        };
+        (sender, Self { control, events })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_regenerating_ip(
+        xci_files: Vec<PathBuf>,
+    ) -> (async_channel::Sender<JobEvent>, Self) {
+        let (sender, events) = async_channel::unbounded();
+        let regenerating_ip = if xci_files.is_empty() {
+            IpRegenerationTarget::All
+        } else {
+            IpRegenerationTarget::XciFiles(xci_files)
+        };
+        let control = JobControl {
+            id: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            regenerating_ip,
         };
         (sender, Self { control, events })
     }
@@ -221,9 +263,27 @@ impl JobHandle {
 
     fn start(project: PathBuf, kind: JobKind) -> Self {
         static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+        let regenerating_ip = match &kind {
+            JobKind::RegenerateIpCores { xci_files, .. } => {
+                if xci_files.is_empty() {
+                    IpRegenerationTarget::All
+                } else {
+                    IpRegenerationTarget::XciFiles(xci_files.clone())
+                }
+            }
+            JobKind::GenerateMigCore { .. } => {
+                IpRegenerationTarget::CoreNames(vec!["mig_7series_0".to_owned()])
+            }
+            JobKind::InitializeTemplateIpCores { .. } => IpRegenerationTarget::All,
+            JobKind::Build(_)
+            | JobKind::Load(_)
+            | JobKind::Simulation
+            | JobKind::VivadoIpCatalog { .. } => IpRegenerationTarget::None,
+        };
         let control = JobControl {
             id: NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: Arc::new(AtomicBool::new(false)),
+            regenerating_ip,
         };
         let (sender, events) = async_channel::unbounded();
         let worker_control = control.clone();

@@ -31,6 +31,7 @@ pub(crate) struct SummaryProblem {
     pub(crate) severity: Severity,
     pub(crate) message: String,
     pub(crate) location: String,
+    pub(crate) regenerate_ip_core: Option<String>,
 }
 
 fn severity_rank(severity: Severity) -> u8 {
@@ -53,7 +54,15 @@ impl ProjectSummaryPanel {
         diagnostics.sort_by_key(|diagnostic| {
             let path = documents
                 .get(diagnostic.file)
-                .map(|document| document.path.clone());
+                .map(|document| document.path.clone())
+                .or_else(|| {
+                    session
+                        .info
+                        .ip_cores
+                        .iter()
+                        .find(|core| core.xci_file == Some(diagnostic.file))
+                        .and_then(|core| core.xci.clone())
+                });
             (
                 severity_rank(diagnostic.severity),
                 path,
@@ -64,6 +73,11 @@ impl ProjectSummaryPanel {
             .into_iter()
             .map(|diagnostic| {
                 let offset = u32::from(diagnostic.range.start()) as usize;
+                let ip_core = session
+                    .info
+                    .ip_cores
+                    .iter()
+                    .find(|core| core.xci_file == Some(diagnostic.file));
                 let location = match documents.get(diagnostic.file) {
                     Some(document) => {
                         let path = root
@@ -73,14 +87,31 @@ impl ProjectSummaryPanel {
                         let (line, column) = line_column(&document.text, offset);
                         format!("{}:{line}:{column}", path.display())
                     }
-                    None => "Unknown file".to_owned(),
+                    None => match ip_core {
+                        Some(core) => core
+                            .xci
+                            .as_deref()
+                            .map(|xci| {
+                                root.as_deref()
+                                    .and_then(|root| xci.strip_prefix(root).ok())
+                                    .unwrap_or(xci)
+                                    .display()
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| core.name.clone()),
+                        None => "Unknown file".to_owned(),
+                    },
                 };
+                let regenerate_ip_core = (diagnostic.code == alchitry_project::IP_PART_MISMATCH)
+                    .then(|| ip_core.map(|core| core.name.clone()))
+                    .flatten();
                 SummaryProblem {
                     file: diagnostic.file,
                     offset,
                     severity: diagnostic.severity,
                     message: diagnostic.message,
                     location,
+                    regenerate_ip_core,
                 }
             })
             .collect()
@@ -348,6 +379,7 @@ impl Render for ProjectSummaryPanel {
             let shared = self.shared.clone();
             let file = problem.file;
             let offset = problem.offset;
+            let regenerate_ip_core = problem.regenerate_ip_core;
             div()
                 .id(("summary-problem", index))
                 .test_support()
@@ -377,9 +409,14 @@ impl Render for ProjectSummaryPanel {
                 .on_click(move |_, window, cx| {
                     let shell = shell.clone();
                     let shared = shared.clone();
+                    let regenerate_ip_core = regenerate_ip_core.clone();
                     // Navigate after this panel's listener has released it.
                     window.defer(cx, move |window, cx| {
                         let _ = shell.update(cx, |shell, cx| {
+                            if let Some(core_name) = regenerate_ip_core {
+                                shell.request_regenerate_ip_core(&core_name, window, cx);
+                                return;
+                            }
                             *shared.active_file.borrow_mut() = Some(file);
                             if let Some(panel) = shell.open_file(file, window, cx) {
                                 let editor = panel.read(cx).editor.clone();

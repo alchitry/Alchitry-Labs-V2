@@ -412,3 +412,168 @@ fn broken_ip_core_can_be_synced_or_deleted_to_clear_errors(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regenerating(
+    cx: &mut TestAppContext,
+) {
+    use alchitry_diagnostics::Severity;
+    use gpui_kit::component::dock::PanelId;
+
+    use crate::services::jobs::{JobEvent, JobHandle};
+
+    let directory = TestDirectory::new();
+    let project_dir = directory.0.join("ip_mismatch_project");
+    fs::create_dir_all(project_dir.join("source")).unwrap();
+    fs::create_dir_all(project_dir.join("cores/clk_wiz_0")).unwrap();
+    fs::write(
+        project_dir.join("source/alchitry_top.luc"),
+        "module alchitry_top (input clk, output led) {\n    clk_wiz_0 wiz (.clk_in1(clk), .clk_out1(led))\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("cores/clk_wiz_0/clk_wiz_0_stub.v"),
+        "module clk_wiz_0 (input clk_in1, output clk_out1); endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("cores/clk_wiz_0/clk_wiz_0.xci"),
+        r#"{"ip_inst":{"component_reference":"xilinx.com:ip:clk_wiz:6.0","parameters":{"project_parameters":{"PART":[{"value":"xc7a35tftg256-1"}]}}}}"#,
+    )
+    .unwrap();
+    let alp_path = project_dir.join("ip_mismatch_project.alp");
+    fs::write(
+        &alp_path,
+        r#"{
+  "project": {
+    "type": "V1.3",
+    "projectName": "IP Mismatch Project",
+    "board": "Alchitry Au V2 50T",
+    "sourceFiles": [
+      { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true }
+    ],
+    "constraintFiles": [],
+    "ipCores": [
+      {
+        "name": "clk_wiz_0",
+        "stub": { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0_stub.v" },
+        "files": [ { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0.xci" } ]
+      }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (problem_index, xci_path) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                // Point Vivado at a nonexistent path so confirming regeneration
+                // never spawns a real Vivado process during UI tests.
+                let mut settings = shell.settings_store.settings().clone();
+                settings.vivado_path = Some(directory.0.join("missing-vivado"));
+                shell.settings_store =
+                    crate::services::settings::SettingsStore::in_memory(settings);
+                open_project_for_ui_test(shell, alp_path.clone(), window, cx);
+                let summary_id = PanelId::from(shell.summary_panel.entity_id());
+                shell.output_dock_area.update(cx, |area, cx| {
+                    area.select_panel(summary_id, window, cx);
+                });
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let (xci_file, xci_path) = {
+                let session = shell.read(cx).shared.session.borrow();
+                let core = &session.as_ref().unwrap().info.ip_cores[0];
+                (core.xci_file.expect("xci file id"), core.xci.clone().unwrap())
+            };
+
+            let problems = shell.read(cx).summary_panel.read(cx).problems();
+            let (index, problem) = problems
+                .iter()
+                .enumerate()
+                .find(|(_, problem)| problem.message.contains("targets FPGA part"))
+                .expect("expected IP core part mismatch problem");
+            assert_eq!(problem.severity, Severity::Error);
+            assert_eq!(problem.file, xci_file);
+            assert_eq!(problem.location, "cores/clk_wiz_0/clk_wiz_0.xci");
+            assert_eq!(problem.regenerate_ip_core.as_deref(), Some("clk_wiz_0"));
+
+            // Clicking the error opens an Alchitry confirmation dialog.
+            window.click(("summary-problem", index), cx);
+            (index, xci_path)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("clicking IP core mismatch error should open an Alchitry dialog");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(shell.read(cx).active_job.is_none());
+    });
+
+    // While the IP core is currently being regenerated, clicking the error must not open a dialog.
+    let (job_tx, regen_job) = JobHandle::for_test_regenerating_ip(vec![xci_path]);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.launch_job(regen_job, "Regenerating IP core clk_wiz_0", window, cx);
+        });
+        window.render_frame(cx);
+        window.click(("summary-problem", problem_index), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(!shell.read(cx).dialog_window_pending);
+        assert_eq!(
+            shell.read(cx).shared.status.borrow().as_str(),
+            "Regenerating IP core clk_wiz_0"
+        );
+    });
+
+    // Finish the in-progress regeneration job.
+    let _ = job_tx.send_blocking(JobEvent::Cancelled);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(shell.read(cx).active_job.is_none());
+    });
+
+    // Clicking the error again opens the dialog, and confirming launches regeneration.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("summary-problem", problem_index), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dialog_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("dialog should open again once regeneration finishes");
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        let status = shell.read(cx).shared.status.borrow().clone();
+        assert!(
+            status.contains("Regenerating IP core clk_wiz_0")
+                || status.contains("missing-vivado")
+                || status.contains("Vivado"),
+            "expected regeneration job to start after confirming, got status: {status}"
+        );
+    });
+}

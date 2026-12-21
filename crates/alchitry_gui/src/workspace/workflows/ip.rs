@@ -6,6 +6,7 @@ use gpui_kit::{Context, Window};
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use crate::services::jobs::JobHandle;
+use crate::ui::ConfirmationPrompt;
 use crate::workspace::WorkspaceShell;
 
 impl WorkspaceShell {
@@ -183,6 +184,72 @@ impl WorkspaceShell {
             "Regenerating IP cores",
             window,
             cx,
+        );
+    }
+
+    pub(crate) fn request_regenerate_ip_core(
+        &mut self,
+        core_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((board, xci_file)) = self.shared.session.borrow().as_ref().and_then(|session| {
+            let board = session.info.board?;
+            let xci = session
+                .info
+                .ip_cores
+                .iter()
+                .find(|core| core.name == core_name)
+                .and_then(|core| core.xci.clone());
+            Some((board, xci))
+        }) else {
+            *self.shared.status.borrow_mut() =
+                "Open a project with an Xilinx board before regenerating IP cores.".to_owned();
+            cx.notify();
+            return;
+        };
+        if let Some(job) = &self.active_job {
+            if job.is_regenerating_ip_core(core_name, xci_file.as_deref()) {
+                return;
+            }
+            *self.shared.status.borrow_mut() =
+                "Wait for the current job to finish before regenerating IP cores.".to_owned();
+            cx.notify();
+            return;
+        }
+        if board.family() != FpgaFamily::Artix7 {
+            *self.shared.status.borrow_mut() =
+                "IP cores can only be regenerated for Xilinx boards.".to_owned();
+            cx.notify();
+            return;
+        }
+        if !xci_file.as_ref().is_some_and(|path| path.is_file()) {
+            *self.shared.status.borrow_mut() = format!(
+                "Cannot regenerate `{core_name}` because its XCI file is missing. Delete the IP core and recreate it."
+            );
+            cx.notify();
+            return;
+        }
+
+        let project_revision = self.project_revision;
+        let core_name = core_name.to_owned();
+        let prompt = ConfirmationPrompt::new(
+            format!(
+                "IP core \"{core_name}\" targets a different FPGA part than {board}. Regenerate it for {board} with Vivado?"
+            ),
+            "Regenerate",
+            "Cancel",
+        );
+        self.open_confirmation_dialog(
+            "Regenerate IP Core",
+            prompt,
+            window,
+            cx,
+            move |shell, confirmed, window, cx| {
+                if shell.project_revision == project_revision && confirmed {
+                    shell.regenerate_ip_core(&core_name, window, cx);
+                }
+            },
         );
     }
 

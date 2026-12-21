@@ -34,6 +34,7 @@ pub enum Language {
     Acf,
     NativeConstraint(ConstraintFormat),
     Alp,
+    Xci,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub enum FileRole {
     Extern,
     Library,
     IpStub,
+    IpCore,
     Primitive,
 }
 
@@ -462,7 +464,8 @@ impl Workspace {
                 Language::Python
                 | Language::Acf
                 | Language::NativeConstraint(_)
-                | Language::Alp => {}
+                | Language::Alp
+                | Language::Xci => {}
             }
         }
         instances.sort_by(|left, right| {
@@ -608,8 +611,12 @@ impl Workspace {
             return Err("symbol declaration is outside the workspace".to_owned());
         }
         if occurrences.iter().any(|occurrence| {
-            self.file(occurrence.file)
-                .is_some_and(|file| matches!(file.role, FileRole::Library | FileRole::IpStub))
+            self.file(occurrence.file).is_some_and(|file| {
+                matches!(
+                    file.role,
+                    FileRole::Library | FileRole::IpStub | FileRole::IpCore
+                )
+            })
         }) {
             return Err("symbol is used by a read-only component or IP core file".to_owned());
         }
@@ -647,6 +654,7 @@ impl Workspace {
                 format.name()
             )),
             Language::Alp => Err("Alchitry project files are read-only JSON".to_owned()),
+            Language::Xci => Err("Vivado IP core files are read-only".to_owned()),
         }
     }
 
@@ -727,7 +735,7 @@ impl Workspace {
         {
             match file.role {
                 FileRole::Source | FileRole::Library => files.push(file.source),
-                FileRole::Test => {}
+                FileRole::Test | FileRole::IpCore => {}
                 FileRole::Extern | FileRole::IpStub | FileRole::Primitive => {
                     extern_files.push(file.source)
                 }
@@ -761,6 +769,7 @@ fn language_for_path(path: &Path) -> Result<Language, Error> {
         "pcf" => Ok(Language::NativeConstraint(ConstraintFormat::Pcf)),
         "sdc" => Ok(Language::NativeConstraint(ConstraintFormat::Sdc)),
         "alp" => Ok(Language::Alp),
+        "xci" => Ok(Language::Xci),
         "py" => Ok(Language::Python),
         _ => Err(Error::new(
             ErrorKind::InvalidInput,

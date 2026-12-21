@@ -96,7 +96,7 @@ pub(super) fn editor_language(language: Language) -> &'static str {
         Language::SystemVerilog | Language::SystemVerilogHeader => "verilog",
         Language::Python => "python",
         Language::Acf => "acf",
-        Language::NativeConstraint(_) => "text",
+        Language::NativeConstraint(_) | Language::Xci => "text",
         Language::Alp => "json",
     }
 }
