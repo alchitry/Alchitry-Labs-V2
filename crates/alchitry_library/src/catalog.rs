@@ -12,13 +12,24 @@ pub struct LibraryComponent {
     pub dependencies: Vec<String>,
 }
 
+impl LibraryComponent {
+    pub fn is_user(&self) -> bool {
+        matches!(self.component.origin, ComponentOrigin::Directory(_))
+    }
+}
+
 impl ComponentLibrary {
     pub fn catalog(&self) -> Vec<LibraryComponent> {
-        let components = self.list();
-        let files = components
-            .iter()
-            .map(component_relative_path)
-            .collect::<Vec<_>>();
+        let mut seen_files = HashSet::new();
+        let mut components = Vec::new();
+        let mut files = Vec::new();
+        for component in self.list() {
+            let file = component_relative_path(&component);
+            if seen_files.insert(file.clone()) {
+                files.push(file);
+                components.push(component);
+            }
+        }
         let mut declarations = HashMap::new();
         let mut uses = Vec::with_capacity(components.len());
 

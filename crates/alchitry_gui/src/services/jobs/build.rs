@@ -1,19 +1,21 @@
 use std::{path::Path, sync::atomic::AtomicBool};
 
 use alchitry_build::{BuildConfig, build};
+use alchitry_library::ComponentLibrary;
 
-use crate::services::project::load_saved_workspace;
+use crate::services::project::load_saved_workspace_with_library;
 
 use super::{JobEvent, finish_job};
 
 pub(super) fn run_build(
     project: &Path,
     config: &BuildConfig,
+    component_library: &ComponentLibrary,
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
 ) {
     let result = (|| {
-        let (mut workspace, info) = load_saved_workspace(project)?;
+        let (mut workspace, info) = load_saved_workspace_with_library(project, component_library)?;
         let directory = info
             .path
             .parent()

@@ -69,16 +69,17 @@ impl WorkspaceShell {
                     return;
                 };
                 let config = shell.settings_store.settings().to_build_config();
+                let library = shell.settings_store.settings().component_library();
                 shell.focus_output_panel(window, cx);
                 *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
                 #[cfg(test)]
                 let job = if let Some(hook) = shell.test_build_hook.clone() {
                     hook.borrow_mut()()
                 } else {
-                    JobHandle::build(project, config)
+                    JobHandle::build(project, config, library)
                 };
                 #[cfg(not(test))]
-                let job = JobHandle::build(project, config);
+                let job = JobHandle::build(project, config, library);
                 shell.launch_job(job, "Building project", window, cx);
             },
         );
@@ -136,12 +137,13 @@ impl WorkspaceShell {
                     cx.notify();
                     return;
                 };
+                let library = shell.settings_store.settings().component_library();
                 let title = config.status_title();
                 shell.shared.simulation.borrow_mut().begin_run(config.clone());
                 shell.open_simulation_panel(window, cx);
                 shell.active_job_is_simulation = true;
                 shell.launch_job(
-                    JobHandle::simulation(project, config),
+                    JobHandle::simulation(project, config, library),
                     &title,
                     window,
                     cx,

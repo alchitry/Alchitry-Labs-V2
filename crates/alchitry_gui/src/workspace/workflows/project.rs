@@ -64,7 +64,8 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match ProjectSession::open(&path) {
+        let library = self.settings_store.settings().component_library();
+        match ProjectSession::open_with_library(&path, &library) {
             Ok(session) => {
                 let name = session.info.name.clone();
                 let file_count = session.info.files.len();
@@ -169,8 +170,10 @@ impl WorkspaceShell {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let session = ProjectSession::create(&template, &name, board, destination)
-            .map_err(|error| format!("Could not create project: {error}"))?;
+        let library = self.settings_store.settings().component_library();
+        let session =
+            ProjectSession::create_with_library(&template, &name, board, destination, &library)
+                .map_err(|error| format!("Could not create project: {error}"))?;
         let project_path = session.info.path.clone();
         let file_count = session.info.files.len();
         let diagnostic_count = session.diagnostic_count;
@@ -265,9 +268,10 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         let destination = parent.join(format!("{name} Copy"));
-        match save_project_as(&source, &destination)
-            .and_then(|path| ProjectSession::open(path).map_err(std::io::Error::other))
-        {
+        let library = self.settings_store.settings().component_library();
+        match save_project_as(&source, &destination).and_then(|path| {
+            ProjectSession::open_with_library(path, &library).map_err(std::io::Error::other)
+        }) {
             Ok(session) => {
                 let new_name = session.info.name.clone();
                 self.set_session(session, window, cx);
@@ -693,7 +697,12 @@ impl WorkspaceShell {
             }
             (session.info.path.clone(), overlays, open_paths, active_path)
         };
-        let session = match ProjectSession::open_with_overlays(project_path, overlays) {
+        let library = self.settings_store.settings().component_library();
+        let session = match ProjectSession::open_with_overlays_and_library(
+            project_path,
+            overlays,
+            &library,
+        ) {
             Ok(session) => session,
             Err(error) => {
                 *self.shared.status.borrow_mut() = format!("Could not refresh project: {error}");

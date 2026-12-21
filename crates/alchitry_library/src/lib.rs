@@ -150,6 +150,18 @@ impl ComponentLibrary {
         &self.sources
     }
 
+    pub fn component_directories(&self) -> Vec<PathBuf> {
+        self.sources
+            .iter()
+            .filter_map(|source| match source {
+                ComponentSource::Builtin => None,
+                ComponentSource::Directory(directory) => {
+                    Some(effective_component_directory(directory))
+                }
+            })
+            .collect()
+    }
+
     pub fn find(&self, requested: &str) -> Option<Component> {
         let requested = normalize_requested_path(requested)?;
         if let Some(component) = primitive_component(&requested) {
@@ -168,8 +180,9 @@ impl ComponentLibrary {
             let ComponentSource::Directory(directory) = source else {
                 continue;
             };
+            let root = effective_component_directory(directory);
             let mut candidates = Vec::new();
-            collect_directory(directory, directory, &mut candidates);
+            collect_directory(&root, &root, &mut candidates);
             candidates.sort_by(|left, right| left.0.cmp(&right.0));
             for (relative, path) in candidates {
                 if !matches_component_path(&relative, &requested) {
@@ -182,7 +195,7 @@ impl ComponentLibrary {
                 if let Some(component) = component_from_bytes(
                     &virtual_path,
                     &bytes,
-                    ComponentOrigin::Directory(directory.clone()),
+                    ComponentOrigin::Directory(root.clone()),
                 ) {
                     return Some(component);
                 }
@@ -192,29 +205,31 @@ impl ComponentLibrary {
     }
 
     pub fn list(&self) -> Vec<Component> {
-        let mut components = builtin_files()
-            .into_iter()
-            .filter_map(|(path, bytes)| {
-                component_from_bytes(&path, bytes, ComponentOrigin::Builtin)
-            })
-            .collect::<Vec<_>>();
+        let mut components = Vec::new();
         for source in &self.sources {
-            let ComponentSource::Directory(directory) = source else {
-                continue;
-            };
-            let mut candidates = Vec::new();
-            collect_directory(directory, directory, &mut candidates);
-            candidates.sort_by(|left, right| left.0.cmp(&right.0));
-            for (_, path) in candidates {
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                if let Some(component) = component_from_bytes(
-                    &path.to_string_lossy(),
-                    &bytes,
-                    ComponentOrigin::Directory(directory.clone()),
-                ) {
-                    components.push(component);
+            match source {
+                ComponentSource::Builtin => {
+                    components.extend(builtin_files().into_iter().filter_map(|(path, bytes)| {
+                        component_from_bytes(&path, bytes, ComponentOrigin::Builtin)
+                    }));
+                }
+                ComponentSource::Directory(directory) => {
+                    let root = effective_component_directory(directory);
+                    let mut candidates = Vec::new();
+                    collect_directory(&root, &root, &mut candidates);
+                    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+                    for (_, path) in candidates {
+                        let Ok(bytes) = fs::read(&path) else {
+                            continue;
+                        };
+                        if let Some(component) = component_from_bytes(
+                            &path.to_string_lossy(),
+                            &bytes,
+                            ComponentOrigin::Directory(root.clone()),
+                        ) {
+                            components.push(component);
+                        }
+                    }
                 }
             }
         }
@@ -699,15 +714,38 @@ fn collect_embedded(
     }
 }
 
+pub fn resolve_user_components_directory(directory: &Path) -> PathBuf {
+    effective_component_directory(directory)
+}
+
+fn effective_component_directory(directory: &Path) -> PathBuf {
+    let nested = directory.join("components");
+    if nested.is_dir() {
+        nested
+    } else {
+        directory.to_path_buf()
+    }
+}
+
 fn collect_directory(root: &Path, directory: &Path, output: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_directory(root, &path, output);
-        } else if path.is_file()
+        } else if file_type.is_file()
             && is_component_file(&path)
             && let Ok(relative) = path.strip_prefix(root)
         {

@@ -767,3 +767,173 @@ fn last_user_oss_cad_can_be_removed_and_dev_install_shows_source_tag(cx: &mut Te
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn user_library_setting_exposes_indicated_user_components_and_adds_them_to_project(
+    cx: &mut TestAppContext,
+) {
+    use crate::services::settings::SettingsStore;
+
+    let directory = TestDirectory::new();
+    let user_lib = directory.0.join("user_library");
+    fs::create_dir_all(user_lib.join("components/Custom")).unwrap();
+    fs::write(
+        user_lib.join("components/Custom/user_pulse.luc"),
+        "/**\n\"name\": \"User Pulse\",\n\"description\": \"Custom user library component.\"\n**/\nmodule user_pulse (input clk, input rst, output out) {\n    reset_conditioner rc (.clk(clk), .in(rst))\n    always { out = rc.out }\n}\n",
+    )
+    .unwrap();
+
+    let settings_file = directory.0.join("gui_settings.json");
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+
+    // Open Settings -> User Library, verify validation on missing path, then save valid path.
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should open");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-user-library", cx);
+        window.render_frame(cx);
+
+        window.click("settings-user-library-input", cx);
+        window.input(
+            directory
+                .0
+                .join("missing-user-lib")
+                .to_string_lossy()
+                .as_ref(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-form").is_some(),
+            "invalid user library folder must keep settings open"
+        );
+
+        window.click("settings-user-library-clear", cx);
+        window.click("settings-user-library-input", cx);
+        window.input(user_lib.to_string_lossy().as_ref(), cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        SettingsStore::load_from(settings_file)
+            .settings()
+            .user_library_path,
+        Some(user_lib.clone())
+    );
+
+    // Open Component Library dialog and verify user vs built-in indicators.
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| {
+            shell.open_component_library(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let library_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("component library dialog should open");
+    cx.update_window(library_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("category:Custom", cx);
+        window.click("category:Conditioning", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+
+    cx.update_window(library_window, |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        let user_row = window.find("component-Custom/user_pulse.luc");
+        assert_eq!(user_row.label(), Some("User Pulse (User Library)"));
+
+        window.click("component-Custom/user_pulse.luc", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("component-source-badge").label(),
+            Some("User Library")
+        );
+
+        let builtin_row = window.find("component-Conditioning/reset_conditioner.luc");
+        assert_eq!(
+            builtin_row.label(),
+            Some("Reset Conditioner (Built-in Library)")
+        );
+        window.click("component-Conditioning/reset_conditioner.luc", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("component-source-badge").label(),
+            Some("Built-in Library")
+        );
+
+        // Check the user component and add it to the project.
+        window.click(
+            (
+                gpui_kit::ElementId::from("component-library-tree"),
+                "tree-check-Custom/user_pulse.luc".to_owned(),
+            ),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("add-components", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        let session = shell.read(cx).shared.session.borrow();
+        let session = session.as_ref().expect("project should remain open");
+        assert!(
+            session
+                .info
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("Custom/user_pulse.luc")),
+            "user library component should be loaded into the project: {:?}",
+            session
+                .info
+                .files
+                .iter()
+                .map(|file| &file.path)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .diagnostics
+                .borrow()
+                .iter()
+                .all(|diag| !diag
+                    .message
+                    .contains("was not found in the component library")),
+            "user library component should resolve cleanly without missing-component errors"
+        );
+    });
+}

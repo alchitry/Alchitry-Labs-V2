@@ -366,3 +366,68 @@ fn template_embedding_and_materialization_exclude_python_cache_files() {
     let cache_file = destination.join("tests/__pycache__/test_counter.cpython-311.pyc");
     assert!(!cache_file.exists());
 }
+
+#[test]
+fn user_library_with_components_subdir_merges_into_catalog_and_resolves_dependencies() {
+    let temp = TestDirectory::new();
+    let user_lib = temp.0.join("my_library");
+    std::fs::create_dir_all(user_lib.join("components/Custom")).unwrap();
+    std::fs::create_dir_all(user_lib.join("components/Conditioning")).unwrap();
+    std::fs::create_dir_all(user_lib.join("projects/Ignored")).unwrap();
+
+    // User component depending on a built-in component.
+    std::fs::write(
+        user_lib.join("components/Custom/user_counter.luc"),
+        "/**\n\"name\": \"User Counter\",\n\"description\": \"Counts pulses using built-in reset conditioner.\"\n**/\nmodule user_counter (input clk, input rst, output out) {\n    reset_conditioner rc (.clk(clk), .in(rst))\n    always { out = rc.out }\n}\n",
+    )
+    .unwrap();
+    // Duplicate relative path matching a built-in should not create a duplicate catalog entry.
+    std::fs::write(
+        user_lib.join("components/Conditioning/reset_conditioner.luc"),
+        "module reset_conditioner () { always {} }\n",
+    )
+    .unwrap();
+    // Non-component file under projects/ must be ignored when components/ exists.
+    std::fs::write(
+        user_lib.join("projects/Ignored/alchitry_top.luc"),
+        "module alchitry_top () { always {} }\n",
+    )
+    .unwrap();
+
+    let library = ComponentLibrary::new([user_lib.clone()]);
+    assert_eq!(
+        library.component_directories(),
+        vec![user_lib.join("components")]
+    );
+
+    let catalog = library.catalog();
+    let user_entry = catalog
+        .iter()
+        .find(|entry| entry.file == "Custom/user_counter.luc")
+        .expect("user component should appear in catalog");
+    assert!(user_entry.is_user());
+    assert_eq!(user_entry.categories, vec!["Custom"]);
+    assert_eq!(user_entry.component.name, "User Counter");
+    assert!(
+        user_entry
+            .dependencies
+            .contains(&"Conditioning/reset_conditioner.luc".to_owned())
+    );
+
+    // Built-in takes precedence and is not duplicated.
+    let reset_entries: Vec<_> = catalog
+        .iter()
+        .filter(|entry| entry.file == "Conditioning/reset_conditioner.luc")
+        .collect();
+    assert_eq!(reset_entries.len(), 1);
+    assert!(!reset_entries[0].is_user());
+
+    // Projects folder is not scanned as components.
+    assert!(catalog.iter().all(|entry| !entry.file.contains("Ignored")));
+
+    let found = library.find("Custom/user_counter.luc").unwrap();
+    assert_eq!(
+        found.origin,
+        ComponentOrigin::Directory(user_lib.join("components"))
+    );
+}

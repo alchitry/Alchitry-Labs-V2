@@ -3,6 +3,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use alchitry_library::ComponentLibrary;
 use alchitry_project::Language;
 use alchitry_sim::{
     PyDriverEvent, RunSummary, SimOptions, SimulationEvent, SimulationRequest, Simulator, Trace,
@@ -10,7 +11,7 @@ use alchitry_sim::{
 };
 use alchitry_toolchain::Toolchain;
 
-use crate::services::project::load_saved_workspace;
+use crate::services::project::load_saved_workspace_with_library;
 
 use super::JobEvent;
 
@@ -70,11 +71,12 @@ impl SimulationJobConfig {
 pub(super) fn run_simulation(
     project: &Path,
     config: &SimulationJobConfig,
+    component_library: &ComponentLibrary,
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
 ) {
     let result = (|| {
-        let (mut workspace, info) = load_saved_workspace(project)?;
+        let (mut workspace, info) = load_saved_workspace_with_library(project, component_library)?;
         let toolchain = Toolchain::locate().map_err(|missing| missing.hint)?;
 
         let mut python_tests = Vec::new();

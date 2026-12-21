@@ -45,6 +45,7 @@ pub(super) enum SettingsSection {
     IceCube,
     OpenSource,
     StaleBuild,
+    UserLibrary,
     LineWrap,
     Scrollbars,
     Theme,
@@ -55,6 +56,7 @@ pub(super) enum SettingsSection {
 pub(super) enum SettingsGroup {
     Toolchains,
     BuildAndLoad,
+    Library,
     Editor,
     Appearance,
     Keyboard,
@@ -65,6 +67,7 @@ impl SettingsGroup {
         match self {
             Self::Toolchains => "settings-group-toolchains",
             Self::BuildAndLoad => "settings-group-build-and-load",
+            Self::Library => "settings-group-library",
             Self::Editor => "settings-group-editor",
             Self::Appearance => "settings-group-appearance",
             Self::Keyboard => "settings-group-keyboard",
@@ -83,6 +86,7 @@ pub(crate) struct SettingsWindow {
     vivado_path_input: Entity<InputState>,
     icecube_path_input: Entity<InputState>,
     icecube_license_input: Entity<InputState>,
+    user_library_path_input: Entity<InputState>,
     shortcut_search_input: Entity<InputState>,
     editor_line_wrap: bool,
     build_log_line_wrap: bool,
@@ -148,6 +152,12 @@ impl SettingsWindow {
         let icecube_license_input = path_input_state(
             settings.icecube_license.as_deref(),
             "Path to license.dat (or LM_LICENSE_FILE)",
+            window,
+            cx,
+        );
+        let user_library_path_input = path_input_state(
+            settings.user_library_path.as_deref(),
+            "Optional folder containing custom components (e.g. ~/alchitry-library)",
             window,
             cx,
         );
@@ -219,6 +229,7 @@ impl SettingsWindow {
             vivado_path_input,
             icecube_path_input,
             icecube_license_input,
+            user_library_path_input,
             shortcut_search_input,
             editor_line_wrap: settings.editor_line_wrap,
             build_log_line_wrap: settings.build_log_line_wrap,
@@ -617,6 +628,7 @@ impl SettingsWindow {
             vivado_path: clean_input_path(&self.vivado_path_input.read(cx).value()),
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
+            user_library_path: clean_input_path(&self.user_library_path_input.read(cx).value()),
             stale_build_behavior: self.stale_build_behavior,
             editor_line_wrap: self.editor_line_wrap,
             build_log_line_wrap: self.build_log_line_wrap,
@@ -651,6 +663,7 @@ impl SettingsWindow {
             SettingsSection::IceCube => "settings-section-icecube",
             SettingsSection::OpenSource => "settings-section-open-source",
             SettingsSection::StaleBuild => "settings-section-stale-build",
+            SettingsSection::UserLibrary => "settings-section-user-library",
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
             SettingsSection::Theme => "settings-section-theme",
@@ -707,6 +720,11 @@ impl SettingsWindow {
                     vec![self.section_tree_item(SettingsSection::StaleBuild, "Stale Bin Files")],
                 ),
                 self.render_tree_group(
+                    SettingsGroup::Library,
+                    "Library",
+                    vec![self.section_tree_item(SettingsSection::UserLibrary, "User Library")],
+                ),
+                self.render_tree_group(
                     SettingsGroup::Editor,
                     "Editor",
                     vec![
@@ -738,6 +756,7 @@ impl SettingsWindow {
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::OpenSource => "Open Source Toolchain",
             SettingsSection::StaleBuild => "Rebuild Stale Bin Files",
+            SettingsSection::UserLibrary => "User Library",
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Theme => "Theme",
