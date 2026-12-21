@@ -103,6 +103,7 @@ impl WorkspaceShell {
         *self.shared.simulation.borrow_mut() = SimulationModel::default();
         let project_path = session.info.path.clone();
         *self.shared.session.borrow_mut() = Some(session);
+        self.close_all_board_simulations(window, cx);
         self.reset_editor_tabs(window, cx);
         if open_initial_file {
             self.settings_store

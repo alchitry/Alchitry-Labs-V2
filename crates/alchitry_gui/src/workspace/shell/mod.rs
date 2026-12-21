@@ -23,8 +23,9 @@ use gpui_kit::{
 
 use crate::{
     panels::{
-        EditorTabPanel, EmptyEditorPanel, OutputPanel, ProjectPanel, ProjectSummaryPanel,
-        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel, simulation::SimulationModel,
+        BoardSimulationPanel, EditorTabPanel, EmptyEditorPanel, OutputPanel, ProjectPanel,
+        ProjectSummaryPanel, RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel,
+        simulation::SimulationModel,
     },
     services::{
         document::DocumentStore,
@@ -63,6 +64,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) serial_terminals: Vec<Entity<SerialTerminalPanel>>,
     pub(crate) register_interfaces: Vec<Entity<RegisterInterfacePanel>>,
     pub(crate) simulation_panels: Vec<Entity<SimulationPanel>>,
+    pub(crate) board_simulations: Vec<Entity<BoardSimulationPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
     pub(crate) shared: SharedWorkspace,
@@ -201,6 +203,10 @@ impl WorkspaceShell {
                 .and_then(|handle| handle.view().downcast::<SimulationPanel>().ok())
             {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<BoardSimulationPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else {
                 return;
             };
@@ -293,6 +299,7 @@ impl WorkspaceShell {
             serial_terminals: Vec::new(),
             register_interfaces: Vec::new(),
             simulation_panels: Vec::new(),
+            board_simulations: Vec::new(),
             summary_panel,
             output_panel,
             shared,
@@ -410,6 +417,12 @@ impl WorkspaceShell {
         }
         for panel in &self.simulation_panels {
             panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
+        }
+        for panel in &self.board_simulations {
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
         }
     }
 }

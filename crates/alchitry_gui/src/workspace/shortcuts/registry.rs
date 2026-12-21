@@ -5,7 +5,8 @@ use gpui_kit::{Action, OperatingSystem, base::input};
 use crate::{
     panels::serial_terminal::{ClearSerialTerminal, SERIAL_TERMINAL_CONTEXT},
     workspace::actions::{
-        BuildProject, CancelJob, EraseFlash, FormatDocument, LoadToFlash, LoadToRam, NewAcfFile,
+        BuildProject, CancelJob, EraseFlash, FormatDocument, LaunchInteractiveSimulation,
+        LoadToFlash, LoadToRam, NewAcfFile,
         NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile, NextTab,
         OpenComponentLibrary, OpenProject, OpenRegisterInterface, OpenSerialTerminal, OpenSettings,
         PreviousTab,
@@ -295,6 +296,15 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         label: "Run Simulation",
         category: ShortcutCategory::BuildAndHardware,
         action: RunSimulation,
+        contexts: &[WORKSPACE_CONTEXT],
+        defaults: PlatformDefaults::NONE,
+        baseline: false,
+    },
+    shortcut_spec! {
+        id: "build.interactive_simulation",
+        label: "Interactive Simulator",
+        category: ShortcutCategory::BuildAndHardware,
+        action: LaunchInteractiveSimulation,
         contexts: &[WORKSPACE_CONTEXT],
         defaults: PlatformDefaults::NONE,
         baseline: false,

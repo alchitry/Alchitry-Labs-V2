@@ -500,3 +500,233 @@ fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAp
     .unwrap();
     cx.run_until_parked();
 }
+
+#[gpui_kit::test]
+fn interactive_simulator_toolbar_button_board_detection_and_controls(cx: &mut TestAppContext) {
+    use alchitry_boards::{Board, ConverterVersion};
+    use alchitry_sim::{BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, SimCommand};
+
+    use crate::panels::board_simulation::{BoardSimulationPanel, geometry::fit_board_rect};
+
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    // 1. Verify the interactive simulator toolbar icon sits directly next to "Run Testbenches".
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+        let run_tb = window.find("run-simulation").bounds();
+        let interactive_btn = window.find("interactive-simulation").bounds();
+        assert!(
+            interactive_btn.left() >= run_tb.right() - gpui_kit::px(1.0),
+            "expected interactive simulator icon immediately after Run Testbenches"
+        );
+    })
+    .unwrap();
+
+    // 2. Attach a BoardSimulationPanel with an Au V2 + Io V2 binding and verify controls & SVG loading.
+    let binding = BoardBinding {
+        board: Some(Board::AuV2T35),
+        top_module: "alchitry_top".to_owned(),
+        sv_top_module: "alchitry_top".to_owned(),
+        ports: Vec::new(),
+        clock: "clk".to_owned(),
+        reset: Some(("rst_n".to_owned(), true)),
+        leds: Default::default(),
+        io: Some(IoBinding {
+            version: ConverterVersion::V2,
+            ..Default::default()
+        }),
+    };
+    let initial_snapshot = BoardSnapshot {
+        running: true,
+        rate_hz: 1_000.0,
+        total_cycles: 500,
+        leds: [1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, f32::NAN],
+        io: Some(IoSnapshot {
+            leds: [[1.0; 8], [0.5; 8], [0.0; 8]],
+            segments: [[0.25; 8]; 4],
+        }),
+        crashed: None,
+    };
+
+    let panel = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let weak_shell = shell.downgrade();
+            let panel = cx.new(|cx| {
+                BoardSimulationPanel::for_test(
+                    binding.clone(),
+                    initial_snapshot.clone(),
+                    weak_shell,
+                    window,
+                    cx,
+                )
+            });
+            shell.update(cx, |shell, cx| {
+                shell.attach_board_simulation_panel(panel.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("board-simulation-panel").is_some());
+            assert!(window.try_find("board-sim-controller-bar").is_some());
+            assert!(window.try_find("board-sim-stage").is_some());
+            assert!(window.try_find("board-sim-rate-readout").is_some());
+            assert!(window.try_find("board-sim-board-badge").is_some());
+            assert_eq!(
+                panel.read(cx).visual_spec().asset_path,
+                "alchitry/boards/au_v2.svg"
+            );
+            assert_eq!(
+                panel.read(cx).visual_spec().io_spec.asset_path,
+                "alchitry/boards/io_v2.svg"
+            );
+            assert!(panel.read(cx).has_io_board());
+            panel
+        })
+        .unwrap();
+
+    // Wait for async SVG loading & initial background rasterization to complete.
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let main_size = panel.read(cx).main_svg_layer().current_device_size();
+        let io_size = panel.read(cx).io_svg_layer().current_device_size();
+        assert!(
+            main_size.is_some(),
+            "expected main board SVG to finish background rasterization"
+        );
+        assert_eq!(
+            main_size, io_size,
+            "stacked Io V2 SVG should rasterize at the exact same device-pixel size as the main board"
+        );
+        assert!(panel.read(cx).main_svg_layer().generation() >= 1);
+
+        // Compute screen coordinates of Reset button, Io button 0 (Up), and Io DIP[0][0].
+        let stage_bounds = window.find("board-sim-stage").bounds();
+        let spec = panel.read(cx).visual_spec();
+        let board_bounds = fit_board_rect(stage_bounds, spec.view_width, spec.view_height, 16.0);
+        let sx = f32::from(board_bounds.size.width) / spec.view_width;
+        let sy = f32::from(board_bounds.size.height) / spec.view_height;
+        let to_screen = |x: f32, y: f32| {
+            gpui_kit::point(
+                board_bounds.origin.x + gpui_kit::px(x * sx),
+                board_bounds.origin.y + gpui_kit::px(y * sy),
+            )
+        };
+
+        // Press and release Reset button.
+        let reset_pos = to_screen(spec.reset_button.press_cx, spec.reset_button.press_cy);
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: reset_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: reset_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+
+        // Press and release Io button 0 (Up).
+        let io_btn_pos = to_screen(
+            spec.io_spec.buttons[0].press_cx,
+            spec.io_spec.buttons[0].press_cy,
+        );
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: io_btn_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: io_btn_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+
+        // Toggle Io DIP[0][0] on then off.
+        let dip = spec.io_spec.dips[0][0];
+        let dip_pos = to_screen(dip.x + dip.width * 0.5, dip.y + dip.height * 0.5);
+        for _ in 0..2 {
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: dip_pos,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: dip_pos,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+
+        // Pause -> overlay appears; Resume -> overlay disappears; Restart -> sends Restart.
+        window.click("board-sim-pause", cx);
+        window.render_frame(cx);
+        assert!(!panel.read(cx).is_running());
+        assert!(window.try_find("board-sim-paused-overlay").is_some());
+
+        window.click("board-sim-play", cx);
+        window.render_frame(cx);
+        assert!(panel.read(cx).is_running());
+        assert!(window.try_find("board-sim-paused-overlay").is_none());
+
+        window.click("board-sim-restart", cx);
+        window.render_frame(cx);
+
+        let commands = panel.read(cx).sent_commands.borrow().clone();
+        assert_eq!(
+            commands,
+            vec![
+                SimCommand::Reset(true),
+                SimCommand::Reset(false),
+                SimCommand::Button(0, true),
+                SimCommand::Button(0, false),
+                SimCommand::Dip(0, 0, true),
+                SimCommand::Dip(0, 0, false),
+                SimCommand::Pause,
+                SimCommand::Resume,
+                SimCommand::Restart,
+            ]
+        );
+    })
+    .unwrap();
+}

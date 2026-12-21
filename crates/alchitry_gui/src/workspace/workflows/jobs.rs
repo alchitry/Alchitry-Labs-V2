@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_build::{BitstreamStatus, bitstream_status, board_bin_path};
+use alchitry_sim::Simulator;
 
 use crate::{
     panels::simulation::SimulationRunState,
@@ -105,6 +106,41 @@ impl WorkspaceShell {
             SimulationJobConfig::all().with_simulator(simulator),
             window,
             cx,
+        );
+    }
+
+    pub(in crate::workspace) fn start_interactive_simulation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_unsaved_confirmation(
+            "launch the interactive simulator".to_owned(),
+            false,
+            window,
+            cx,
+            |shell, window, cx| {
+                let Some((project, board)) = shell
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .map(|session| (session.info.path.clone(), session.info.board))
+                else {
+                    *shell.shared.status.borrow_mut() =
+                        "Open a project before launching the interactive simulator.".to_owned();
+                    cx.notify();
+                    return;
+                };
+                let library = shell.settings_store.settings().component_library();
+                let simulator = shell
+                    .shared
+                    .simulation
+                    .borrow()
+                    .preferred_simulator
+                    .unwrap_or(Simulator::Icarus);
+                shell.open_board_simulation_panel(project, board, library, simulator, window, cx);
+            },
         );
     }
 

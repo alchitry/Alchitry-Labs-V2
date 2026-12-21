@@ -22,6 +22,7 @@ actions!(
         LoadToFlash,
         EraseFlash,
         RunSimulation,
+        LaunchInteractiveSimulation,
         CancelJob,
         OpenSettings,
         OpenComponentLibrary,
@@ -62,6 +63,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_load_to_flash))
             .on_action(cx.listener(Self::on_erase_flash))
             .on_action(cx.listener(Self::on_run_simulation))
+            .on_action(cx.listener(Self::on_launch_interactive_simulation))
             .on_action(cx.listener(Self::on_cancel_job))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_component_library))
@@ -174,6 +176,15 @@ impl WorkspaceShell {
         self.start_simulation(window, cx);
     }
 
+    fn on_launch_interactive_simulation(
+        &mut self,
+        _: &LaunchInteractiveSimulation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_interactive_simulation(window, cx);
+    }
+
     fn on_cancel_job(&mut self, _: &CancelJob, _: &mut Window, cx: &mut Context<Self>) {
         self.cancel_job(cx);
     }
@@ -254,6 +265,7 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("Format Document", FormatDocument),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),
+        MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),
         MenuItem::action("Cancel Job", CancelJob),
         MenuItem::action("Settings…", OpenSettings),
     ])]);

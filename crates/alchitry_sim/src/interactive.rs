@@ -63,13 +63,27 @@ pub struct PortDecl {
     pub bits: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IoBinding {
+    pub version: ConverterVersion,
     pub leds: [[Option<BitRef>; 8]; 3],
     pub dips: [[Option<BitRef>; 8]; 3],
     pub buttons: [Option<BitRef>; 5],
     pub segments: [Option<BitRef>; 8],
     pub selects: [Option<BitRef>; 4],
+}
+
+impl Default for IoBinding {
+    fn default() -> Self {
+        Self {
+            version: ConverterVersion::V2,
+            leds: Default::default(),
+            dips: Default::default(),
+            buttons: Default::default(),
+            segments: Default::default(),
+            selects: Default::default(),
+        }
+    }
 }
 
 impl IoBinding {
@@ -84,6 +98,7 @@ impl IoBinding {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardBinding {
+    pub board: Option<Board>,
     pub top_module: String,
     pub sv_top_module: String,
     pub ports: Vec<PortDecl>,
@@ -217,6 +232,7 @@ impl BoardBinding {
         };
 
         Ok(Self {
+            board,
             top_module,
             sv_top_module,
             ports,
@@ -240,10 +256,19 @@ fn bind_io_table(
     select_pins: &[&str; 4],
     segment_pins: &[&str; 8],
 ) -> IoBinding {
+    let has_version_converter = board.is_some_and(|board| {
+        board
+            .converters()
+            .iter()
+            .any(|converter| converter.version == version)
+    });
     let lookup = |pin_name: &str| -> Option<BitRef> {
         // Resolve through the board's pin converter first when a board is set, so V1/V2
         // pinouts on V2 boards resolve via FPGA pins without colliding on shared names like A9.
-        if let Some(board) = board {
+        if let Some(board) = board
+            && has_version_converter
+            && !by_fpga_pin.is_empty()
+        {
             for converter in board.converters() {
                 if converter.version == version
                     && let Some(pin) = converter.pin(pin_name)
@@ -252,11 +277,13 @@ fn bind_io_table(
                     return Some(found.clone());
                 }
             }
+            return None;
         }
         by_pin.get(&pin_name.to_ascii_uppercase()).cloned()
     };
 
     IoBinding {
+        version,
         leds: std::array::from_fn(|bank| std::array::from_fn(|bit| lookup(led_pins[bank][bit]))),
         dips: std::array::from_fn(|bank| std::array::from_fn(|bit| lookup(dip_pins[bank][bit]))),
         buttons: std::array::from_fn(|index| lookup(button_pins[index])),
@@ -590,20 +617,24 @@ fn worker_loop(
     let mut running = true;
     let mut inputs = InputState::default();
     let frame_period = Duration::from_millis(16); // ~60 Hz snapshots
-    let mut last_tick = Instant::now();
+    let mut deferred = Vec::<WorkerMsg>::new();
+    let mut rate_window_start = Instant::now();
+    let mut rate_window_cycles = 0u64;
+    let mut smoothed_rate_hz = 0.0f64;
 
     loop {
         // Drain all queued commands without blocking when running, or block briefly when paused/crashed.
         let mut should_stop = false;
-        let poll_timeout = if running && live.is_some() {
-            Duration::from_millis(1)
-        } else {
-            Duration::from_millis(20)
-        };
-        let first_msg = receiver.recv_timeout(poll_timeout).ok();
-        let mut pending = Vec::new();
-        if let Some(msg) = first_msg {
-            pending.push(msg);
+        let mut pending = std::mem::take(&mut deferred);
+        if pending.is_empty() {
+            let poll_timeout = if running && live.is_some() {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(20)
+            };
+            if let Ok(msg) = receiver.recv_timeout(poll_timeout) {
+                pending.push(msg);
+            }
         }
         while let Ok(msg) = receiver.try_recv() {
             pending.push(msg);
@@ -618,6 +649,9 @@ fn worker_loop(
                 WorkerMsg::Command(command) => match command {
                     SimCommand::Pause => {
                         running = false;
+                        rate_window_start = Instant::now();
+                        rate_window_cycles = 0;
+                        smoothed_rate_hz = 0.0;
                         if let Ok(mut guard) = snapshot.lock() {
                             guard.running = false;
                             guard.rate_hz = 0.0;
@@ -626,7 +660,8 @@ fn worker_loop(
                     SimCommand::Resume => {
                         if live.is_some() {
                             running = true;
-                            last_tick = Instant::now();
+                            rate_window_start = Instant::now();
+                            rate_window_cycles = 0;
                             if let Ok(mut guard) = snapshot.lock() {
                                 guard.running = true;
                             }
@@ -634,6 +669,8 @@ fn worker_loop(
                     }
                     SimCommand::SetRate(hz) => {
                         target_rate_hz = hz.max(1);
+                        rate_window_start = Instant::now();
+                        rate_window_cycles = 0;
                     }
                     SimCommand::Restart => {
                         if let Some(old) = live.take() {
@@ -644,7 +681,9 @@ fn worker_loop(
                                 let _ = apply_all_inputs(&mut restarted, &built, &binding, &inputs);
                                 live = Some(restarted);
                                 running = true;
-                                last_tick = Instant::now();
+                                rate_window_start = Instant::now();
+                                rate_window_cycles = 0;
+                                smoothed_rate_hz = 0.0;
                                 if let Ok(mut guard) = snapshot.lock() {
                                     guard.running = true;
                                     guard.total_cycles = 0;
@@ -716,7 +755,6 @@ fn worker_loop(
             continue;
         };
 
-        let elapsed = last_tick.elapsed();
         let cycles = ((target_rate_hz as f64) * frame_period.as_secs_f64())
             .round()
             .max(1.0) as u64;
@@ -735,26 +773,49 @@ fn worker_loop(
                 continue;
             }
         };
-        let batch_elapsed = batch_start.elapsed();
-        let desired = Duration::from_secs_f64(batch_cycles as f64 / target_rate_hz as f64);
-        if batch_elapsed < desired {
-            thread::sleep((desired - batch_elapsed).min(frame_period));
-        }
-        let step_secs = last_tick.elapsed().as_secs_f64().max(1e-6);
-        last_tick = Instant::now();
 
         if let Some(parsed) = parse_snapshot_line(&reply, built.has_io) {
-            let achieved = parsed.batch_cycles as f64 / step_secs;
+            rate_window_cycles += parsed.batch_cycles;
+            let window_secs = rate_window_start.elapsed().as_secs_f64();
+            if window_secs >= 0.5 {
+                smoothed_rate_hz = rate_window_cycles as f64 / window_secs;
+                rate_window_start = Instant::now();
+                rate_window_cycles = 0;
+            } else if smoothed_rate_hz == 0.0 && window_secs > 1e-4 {
+                smoothed_rate_hz =
+                    (rate_window_cycles as f64 / window_secs).min(target_rate_hz as f64);
+            }
             if let Ok(mut guard) = snapshot.lock() {
                 guard.running = true;
                 guard.total_cycles = parsed.total_cycles;
-                guard.rate_hz = achieved;
+                guard.rate_hz = smoothed_rate_hz;
                 guard.leds = parsed.leds;
                 guard.io = parsed.io;
                 guard.crashed = None;
             }
         }
-        let _ = elapsed;
+
+        // Pace low and high target rates accurately while waking immediately on commands.
+        let desired = Duration::from_secs_f64(batch_cycles as f64 / target_rate_hz as f64);
+        let deadline = batch_start + desired;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = (deadline - now).min(frame_period);
+            match receiver.recv_timeout(wait) {
+                Ok(msg) => {
+                    deferred.push(msg);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    deferred.push(WorkerMsg::Stop);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -856,7 +917,7 @@ fn parse_snapshot_line(line: &str, has_io: bool) -> Option<ParsedSnapshot> {
         *slot = (count as f32 / denom).clamp(0.0, 1.0);
     }
 
-    let io = if has_io {
+    let mut io = if has_io {
         let mut io_leds = [[0.0f32; 8]; 3];
         for bank in &mut io_leds {
             for slot in bank {
@@ -879,10 +940,70 @@ fn parse_snapshot_line(line: &str, has_io: bool) -> Option<ParsedSnapshot> {
         None
     };
 
+    // Optional trailing X-state bitmasks (`x_led` [and `x_io_led` `x_io_seg`]) mark unknown LEDs as NaN.
+    if let Some(x_led_hex) = parts.next()
+        && let Ok(x_led_mask) = u64::from_str_radix(x_led_hex, 16)
+    {
+        for (i, slot) in leds.iter_mut().enumerate() {
+            if (x_led_mask >> i) & 1 != 0 {
+                *slot = f32::NAN;
+            }
+        }
+        if let Some(io_snap) = io.as_mut() {
+            if let Some(x_io_led_hex) = parts.next()
+                && let Ok(x_io_led_mask) = u64::from_str_radix(x_io_led_hex, 16)
+            {
+                for (bank_idx, bank) in io_snap.leds.iter_mut().enumerate() {
+                    for (bit_idx, slot) in bank.iter_mut().enumerate() {
+                        if (x_io_led_mask >> (bank_idx * 8 + bit_idx)) & 1 != 0 {
+                            *slot = f32::NAN;
+                        }
+                    }
+                }
+            }
+            if let Some(x_io_seg_hex) = parts.next()
+                && let Ok(x_io_seg_mask) = u64::from_str_radix(x_io_seg_hex, 16)
+            {
+                for (digit_idx, digit) in io_snap.segments.iter_mut().enumerate() {
+                    for (seg_idx, slot) in digit.iter_mut().enumerate() {
+                        if (x_io_seg_mask >> (digit_idx * 8 + seg_idx)) & 1 != 0 {
+                            *slot = f32::NAN;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Some(ParsedSnapshot {
         total_cycles,
         batch_cycles,
         leds,
         io,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_snapshot_line_supports_optional_x_masks() {
+        // Without Io: total=100, batch=10, 8 leds, x_led=0x81 (bits 0 and 7 unknown)
+        let line = "S 100 10 0 5 a 0 0 0 0 0 81";
+        let parsed = parse_snapshot_line(line, false).expect("valid snapshot");
+        assert_eq!(parsed.total_cycles, 100);
+        assert_eq!(parsed.batch_cycles, 10);
+        assert!(parsed.leds[0].is_nan());
+        assert!((parsed.leds[1] - 0.5).abs() < 1e-5);
+        assert!((parsed.leds[2] - 1.0).abs() < 1e-5);
+        assert!(parsed.leds[7].is_nan());
+        assert!(parsed.io.is_none());
+
+        // Legacy format without trailing X mask still parses cleanly.
+        let legacy = "S 50 10 a 0 0 0 0 0 0 5";
+        let parsed = parse_snapshot_line(legacy, false).expect("valid legacy snapshot");
+        assert!((parsed.leds[0] - 1.0).abs() < 1e-5);
+        assert!((parsed.leds[7] - 0.5).abs() < 1e-5);
+    }
 }

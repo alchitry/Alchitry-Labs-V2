@@ -2,8 +2,8 @@ use std::sync::LazyLock;
 
 use super::{
     actions::{
-        NewAcfFile, NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile,
-        OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
+        LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewProject, NewPythonTestbench,
+        NewSystemVerilogFile, OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -192,6 +192,10 @@ impl WorkspaceShell {
                                             )
                                             .separator()
                                             .menu("Run Simulations", Box::new(RunSimulation))
+                                            .menu(
+                                                "Interactive Simulator",
+                                                Box::new(LaunchInteractiveSimulation),
+                                            )
                                             .item(
                                                 PopupMenuItem::new("Open Simulation Results")
                                                     .disabled(!project_open)
@@ -238,6 +242,17 @@ impl WorkspaceShell {
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_simulation(window, cx);
+                                })),
+                            )
+                            .child(
+                                toolbar_action_button(
+                                    cx,
+                                    "interactive-simulation",
+                                    Icon::default().path("alchitry/icons/board_sim.svg"),
+                                    "Interactive Simulator",
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_interactive_simulation(window, cx);
                                 })),
                             )
                             .child(

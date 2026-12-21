@@ -1,3 +1,4 @@
+pub(crate) mod board_simulation;
 pub(crate) mod editor;
 pub(crate) mod output;
 pub(crate) mod project;
@@ -6,6 +7,7 @@ pub(crate) mod register_interface;
 pub(crate) mod serial_terminal;
 pub(crate) mod simulation;
 
+pub(crate) use board_simulation::BoardSimulationPanel;
 #[cfg(test)]
 pub(crate) use editor::code_gutter_style;
 pub(crate) use editor::{DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel};

@@ -309,6 +309,14 @@ fn install_code_block_highlighter(cx: &mut App) {
 // automatically when files are added or removed.
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
+/// Looks up an embedded asset slice by its `alchitry/`-prefixed path.
+pub(crate) fn embedded_asset_bytes(path: &str) -> Option<&'static [u8]> {
+    ASSETS
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(_, bytes)| *bytes)
+}
+
 /// Combines Labs resources with GPUI Kit's existing component icons.
 pub(crate) struct LabsAssets;
 
