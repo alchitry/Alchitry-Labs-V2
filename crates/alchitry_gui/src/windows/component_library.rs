@@ -6,7 +6,7 @@ use std::{
 use alchitry_library::{ComponentLibrary, LibraryComponent};
 use alchitry_project::ProjectInfo;
 use gpui_kit::{
-    base::{Disableable, StyledExt},
+    base::{Disableable, StyledExt, TestSupportExt},
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
@@ -22,30 +22,38 @@ use crate::ui::{
 
 use crate::workspace::WorkspaceShell;
 
-static COMPONENT_CATALOG: OnceLock<Vec<LibraryComponent>> = OnceLock::new();
+static BUILTIN_COMPONENT_CATALOG: OnceLock<Vec<LibraryComponent>> = OnceLock::new();
 
-fn component_catalog() -> &'static [LibraryComponent] {
-    COMPONENT_CATALOG
+fn builtin_component_catalog() -> &'static [LibraryComponent] {
+    BUILTIN_COMPONENT_CATALOG
         .get_or_init(|| ComponentLibrary::default().catalog())
         .as_slice()
 }
 
+pub(crate) fn component_catalog_for(library: &ComponentLibrary) -> Vec<LibraryComponent> {
+    if library.component_directories().is_empty() {
+        builtin_component_catalog().to_vec()
+    } else {
+        library.catalog()
+    }
+}
+
 pub(crate) fn warm_component_catalog() {
     std::thread::spawn(|| {
-        let _ = component_catalog();
+        let _ = builtin_component_catalog();
     });
 }
 
 #[derive(Default)]
-struct ComponentTreeNode {
-    components: Vec<&'static LibraryComponent>,
-    categories: BTreeMap<String, ComponentTreeNode>,
+struct ComponentTreeNode<'a> {
+    components: Vec<&'a LibraryComponent>,
+    categories: BTreeMap<String, ComponentTreeNode<'a>>,
 }
 
 pub(crate) struct ComponentLibraryWindow {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
-    catalog: Vec<&'static LibraryComponent>,
+    catalog: Vec<LibraryComponent>,
     installed: HashSet<String>,
     project_open: bool,
     tree_state: TreeViewState,
@@ -59,7 +67,7 @@ impl ComponentLibraryWindow {
     fn new(
         shell: WeakEntity<WorkspaceShell>,
         main_window: AnyWindowHandle,
-        catalog: Vec<&'static LibraryComponent>,
+        catalog: Vec<LibraryComponent>,
         installed: HashSet<String>,
         project_open: bool,
     ) -> Self {
@@ -85,7 +93,7 @@ impl ComponentLibraryWindow {
         &mut self.tree_state
     }
 
-    fn tree_items(&self, collapsed: &mut Vec<String>) -> Vec<TreeItem<Self>> {
+    fn tree_items(&self, collapsed: &mut Vec<String>, cx: &Context<Self>) -> Vec<TreeItem<Self>> {
         let mut root = ComponentTreeNode::default();
         for component in &self.catalog {
             let mut node = &mut root;
@@ -94,11 +102,18 @@ impl ComponentLibraryWindow {
             }
             node.components.push(component);
         }
+        let theme = cx.theme();
+        let user_badge_colors = (
+            theme.primary.alpha(0.18),
+            theme.primary.alpha(0.5),
+            theme.foreground,
+        );
         component_tree_items(
             &root,
             "",
             &self.installed,
             self.selected.as_deref(),
+            user_badge_colors,
             collapsed,
         )
     }
@@ -147,15 +162,67 @@ impl ComponentLibraryWindow {
             .selected
             .as_deref()
             .and_then(|path| self.catalog.iter().find(|component| component.file == path));
+        let theme = cx.theme();
         let mut content = div().flex().flex_col().gap_4().p_4();
         if let Some(component) = component {
-            content = content
-                .child(
+            let is_user = component.is_user();
+            let source_label = if is_user {
+                "User Library"
+            } else {
+                "Built-in Library"
+            };
+            let source_badge = div()
+                .id("component-source-badge")
+                .test_support()
+                .aria_label(source_label)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(if is_user {
+                    theme.primary.alpha(0.5)
+                } else {
+                    theme.border
+                })
+                .bg(if is_user {
+                    theme.primary.alpha(0.18)
+                } else {
+                    theme.muted
+                })
+                .text_xs()
+                .font_medium()
+                .text_color(if is_user {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child(source_label);
+
+            let mut header = div().flex().flex_col().gap_1p5().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .child(component.component.name.clone()),
+                    )
+                    .child(source_badge),
+            );
+            if is_user {
+                header = header.child(
                     div()
-                        .text_xl()
-                        .font_semibold()
-                        .child(component.component.name.clone()),
-                )
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(component.component.path.clone()),
+                );
+            }
+
+            content = content
+                .child(header)
                 .child(
                     div()
                         .text_sm()
@@ -170,19 +237,21 @@ impl ComponentLibraryWindow {
                 content = content.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(theme.muted_foreground)
                         .child("None"),
                 );
             } else {
                 let mut dependencies = div().flex().flex_col().gap_1();
                 for dependency in &component.dependencies {
-                    let name = self
-                        .catalog
-                        .iter()
-                        .find(|entry| entry.file == *dependency)
-                        .map(|entry| entry.component.name.as_str())
-                        .unwrap_or(dependency);
-                    dependencies = dependencies.child(div().text_sm().child(format!("• {name}")));
+                    let entry = self.catalog.iter().find(|entry| entry.file == *dependency);
+                    let label = match entry {
+                        Some(entry) if entry.is_user() => {
+                            format!("• {} (User Library)", entry.component.name)
+                        }
+                        Some(entry) => format!("• {}", entry.component.name),
+                        None => format!("• {dependency}"),
+                    };
+                    dependencies = dependencies.child(div().text_sm().child(label));
                 }
                 content = content.child(dependencies);
             }
@@ -190,7 +259,7 @@ impl ComponentLibraryWindow {
             content = content.child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(theme.muted_foreground)
                     .child("Select a component to view its description and dependencies."),
             );
         }
@@ -199,10 +268,11 @@ impl ComponentLibraryWindow {
 }
 
 fn component_tree_items(
-    node: &ComponentTreeNode,
+    node: &ComponentTreeNode<'_>,
     prefix: &str,
     installed: &HashSet<String>,
     selected: Option<&str>,
+    user_badge_colors: (Hsla, Hsla, Hsla),
     collapsed: &mut Vec<String>,
 ) -> Vec<TreeItem<ComponentLibraryWindow>> {
     let mut items = Vec::new();
@@ -219,7 +289,12 @@ fn component_tree_items(
                 .no_icon()
                 .large(true)
                 .children(component_tree_items(
-                    child, &path, installed, selected, collapsed,
+                    child,
+                    &path,
+                    installed,
+                    selected,
+                    user_badge_colors,
+                    collapsed,
                 )),
         );
     }
@@ -235,21 +310,34 @@ fn component_tree_items(
         let key = component.file.clone();
         let selected_row = selected == Some(key.as_str());
         let is_installed = installed.contains(&key);
-        items.push(
-            TreeItem::leaf(
-                key.clone(),
-                format!("component-{key}"),
-                component.component.name.clone(),
-            )
-            .checkbox(true)
-            .check_locked(is_installed)
-            .large(true)
-            .selected(selected_row)
-            .on_click(move |this: &mut ComponentLibraryWindow, _, _, cx| {
-                this.selected = Some(key.clone());
-                cx.notify();
-            }),
-        );
+        let origin_label = if component.is_user() {
+            "User Library"
+        } else {
+            "Built-in Library"
+        };
+        let mut item = TreeItem::leaf(
+            key.clone(),
+            format!("component-{key}"),
+            component.component.name.clone(),
+        )
+        .aria_label(format!("{} ({origin_label})", component.component.name))
+        .checkbox(true)
+        .check_locked(is_installed)
+        .large(true)
+        .selected(selected_row)
+        .on_click(move |this: &mut ComponentLibraryWindow, _, _, cx| {
+            this.selected = Some(key.clone());
+            cx.notify();
+        });
+        if component.is_user() {
+            item = item.badge(
+                "User",
+                user_badge_colors.0,
+                user_badge_colors.1,
+                user_badge_colors.2,
+            );
+        }
+        items.push(item);
     }
     items
 }
@@ -259,7 +347,7 @@ impl Render for ComponentLibraryWindow {
         let border_color = cx.theme().border;
         let details = self.render_details(cx).into_any_element();
         let mut collapsed = Vec::new();
-        let tree_items = self.tree_items(&mut collapsed);
+        let tree_items = self.tree_items(&mut collapsed, cx);
         self.tree_state.seed_collapsed(collapsed);
         let tree = TreeView::new("component-library-tree", tree_items, Self::tree_state_mut)
             .indent_step(8.0)
@@ -284,7 +372,7 @@ impl Render for ComponentLibraryWindow {
                             &self.tree_scroll,
                             div().p_2().child(tree),
                         )
-                        .w(px(250.))
+                        .w(px(270.))
                         .flex_shrink_0()
                         .min_h_0()
                         .border_r_1()
@@ -324,19 +412,21 @@ impl Render for ComponentLibraryWindow {
 
 impl WorkspaceShell {
     pub(crate) fn open_component_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let library = self.settings_store.settings().component_library();
+        let full_catalog = component_catalog_for(&library);
         let session = self.shared.session.borrow();
         let project_open = session.is_some();
         let installed_components = session
             .as_ref()
-            .map(|session| installed_catalog_components(&session.info))
+            .map(|session| installed_catalog_components_in(&session.info, &full_catalog))
             .unwrap_or_default();
         let installed = installed_components
             .iter()
             .map(|component| component.file.clone())
             .collect::<HashSet<_>>();
         let board = session.as_ref().and_then(|session| session.info.board);
-        let catalog = component_catalog()
-            .iter()
+        let catalog = full_catalog
+            .into_iter()
             .filter(|component| {
                 board.is_none_or(|board| component.component.supports_board(board))
                     || installed.contains(&component.file)
@@ -366,14 +456,24 @@ impl WorkspaceShell {
 
 pub(crate) fn installed_catalog_components(
     project: &ProjectInfo,
-) -> Vec<&'static LibraryComponent> {
+    library: &ComponentLibrary,
+) -> Vec<LibraryComponent> {
+    let catalog = component_catalog_for(library);
+    installed_catalog_components_in(project, &catalog)
+}
+
+fn installed_catalog_components_in(
+    project: &ProjectInfo,
+    catalog: &[LibraryComponent],
+) -> Vec<LibraryComponent> {
     let project_files = project
         .files
         .iter()
         .map(|file| file.path.to_string_lossy().into_owned())
         .collect::<HashSet<_>>();
-    component_catalog()
+    catalog
         .iter()
         .filter(|component| project_files.contains(&component.component.path))
+        .cloned()
         .collect()
 }

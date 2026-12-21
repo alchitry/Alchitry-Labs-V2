@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use alchitry_build::{
     Artix7Backend, BuildConfig, Ice40Backend, resolve_icecube_paths, resolve_vivado_executable,
 };
+use alchitry_library::ComponentLibrary;
 use serde::{Deserialize, Serialize};
 
 use super::validation::clean_path;
@@ -15,6 +16,7 @@ pub(crate) struct ToolSettings {
     pub vivado_path: Option<PathBuf>,
     pub icecube_path: Option<PathBuf>,
     pub icecube_license: Option<PathBuf>,
+    pub user_library_path: Option<PathBuf>,
     #[serde(default)]
     pub cu_open_source_build: bool,
     #[serde(default)]
@@ -40,6 +42,7 @@ impl Default for ToolSettings {
             vivado_path: None,
             icecube_path: None,
             icecube_license: None,
+            user_library_path: None,
             cu_open_source_build: false,
             au_pt_open_source_build: false,
             last_project: None,
@@ -203,6 +206,13 @@ impl ToolSettings {
         }
     }
 
+    pub fn component_library(&self) -> ComponentLibrary {
+        match clean_path(self.user_library_path.as_deref()) {
+            Some(directory) if directory.is_dir() => ComponentLibrary::new([directory]),
+            _ => ComponentLibrary::default(),
+        }
+    }
+
     pub fn validate_for_save(&self) -> Result<(), String> {
         if !self.au_pt_open_source_build
             && let Some(vivado) = clean_path(self.vivado_path.as_deref())
@@ -221,6 +231,14 @@ impl ToolSettings {
                     license.display()
                 ));
             }
+        }
+        if let Some(user_library) = clean_path(self.user_library_path.as_deref())
+            && !user_library.is_dir()
+        {
+            return Err(format!(
+                "User library folder was not found at `{}`.",
+                user_library.display()
+            ));
         }
         for (id, binding) in &self.shortcuts {
             if let Some(binding) = binding {

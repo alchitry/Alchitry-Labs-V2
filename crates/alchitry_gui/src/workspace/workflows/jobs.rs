@@ -56,10 +56,11 @@ impl WorkspaceShell {
                     return;
                 };
                 let config = shell.settings_store.settings().to_build_config();
+                let library = shell.settings_store.settings().component_library();
                 shell.focus_output_panel(window, cx);
                 *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
                 shell.launch_job(
-                    JobHandle::build(project, config),
+                    JobHandle::build(project, config, library),
                     "Building project",
                     window,
                     cx,
@@ -106,9 +107,10 @@ impl WorkspaceShell {
                     cx.notify();
                     return;
                 };
+                let library = shell.settings_store.settings().component_library();
                 shell.focus_output_panel(window, cx);
                 shell.launch_job(
-                    JobHandle::simulation(project),
+                    JobHandle::simulation(project, library),
                     "Running simulations",
                     window,
                     cx,

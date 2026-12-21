@@ -8,7 +8,7 @@ use gpui_kit::{
 use crate::{
     services::settings::{
         ScrollbarStyle, ThemeMode, clean_input_path, icecube_license_status, icecube_status,
-        vivado_status,
+        user_library_status, vivado_status,
     },
     ui::{form_error, section_description},
 };
@@ -117,6 +117,33 @@ impl SettingsWindow {
             }
             SettingsSection::OpenSource => {
                 form = form.child(self.render_open_source_toolchain(cx));
+            }
+            SettingsSection::UserLibrary => {
+                let path = clean_input_path(&self.user_library_path_input.read(cx).value());
+                let (ok, status) = user_library_status(path.as_deref());
+                form = form
+                    .child(section_description(
+                        "Specify a folder containing your own components using the same category structure as the built-in library (either directly or inside a components/ subfolder).",
+                        cx,
+                    ))
+                    .child(self.render_path_setting_row(
+                        "User library folder",
+                        "settings-user-library-input",
+                        &self.user_library_path_input,
+                        "settings-user-library-browse",
+                        "settings-user-library-clear",
+                        ok,
+                        status,
+                        cx.listener(|this, _, window, cx| {
+                            this.browse_folder(
+                                "Select User Library Folder",
+                                this.user_library_path_input.clone(),
+                                window,
+                                cx,
+                            )
+                        }),
+                        cx,
+                    ));
             }
             SettingsSection::LineWrap => {
                 form = form

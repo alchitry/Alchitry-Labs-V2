@@ -38,11 +38,12 @@ impl WorkspaceShell {
                 ));
             }
         }
-        let mut incompatible_components = installed_catalog_components(&session.info)
-            .into_iter()
-            .filter(|component| !component.component.supports_board(board))
-            .map(|component| component.component.name.clone())
-            .collect::<Vec<_>>();
+        let mut incompatible_components =
+            installed_catalog_components(&session.info, &session.component_library)
+                .into_iter()
+                .filter(|component| !component.component.supports_board(board))
+                .map(|component| component.component.name.clone())
+                .collect::<Vec<_>>();
         incompatible_components.sort();
         incompatible_components.dedup();
         if !incompatible_components.is_empty() {

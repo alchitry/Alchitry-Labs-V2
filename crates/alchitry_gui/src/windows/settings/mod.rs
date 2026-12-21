@@ -39,6 +39,7 @@ pub(super) enum SettingsSection {
     Vivado,
     IceCube,
     OpenSource,
+    UserLibrary,
     LineWrap,
     Scrollbars,
     Theme,
@@ -48,6 +49,7 @@ pub(super) enum SettingsSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SettingsGroup {
     Toolchains,
+    Library,
     Editor,
     Appearance,
     Keyboard,
@@ -57,6 +59,7 @@ impl SettingsGroup {
     fn key(self) -> &'static str {
         match self {
             Self::Toolchains => "settings-group-toolchains",
+            Self::Library => "settings-group-library",
             Self::Editor => "settings-group-editor",
             Self::Appearance => "settings-group-appearance",
             Self::Keyboard => "settings-group-keyboard",
@@ -75,6 +78,7 @@ pub(crate) struct SettingsWindow {
     vivado_path_input: Entity<InputState>,
     icecube_path_input: Entity<InputState>,
     icecube_license_input: Entity<InputState>,
+    user_library_path_input: Entity<InputState>,
     shortcut_search_input: Entity<InputState>,
     editor_line_wrap: bool,
     build_log_line_wrap: bool,
@@ -142,6 +146,12 @@ impl SettingsWindow {
             window,
             cx,
         );
+        let user_library_path_input = path_input_state(
+            settings.user_library_path.as_deref(),
+            "Optional folder containing custom components (e.g. ~/alchitry-library)",
+            window,
+            cx,
+        );
         let shortcut_search_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search shortcuts by name or key…"));
         let shortcut_search_subscription =
@@ -190,6 +200,7 @@ impl SettingsWindow {
             vivado_path_input,
             icecube_path_input,
             icecube_license_input,
+            user_library_path_input,
             shortcut_search_input,
             editor_line_wrap: settings.editor_line_wrap,
             build_log_line_wrap: settings.build_log_line_wrap,
@@ -472,6 +483,7 @@ impl SettingsWindow {
             vivado_path: clean_input_path(&self.vivado_path_input.read(cx).value()),
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
+            user_library_path: clean_input_path(&self.user_library_path_input.read(cx).value()),
             cu_open_source_build: self.cu_open_source_build,
             au_pt_open_source_build: self.au_pt_open_source_build,
             editor_line_wrap: self.editor_line_wrap,
@@ -506,6 +518,7 @@ impl SettingsWindow {
             SettingsSection::Vivado => "settings-section-vivado",
             SettingsSection::IceCube => "settings-section-icecube",
             SettingsSection::OpenSource => "settings-section-open-source",
+            SettingsSection::UserLibrary => "settings-section-user-library",
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
             SettingsSection::Theme => "settings-section-theme",
@@ -557,6 +570,11 @@ impl SettingsWindow {
                     ],
                 ),
                 self.render_tree_group(
+                    SettingsGroup::Library,
+                    "Library",
+                    vec![self.section_tree_item(SettingsSection::UserLibrary, "User Library")],
+                ),
+                self.render_tree_group(
                     SettingsGroup::Editor,
                     "Editor",
                     vec![
@@ -587,6 +605,7 @@ impl SettingsWindow {
             SettingsSection::Vivado => "Vivado",
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::OpenSource => "Open Source Toolchain",
+            SettingsSection::UserLibrary => "User Library",
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Theme => "Theme",

@@ -123,6 +123,14 @@ type RowClick<V> = Rc<dyn Fn(&mut V, &ClickEvent, &mut Window, &mut Context<V>)>
 type RowContextMenu = Rc<dyn Fn(PopupMenu) -> PopupMenu>;
 type CheckChange<V> = Rc<dyn Fn(&mut V, &str, bool, &mut Context<V>)>;
 
+#[derive(Clone)]
+struct TreeBadge {
+    label: SharedString,
+    bg: Hsla,
+    border: Hsla,
+    text_color: Hsla,
+}
+
 pub(crate) struct TreeItem<V> {
     key: String,
     id: ElementId,
@@ -142,6 +150,7 @@ pub(crate) struct TreeItem<V> {
     aria_label: Option<SharedString>,
     secondary_label: Option<SharedString>,
     secondary_color: Option<Hsla>,
+    badge: Option<TreeBadge>,
     on_click: Option<RowClick<V>>,
     context_menu: Option<RowContextMenu>,
 }
@@ -188,6 +197,7 @@ impl<V: 'static> TreeItem<V> {
             aria_label: None,
             secondary_label: None,
             secondary_color: None,
+            badge: None,
             on_click: None,
             context_menu: None,
         }
@@ -238,6 +248,22 @@ impl<V: 'static> TreeItem<V> {
 
     pub(crate) fn check_locked(mut self, locked: bool) -> Self {
         self.check_locked = locked;
+        self
+    }
+
+    pub(crate) fn badge(
+        mut self,
+        label: impl Into<SharedString>,
+        bg: Hsla,
+        border: Hsla,
+        text_color: Hsla,
+    ) -> Self {
+        self.badge = Some(TreeBadge {
+            label: label.into(),
+            bg,
+            border,
+            text_color,
+        });
         self
     }
 
@@ -484,9 +510,12 @@ impl<V: 'static> TreeView<V> {
             row = row.child(checkbox);
         }
         let has_secondary = item.secondary_label.is_some();
+        let has_badge = item.badge.is_some();
         let label_div = div().child(item.label.clone());
         row = row.child(if has_secondary {
             label_div.flex_none()
+        } else if has_badge {
+            label_div.flex_1().min_w_0().truncate()
         } else {
             label_div.truncate()
         });
@@ -498,6 +527,21 @@ impl<V: 'static> TreeView<V> {
                     .text_color(color)
                     .font_normal()
                     .child(label.clone()),
+            );
+        }
+        if let Some(badge) = &item.badge {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(badge.border)
+                    .bg(badge.bg)
+                    .text_color(badge.text_color)
+                    .text_xs()
+                    .child(badge.label.clone()),
             );
         }
         if let Some(label) = &item.aria_label {

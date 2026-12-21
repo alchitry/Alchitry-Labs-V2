@@ -4,6 +4,7 @@ use std::{
 };
 
 use alchitry_build::{BuildConfig, build};
+use alchitry_library::ComponentLibrary;
 use alchitry_project::Language;
 use alchitry_sim::{
     PyDriverEvent, RunSummary, SimOptions, SimulationEvent, SimulationRequest, Trace,
@@ -11,18 +12,19 @@ use alchitry_sim::{
 };
 use alchitry_toolchain::Toolchain;
 
-use crate::services::project::load_saved_workspace;
+use crate::services::project::load_saved_workspace_with_library;
 
 use super::{JobEvent, finish_job};
 
 pub(super) fn run_build(
     project: &Path,
     config: &BuildConfig,
+    component_library: &ComponentLibrary,
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
 ) {
     let result = (|| {
-        let (mut workspace, info) = load_saved_workspace(project)?;
+        let (mut workspace, info) = load_saved_workspace_with_library(project, component_library)?;
         let directory = info
             .path
             .parent()
@@ -59,11 +61,12 @@ pub(super) fn run_build(
 
 pub(super) fn run_simulation(
     project: &Path,
+    component_library: &ComponentLibrary,
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
 ) {
     let result = (|| {
-        let (mut workspace, info) = load_saved_workspace(project)?;
+        let (mut workspace, info) = load_saved_workspace_with_library(project, component_library)?;
         let toolchain = Toolchain::locate().map_err(|missing| missing.hint)?;
         let mut python_tests = Vec::new();
         let mut system_verilog_benches = Vec::new();

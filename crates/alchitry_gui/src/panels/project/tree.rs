@@ -113,6 +113,7 @@ fn finalize_folder(
 fn file_tree_segments(
     file: &ProjectFileInfo,
     project_root: &Path,
+    user_library_dirs: &[std::path::PathBuf],
     category: CategoryKind,
 ) -> (Vec<String>, String, bool) {
     let raw = file.path.to_string_lossy();
@@ -123,6 +124,25 @@ fn file_tree_segments(
             .map(str::to_owned)
             .collect();
         let file_name = parts.pop().unwrap_or_else(|| component_path.to_owned());
+        let mut folders = vec!["Components".to_owned()];
+        folders.extend(parts);
+        return (folders, file_name, false);
+    }
+    if file.role == FileRole::Library
+        && let Some(relative) = user_library_dirs
+            .iter()
+            .find_map(|dir| file.path.strip_prefix(dir).ok())
+    {
+        let mut parts: Vec<String> = relative
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let file_name = parts
+            .pop()
+            .unwrap_or_else(|| relative.display().to_string());
         let mut folders = vec!["Components".to_owned()];
         folders.extend(parts);
         return (folders, file_name, false);
@@ -161,6 +181,7 @@ fn file_tree_segments(
 
 pub(super) fn build_project_tree(session: &crate::services::project::ProjectSession) -> TreeNode {
     let project_root = session.info.path.parent().unwrap_or_else(|| Path::new("."));
+    let user_library_dirs = session.component_library.component_directories();
     let mut sources = FolderBuilder::default();
     let mut constraints = FolderBuilder::default();
     let mut tests = FolderBuilder::default();
@@ -190,7 +211,8 @@ pub(super) fn build_project_tree(session: &crate::services::project::ProjectSess
             _ if file.language == Language::Acf => CategoryKind::Constraints,
             _ => CategoryKind::Sources,
         };
-        let (folders, name, renamable) = file_tree_segments(file, project_root, category);
+        let (folders, name, renamable) =
+            file_tree_segments(file, project_root, &user_library_dirs, category);
         let read_only = file.role == FileRole::Library;
         let node = FileNodeData {
             id: file.id,

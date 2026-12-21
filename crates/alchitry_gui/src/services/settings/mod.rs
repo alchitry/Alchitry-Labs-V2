@@ -10,7 +10,8 @@ pub(crate) use schema::{
 };
 pub(crate) use store::SettingsStore;
 pub(crate) use validation::{
-    clean_input_path, icecube_license_status, icecube_status, vivado_status,
+    clean_input_path, clean_path, icecube_license_status, icecube_status, user_library_status,
+    vivado_status,
 };
 
 #[cfg(test)]
@@ -60,6 +61,7 @@ mod tests {
             vivado_path: Some(vivado_dir.clone()),
             icecube_path: Some(icecube_dir.clone()),
             icecube_license: Some(license.clone()),
+            user_library_path: None,
             cu_open_source_build: true,
             au_pt_open_source_build: true,
             last_project: Some(root.join("demo/demo.alp")),
@@ -355,6 +357,63 @@ mod tests {
             "build.build_project".to_owned(),
             Some("not-a-valid-key-combo".to_owned()),
         );
+        assert!(store.update(invalid).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn user_library_setting_validates_persists_and_reports_status() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-user-lib-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let user_lib = root.join("my_library");
+        fs::create_dir_all(user_lib.join("components/Custom")).unwrap();
+        fs::write(
+            user_lib.join("components/Custom/my_mod.luc"),
+            "module my_mod () { always {} }\n",
+        )
+        .unwrap();
+
+        let (ok_none, msg_none) = super::user_library_status(None);
+        assert!(ok_none);
+        assert!(msg_none.contains("No user library"));
+
+        let (ok_missing, _) = super::user_library_status(Some(&root.join("missing")));
+        assert!(!ok_missing);
+
+        let (ok_found, msg_found) = super::user_library_status(Some(&user_lib));
+        assert!(ok_found);
+        assert!(
+            msg_found.contains("Using components folder"),
+            "got: {msg_found}"
+        );
+
+        let settings_path = root.join("gui_settings.json");
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        let valid = ToolSettings {
+            user_library_path: Some(user_lib.clone()),
+            ..Default::default()
+        };
+        store.update(valid.clone()).unwrap();
+
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(
+            reloaded.settings().user_library_path,
+            Some(user_lib.clone())
+        );
+        assert!(
+            reloaded
+                .settings()
+                .component_library()
+                .find("Custom/my_mod.luc")
+                .is_some()
+        );
+
+        let invalid = ToolSettings {
+            user_library_path: Some(root.join("missing")),
+            ..Default::default()
+        };
         assert!(store.update(invalid).is_err());
 
         let _ = fs::remove_dir_all(root);

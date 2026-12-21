@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use alchitry_build::{resolve_icecube_license, resolve_icecube_paths, resolve_vivado_executable};
+use alchitry_library::resolve_user_components_directory;
 
 pub(crate) fn clean_path(path: Option<&Path>) -> Option<PathBuf> {
     let path = path?;
@@ -56,5 +57,23 @@ pub(crate) fn icecube_license_status(configured: Option<&Path>) -> (bool, String
         Ok(Some(path)) => (true, format!("Found: {}", path.display())),
         Ok(None) => (true, "Using LM_LICENSE_FILE from environment.".to_owned()),
         Err(error) => (false, error.to_string()),
+    }
+}
+
+pub(crate) fn user_library_status(configured: Option<&Path>) -> (bool, String) {
+    let Some(configured) = clean_path(configured) else {
+        return (true, "No user library configured.".to_owned());
+    };
+    if !configured.is_dir() {
+        return (false, format!("Folder not found: {}", configured.display()));
+    }
+    let resolved = resolve_user_components_directory(&configured);
+    if resolved != configured {
+        (
+            true,
+            format!("Using components folder: {}", resolved.display()),
+        )
+    } else {
+        (true, format!("Found: {}", resolved.display()))
     }
 }

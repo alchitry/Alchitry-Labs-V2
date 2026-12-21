@@ -1,6 +1,6 @@
 use gpui_kit::{Context, Render, Window, *};
 
-use crate::services::settings::{LineWrapTarget, ThemeMode};
+use crate::services::settings::{LineWrapTarget, ThemeMode, clean_path};
 use crate::ui::{AlchitryDialogOptions, open_alchitry_dialog};
 
 use crate::windows::SettingsWindow;
@@ -141,6 +141,10 @@ impl WorkspaceShell {
         let build_log_scrollbar = updated.build_log_scrollbar;
         let theme = updated.theme;
         let shortcuts = updated.shortcuts.clone();
+        let previous_user_library =
+            clean_path(self.settings_store.settings().user_library_path.as_deref());
+        let next_user_library = clean_path(updated.user_library_path.as_deref());
+        let user_library_changed = previous_user_library != next_user_library;
         self.settings_store.update(updated)?;
         apply_keybindings(&shortcuts, cx);
         match theme {
@@ -157,6 +161,9 @@ impl WorkspaceShell {
             entry
                 .panel
                 .update(cx, |panel, cx| panel.sync_overview_ruler(cx));
+        }
+        if user_library_changed && self.shared.session.borrow().is_some() {
+            self.refresh_project_preserving_overlays(window, cx, None);
         }
         *self.shared.status.borrow_mut() = "Saved settings.".to_owned();
         self.notify_panels(cx);

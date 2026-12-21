@@ -34,6 +34,7 @@ pub struct ProjectSession {
     pub analysis: AnalysisController,
     pub documents: DocumentStore,
     pub info: ProjectInfo,
+    pub component_library: ComponentLibrary,
     pub diagnostic_count: usize,
 }
 
@@ -45,8 +46,17 @@ pub struct DocumentOverlay {
 }
 
 impl ProjectSession {
+    #[cfg(test)]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let (mut workspace, info) = load_saved_workspace_without_python_checker(path)?;
+        Self::open_with_library(path, &ComponentLibrary::default())
+    }
+
+    pub fn open_with_library(
+        path: impl AsRef<Path>,
+        component_library: &ComponentLibrary,
+    ) -> Result<Self, String> {
+        let (mut workspace, info) =
+            load_saved_workspace_without_python_checker(path, component_library)?;
         let diagnostics: Vec<Diagnostic> = workspace.diagnostics();
         let diagnostic_count = diagnostics.len();
         let documents = DocumentStore::from_project(&workspace, &info);
@@ -60,26 +70,53 @@ impl ProjectSession {
             analysis,
             documents,
             info,
+            component_library: component_library.clone(),
             diagnostic_count,
         })
     }
 
+    #[cfg(test)]
     pub fn create(
         template: &Template,
         name: &str,
         board: Board,
         destination: impl AsRef<Path>,
     ) -> Result<Self, String> {
-        let path = create_project(&template.id, name, board, destination)
-            .map_err(|error| error.to_string())?;
-        Self::open(path)
+        Self::create_with_library(
+            template,
+            name,
+            board,
+            destination,
+            &ComponentLibrary::default(),
+        )
     }
 
+    pub fn create_with_library(
+        template: &Template,
+        name: &str,
+        board: Board,
+        destination: impl AsRef<Path>,
+        component_library: &ComponentLibrary,
+    ) -> Result<Self, String> {
+        let path = create_project(&template.id, name, board, destination)
+            .map_err(|error| error.to_string())?;
+        Self::open_with_library(path, component_library)
+    }
+
+    #[cfg(test)]
     pub fn open_with_overlays(
         path: impl AsRef<Path>,
         overlays: impl IntoIterator<Item = DocumentOverlay>,
     ) -> Result<Self, String> {
-        let mut session = Self::open(path)?;
+        Self::open_with_overlays_and_library(path, overlays, &ComponentLibrary::default())
+    }
+
+    pub fn open_with_overlays_and_library(
+        path: impl AsRef<Path>,
+        overlays: impl IntoIterator<Item = DocumentOverlay>,
+        component_library: &ComponentLibrary,
+    ) -> Result<Self, String> {
+        let mut session = Self::open_with_library(path, component_library)?;
         for overlay in overlays {
             let Some(file) = session
                 .info
@@ -152,6 +189,7 @@ impl ProjectSession {
 
 fn load_saved_workspace_without_python_checker(
     path: impl AsRef<Path>,
+    component_library: &ComponentLibrary,
 ) -> Result<(Workspace, ProjectInfo), String> {
     let path = path
         .as_ref()
@@ -159,12 +197,20 @@ fn load_saved_workspace_without_python_checker(
         .map_err(|error| error.to_string())?;
     let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let mut workspace = Workspace::new();
-    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+    let info = workspace.load_project(path, text, component_library);
     Ok((workspace, info))
 }
 
 pub fn load_saved_workspace(path: impl AsRef<Path>) -> Result<(Workspace, ProjectInfo), String> {
-    let (mut workspace, info) = load_saved_workspace_without_python_checker(path)?;
+    load_saved_workspace_with_library(path, &ComponentLibrary::default())
+}
+
+pub fn load_saved_workspace_with_library(
+    path: impl AsRef<Path>,
+    component_library: &ComponentLibrary,
+) -> Result<(Workspace, ProjectInfo), String> {
+    let (mut workspace, info) =
+        load_saved_workspace_without_python_checker(path, component_library)?;
     workspace.set_python_checker(TyChecker::new());
     Ok((workspace, info))
 }

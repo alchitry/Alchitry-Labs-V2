@@ -1328,6 +1328,9 @@ fn remove_registered_reference(
                             .strip_prefix("alchitry-component:/")
                             .is_some_and(|rest| rest == virtual_path)
                             || target_string == virtual_path
+                            || target_string
+                                .replace('\\', "/")
+                                .ends_with(&format!("/{virtual_path}"))
                     }
                     "StringFile" => {
                         target_string

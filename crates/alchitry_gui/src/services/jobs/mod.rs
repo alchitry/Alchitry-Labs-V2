@@ -14,6 +14,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary};
 use alchitry_interface::LoadStage;
+use alchitry_library::ComponentLibrary;
 
 use build::{run_build, run_simulation};
 use ip::{
@@ -117,9 +118,14 @@ pub(crate) enum JobEvent {
 }
 
 enum JobKind {
-    Build(BuildConfig),
+    Build {
+        config: BuildConfig,
+        component_library: ComponentLibrary,
+    },
     Load(LoadTarget),
-    Simulation,
+    Simulation {
+        component_library: ComponentLibrary,
+    },
     RegenerateIpCores {
         board: Board,
         cores_dir: PathBuf,
@@ -181,12 +187,22 @@ impl JobHandle {
         (sender, Self { control, events })
     }
 
-    pub fn build(project: PathBuf, config: BuildConfig) -> Self {
-        Self::start(project, JobKind::Build(config))
+    pub fn build(
+        project: PathBuf,
+        config: BuildConfig,
+        component_library: ComponentLibrary,
+    ) -> Self {
+        Self::start(
+            project,
+            JobKind::Build {
+                config,
+                component_library,
+            },
+        )
     }
 
-    pub fn simulation(project: PathBuf) -> Self {
-        Self::start(project, JobKind::Simulation)
+    pub fn simulation(project: PathBuf, component_library: ComponentLibrary) -> Self {
+        Self::start(project, JobKind::Simulation { component_library })
     }
 
     pub fn load(project: PathBuf, target: LoadTarget) -> Self {
@@ -275,9 +291,9 @@ impl JobHandle {
                 IpRegenerationTarget::CoreNames(vec!["mig_7series_0".to_owned()])
             }
             JobKind::InitializeTemplateIpCores { .. } => IpRegenerationTarget::All,
-            JobKind::Build(_)
+            JobKind::Build { .. }
             | JobKind::Load(_)
-            | JobKind::Simulation
+            | JobKind::Simulation { .. }
             | JobKind::VivadoIpCatalog { .. } => IpRegenerationTarget::None,
         };
         let control = JobControl {
@@ -295,15 +311,25 @@ impl JobHandle {
                     return;
                 }
                 match kind {
-                    JobKind::Build(config) => {
-                        run_build(&project, &config, &worker_control.cancelled, &sender)
-                    }
+                    JobKind::Build {
+                        config,
+                        component_library,
+                    } => run_build(
+                        &project,
+                        &config,
+                        &component_library,
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
                     JobKind::Load(target) => {
                         run_load(&project, target, &worker_control.cancelled, &sender)
                     }
-                    JobKind::Simulation => {
-                        run_simulation(&project, &worker_control.cancelled, &sender)
-                    }
+                    JobKind::Simulation { component_library } => run_simulation(
+                        &project,
+                        &component_library,
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
                     JobKind::RegenerateIpCores {
                         board,
                         cores_dir,
@@ -386,6 +412,7 @@ pub(super) fn finish_job(
 
 #[cfg(test)]
 mod tests {
+    use alchitry_library::ComponentLibrary;
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -448,7 +475,7 @@ mod tests {
             std::process::id()
         ));
         assert!(!project.exists());
-        let job = JobHandle::build(project, BuildConfig::default());
+        let job = JobHandle::build(project, BuildConfig::default(), ComponentLibrary::default());
         let control = job.control.clone();
         control.cancel();
         assert!(control.cancelled.load(Ordering::Acquire));
@@ -461,7 +488,7 @@ mod tests {
     #[test]
     fn simulation_job_reports_project_open_errors_as_events() {
         let project = PathBuf::from("/path/that/does/not/exist/alchitry-gui-job.alp");
-        let job = JobHandle::simulation(project);
+        let job = JobHandle::simulation(project, ComponentLibrary::default());
         assert!(matches!(
             job.events.recv_blocking(),
             Ok(JobEvent::Failed(_))
@@ -550,7 +577,7 @@ mod tests {
             vivado_path: Some(missing_vivado.clone()),
             ..BuildConfig::default()
         };
-        let job = JobHandle::build(alp, config);
+        let job = JobHandle::build(alp, config, ComponentLibrary::default());
         let mut events = Vec::new();
         while let Ok(event) = job.events.recv_blocking() {
             let terminal = matches!(
