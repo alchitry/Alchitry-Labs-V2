@@ -1,15 +1,13 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use super::{
-    AlchitryDockRenderer, BuildState, DocumentChanged, DocumentFocusLost, EditorTabPanel,
-    EmptyEditorPanel, FrameRateTracker, OutputPanel, ProjectPanel, ProjectSummaryPanel,
-    RenderTimeRecorder, SerialTerminalPanel, SharedWorkspace, SmoothScrollHandle,
+    BuildState, DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel, OutputPanel,
+    ProjectPanel, ProjectSummaryPanel, SerialTerminalPanel, SharedWorkspace,
     actions::{register_keybindings, register_menus},
-    sash_handle_appearance,
 };
 use crate::{
     document::DocumentStore,
@@ -19,6 +17,10 @@ use crate::{
     settings::{
         EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
         SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode,
+    },
+    ui::{
+        AlchitryDockRenderer, ConfirmationPrompt, FrameRateMonitor, FrameRateSample,
+        SmoothScrollHandle, TabHoverHandler, modal_backdrop, sash_handle_appearance,
     },
 };
 use alchitry_build::read_build_reports;
@@ -30,7 +32,7 @@ use gpui_kit::{
         ActiveTheme, ResizablePanelEvent, TitleBar,
         dock::{
             DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
-            PanelId, PanelState, PanelStyle, panel_handle,
+            PanelHandle, PanelId, PanelState, PanelStyle, panel_handle,
         },
         input::InputState,
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
@@ -87,9 +89,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) project_revision: u64,
     autosave_task: Option<Task<()>>,
     _activation_subscription: Subscription,
-    frame_rate: Rc<RefCell<FrameRateTracker>>,
-    displayed_frame_time: Duration,
-    displayed_frame_dropped: bool,
+    frame_rate: FrameRateMonitor,
+    displayed_fps: FrameRateSample,
     project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize)>,
 }
 
@@ -165,8 +166,29 @@ impl WorkspaceShell {
             shell: shell_weak,
             scroll: SmoothScrollHandle::default(),
         });
-        let (dock_area, dock_skin) =
-            AlchitryDockRenderer::dock_area("alchitry-editors", Some(1), window, cx);
+        let tab_hover_handler: TabHoverHandler = Rc::new(|panel, is_hovered, window, cx| {
+            let changed = if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<EditorTabPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<SerialTerminalPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else {
+                return;
+            };
+            if changed {
+                window.refresh();
+            }
+        });
+        let (dock_area, dock_skin) = AlchitryDockRenderer::dock_area_with_tab_hover(
+            "alchitry-editors",
+            Some(1),
+            Some(tab_hover_handler),
+            window,
+            cx,
+        );
         dock_skin.set_panel_style(PanelStyle::TabBar, cx);
         dock_skin.set_close_button_visible(false, cx);
         dock_area.update(cx, |area, cx| {
@@ -228,6 +250,9 @@ impl WorkspaceShell {
             shell.observe_window_activation(window, cx);
         });
 
+        let frame_rate = FrameRateMonitor::new(window, cx);
+        let displayed_fps = frame_rate.current();
+
         #[cfg_attr(test, allow(unused_mut))]
         let mut shell = Self {
             dock_area,
@@ -263,32 +288,29 @@ impl WorkspaceShell {
             project_revision: 0,
             autosave_task: None,
             _activation_subscription: activation_subscription,
-            frame_rate: Rc::new(RefCell::new(FrameRateTracker::default())),
-            displayed_frame_time: Duration::ZERO,
-            displayed_frame_dropped: false,
+            frame_rate,
+            displayed_fps,
             project_panel_cache_key: None,
             _horizontal_resize_subscription: horizontal_resize_subscription,
             _vertical_resize_subscription: vertical_resize_subscription,
         };
         let weak_shell = cx.entity().downgrade();
+        let fps_window = window.window_handle();
         cx.spawn(async move |_, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                let updated = weak_shell.update(cx, |shell, cx| {
-                    let now = Instant::now();
-                    let frame_time = shell.frame_rate.borrow_mut().longest_render_time(now);
-                    let dropped = shell.frame_rate.borrow_mut().dropped_frame(now);
-                    if frame_time != shell.displayed_frame_time
-                        || dropped != shell.displayed_frame_dropped
-                    {
-                        shell.displayed_frame_time = frame_time;
-                        shell.displayed_frame_dropped = dropped;
-                        cx.notify();
-                    }
+                let updated = fps_window.update(cx, |_, window, cx| {
+                    weak_shell.update(cx, |shell, cx| {
+                        let sample = shell.frame_rate.sample(window, cx);
+                        if sample != shell.displayed_fps {
+                            shell.displayed_fps = sample;
+                            cx.notify();
+                        }
+                    })
                 });
-                if updated.is_err() {
+                if !matches!(updated, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -957,7 +979,7 @@ impl WorkspaceShell {
         );
         self.open_confirmation_dialog(
             "File changed on disk",
-            super::confirmation_dialog::ConfirmationPrompt::new(
+            ConfirmationPrompt::new(
                 message,
                 KEEP_EDITOR_CHANGES,
                 RELOAD_FROM_DISK,
@@ -1224,7 +1246,6 @@ impl WorkspaceShell {
 
 impl Render for WorkspaceShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let render_start = Instant::now();
         let cache_key = (
             *self.shared.active_file.borrow(),
             self.shared.generation.get(),
@@ -1349,53 +1370,30 @@ impl Render for WorkspaceShell {
                         .child(self.shared.status.borrow().replace(['\n', '\r'], " ")),
                 )
                 .child({
-                    let frame_time = format!(
-                        "{:.1} ms",
-                        self.displayed_frame_time.as_secs_f64() * 1_000.0
-                    );
+                    let fps = self.displayed_fps.label();
                     div()
-                        .id("frame-time-indicator")
+                        .id("frame-rate-indicator")
                         .test_support()
                         .flex_none()
-                        .text_color(if self.displayed_frame_dropped {
+                        .text_color(if self.displayed_fps.dropped {
                             DROPPED_FRAME_COLOR
                         } else {
                             cx.theme().muted_foreground
                         })
-                        .aria_label(frame_time.clone())
-                        .child(frame_time)
+                        .aria_label(fps.clone())
+                        .child(fps)
                 }),
         )
-        .child(RenderTimeRecorder::new(
-            self.frame_rate.clone(),
-            render_start,
-        ))
         .when(dialog_modal_blocked, |this| {
-            this.child(
-                div()
-                    .id("dialog-modal-blocker")
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bottom_0()
-                    .left_0()
-                    .occlude()
-                    .test_support()
-                    .rounded_tl(radii.top_left)
-                    .rounded_tr(radii.top_right)
-                    .rounded_bl(radii.bottom_left)
-                    .rounded_br(radii.bottom_right)
-                    .bg(cx.theme().foreground.alpha(0.05))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(dialog_window) = this.dialog_window {
-                                let _ = dialog_window
-                                    .update(cx, |_, window, _| window.activate_window());
-                            }
-                        }),
-                    ),
-            )
+            this.child(modal_backdrop(
+                radii,
+                cx,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(dialog_window) = this.dialog_window {
+                        let _ = dialog_window.update(cx, |_, window, _| window.activate_window());
+                    }
+                }),
+            ))
         })
     }
 }

@@ -1,12 +1,18 @@
+use std::rc::Rc;
+
 use gpui_kit::{
     AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, IntoElement, LayoutId, Window, component::input::EditorState, fill, point,
-    size,
+    Hsla, InspectorElementId, IntoElement, LayoutId, Window,
+    base::input::InputEditorStyle,
+    component::input::EditorState,
+    fill, point, size,
 };
 
-use super::smooth_scroll::{
-    EditorStyle, LineBands, ScrollabilityChanged, SmoothEditorScroll, can_scroll_vertically,
-};
+use super::smooth_scroll::{SmoothEditorScroll, can_scroll_vertically};
+
+pub(crate) type LineBands = Rc<dyn Fn(&App) -> Vec<(usize, Hsla)>>;
+pub(crate) type ScrollabilityChanged = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub(crate) type EditorStyle = Rc<dyn Fn(&App) -> InputEditorStyle>;
 
 pub(crate) struct EditorChrome {
     editor: Entity<EditorState>,

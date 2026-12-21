@@ -17,9 +17,13 @@ use gpui_kit::{
     *,
 };
 
-use super::{SerialTerminalPanel, SmoothScrollExt, SmoothScrollHandle, editor::EditorTabPanel};
+use super::smooth_scroll::{SmoothScrollExt, SmoothScrollHandle};
 
 const TAB_SELECTOR: &str = "dock-tab";
+
+/// Optional callback invoked when pointer hover enters or leaves a dock tab.
+pub(crate) type TabHoverHandler =
+    Rc<dyn Fn(&Arc<dyn BasePanelView>, bool, &mut Window, &mut App)>;
 
 struct DragTabPreview {
     panel: Arc<dyn BasePanelView>,
@@ -48,6 +52,7 @@ impl Render for DragTabPreview {
 
 pub(crate) struct AlchitryDockRenderer {
     inner: Rc<DockSkin>,
+    on_tab_hover: Option<TabHoverHandler>,
 }
 
 impl AlchitryDockRenderer {
@@ -57,11 +62,24 @@ impl AlchitryDockRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> (Entity<DockArea>, Rc<DockSkin>) {
+        Self::dock_area_with_tab_hover(id, version, None, window, cx)
+    }
+
+    pub(crate) fn dock_area_with_tab_hover(
+        id: impl Into<SharedString>,
+        version: Option<usize>,
+        on_tab_hover: Option<TabHoverHandler>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Entity<DockArea>, Rc<DockSkin>) {
         let mut skin = None;
         let area = cx.new(|cx| {
             let base = DockSkin::new(cx);
             skin = Some(base.clone());
-            DockArea::new(id, version, window, cx).with_renderer(Rc::new(Self { inner: base }))
+            DockArea::new(id, version, window, cx).with_renderer(Rc::new(Self {
+                inner: base,
+                on_tab_hover,
+            }))
         });
         (
             area,
@@ -126,6 +144,7 @@ impl DockAreaRenderer for AlchitryDockRenderer {
             inner: self.inner.tab_group_renderer(),
             scroll: SmoothScrollHandle::default(),
             last_active_ix: Rc::new(Cell::new(None)),
+            on_tab_hover: self.on_tab_hover.clone(),
         })
     }
 }
@@ -134,6 +153,7 @@ struct AlchitryTabGroupRenderer {
     inner: Rc<dyn TabGroupRenderer>,
     scroll: SmoothScrollHandle,
     last_active_ix: Rc<Cell<Option<usize>>>,
+    on_tab_hover: Option<TabHoverHandler>,
 }
 
 impl TabGroupRenderer for AlchitryTabGroupRenderer {
@@ -255,34 +275,13 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                             .border_b_2()
                             .border_color(if selected { primary } else { transparent })
                             .hover(|this| this.bg(tab_hover_bg).text_color(tab_active_foreground))
-                            // Track hover on the whole tab so an editor tab
-                            // fades its close button in and out with the tab's
-                            // own highlight instead of only the title text.
-                            .on_hover({
+                            // Notify optional tab hover listeners so tabs can fade
+                            // controls in and out with the tab's own highlight.
+                            .when_some(self.on_tab_hover.clone(), |this, on_tab_hover| {
                                 let panel = panel.clone();
-                                move |is_hovered, window, cx| {
-                                    let changed = if let Some(tab) = PanelHandle::of(&panel)
-                                        .and_then(|handle| {
-                                            handle.view().downcast::<EditorTabPanel>().ok()
-                                        }) {
-                                        tab.update(cx, |tab, _| {
-                                            tab.title_hovered.replace(*is_hovered)
-                                        }) != *is_hovered
-                                    } else if let Some(tab) =
-                                        PanelHandle::of(&panel).and_then(|handle| {
-                                            handle.view().downcast::<SerialTerminalPanel>().ok()
-                                        })
-                                    {
-                                        tab.update(cx, |tab, _| {
-                                            tab.title_hovered.replace(*is_hovered)
-                                        }) != *is_hovered
-                                    } else {
-                                        return;
-                                    };
-                                    if changed {
-                                        window.refresh();
-                                    }
-                                }
+                                this.on_hover(move |is_hovered, window, cx| {
+                                    on_tab_hover(&panel, *is_hovered, window, cx);
+                                })
                             })
                             .child(title)
                             .on_click({

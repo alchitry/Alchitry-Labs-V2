@@ -14,8 +14,8 @@ use alchitry_interface::UsbUtil;
 use gpui_kit::{
     base::Disableable,
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
+        ActiveTheme, Icon,
+        button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Editor, EditorState, GutterStyle, Input, InputState, default_context_menu},
         menu::{DropdownMenu, PopupMenuItem},
@@ -23,6 +23,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+
+use crate::ui::{fading_tab_close_button, tab_close_button};
 
 use super::{WorkspaceShell, editor::minimal_text_edit};
 
@@ -328,7 +330,7 @@ impl Panel for SerialTerminalPanel {
         let entity_id = cx.entity_id();
         let hovered = self.title_hovered.clone();
         let shell = self.shell.clone();
-        let opacity = if hovered.get() { 1.0 } else { 0.0 };
+        let close_visible = hovered.get();
         div()
             .id("serial-terminal-tab-title")
             .flex()
@@ -353,35 +355,22 @@ impl Panel for SerialTerminalPanel {
                 )
             })
             .child("Serial Terminal")
-            .child(
-                div().mr(-rems(0.25)).opacity(opacity).child(
-                    Button::new(("close-serial-terminal-tab", entity_id.as_u64()))
-                        .icon(IconName::Close)
-                        .xsmall()
-                        .custom(
-                            ButtonCustomVariant::new(cx)
-                                .foreground(theme.foreground)
-                                .hover_foreground(theme.foreground)
-                                .hover(theme.foreground.alpha(0.1))
-                                .active(theme.foreground.alpha(0.2)),
-                        )
-                        .size_5()
-                        .p_0()
-                        .rounded_full()
-                        .tab_stop(false)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let shell = shell.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.close_serial_terminal(entity_id, window, cx);
-                                });
+            .child(fading_tab_close_button(
+                ("serial-tab-close-fade", entity_id.as_u64()),
+                close_visible,
+                tab_close_button(("close-serial-terminal-tab", entity_id.as_u64()), cx).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let shell = shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.close_serial_terminal(entity_id, window, cx);
                             });
-                            let _ = this;
-                        })),
+                        });
+                        let _ = this;
+                    }),
                 ),
-            )
+            ))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {

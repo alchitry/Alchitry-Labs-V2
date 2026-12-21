@@ -3,68 +3,22 @@ use super::{
         NewAcfFile, NewLucidFile, NewProject, NewPythonTestbench, NewSystemVerilogFile,
         OpenProject, OpenSettings, SaveFiles, SaveProjectCopy,
     },
-    alchitry_dialog::titlebar_close_button,
     shell::WorkspaceShell,
 };
 use crate::jobs::LoadTarget;
-use crate::svg_image::svg_image;
+use crate::ui::{
+    svg_image::svg_image, titlebar_close_button, toolbar_action_button, toolbar_icon_button,
+};
 use alchitry_boards::{BOARDS, Board, FpgaFamily};
 use alchitry_library::mig_project;
 use gpui_kit::{
-    App,
     component::{
-        ActiveTheme, Colorize, Icon, TitleBar,
-        button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
+        ActiveTheme, Icon, TitleBar,
         menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     px, *,
 };
-
-/// A toolbar button that fills the toolbar's height with a 1:1 aspect ratio
-/// and shows only an icon. The given text is displayed as a tooltip on hover,
-/// and the button gets a subtle background with square corners while hovered.
-/// The returned button can be disabled by its caller.
-fn toolbar_icon_button(
-    cx: &App,
-    id: impl Into<ElementId>,
-    icon_path: &'static str,
-    tooltip: impl Into<SharedString>,
-) -> Button {
-    let theme = cx.theme();
-    let foreground = theme.foreground;
-    let (hover, active) = toolbar_button_colors(theme.title_bar, foreground);
-    toolbar_icon_button_with_colors(
-        cx,
-        id,
-        Icon::default().path(icon_path),
-        0.5,
-        tooltip,
-        hover,
-        active,
-        foreground,
-    )
-    .text_color(theme.muted_foreground.alpha(0.5))
-}
-
-fn toolbar_action_button(
-    cx: &App,
-    id: impl Into<ElementId>,
-    icon: impl Into<Icon>,
-    tooltip: impl Into<SharedString>,
-) -> Button {
-    let theme = cx.theme();
-    let foreground = theme.foreground;
-    let (hover, active) = toolbar_button_colors(theme.title_bar, foreground);
-    toolbar_icon_button_with_colors(cx, id, icon, 0.7, tooltip, hover, active, foreground)
-}
-
-fn toolbar_button_colors(title_bar: Hsla, foreground: Hsla) -> (Hsla, Hsla) {
-    (
-        title_bar.mix(foreground, 0.05),
-        title_bar.mix(foreground, 0.1),
-    )
-}
 
 trait BoardHardwareExt {
     fn supports_ram_loading(self) -> bool;
@@ -74,37 +28,6 @@ impl BoardHardwareExt for Board {
     fn supports_ram_loading(self) -> bool {
         self.family() != FpgaFamily::Ice40
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn toolbar_icon_button_with_colors(
-    cx: &App,
-    id: impl Into<ElementId>,
-    icon: impl Into<Icon>,
-    icon_scale: f32,
-    tooltip: impl Into<SharedString>,
-    hover: Hsla,
-    active: Hsla,
-    foreground: Hsla,
-) -> Button {
-    let tooltip = tooltip.into();
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .foreground(foreground)
-                .hover_foreground(foreground)
-                .hover(hover)
-                .active(active),
-        )
-        .rounded(ButtonRounded::None)
-        .flex_shrink_0()
-        .h_full()
-        .w_auto()
-        .aspect_square()
-        .p_0()
-        .child(icon.into().size(relative(icon_scale)))
-        .accessibility_label(tooltip.clone())
-        .tooltip(tooltip)
 }
 
 impl WorkspaceShell {
@@ -392,35 +315,5 @@ impl WorkspaceShell {
                             )),
                     ),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::toolbar_button_colors;
-    use gpui_kit::{Hsla, component::Colorize, rgb};
-
-    #[test]
-    fn toolbar_colors_are_subtle_in_the_dark_theme() {
-        let title_bar: Hsla = rgb(0x232323).into();
-        let foreground: Hsla = rgb(0xffffff).into();
-        let (hover, active) = toolbar_button_colors(title_bar, foreground);
-
-        assert_eq!(hover, title_bar.mix(foreground, 0.05));
-        assert_eq!(active, title_bar.mix(foreground, 0.1));
-        assert!(hover.l > title_bar.l);
-        assert!(active.l > hover.l);
-    }
-
-    #[test]
-    fn toolbar_colors_are_subtle_in_the_light_theme() {
-        let title_bar: Hsla = rgb(0xf0f0f0).into();
-        let foreground: Hsla = rgb(0x000000).into();
-        let (hover, active) = toolbar_button_colors(title_bar, foreground);
-
-        assert_eq!(hover, title_bar.mix(foreground, 0.05));
-        assert_eq!(active, title_bar.mix(foreground, 0.1));
-        assert!(hover.l < title_bar.l);
-        assert!(active.l < hover.l);
     }
 }

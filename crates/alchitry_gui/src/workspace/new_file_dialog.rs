@@ -1,13 +1,14 @@
 use alchitry_project::NewFileKind;
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
+    base::{Disableable, StyledExt},
     component::{
-        ActiveTheme,
         button::{Button, ButtonVariants},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
     },
     *,
 };
+
+use crate::ui::{ValidatedInput, dialog_footer, section_description};
 
 use super::shell::WorkspaceShell;
 
@@ -17,9 +18,6 @@ const DIALOG_WIDTH: Pixels = px(480.);
 /// sized to fit an error before one is shown.
 const ERROR_LINE_HEIGHT: Rems = rems(1.25);
 const ERROR_LINES: f32 = 2.;
-/// Matches the width and opacity of the theme's focus ring.
-const ERROR_RING_WIDTH: Pixels = px(3.);
-const ERROR_RING_OPACITY: f32 = 0.5;
 
 pub(crate) struct NewFileDialog {
     shell: WeakEntity<WorkspaceShell>,
@@ -159,54 +157,23 @@ impl Render for NewFileDialog {
         };
         let title = self.title.as_deref().unwrap_or(default_title);
         let has_error = self.error.is_some();
-        let mut input = Input::new(&self.name_input).id("new-file-name-input");
-        if has_error {
-            input = input.focus_bordered(false).border_color(cx.theme().danger);
-        }
-        let mut name_field = div().relative().child(input);
-        if has_error {
-            name_field = name_field.child(
-                div()
-                    .absolute()
-                    .top(-ERROR_RING_WIDTH)
-                    .left(-ERROR_RING_WIDTH)
-                    .right(-ERROR_RING_WIDTH)
-                    .bottom(-ERROR_RING_WIDTH)
-                    .border(ERROR_RING_WIDTH)
-                    .border_color(cx.theme().danger.alpha(ERROR_RING_OPACITY))
-                    .rounded(cx.theme().radius + ERROR_RING_WIDTH),
-            );
-        }
-        let mut error_area = div()
-            .text_sm()
-            .line_height(ERROR_LINE_HEIGHT)
-            .min_h(ERROR_LINE_HEIGHT * ERROR_LINES);
-        if let Some(error) = &self.error {
-            error_area = error_area.child(
-                div()
-                    .id("new-file-error")
-                    .test_support()
-                    .aria_label(error.clone())
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
-        }
+        let name_field = ValidatedInput::new("new-file-name-input", &self.name_input)
+            .error(self.error.clone())
+            .error_id("new-file-error")
+            .error_gap(rems(0.75))
+            .reserve_error_lines(ERROR_LINE_HEIGHT, ERROR_LINES)
+            .render(cx);
         let form = div()
             .flex()
             .flex_col()
             .gap_3()
             .p_6()
             .child(div().text_xl().font_semibold().child(title.to_owned()))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "The file will be created in its project folder with {extension}."
-                    )),
-            )
-            .child(name_field)
-            .child(error_area);
+            .child(section_description(
+                format!("The file will be created in its project folder with {extension}."),
+                cx,
+            ))
+            .child(name_field);
         div()
             .size_full()
             .min_w(DIALOG_WIDTH)
@@ -214,14 +181,7 @@ impl Render for NewFileDialog {
             .flex_col()
             .child(div().flex_1().min_h_0().child(form))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .px_6()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
+                dialog_footer(cx)
                     .child(
                         Button::new("cancel-create-file")
                             .outline()

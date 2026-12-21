@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::{
     document::DocumentModel,
     project::{DocumentOverlay, ProjectSession},
+    ui::AlchitryDialogOptions,
 };
 use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
@@ -16,7 +17,6 @@ use gpui_kit::{Context, Focusable as _, Size, Window, px};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use super::{
-    alchitry_dialog::AlchitryDialogOptions,
     new_file_dialog::{NewFileDialog, NewFileDialogDefaults},
     new_project_dialog::NewProjectDialog,
     shared::SharedWorkspace,

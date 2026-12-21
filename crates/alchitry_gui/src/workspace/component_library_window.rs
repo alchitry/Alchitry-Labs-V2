@@ -10,18 +10,17 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
-        scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
-use super::{
-    SmoothScrollExt, SmoothScrollHandle,
-    alchitry_dialog::AlchitryDialogOptions,
-    shell::WorkspaceShell,
-    tree_view::{TreeItem, TreeView, TreeViewState},
+use crate::ui::{
+    AlchitryDialogOptions, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
+    form_error, smooth_vertical_scroll_region,
 };
+
+use super::shell::WorkspaceShell;
 
 static COMPONENT_CATALOG: OnceLock<Vec<LibraryComponent>> = OnceLock::new();
 
@@ -258,7 +257,6 @@ fn component_tree_items(
 impl Render for ComponentLibraryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border_color = cx.theme().border;
-        let danger_color = cx.theme().danger;
         let details = self.render_details(cx).into_any_element();
         let mut collapsed = Vec::new();
         let tree_items = self.tree_items(&mut collapsed);
@@ -280,64 +278,36 @@ impl Render for ComponentLibraryWindow {
                     .min_h_0()
                     .flex()
                     .child(
-                        div()
-                            .id("component-library-tree-region")
-                            .w(px(250.))
-                            .flex_shrink_0()
-                            .min_h_0()
-                            .relative()
-                            .overflow_hidden()
-                            .border_r_1()
-                            .border_color(border_color)
-                            .child(
-                                div()
-                                    .id("component-library-tree-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .restrict_scroll_to_axis()
-                                    .child(div().p_2().child(tree))
-                                    .smooth_scroll(&self.tree_scroll),
-                            )
-                            .vertical_scrollbar(self.tree_scroll.scroll_handle()),
+                        smooth_vertical_scroll_region(
+                            "component-library-tree-region",
+                            "component-library-tree-scroll",
+                            &self.tree_scroll,
+                            div().p_2().child(tree),
+                        )
+                        .w(px(250.))
+                        .flex_shrink_0()
+                        .min_h_0()
+                        .border_r_1()
+                        .border_color(border_color),
                     )
                     .child(
-                        div()
-                            .id("component-library-details-region")
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .relative()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("component-library-details-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .restrict_scroll_to_axis()
-                                    .child(details)
-                                    .smooth_scroll(&self.detail_scroll),
-                            )
-                            .vertical_scrollbar(self.detail_scroll.scroll_handle()),
+                        smooth_vertical_scroll_region(
+                            "component-library-details-region",
+                            "component-library-details-scroll",
+                            &self.detail_scroll,
+                            details,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0(),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
+                dialog_footer(cx)
                     .gap_3()
                     .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(border_color)
                     .when_some(self.error.clone(), |this, error| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(danger_color)
-                                .child(error),
-                        )
+                        this.child(form_error(error, cx).flex_1())
                     })
                     .child(
                         Button::new("add-components")

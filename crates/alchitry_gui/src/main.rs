@@ -4,8 +4,8 @@ mod jobs;
 mod language;
 mod project;
 mod settings;
-pub mod svg_image;
 mod toolchain_manager;
+pub mod ui;
 mod workspace;
 
 fn main() {

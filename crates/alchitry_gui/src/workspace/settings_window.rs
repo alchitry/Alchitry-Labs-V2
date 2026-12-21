@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use alchitry_toolchain::InstallKind;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
@@ -7,9 +5,8 @@ use gpui_kit::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::{Input, InputState},
+        input::InputState,
         radio::Radio,
-        scroll::ScrollableElement,
     },
     prelude::FluentBuilder,
     *,
@@ -24,12 +21,12 @@ use crate::toolchain_manager::{
     Component, ToolchainAction, ToolchainEvent, ToolchainInstall, ToolchainManager,
     ToolchainProgress, ToolchainSnapshot,
 };
-
-use super::{
-    SmoothScrollExt, SmoothScrollHandle,
-    shell::WorkspaceShell,
-    tree_view::{TreeItem, TreeView, TreeViewState},
+use crate::ui::{
+    PathField, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, card, dialog_footer,
+    form_error, path_input_state, section_description, smooth_vertical_scroll_region,
 };
+
+use super::shell::WorkspaceShell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingsSection {
@@ -103,19 +100,19 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let vivado_path_input = path_input(
+        let vivado_path_input = path_input_state(
             settings.vivado_path.as_deref(),
             "Auto-detect or PATH (e.g. /opt/Xilinx/2025.2/Vivado)",
             window,
             cx,
         );
-        let icecube_path_input = path_input(
+        let icecube_path_input = path_input_state(
             settings.icecube_path.as_deref(),
             "Auto-detect (e.g. /opt/lattice/iCEcube2.2020.12)",
             window,
             cx,
         );
-        let icecube_license_input = path_input(
+        let icecube_license_input = path_input_state(
             settings.icecube_license.as_deref(),
             "Path to license.dat (or LM_LICENSE_FILE)",
             window,
@@ -421,41 +418,41 @@ impl SettingsWindow {
 
     fn render_component_card(
         &self,
-        card: ComponentCard,
+        info: ComponentCard,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let disabled = self.toolchain_busy;
         let mut buttons = div().flex().flex_wrap().gap_2().child(
-            Button::new(format!("settings-toolchain-{}-install", card.id))
+            Button::new(format!("settings-toolchain-{}-install", info.id))
                 .outline()
                 .small()
                 .label("Install")
-                .disabled(disabled || !card.supported || card.installed)
+                .disabled(disabled || !info.supported || info.installed)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_toolchain_action(ToolchainAction::Install(card.component), cx)
+                    this.start_toolchain_action(ToolchainAction::Install(info.component), cx)
                 })),
         );
         buttons = buttons.child(
-            Button::new(format!("settings-toolchain-{}-check-updates", card.id))
+            Button::new(format!("settings-toolchain-{}-check-updates", info.id))
                 .outline()
                 .small()
                 .label("Check for updates")
-                .disabled(disabled || !card.supported)
+                .disabled(disabled || !info.supported)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_toolchain_action(ToolchainAction::CheckUpdates(card.component), cx)
+                    this.start_toolchain_action(ToolchainAction::CheckUpdates(info.component), cx)
                 })),
         );
         buttons = buttons.child(
-            Button::new(format!("settings-toolchain-{}-update", card.id))
+            Button::new(format!("settings-toolchain-{}-update", info.id))
                 .outline()
                 .small()
                 .label("Update")
-                .disabled(disabled || !card.supported || !card.update_available)
+                .disabled(disabled || !info.supported || !info.update_available)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.start_toolchain_action(ToolchainAction::Update(card.component), cx)
+                    this.start_toolchain_action(ToolchainAction::Update(info.component), cx)
                 })),
         );
-        if card.component == Component::Base {
+        if info.component == Component::Base {
             buttons = buttons.child(
                 Button::new("settings-toolchain-install-latest")
                     .outline()
@@ -467,20 +464,13 @@ impl SettingsWindow {
                     })),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            .child(div().text_sm().font_medium().child(card.title))
+        card(cx)
+            .child(div().text_sm().font_medium().child(info.title))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(card.status),
+                    .child(info.status),
             )
             .child(buttons)
     }
@@ -828,12 +818,7 @@ impl SettingsWindow {
             );
         }
         if let Some(error) = &self.toolchain_error {
-            content = content.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
+            content = content.child(form_error(error.clone(), cx));
         }
         content
     }
@@ -1094,12 +1079,7 @@ impl SettingsWindow {
         }
 
         if let Some(error) = &self.error {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
-            );
+            form = form.child(form_error(error.clone(), cx));
         }
         form
     }
@@ -1129,44 +1109,18 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let input_for_clear = input_state.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().text_sm().font_medium().child(label))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(input_state).id(input_id)))
-                    .child(
-                        Button::new(browse_id)
-                            .outline()
-                            .small()
-                            .label("Browse…")
-                            .on_click(on_browse),
-                    )
-                    .child(
-                        Button::new(clear_id)
-                            .ghost()
-                            .small()
-                            .label("Clear")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.clear_field(input_for_clear.clone(), window, cx)
-                            })),
-                    ),
+        PathField::new(input_id, input_state)
+            .label(label)
+            .browse_button(browse_id, false, on_browse)
+            .clear_button(
+                clear_id,
+                cx.listener(move |this, _, window, cx| {
+                    this.clear_field(input_for_clear.clone(), window, cx)
+                }),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(if status_ok {
-                        cx.theme().muted_foreground
-                    } else {
-                        cx.theme().warning
-                    })
-                    .child(status_text),
-            )
+            .small_buttons(true)
+            .status(status_text, status_ok)
+            .render(cx)
     }
 }
 
@@ -1196,33 +1150,18 @@ impl Render for SettingsWindow {
                         .min_w_0()
                         .min_h_0()
                         .child(
-                            div()
-                                .id("settings-scroll-region")
-                                .flex_1()
-                                .min_h_0()
-                                .relative()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .id("settings-form-scroll")
-                                        .size_full()
-                                        .overflow_y_scroll()
-                                        .restrict_scroll_to_axis()
-                                        .child(self.render_settings_form(cx))
-                                        .smooth_scroll(&self.content_scroll),
-                                )
-                                .vertical_scrollbar(self.content_scroll.scroll_handle())
-                                .test_support(),
+                            smooth_vertical_scroll_region(
+                                "settings-scroll-region",
+                                "settings-form-scroll",
+                                &self.content_scroll,
+                                self.render_settings_form(cx),
+                            )
+                            .flex_1()
+                            .min_h_0()
+                            .test_support(),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .px_6()
-                                .py_3()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
+                            dialog_footer(cx)
                                 .child(
                                     Button::new("cancel-settings")
                                         .outline()
@@ -1268,27 +1207,4 @@ fn profile_labels(install: &ToolchainInstall) -> String {
 fn format_bytes(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     format!("{:.1} MiB", bytes as f64 / MIB)
-}
-
-fn path_input(
-    path: Option<&Path>,
-    placeholder: &'static str,
-    window: &mut Window,
-    cx: &mut Context<SettingsWindow>,
-) -> Entity<InputState> {
-    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-    if let Some(path) = path {
-        input.update(cx, |state, cx| {
-            state.set_value(path.to_string_lossy().into_owned(), window, cx);
-        });
-    }
-    input
-}
-
-fn section_description(description: &'static str, cx: &Context<SettingsWindow>) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(description)
-        .into_any_element()
 }

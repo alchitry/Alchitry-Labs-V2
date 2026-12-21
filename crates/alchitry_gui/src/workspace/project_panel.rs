@@ -18,13 +18,14 @@ use gpui_kit::{
     *,
 };
 
+use crate::ui::{SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState};
+
 use super::{
-    SharedWorkspace, SmoothScrollExt, SmoothScrollHandle, WorkspaceShell,
+    SharedWorkspace, WorkspaceShell,
     actions::{
         CreateModuleTestbench, NewAcfFile, NewLucidFile, NewPythonTestbench, NewSystemVerilogFile,
     },
     project_workflows::module_names_in_document,
-    tree_view::{TreeItem, TreeView, TreeViewState},
 };
 
 actions!(

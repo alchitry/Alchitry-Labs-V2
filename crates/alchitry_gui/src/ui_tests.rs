@@ -22,7 +22,7 @@ use crate::{
     language,
     project::ProjectSession,
     settings::{EditorLayout, SavedPane, SavedTab, ScrollbarStyle, SettingsStore, ThemeMode},
-    svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
+    ui::svg_image::{SvgSource, device_size_for_test, raster_cache_contains},
     workspace::{BuildState, SplitEditorRight, WorkspaceShell, code_gutter_style},
 };
 use alchitry_boards::BOARD_DISPLAY_ORDER;
@@ -860,14 +860,14 @@ fn split_editors_share_edits_and_close_duplicates(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn frame_time_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
+fn frame_rate_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
     let (window_handle, _) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let status_bar = window.find("workspace-status-bar").bounds();
-        let indicator = window.find("frame-time-indicator");
+        let indicator = window.find("frame-rate-indicator");
         assert!(indicator.visible());
-        assert!(indicator.label().unwrap().ends_with(" ms"));
+        assert!(indicator.label().unwrap().ends_with(" fps"));
         assert!(status_bar.size.height > px(26.));
         assert!(indicator.bounds().top() >= status_bar.top());
         assert!(indicator.bounds().bottom() <= status_bar.bottom());
@@ -911,10 +911,10 @@ fn status_bar_keeps_long_multiline_status_within_its_bounds(cx: &mut TestAppCont
             message.top() >= status_bar.top() && message.bottom() <= status_bar.bottom(),
             "status text escaped the status bar: message={message:?}, bar={status_bar:?}"
         );
-        let indicator = window.find("frame-time-indicator").bounds();
+        let indicator = window.find("frame-rate-indicator").bounds();
         assert!(
             indicator.top() >= status_bar.top() && indicator.bottom() <= status_bar.bottom(),
-            "frame time indicator escaped the status bar: indicator={indicator:?}, bar={status_bar:?}"
+            "frame rate indicator escaped the status bar: indicator={indicator:?}, bar={status_bar:?}"
         );
     })
     .unwrap();
@@ -3889,7 +3889,7 @@ fn editor_line_bands_extend_to_the_right_edge(cx: &mut TestAppContext) {
             .row_bounds(2)
             .expect("diagnostic editor row should be visible");
 
-        let first_strips = crate::workspace::band_side_strips(outer, first_row);
+        let first_strips = crate::ui::band_side_strips(outer, first_row);
         assert!(
             first_strips
                 .iter()
@@ -3901,7 +3901,7 @@ fn editor_line_bands_extend_to_the_right_edge(cx: &mut TestAppContext) {
                 .any(|bounds| bounds.right() == outer.right())
         );
 
-        let diagnostic_strips = crate::workspace::band_side_strips(outer, diagnostic_row);
+        let diagnostic_strips = crate::ui::band_side_strips(outer, diagnostic_row);
         assert!(
             diagnostic_strips
                 .iter()
