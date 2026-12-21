@@ -6,6 +6,7 @@ use super::{
     alchitry_dialog::{AlchitryDialogOptions, open_alchitry_dialog},
     settings_window::SettingsWindow,
     shell::WorkspaceShell,
+    shortcuts::apply_keybindings,
 };
 
 impl WorkspaceShell {
@@ -122,7 +123,9 @@ impl WorkspaceShell {
         let editor_scrollbar = updated.editor_scrollbar;
         let build_log_scrollbar = updated.build_log_scrollbar;
         let theme = updated.theme;
+        let shortcuts = updated.shortcuts.clone();
         self.settings_store.update(updated)?;
+        apply_keybindings(&shortcuts, cx);
         match theme {
             ThemeMode::Dark => crate::language::theme::LabsTheme::dark().apply(cx),
             ThemeMode::Light => crate::language::theme::LabsTheme::light().apply(cx),

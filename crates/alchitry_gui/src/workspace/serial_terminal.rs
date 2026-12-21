@@ -28,6 +28,8 @@ use super::{WorkspaceShell, editor::minimal_text_edit};
 
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;
 
+pub(super) const SERIAL_TERMINAL_CONTEXT: &str = "SerialTerminal";
+
 actions!(alchitry_serial_terminal, [ClearSerialTerminal]);
 
 #[derive(Clone, Debug, Default)]
@@ -668,6 +670,7 @@ impl Render for SerialTerminalPanel {
             });
         div()
             .id("serial-terminal-panel")
+            .key_context(SERIAL_TERMINAL_CONTEXT)
             .on_action(cx.listener(|panel, _: &ClearSerialTerminal, _, cx| {
                 panel.clear_terminal(cx);
             }))
