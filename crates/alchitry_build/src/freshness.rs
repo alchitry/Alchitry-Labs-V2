@@ -304,7 +304,10 @@ mod tests {
         let dir = TestDir::new();
         let (info, build_dir) = setup_project(&dir.0);
 
-        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Missing);
+        assert_eq!(
+            bitstream_status(&info, &build_dir),
+            BitstreamStatus::Missing
+        );
         assert!(!is_bitstream_stale(&info, &build_dir));
 
         write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
@@ -323,9 +326,15 @@ mod tests {
         set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_050));
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
 
-        set_mtime(&dir.0.join("constraint/alchitry.acf"), time_at(1_700_000_200));
+        set_mtime(
+            &dir.0.join("constraint/alchitry.acf"),
+            time_at(1_700_000_200),
+        );
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
-        set_mtime(&dir.0.join("constraint/alchitry.acf"), time_at(1_700_000_050));
+        set_mtime(
+            &dir.0.join("constraint/alchitry.acf"),
+            time_at(1_700_000_050),
+        );
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
 
         set_mtime(&dir.0.join("project.alp"), time_at(1_700_000_200));

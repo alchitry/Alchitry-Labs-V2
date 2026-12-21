@@ -555,7 +555,10 @@ mod tests {
         assert!((tween.value(t0) - 0.0).abs() < 1e-4);
         assert!(tween.is_animating(t0 + Duration::from_millis(50)));
         let mid = tween.value(t0 + Duration::from_millis(100));
-        assert!(mid > 0.5 && mid < 1.0, "expected ease-out midpoint, got {mid}");
+        assert!(
+            mid > 0.5 && mid < 1.0,
+            "expected ease-out midpoint, got {mid}"
+        );
         assert!((tween.value(t0 + Duration::from_millis(200)) - 1.0).abs() < 1e-4);
         assert!(!tween.is_animating(t0 + Duration::from_millis(200)));
 

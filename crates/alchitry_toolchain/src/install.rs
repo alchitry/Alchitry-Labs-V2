@@ -393,7 +393,8 @@ pub(crate) fn extract_tgz_strip(
                     .map_err(|error| ToolchainError::InvalidArchive(error.to_string()))?
                     .ok_or_else(|| {
                         ToolchainError::InvalidArchive("symlink has no target".to_owned())
-                    })?;
+                    })?
+                    .into_owned();
                 symlinks.push((output, target));
                 continue;
             }

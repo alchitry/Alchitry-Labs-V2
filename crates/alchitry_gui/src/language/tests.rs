@@ -2,8 +2,8 @@ use super::{
     brackets::matching_bracket_pair,
     folding::{lucid_fold_ranges, python_fold_ranges, sv_fold_ranges, tcl_fold_ranges},
     highlight::{
-        AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block,
-        highlighter_factory, lucid_tokens, pcf_tokens, sdc_tokens, xdc_tokens,
+        AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block, highlighter_factory,
+        lucid_tokens, pcf_tokens, sdc_tokens, xdc_tokens,
     },
     lsp::{completion_item_with_edit, fuzzy_completion_highlights, is_completion_trigger},
 };
@@ -543,7 +543,10 @@ fn native_constraint_bracket_matching_and_tcl_folding_handle_comments_and_blocks
     let close_bracket = xdc.find("}] {").unwrap() + 1;
     assert_eq!(
         matching_bracket_pair("xdc", xdc, open_bracket),
-        Some((open_bracket..open_bracket + 1, close_bracket..close_bracket + 1))
+        Some((
+            open_bracket..open_bracket + 1,
+            close_bracket..close_bracket + 1
+        ))
     );
     let comment_bracket = xdc.find('[').unwrap();
     assert_eq!(matching_bracket_pair("xdc", xdc, comment_bracket), None);

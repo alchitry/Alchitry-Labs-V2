@@ -28,6 +28,7 @@ pub use interactive::{
     BitRef, BoardBinding, BoardSnapshot, InteractiveSim, IoBinding, IoSnapshot, PortDecl,
     SimCommand,
 };
+pub use lucid_sv::NameMap;
 pub use manifest::{
     Layout, ManifestBuilder, PortShape, SimManifest, SimTarget, Simulator, TestRef, ToolchainPaths,
     Trace,
@@ -43,7 +44,6 @@ pub use run::{
 pub use simulator::{SimOptions, parse_simulator, require, resolve_simulator};
 pub use stage::{StagedDesign, stage};
 pub use sv_bench::{detect_sv_bench_top, run_sv_bench, run_sv_bench_with_cancel};
-pub use lucid_sv::NameMap;
 pub use ty_checker::TyChecker;
 pub use waveform::{
     BitState, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix, WaveGroup,

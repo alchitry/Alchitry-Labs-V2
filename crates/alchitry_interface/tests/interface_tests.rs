@@ -129,21 +129,34 @@ fn ffi_struct_layouts_match_c_headers() {
 #[test]
 fn native_backends_load_and_detect_cleanly() {
     assert!(has_libusb(), "libusb should initialize cleanly");
-    assert!(has_d2xx(), "bundled D2XX library should load cleanly");
 
-    let d2xx_devs = D2xx::find_devices().expect("D2xx::find_devices should succeed");
-    let _ = d2xx_devs.len();
+    let has_usbfs = !cfg!(target_os = "linux") || std::path::Path::new("/dev/bus/usb").exists();
+    if has_usbfs {
+        assert!(has_d2xx(), "bundled D2XX library should load cleanly");
 
-    let d3xx_devs = D3xx::find_devices().expect("D3xx::find_devices should succeed");
-    let _ = d3xx_devs.len();
+        let d2xx_devs = D2xx::find_devices().expect("D2xx::find_devices should succeed");
+        let _ = d2xx_devs.len();
 
-    let ft_boards = AlchitryFt::find_boards().expect("AlchitryFt::find_boards should succeed");
-    let _ = ft_boards.len();
+        let d3xx_devs = D3xx::find_devices().expect("D3xx::find_devices should succeed");
+        let _ = d3xx_devs.len();
+
+        let ft_boards = AlchitryFt::find_boards().expect("AlchitryFt::find_boards should succeed");
+        let _ = ft_boards.len();
+
+        let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::D2xx)
+            .expect("D2XX board detection should succeed");
+    } else {
+        // Headless Linux runners (e.g. cloud VMs without a USB controller) lack `/dev/bus/usb`,
+        // so FTDI's embedded libusb fails to initialize usbfs during device enumeration.
+        // Still verify that the bundled D2XX and D3XX libraries extract and load cleanly.
+        alchitry_interface::usb::ftdi::native_loader::load_d2xx_library()
+            .expect("bundled D2XX library should load cleanly");
+        alchitry_interface::usb::ftdi::native_loader::load_d3xx_library()
+            .expect("bundled D3XX library should load cleanly");
+    }
 
     let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::LibUsb)
         .expect("libusb board detection should succeed");
-    let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::D2xx)
-        .expect("D2XX board detection should succeed");
 }
 
 #[test]

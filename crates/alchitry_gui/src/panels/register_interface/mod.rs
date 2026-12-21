@@ -1019,7 +1019,10 @@ fn signed_switch(
     let progress = spring(
         (id.clone(), "thumb"),
         if checked { 1.0_f32 } else { 0.0_f32 },
-        cx.theme().motion_tokens().spring_move.with_travel(!disabled),
+        cx.theme()
+            .motion_tokens()
+            .spring_move
+            .with_travel(!disabled),
         window,
         cx,
     )
@@ -1337,20 +1340,14 @@ impl RegisterInterfacePanel {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(radix_selector(
-                            id_prefix.clone(),
-                            row_radix,
-                            window,
-                            cx,
-                            {
-                                let view = panel_weak.clone();
-                                move |radix, _, cx| {
-                                    let _ = view.update(cx, |panel, cx| {
-                                        panel.set_row_radix(address, radix, cx);
-                                    });
-                                }
-                            },
-                        ))
+                        .child(radix_selector(id_prefix.clone(), row_radix, window, cx, {
+                            let view = panel_weak.clone();
+                            move |radix, _, cx| {
+                                let _ = view.update(cx, |panel, cx| {
+                                    panel.set_row_radix(address, radix, cx);
+                                });
+                            }
+                        }))
                         .child(
                             div()
                                 .flex_none()
@@ -1670,9 +1667,7 @@ impl RegisterInterfacePanel {
                                     .font_family(theme.mono_font_family.clone())
                                     .text_sm()
                                     .child(
-                                        div()
-                                            .font_semibold()
-                                            .child(format!("Address: {address}")),
+                                        div().font_semibold().child(format!("Address: {address}")),
                                     )
                                     .child(
                                         div()
@@ -1757,8 +1752,7 @@ impl Render for RegisterInterfacePanel {
             .unwrap_or_else(|| "No device".to_owned());
 
         let can_add = self.can_add_address();
-        let duplicate_address =
-            self.address_state.valid && !can_add;
+        let duplicate_address = self.address_state.valid && !can_add;
         let addr_value = self.address_state.value as u32;
         let any_watching = self.rows.iter().any(|row| row.watching);
         let collecting = self.collecting_values;
@@ -1843,7 +1837,8 @@ impl Render for RegisterInterfacePanel {
             window,
             cx,
             move |radix, _, cx| {
-                let _ = address_radix_view.update(cx, |panel, cx| panel.set_address_radix(radix, cx));
+                let _ =
+                    address_radix_view.update(cx, |panel, cx| panel.set_address_radix(radix, cx));
             },
         );
 
@@ -1958,10 +1953,12 @@ impl Render for RegisterInterfacePanel {
                                     show_labels,
                                     cx,
                                 )
-                                .on_click(cx.listener(|panel, _, _, cx| {
-                                    panel.show_labels = !panel.show_labels;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |panel, _, _, cx| {
+                                        panel.show_labels = !panel.show_labels;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 toggle_icon_button(
@@ -1971,10 +1968,12 @@ impl Render for RegisterInterfacePanel {
                                     show_config,
                                     cx,
                                 )
-                                .on_click(cx.listener(|panel, _, _, cx| {
-                                    panel.show_config = !panel.show_config;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |panel, _, _, cx| {
+                                        panel.show_config = !panel.show_config;
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     )
                     .children(watch_toolbar_controls),
@@ -2116,44 +2115,43 @@ impl Render for RegisterInterfacePanel {
             }
         }
 
-        let overlay_element = if let (Some(drag), Some(snapshot)) =
-            (&drag_snapshot, dragged_overlay_snapshot)
-        {
-            let viewport_bounds = self.drag_bounds.viewport.get();
-            let slots = self.drag_bounds.slots.borrow();
-            let orig_bounds = self.drag_bounds.rows.borrow().get(&drag.key).copied();
-            let overlay_y = drag.overlay_y(viewport_bounds, &slots, orig_bounds, now);
-            let overlay_alpha = drag.overlay_alpha(now);
-            drop(slots);
-            let content = self.render_register_row(
-                snapshot,
-                connected,
-                show_labels,
-                show_config,
-                true,
-                &theme,
-                window,
-                cx,
-            );
-            let scroll_x = self.scroll.scroll_handle().offset().x;
-            Some(
-                div()
-                    .id("register-drag-overlay")
-                    .test_support()
-                    .aria_label(format!("drag-overlay:{overlay_y:.1}:{overlay_alpha:.2}"))
-                    .absolute()
-                    .top(px(overlay_y))
-                    .left(scroll_x)
-                    .w(px(drag.dragged_width))
-                    .opacity(overlay_alpha)
-                    .shadow_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(content),
-            )
-        } else {
-            None
-        };
+        let overlay_element =
+            if let (Some(drag), Some(snapshot)) = (&drag_snapshot, dragged_overlay_snapshot) {
+                let viewport_bounds = self.drag_bounds.viewport.get();
+                let slots = self.drag_bounds.slots.borrow();
+                let orig_bounds = self.drag_bounds.rows.borrow().get(&drag.key).copied();
+                let overlay_y = drag.overlay_y(viewport_bounds, &slots, orig_bounds, now);
+                let overlay_alpha = drag.overlay_alpha(now);
+                drop(slots);
+                let content = self.render_register_row(
+                    snapshot,
+                    connected,
+                    show_labels,
+                    show_config,
+                    true,
+                    &theme,
+                    window,
+                    cx,
+                );
+                let scroll_x = self.scroll.scroll_handle().offset().x;
+                Some(
+                    div()
+                        .id("register-drag-overlay")
+                        .test_support()
+                        .aria_label(format!("drag-overlay:{overlay_y:.1}:{overlay_alpha:.2}"))
+                        .absolute()
+                        .top(px(overlay_y))
+                        .left(scroll_x)
+                        .w(px(drag.dragged_width))
+                        .opacity(overlay_alpha)
+                        .shadow_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(content),
+                )
+            } else {
+                None
+            };
 
         let drag_listener = drag_snapshot
             .as_ref()

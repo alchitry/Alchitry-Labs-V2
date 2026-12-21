@@ -375,19 +375,15 @@ impl SettingsWindow {
             );
         }
 
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_sm().font_semibold().child("Packages"))
-                    .child(toolbar_actions),
-            );
+        let mut content = div().flex().flex_col().gap_3().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_sm().font_semibold().child("Packages"))
+                .child(toolbar_actions),
+        );
 
         if let Some(progress) = &self.toolchain_progress {
             let stage = progress.stage.as_deref().unwrap_or("Working");

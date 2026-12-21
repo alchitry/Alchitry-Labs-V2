@@ -1067,7 +1067,10 @@ mod tests {
         let prepared = prepare(&mut workspace, &build_directory).unwrap();
         let top_sv =
             std::fs::read_to_string(prepared.source_directory.join("alchitry_top.sv")).unwrap();
-        assert!(top_sv.contains("output logic [(24)-1:0] io_led"), "{top_sv}");
+        assert!(
+            top_sv.contains("output logic [(24)-1:0] io_led"),
+            "{top_sv}"
+        );
         assert!(top_sv.contains("input logic [(24)-1:0] io_dip"), "{top_sv}");
 
         let xdc =

@@ -27,7 +27,12 @@ impl SvgRect {
             && px_y <= self.y + self.height
     }
 
-    pub(crate) fn to_bounds(self, board_bounds: Bounds<Pixels>, sx: f32, sy: f32) -> Bounds<Pixels> {
+    pub(crate) fn to_bounds(
+        self,
+        board_bounds: Bounds<Pixels>,
+        sx: f32,
+        sy: f32,
+    ) -> Bounds<Pixels> {
         let ox = f32::from(board_bounds.origin.x);
         let oy = f32::from(board_bounds.origin.y);
         Bounds::new(
@@ -286,8 +291,8 @@ const V1_SEG_0: &[PathOp] = &[
     PathOp::MoveTo(6.063135, 1.123313),
     PathOp::LineTo(2.964422, 1.123313),
     PathOp::CubicTo {
-        c1x: 2.783160,
-        c1y: 1.123010,
+        c1x: 2.78316,
+        c1y: 1.12301,
         c2x: 2.648376,
         c2y: 1.301209,
         x: 2.762055,
@@ -300,7 +305,7 @@ const V1_SEG_0: &[PathOp] = &[
         c1x: 6.196626,
         c1y: 1.276389,
         c2x: 6.168156,
-        c2y: 1.124570,
+        c2y: 1.12457,
         x: 6.063135,
         y: 1.123313,
     },
@@ -328,7 +333,7 @@ const V1_SEG_2: &[PathOp] = &[
     PathOp::MoveTo(5.473942, 5.158495),
     PathOp::LineTo(4.928509, 5.697859),
     PathOp::LineTo(4.542796, 7.764071),
-    PathOp::LineTo(5.013470, 8.348375),
+    PathOp::LineTo(5.01347, 8.348375),
     PathOp::CubicTo {
         c1x: 5.133561,
         c1y: 8.477362,
@@ -372,7 +377,7 @@ const V1_SEG_4: &[PathOp] = &[
     PathOp::CubicTo {
         c1x: 0.961806,
         c1y: 8.323154,
-        c2x: 1.156810,
+        c2x: 1.15681,
         c2y: 8.346014,
         x: 1.258308,
         y: 8.265968,
@@ -415,32 +420,32 @@ const V1_SEG_7: &[PathOp] = &[
     PathOp::CubicTo {
         c1x: 6.844272,
         c1y: 8.679954,
-        c2x: 6.628200,
-        c2y: 8.891030,
+        c2x: 6.6282,
+        c2y: 8.89103,
         x: 6.361661,
-        y: 8.891030,
+        y: 8.89103,
     },
     PathOp::CubicTo {
         c1x: 6.095122,
-        c1y: 8.891030,
-        c2x: 5.879050,
+        c1y: 8.89103,
+        c2x: 5.87905,
         c2y: 8.679954,
-        x: 5.879050,
+        x: 5.87905,
         y: 8.419577,
     },
     PathOp::CubicTo {
-        c1x: 5.879050,
-        c1y: 8.159200,
+        c1x: 5.87905,
+        c1y: 8.1592,
         c2x: 6.095122,
         c2y: 7.948123,
         x: 6.361661,
         y: 7.948123,
     },
     PathOp::CubicTo {
-        c1x: 6.628200,
+        c1x: 6.6282,
         c1y: 7.948123,
         c2x: 6.844272,
-        c2y: 8.159200,
+        c2y: 8.1592,
         x: 6.844272,
         y: 8.419577,
     },
@@ -806,8 +811,8 @@ mod tests {
 
     #[test]
     fn all_board_and_io_svgs_are_embedded_and_renderable() {
-        use std::sync::Arc;
         use gpui_kit::{AssetSource, DevicePixels, SvgRenderer, SvgSize, assets::Assets};
+        use std::sync::Arc;
 
         let renderer = SvgRenderer::new(Arc::new(Assets) as Arc<dyn AssetSource>);
         let paths = [

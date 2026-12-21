@@ -8,11 +8,9 @@ use crate::{
         BuildProject, CancelJob, EraseFlash, FormatDocument, LaunchInteractiveSimulation,
         LoadToFlash, LoadToRam, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
         NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
-        NewXdcFile, NextTab,
-        OpenComponentLibrary, OpenProject, OpenRegisterInterface, OpenSerialTerminal, OpenSettings,
-        PreviousTab,
-        RunSimulation, SaveFiles, SaveProjectCopy, SplitEditorRight, ToggleBuildLogLineWrap,
-        ToggleEditorLineWrap, WORKSPACE_CONTEXT,
+        NewXdcFile, NextTab, OpenComponentLibrary, OpenProject, OpenRegisterInterface,
+        OpenSerialTerminal, OpenSettings, PreviousTab, RunSimulation, SaveFiles, SaveProjectCopy,
+        SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, WORKSPACE_CONTEXT,
     },
 };
 

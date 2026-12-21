@@ -136,9 +136,8 @@ pub(super) fn run_simulation(
             },
             &mut |event| match event {
                 SimulationEvent::Python(PyDriverEvent::CacheHit(target)) => {
-                    let _ = events.send_blocking(JobEvent::Output(format!(
-                        "Simulation cache hit: {target}"
-                    )));
+                    let _ = events
+                        .send_blocking(JobEvent::Output(format!("Simulation cache hit: {target}")));
                 }
                 SimulationEvent::Python(PyDriverEvent::TestResult(report))
                 | SimulationEvent::SystemVerilog(report) => {

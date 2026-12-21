@@ -361,7 +361,11 @@ mod tests {
         };
         assert_eq!(
             file_tree_segments(&builtin, project_root, &[], CategoryKind::Constraints),
-            (vec!["Components".to_owned()], "alchitry.acf".to_owned(), false)
+            (
+                vec!["Components".to_owned()],
+                "alchitry.acf".to_owned(),
+                false
+            )
         );
 
         let nested_builtin = ProjectFileInfo {
@@ -371,7 +375,12 @@ mod tests {
             role: FileRole::Library,
         };
         assert_eq!(
-            file_tree_segments(&nested_builtin, project_root, &[], CategoryKind::Constraints),
+            file_tree_segments(
+                &nested_builtin,
+                project_root,
+                &[],
+                CategoryKind::Constraints
+            ),
             (
                 vec!["Components".to_owned(), "Custom".to_owned()],
                 "board.acf".to_owned(),

@@ -390,7 +390,9 @@ fn extract_binary(
     )))
 }
 
-fn set_executable(path: &Path) -> Result<(), ToolchainError> {
+fn set_executable(
+    #[cfg_attr(not(unix), allow(unused_variables))] path: &Path,
+) -> Result<(), ToolchainError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

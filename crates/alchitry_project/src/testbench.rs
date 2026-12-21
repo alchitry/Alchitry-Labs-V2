@@ -356,7 +356,10 @@ pub fn system_verilog_testbench_template(module: &ModuleDeclaration) -> String {
     output.push_str("    );\n\n");
 
     if let Some(clock) = clock {
-        output.push_str(&format!("    always #5 {} = ~{};\n\n", clock.name, clock.name));
+        output.push_str(&format!(
+            "    always #5 {} = ~{};\n\n",
+            clock.name, clock.name
+        ));
     }
 
     output.push_str("    initial begin\n");

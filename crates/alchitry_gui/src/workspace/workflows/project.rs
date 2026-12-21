@@ -294,8 +294,7 @@ impl WorkspaceShell {
         let board = {
             let session = self.shared.session.borrow();
             let Some(session) = session.as_ref() else {
-                *self.shared.status.borrow_mut() =
-                    "Open a project before adding files.".to_owned();
+                *self.shared.status.borrow_mut() = "Open a project before adding files.".to_owned();
                 cx.notify();
                 return;
             };
@@ -1044,7 +1043,9 @@ mod tests {
         assert!(check_new_file_board_compatibility(NewFileKind::Pcf, Some(Board::Cu)).is_ok());
         assert!(check_new_file_board_compatibility(NewFileKind::Pcf, Some(Board::Au)).is_err());
         assert!(check_new_file_board_compatibility(NewFileKind::Sdc, Some(Board::CuV2)).is_ok());
-        assert!(check_new_file_board_compatibility(NewFileKind::Sdc, Some(Board::AuV2T35)).is_err());
+        assert!(
+            check_new_file_board_compatibility(NewFileKind::Sdc, Some(Board::AuV2T35)).is_err()
+        );
         assert!(check_new_file_board_compatibility(NewFileKind::Acf, Some(Board::Au)).is_ok());
         assert!(check_new_file_board_compatibility(NewFileKind::Acf, Some(Board::Cu)).is_ok());
     }

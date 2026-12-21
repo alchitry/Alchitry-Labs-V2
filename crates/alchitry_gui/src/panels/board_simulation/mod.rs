@@ -38,6 +38,7 @@ use geometry::BoardVisualSpec;
 const DEFAULT_TARGET_RATE_HZ: u64 = 1_000;
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+#[allow(clippy::large_enum_variant)]
 enum BoardSimPhase {
     Compiling {
         board: Option<Board>,
@@ -386,7 +387,8 @@ impl BoardSimulationPanel {
         thread::Builder::new()
             .name("alchitry-board-sim-build".to_owned())
             .spawn(move || {
-                let result = build_and_start_interactive(&project_path, &library, simulator, rate_hz);
+                let result =
+                    build_and_start_interactive(&project_path, &library, simulator, rate_hz);
                 let _ = tx.send_blocking(result);
             })
             .expect("spawn interactive simulation builder");
@@ -484,12 +486,7 @@ impl BoardSimulationPanel {
         #[cfg(test)]
         self.sent_commands.borrow_mut().push(command.clone());
 
-        if let BoardSimPhase::Running {
-            sim,
-            snapshot,
-            ..
-        } = &mut self.phase
-        {
+        if let BoardSimPhase::Running { sim, snapshot, .. } = &mut self.phase {
             if let Some(sim) = sim {
                 sim.send(command.clone());
             }
@@ -732,40 +729,32 @@ impl BoardSimulationPanel {
                                     .child("Hz"),
                             ),
                     )
-                    .child(
-                        small_btn("board-sim-backend", sim_label).dropdown_menu(
-                            move |menu, window, _cx| {
-                                menu.item(
-                                    PopupMenuItem::new("Icarus Verilog")
-                                        .checked(simulator == Simulator::Icarus)
-                                        .on_click(window.listener_for(
-                                            &view,
-                                            |this, _, window, cx| {
-                                                if this.simulator != Simulator::Icarus {
-                                                    this.simulator = Simulator::Icarus;
-                                                    let board = this.current_board_and_io().0;
-                                                    this.start_compile_and_run(board, window, cx);
-                                                }
-                                            },
-                                        )),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Verilator")
-                                        .checked(simulator == Simulator::Verilator)
-                                        .on_click(window.listener_for(
-                                            &view,
-                                            |this, _, window, cx| {
-                                                if this.simulator != Simulator::Verilator {
-                                                    this.simulator = Simulator::Verilator;
-                                                    let board = this.current_board_and_io().0;
-                                                    this.start_compile_and_run(board, window, cx);
-                                                }
-                                            },
-                                        )),
-                                )
-                            },
-                        ),
-                    ),
+                    .child(small_btn("board-sim-backend", sim_label).dropdown_menu(
+                        move |menu, window, _cx| {
+                            menu.item(
+                                PopupMenuItem::new("Icarus Verilog")
+                                    .checked(simulator == Simulator::Icarus)
+                                    .on_click(window.listener_for(&view, |this, _, window, cx| {
+                                        if this.simulator != Simulator::Icarus {
+                                            this.simulator = Simulator::Icarus;
+                                            let board = this.current_board_and_io().0;
+                                            this.start_compile_and_run(board, window, cx);
+                                        }
+                                    })),
+                            )
+                            .item(
+                                PopupMenuItem::new("Verilator")
+                                    .checked(simulator == Simulator::Verilator)
+                                    .on_click(window.listener_for(&view, |this, _, window, cx| {
+                                        if this.simulator != Simulator::Verilator {
+                                            this.simulator = Simulator::Verilator;
+                                            let board = this.current_board_and_io().0;
+                                            this.start_compile_and_run(board, window, cx);
+                                        }
+                                    })),
+                            )
+                        },
+                    )),
             )
             .child(
                 div()
@@ -850,20 +839,16 @@ impl Render for BoardSimulationPanel {
                                 .child(message.clone()),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .mt_1()
-                                .child(
-                                    Button::new("board-sim-retry")
-                                        .primary()
-                                        .xsmall()
-                                        .label("Retry")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let board = this.current_board_and_io().0;
-                                            this.start_compile_and_run(board, window, cx);
-                                        })),
-                                ),
+                            div().flex().justify_end().mt_1().child(
+                                Button::new("board-sim-retry")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let board = this.current_board_and_io().0;
+                                        this.start_compile_and_run(board, window, cx);
+                                    })),
+                            ),
                         ),
                 )
                 .into_any_element(),
@@ -972,24 +957,17 @@ impl Render for BoardSimulationPanel {
                                                 .child(crash_message),
                                         )
                                         .child(
-                                            div()
-                                                .flex()
-                                                .justify_end()
-                                                .gap_2()
-                                                .mt_1()
-                                                .child(
-                                                    Button::new("board-sim-crash-restart")
-                                                        .primary()
-                                                        .xsmall()
-                                                        .label("Restart")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.send_sim_command(
-                                                                SimCommand::Restart,
-                                                            );
-                                                            this.notify_tab_group(cx);
-                                                            cx.notify();
-                                                        })),
-                                                ),
+                                            div().flex().justify_end().gap_2().mt_1().child(
+                                                Button::new("board-sim-crash-restart")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Restart")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.send_sim_command(SimCommand::Restart);
+                                                        this.notify_tab_group(cx);
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                         ),
                                 ),
                         )

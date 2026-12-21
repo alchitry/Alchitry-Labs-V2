@@ -153,9 +153,7 @@ impl Workspace {
                 }
             }
         }
-        if !has_native_pin_constraints
-            && let Some(top_ports) = &top_ports
-        {
+        if !has_native_pin_constraints && let Some(top_ports) = &top_ports {
             diagnostics.extend(check_coverage(&set, top_ports, mig_present));
         }
         self.constraint_cache = Some(ConstraintCache {

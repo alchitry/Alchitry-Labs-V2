@@ -101,11 +101,7 @@ pub(crate) struct TestEntry {
 impl TestEntry {
     pub(crate) fn from_report(report: TestReport) -> Self {
         let key = format!("{}::{}", report.file.display(), report.name);
-        let waveform = if report
-            .waveform
-            .as_ref()
-            .is_some_and(|path| path.is_file())
-        {
+        let waveform = if report.waveform.as_ref().is_some_and(|path| path.is_file()) {
             WaveformLoadState::Loading
         } else {
             WaveformLoadState::Unavailable
@@ -172,7 +168,11 @@ impl Default for WaveformViewport {
 }
 
 impl WaveformViewport {
-    pub(crate) fn sync_for_waveform(&mut self, wave: &LoadedWaveform, failure_time_ps: Option<u64>) {
+    pub(crate) fn sync_for_waveform(
+        &mut self,
+        wave: &LoadedWaveform,
+        failure_time_ps: Option<u64>,
+    ) {
         self.duration_ps = wave.duration_ps.max(1);
         self.seed_group_defaults(&wave.groups);
         self.fit_to_duration();
@@ -314,7 +314,11 @@ impl WaveformViewport {
         Some(label)
     }
 
-    pub(crate) fn set_scope_filter(&mut self, scope: SignalScopeFilter, wave: Option<&LoadedWaveform>) {
+    pub(crate) fn set_scope_filter(
+        &mut self,
+        scope: SignalScopeFilter,
+        wave: Option<&LoadedWaveform>,
+    ) {
         self.scope_filter = scope;
         if let Some(wave) = wave {
             match scope {
@@ -535,10 +539,9 @@ impl SimulationModel {
                 true
             }
             Some(current) => {
-                let current_failed = self
-                    .tests
-                    .get(current)
-                    .is_some_and(|e| matches!(e.report.status, TestStatus::Failed | TestStatus::Errored));
+                let current_failed = self.tests.get(current).is_some_and(|e| {
+                    matches!(e.report.status, TestStatus::Failed | TestStatus::Errored)
+                });
                 if failed && !current_failed {
                     self.selected_test = Some(idx);
                     true
@@ -598,14 +601,15 @@ impl SimulationModel {
 static COCOTB_TS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|µs|ms|s)\b").unwrap());
 static SV_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:\bat\s+|@\s*)(\d+(?:\.\d+)?)\s*(?:\((1(?:fs|ps|ns|us|ms|s))\)|(fs|ps|ns|us|µs|ms|s))")
-        .unwrap()
+    Regex::new(
+        r"(?:\bat\s+|@\s*)(\d+(?:\.\d+)?)\s*(?:\((1(?:fs|ps|ns|us|ms|s))\)|(fs|ps|ns|us|µs|ms|s))",
+    )
+    .unwrap()
 });
 static PY_LOC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"File "([^"]+)", line (\d+)"#).unwrap());
 static SV_LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[\s:])((?:[A-Za-z]:)?[^\s:"]+\.(?:sv|v|svh|vh)):(\d+)(?::\d+)?:"#)
-        .unwrap()
+    Regex::new(r#"(?:^|[\s:])((?:[A-Za-z]:)?[^\s:"]+\.(?:sv|v|svh|vh)):(\d+)(?::\d+)?:"#).unwrap()
 });
 
 fn parse_console_location(line: &str) -> Option<(PathBuf, u32)> {

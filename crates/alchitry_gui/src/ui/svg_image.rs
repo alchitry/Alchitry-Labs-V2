@@ -313,9 +313,7 @@ impl ScalableSvgLayer {
                         }
                         if let Some(image) = rendered {
                             if state.generation == generation || state.current.is_none() {
-                                if let Some((_, old)) =
-                                    state.current.replace((target_key, image))
-                                {
+                                if let Some((_, old)) = state.current.replace((target_key, image)) {
                                     state.stale_images.push(old);
                                 }
                                 should_refresh = true;

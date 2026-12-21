@@ -375,10 +375,7 @@ impl Render for ProjectSummaryPanel {
                     let text = if ok {
                         format!("Simulation · {passed} passed")
                     } else {
-                        format!(
-                            "Simulation · {passed} passed · {} failed",
-                            failed + errored
-                        )
+                        format!("Simulation · {passed} passed · {} failed", failed + errored)
                     };
                     Some((text, if ok { theme.success } else { theme.danger }))
                 }

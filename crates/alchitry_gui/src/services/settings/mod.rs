@@ -158,7 +158,10 @@ mod tests {
         assert!(store.line_wrap(LineWrapTarget::BuildLog));
         assert!(!store.settings().cu_open_source_build);
         assert!(!store.settings().au_pt_open_source_build);
-        assert_eq!(store.settings().stale_build_behavior, StaleBuildBehavior::Ask);
+        assert_eq!(
+            store.settings().stale_build_behavior,
+            StaleBuildBehavior::Ask
+        );
         assert_eq!(store.settings().layout, WorkspaceLayout::default());
         assert!(store.settings().editor_layouts.is_empty());
         assert_eq!(

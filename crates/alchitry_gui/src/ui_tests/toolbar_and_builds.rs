@@ -336,7 +336,11 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     assert!(build_senders.borrow().is_empty());
     assert!(load_calls.borrow().is_empty());
     assert_eq!(
-        cx.update(|cx| shell.read(cx).settings_store.settings().stale_build_behavior),
+        cx.update(|cx| shell
+            .read(cx)
+            .settings_store
+            .settings()
+            .stale_build_behavior),
         StaleBuildBehavior::Ask
     );
 
@@ -362,7 +366,11 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     assert_eq!(load_calls.borrow()[0].0, LoadTarget::Flash);
     assert!(build_senders.borrow().is_empty());
     assert_eq!(
-        cx.update(|cx| shell.read(cx).settings_store.settings().stale_build_behavior),
+        cx.update(|cx| shell
+            .read(cx)
+            .settings_store
+            .settings()
+            .stale_build_behavior),
         StaleBuildBehavior::Ask
     );
     load_calls.borrow()[0]

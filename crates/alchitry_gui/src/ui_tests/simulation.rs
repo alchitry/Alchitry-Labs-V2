@@ -199,7 +199,13 @@ fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
         window.click("sim-scope-internal", cx);
         window.render_frame(cx);
         assert_eq!(
-            shell.read(cx).shared.simulation.borrow().viewport.scope_filter,
+            shell
+                .read(cx)
+                .shared
+                .simulation
+                .borrow()
+                .viewport
+                .scope_filter,
             SignalScopeFilter::WithInternal
         );
 
@@ -319,7 +325,10 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
         .parent()
         .unwrap()
         .join("testbench/test_long.py");
-    let long_line = format!("    20.00ns INFO     {}", "wide_console_segment_".repeat(16));
+    let long_line = format!(
+        "    20.00ns INFO     {}",
+        "wide_console_segment_".repeat(16)
+    );
 
     let (window_handle, shell) = workspace(cx);
     let (sender, job) = JobHandle::for_test();

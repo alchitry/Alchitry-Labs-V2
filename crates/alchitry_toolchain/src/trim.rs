@@ -263,6 +263,12 @@ fn close_dependencies(
             Err(_) => continue,
         };
         for dependency in dependency_names(&data, platform.binary_format) {
+            if platform.binary_format == crate::BinaryFormat::Macho
+                && let Some(resolved) = resolve_macho_dependency(root, &path, &dependency)
+            {
+                keep_with_symlinks(root, &resolved, kept, &mut pending);
+                continue;
+            }
             let basename = Path::new(&dependency)
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -280,6 +286,64 @@ fn close_dependencies(
         }
     }
     Ok(())
+}
+
+fn resolve_macho_dependency(root: &Path, loader: &Path, dependency: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(rel) = dependency.strip_prefix("@rpath/") {
+        candidates.push(root.join("Frameworks").join(rel));
+        candidates.push(root.join("lib").join(rel));
+        if let Some(parent) = loader.parent() {
+            candidates.push(parent.join(rel));
+        }
+    } else if let Some(rel) = dependency.strip_prefix("@loader_path/") {
+        if let Some(parent) = loader.parent() {
+            candidates.push(parent.join(rel));
+        }
+    } else {
+        let rel = dependency.strip_prefix("@executable_path/")?;
+        candidates.push(root.join("libexec").join(rel));
+        if let Some(parent) = loader.parent() {
+            candidates.push(parent.join(rel));
+        }
+    }
+
+    candidates.into_iter().find_map(|candidate| {
+        let normalized = normalize_path(&candidate);
+        (normalized.starts_with(root)
+            && (fs::symlink_metadata(&normalized).is_ok() || normalized.exists()))
+        .then_some(normalized)
+    })
+}
+
+fn keep_with_symlinks(
+    root: &Path,
+    target: &Path,
+    kept: &mut HashSet<PathBuf>,
+    pending: &mut VecDeque<PathBuf>,
+) {
+    if let Ok(relative) = target.strip_prefix(root) {
+        let mut cursor = root.to_path_buf();
+        for component in relative.components() {
+            cursor.push(component.as_os_str());
+            if fs::symlink_metadata(&cursor).is_ok_and(|metadata| metadata.file_type().is_symlink())
+                && kept.insert(cursor.clone())
+            {
+                pending.push_back(cursor.clone());
+            }
+        }
+    }
+    if fs::symlink_metadata(target).is_ok() && kept.insert(target.to_path_buf()) {
+        pending.push_back(target.to_path_buf());
+    }
+    if let (Ok(canonical), Ok(canonical_root)) = (target.canonicalize(), root.canonicalize())
+        && let Ok(relative) = canonical.strip_prefix(&canonical_root)
+    {
+        let resolved = root.join(relative);
+        if kept.insert(resolved.clone()) {
+            pending.push_back(resolved);
+        }
+    }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -453,5 +517,30 @@ mod tests {
         let globs = build_globs(&sim).unwrap();
         assert!(globs.is_match("share/verilator/include/verilated.mk"));
         assert!(globs.is_match("lib/ld-linux-x86-64.so.2"));
+        assert!(globs.is_match("libexec/realpath"));
+        assert!(globs.is_match("bin/tabbypy3"));
+    }
+
+    #[test]
+    fn macho_rpath_resolves_bundled_frameworks() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-trim-macho-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fw_binary =
+            root.join("Frameworks/QtOpenGLWidgets.framework/Versions/A/QtOpenGLWidgets");
+        std::fs::create_dir_all(fw_binary.parent().unwrap()).unwrap();
+        std::fs::write(&fw_binary, b"macho").unwrap();
+        let loader = root.join("libexec/nextpnr-ice40");
+        std::fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        std::fs::write(&loader, b"macho").unwrap();
+
+        let resolved = super::resolve_macho_dependency(
+            &root,
+            &loader,
+            "@rpath/QtOpenGLWidgets.framework/Versions/A/QtOpenGLWidgets",
+        );
+        assert_eq!(resolved.as_deref(), Some(fw_binary.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

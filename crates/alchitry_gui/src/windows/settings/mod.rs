@@ -19,9 +19,7 @@ use rfd::AsyncFileDialog;
 
 use crate::{
     services::{
-        settings::{
-            ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings, clean_input_path,
-        },
+        settings::{ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings, clean_input_path},
         toolchain::{
             PackageId, ToolchainAction, ToolchainEvent, ToolchainManager, ToolchainProgress,
             ToolchainSnapshot,
@@ -758,8 +756,9 @@ impl SettingsWindow {
         let clamped_percent = percent.clamp(MIN_UI_SCALE * 100.0, MAX_UI_SCALE * 100.0);
         self.ui_scale = clamped_percent / 100.0;
         if sync_slider {
-            self.ui_scale_slider
-                .update(cx, |slider, cx| slider.set_value(clamped_percent, window, cx));
+            self.ui_scale_slider.update(cx, |slider, cx| {
+                slider.set_value(clamped_percent, window, cx)
+            });
         }
         if sync_input {
             let formatted = format_ui_scale_percent(self.ui_scale);

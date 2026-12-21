@@ -282,7 +282,12 @@ pub fn load_waveform(
     // Collect all SignalRefs we actually need from the root scope tree and load them in one pass.
     let mut needed_refs = Vec::new();
     let mut seen_refs = HashSet::new();
-    collect_scope_signal_refs(wave.hierarchy(), root_scope, &mut needed_refs, &mut seen_refs);
+    collect_scope_signal_refs(
+        wave.hierarchy(),
+        root_scope,
+        &mut needed_refs,
+        &mut seen_refs,
+    );
     wave.load_signals_multi_threaded(&needed_refs);
 
     let name_lookup = options.name_map.map(build_name_lookup);
@@ -941,9 +946,7 @@ fn slice_transitions(
                 let padded = normalize_bit_width(bits, total);
                 let slice = &padded[start..end];
                 if width == 1 {
-                    SignalValueKind::Bit(BitState::from_char(
-                        slice.chars().next().unwrap_or('x'),
-                    ))
+                    SignalValueKind::Bit(BitState::from_char(slice.chars().next().unwrap_or('x')))
                 } else {
                     SignalValueKind::Bits(slice.to_owned())
                 }
@@ -1432,7 +1435,8 @@ b0011 %
 
     #[test]
     fn unwraps_verilator_sv_dump_wrapper_for_sv_benches() {
-        let dir = std::env::temp_dir().join(format!("alchitry-sv-wave-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("alchitry-sv-wave-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let vcd_path = dir.join("sv_tb.vcd");

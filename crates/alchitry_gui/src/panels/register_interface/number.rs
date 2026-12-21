@@ -355,18 +355,12 @@ mod tests {
         assert_eq!(format_value(255, 0, false, Radix::Decimal, false), "255");
         assert_eq!(format_value(255, 0, false, Radix::Hex, true), "hFF");
         assert_eq!(format_value(10, 0, false, Radix::Binary, true), "b1010");
-        assert_eq!(
-            format_value(-1, 0, false, Radix::Hex, false),
-            "FFFFFFFF"
-        );
+        assert_eq!(format_value(-1, 0, false, Radix::Hex, false), "FFFFFFFF");
         assert_eq!(format_value(-1, 0, true, Radix::Decimal, false), "-1");
         assert_eq!(format_value(-16, 0, true, Radix::Hex, false), "-10");
 
         assert_eq!(parse_value("FF", 0, Radix::Hex, false), Some(255));
-        assert_eq!(
-            parse_value("FFFFFFFF", 0, Radix::Hex, false),
-            Some(-1)
-        );
+        assert_eq!(parse_value("FFFFFFFF", 0, Radix::Hex, false), Some(-1));
         assert_eq!(parse_value("-42", 0, Radix::Decimal, true), Some(-42));
         assert_eq!(parse_value("-42", 0, Radix::Decimal, false), None);
         assert_eq!(parse_value("10110", 0, Radix::Binary, false), Some(22));

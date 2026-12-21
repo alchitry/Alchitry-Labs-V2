@@ -216,7 +216,9 @@ impl Toolchain {
             }
             return command;
         }
-        let mut command = Command::new(self.path(tool));
+        let tool_path = self.path(tool);
+        let mut command =
+            command_for_executable(&self.installed.root, self.platform.platform, &tool_path);
         for (key, value) in self.env() {
             command.env(key, value);
         }
@@ -244,17 +246,19 @@ impl Toolchain {
             env.push((OsString::from("PATH"), path));
         }
 
-        let mut libraries: Vec<_> = self
-            .platform
-            .lib_dirs
-            .iter()
-            .map(|directory| root.join(directory))
-            .collect();
-        if let Some(existing) = std::env::var_os(&self.platform.lib_env) {
-            libraries.extend(std::env::split_paths(&existing));
-        }
-        if let Ok(value) = std::env::join_paths(libraries) {
-            env.push((OsString::from(&self.platform.lib_env), value));
+        if ld_linux_path(root, self.platform.platform).is_none() {
+            let mut libraries: Vec<_> = self
+                .platform
+                .lib_dirs
+                .iter()
+                .map(|directory| root.join(directory))
+                .collect();
+            if let Some(existing) = std::env::var_os(&self.platform.lib_env) {
+                libraries.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(value) = std::env::join_paths(libraries) {
+                env.push((OsString::from(&self.platform.lib_env), value));
+            }
         }
 
         env.push((
@@ -340,6 +344,31 @@ fn load_override(path: &Path, suggested: &Release) -> Option<Installed> {
         smoke: SmokeReport::default(),
         installed_at: String::new(),
     })
+}
+
+pub(crate) fn ld_linux_path(root: &Path, platform: Platform) -> Option<PathBuf> {
+    let name = platform.ld_linux()?;
+    let path = root.join("lib").join(name);
+    path.is_file().then_some(path)
+}
+
+pub(crate) fn command_for_executable(
+    root: &Path,
+    platform: Platform,
+    executable: &Path,
+) -> Command {
+    if let Some(ld) = ld_linux_path(root, platform)
+        && executable.starts_with(root.join("libexec"))
+    {
+        let mut command = Command::new(ld);
+        command
+            .args(["--inhibit-cache", "--inhibit-rpath", ""])
+            .arg("--library-path")
+            .arg(root.join("lib"))
+            .arg(executable);
+        return command;
+    }
+    Command::new(executable)
 }
 
 pub fn require(toolchain: &Toolchain, profile: Profile) -> Result<(), ToolchainError> {
@@ -438,5 +467,71 @@ mod tests {
             fasm_command.get_args().next(),
             Some(openxc7_root.join("libexec/fasm2frames").as_os_str())
         );
+    }
+
+    #[test]
+    fn linux_libexec_tools_use_bundled_dynamic_linker_without_ld_library_path() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-ld-linux-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ld = root.join("lib/ld-linux-aarch64.so.1");
+        let tool = root.join("libexec/iverilog");
+        fs::create_dir_all(ld.parent().unwrap()).unwrap();
+        fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        fs::write(&ld, b"elf").unwrap();
+        fs::write(&tool, b"elf").unwrap();
+
+        let wrapped = super::command_for_executable(&root, crate::Platform::LinuxArm64, &tool);
+        assert_eq!(wrapped.get_program(), ld.as_os_str());
+        let args: Vec<_> = wrapped.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("--inhibit-cache"),
+                std::ffi::OsStr::new("--inhibit-rpath"),
+                std::ffi::OsStr::new(""),
+                std::ffi::OsStr::new("--library-path"),
+                root.join("lib").as_os_str(),
+                tool.as_os_str(),
+            ]
+        );
+
+        let host_bin = root.join("build/Vcounter_tb");
+        let direct = super::command_for_executable(&root, crate::Platform::LinuxArm64, &host_bin);
+        assert_eq!(direct.get_program(), host_bin.as_os_str());
+
+        let platform = crate::platform::platform_spec(crate::Platform::LinuxArm64).unwrap();
+        let toolchain = Toolchain {
+            installed: Installed {
+                id: "fixture".to_owned(),
+                root: root.clone(),
+                kind: InstallKind::User,
+                release: Release {
+                    id: "fixture".to_owned(),
+                    date: "2026-12-21".to_owned(),
+                    platform: "linux-arm64".to_owned(),
+                    url: String::new(),
+                    sha256: String::new(),
+                    size: 0,
+                },
+                profiles: vec![Profile::Sim],
+                size_bytes: 0,
+                smoke: SmokeReport::default(),
+                installed_at: String::new(),
+            },
+            openxc7: None,
+            cxx: CxxStatus::Missing {
+                reason: String::new(),
+            },
+            platform,
+        };
+        assert!(
+            !toolchain
+                .env()
+                .iter()
+                .any(|(key, _)| key == "LD_LIBRARY_PATH")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

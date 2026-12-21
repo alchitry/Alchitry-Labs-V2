@@ -365,9 +365,9 @@ fn tcl_constraint_tokens(
                         .chars()
                         .next()
                         .is_some_and(|ch| ch.is_ascii_uppercase())
-                    && text[start..offset]
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.'))
+                    && text[start..offset].bytes().all(|b| {
+                        b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.')
+                    })
                 {
                     offset += 1;
                 } else {
@@ -381,7 +381,22 @@ fn tcl_constraint_tokens(
             Some("punctuation")
         } else if matches!(
             character,
-            '[' | ']' | '{' | '}' | '(' | ')' | '\\' | '*' | '/' | '+' | '-' | '=' | '!' | '<' | '>' | '&' | '|'
+            '[' | ']'
+                | '{'
+                | '}'
+                | '('
+                | ')'
+                | '\\'
+                | '*'
+                | '/'
+                | '+'
+                | '-'
+                | '='
+                | '!'
+                | '<'
+                | '>'
+                | '&'
+                | '|'
         ) {
             offset += 1;
             Some("operator")

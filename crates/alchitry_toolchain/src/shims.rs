@@ -39,10 +39,14 @@ pub(crate) fn install(root: &Path, spec: &PlatformSpec) -> Result<(), ToolchainE
         )?;
     } else {
         let shim = bin.join("verilator");
-        fs::write(
-            &shim,
-            "#!/bin/sh\nROOT=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\nexport VERILATOR_ROOT=\"$ROOT/share/verilator\"\nexec \"$ROOT/libexec/verilator_bin\" \"$@\"\n",
-        )?;
+        let verilator_script = if let Some(ld_linux) = spec.platform.ld_linux() {
+            format!(
+                "#!/bin/sh\nROOT=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\nexport VERILATOR_ROOT=\"$ROOT/share/verilator\"\nexec \"$ROOT/lib/{ld_linux}\" --inhibit-cache --inhibit-rpath \"\" --library-path \"$ROOT/lib\" \"$ROOT/libexec/verilator_bin\" \"$@\"\n"
+            )
+        } else {
+            "#!/bin/sh\nROOT=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\nexport VERILATOR_ROOT=\"$ROOT/share/verilator\"\nexec \"$ROOT/libexec/verilator_bin\" \"$@\"\n".to_owned()
+        };
+        fs::write(&shim, verilator_script)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -56,10 +60,14 @@ pub(crate) fn install(root: &Path, spec: &PlatformSpec) -> Result<(), ToolchainE
             fs::set_permissions(make_shim, fs::Permissions::from_mode(0o755))?;
         }
         let python_shim = bin.join("python3");
-        fs::write(
-            &python_shim,
-            "#!/bin/sh\nROOT=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\nexport LD_LIBRARY_PATH=\"$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nexport DYLD_FALLBACK_LIBRARY_PATH=\"$ROOT/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}\"\nexec \"$ROOT/libexec/python3.11\" \"$@\"\n",
-        )?;
+        let python_script = if let Some(ld_linux) = spec.platform.ld_linux() {
+            format!(
+                "#!/bin/sh\nROOT=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\nexport PYTHONHOME=\"$ROOT\"\nexport PYTHONNOUSERSITE=1\nexec \"$ROOT/lib/{ld_linux}\" --inhibit-cache --inhibit-rpath \"\" --library-path \"$ROOT/lib\" \"$ROOT/libexec/python3.11\" \"$@\"\n"
+            )
+        } else {
+            "#!/bin/sh\nROOT=$(CDPATH= cd -- \"$(dirname -- \"$0\")/..\" && pwd)\nexport DYLD_FALLBACK_LIBRARY_PATH=\"$ROOT/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}\"\nexport PYTHONHOME=\"$ROOT\"\nexport PYTHONNOUSERSITE=1\nexec \"$ROOT/libexec/python3.11\" \"$@\"\n".to_owned()
+        };
+        fs::write(&python_shim, python_script)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

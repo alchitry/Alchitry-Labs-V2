@@ -9,10 +9,7 @@ use crate::services::jobs::JobHandle;
 use crate::workspace::WorkspaceShell;
 
 impl WorkspaceShell {
-    pub(crate) fn project_board_incompatibility_reason(
-        &self,
-        board: Board,
-    ) -> Option<String> {
+    pub(crate) fn project_board_incompatibility_reason(&self, board: Board) -> Option<String> {
         let session = self.shared.session.borrow();
         let Some(session) = session.as_ref() else {
             return Some("Open a project before changing boards.".to_owned());

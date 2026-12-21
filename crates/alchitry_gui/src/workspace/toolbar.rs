@@ -200,8 +200,8 @@ impl WorkspaceShell {
                                             .menu("New ACF File", Box::new(NewAcfFile));
                                         match current_board.map(Board::family) {
                                             Some(FpgaFamily::Artix7) => {
-                                                menu = menu
-                                                    .menu("New XDC File", Box::new(NewXdcFile));
+                                                menu =
+                                                    menu.menu("New XDC File", Box::new(NewXdcFile));
                                             }
                                             Some(FpgaFamily::Ice40) => {
                                                 menu = menu
@@ -248,9 +248,11 @@ impl WorkspaceShell {
                                     Icon::default().path("alchitry/icons/simulate.svg"),
                                     "Run Testbenches",
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_simulation(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.start_simulation(window, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 toolbar_action_button(
@@ -259,9 +261,11 @@ impl WorkspaceShell {
                                     Icon::default().path("alchitry/icons/board_sim.svg"),
                                     "Interactive Simulator",
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_interactive_simulation(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.start_interactive_simulation(window, cx);
+                                    },
+                                )),
                             )
                             .child(toolbar_divider(divider_color))
                             .child(if job_running {

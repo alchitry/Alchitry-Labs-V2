@@ -49,6 +49,14 @@ impl Platform {
             _ => None,
         }
     }
+
+    pub const fn ld_linux(self) -> Option<&'static str> {
+        match self {
+            Self::LinuxX64 => Some("ld-linux-x86-64.so.2"),
+            Self::LinuxArm64 => Some("ld-linux-aarch64.so.1"),
+            Self::WindowsX64 | Self::DarwinArm64 => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

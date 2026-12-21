@@ -160,30 +160,31 @@ impl Element for SkewIndicator {
         let origin_x = f32::from(bounds.origin.x);
         let origin_y = f32::from(bounds.origin.y);
 
-        let paint_skew_slot = |index: f32, left_offset: f32, right_offset: f32, color: Hsla, window: &mut Window| {
-            let pts = compute_skew_indicator_points(
-                width,
-                height,
-                self.count,
-                index,
-                left_offset,
-                right_offset,
-                SKEW_PX,
-                CORNER_RADIUS_PX,
-            );
-            if pts.len() < 3 {
-                return;
-            }
-            let mut builder = PathBuilder::fill();
-            builder.move_to(point(px(origin_x + pts[0].0), px(origin_y + pts[0].1)));
-            for &(x, y) in &pts[1..] {
-                builder.line_to(point(px(origin_x + x), px(origin_y + y)));
-            }
-            builder.close();
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        };
+        let paint_skew_slot =
+            |index: f32, left_offset: f32, right_offset: f32, color: Hsla, window: &mut Window| {
+                let pts = compute_skew_indicator_points(
+                    width,
+                    height,
+                    self.count,
+                    index,
+                    left_offset,
+                    right_offset,
+                    SKEW_PX,
+                    CORNER_RADIUS_PX,
+                );
+                if pts.len() < 3 {
+                    return;
+                }
+                let mut builder = PathBuilder::fill();
+                builder.move_to(point(px(origin_x + pts[0].0), px(origin_y + pts[0].1)));
+                for &(x, y) in &pts[1..] {
+                    builder.line_to(point(px(origin_x + x), px(origin_y + y)));
+                }
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            };
 
         // Paint hovered slot highlight first so the sliding accent indicator glides over it cleanly.
         if let Some(hovered) = self.hovered_index {
@@ -287,21 +288,16 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
         .bg(track_bg)
         .relative()
         .overflow_hidden()
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(SkewIndicator {
-                    id: indicator_id.into(),
-                    count,
-                    animated_index,
-                    left_offset,
-                    right_offset,
-                    color: highlight,
-                    hovered_index,
-                    hover_color: hover_highlight,
-                }),
-        )
+        .child(div().absolute().inset_0().child(SkewIndicator {
+            id: indicator_id.into(),
+            count,
+            animated_index,
+            left_offset,
+            right_offset,
+            color: highlight,
+            hovered_index,
+            hover_color: hover_highlight,
+        }))
         .child(
             div()
                 .relative()
@@ -325,9 +321,7 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
                         .justify_center()
                         .cursor_pointer()
                         .text_sm()
-                        .when(is_selected, |this| {
-                            this.text_color(active_fg)
-                        })
+                        .when(is_selected, |this| this.text_color(active_fg))
                         .when(!is_selected, |this| {
                             this.text_color(inactive_fg)
                                 .hover(move |this| this.text_color(hover_fg))
@@ -347,7 +341,9 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
                             }
                         })
                         .when_some(tooltip, |this, text| {
-                            this.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                            this.tooltip(move |window, cx| {
+                                Tooltip::new(text.clone()).build(window, cx)
+                            })
                         })
                         .on_click(move |_, window, cx| on_change(value, window, cx))
                         .child(option.label)
@@ -366,17 +362,16 @@ mod tests {
         assert!(pts.len() >= 10);
         // Right edge at y=0 should be section_w + 4 = 44.0, and at y=30 should be section_w - 4 = 36.0.
         let top_right = pts.iter().find(|&&(_, y)| y < 0.01).unwrap().0;
-        let bot_right = pts.iter().find(|&&(_, y)| (y - 30.0).abs() < 0.01).unwrap().0;
+        let bot_right = pts
+            .iter()
+            .find(|&&(_, y)| (y - 30.0).abs() < 0.01)
+            .unwrap()
+            .0;
         assert!((top_right - 44.0).abs() < 0.01, "top_right={top_right}");
         assert!((bot_right - 36.0).abs() < 0.01, "bot_right={bot_right}");
 
         // Left edge at y=0 is inset by radius (8.0) and reaches 0.0 in the middle (y=15).
-        let top_left = pts
-            .iter()
-            .rev()
-            .find(|&&(_, y)| y < 0.01)
-            .unwrap()
-            .0;
+        let top_left = pts.iter().rev().find(|&&(_, y)| y < 0.01).unwrap().0;
         let mid_left = pts
             .iter()
             .rev()
@@ -391,7 +386,11 @@ mod tests {
     fn middle_option_has_parallel_slanted_edges() {
         let pts = compute_skew_indicator_points(120.0, 30.0, 3, 1.0, 0.0, 0.0, 8.0, 8.0);
         let top_right = pts.iter().find(|&&(_, y)| y < 0.01).unwrap().0;
-        let bot_right = pts.iter().find(|&&(_, y)| (y - 30.0).abs() < 0.01).unwrap().0;
+        let bot_right = pts
+            .iter()
+            .find(|&&(_, y)| (y - 30.0).abs() < 0.01)
+            .unwrap()
+            .0;
         let top_left = pts.iter().rev().find(|&&(_, y)| y < 0.01).unwrap().0;
         let bot_left = pts
             .iter()
@@ -409,11 +408,7 @@ mod tests {
     fn last_option_slants_left_edge_and_rounds_right_corners() {
         let pts = compute_skew_indicator_points(120.0, 30.0, 3, 2.0, 0.0, 4.0, 8.0, 8.0);
         let top_right = pts.iter().find(|&&(_, y)| y < 0.01).unwrap().0;
-        let mid_right = pts
-            .iter()
-            .find(|&&(_, y)| (y - 8.0).abs() < 0.1)
-            .unwrap()
-            .0;
+        let mid_right = pts.iter().find(|&&(_, y)| (y - 8.0).abs() < 0.1).unwrap().0;
         let top_left = pts.iter().rev().find(|&&(_, y)| y < 0.01).unwrap().0;
         let bot_left = pts
             .iter()

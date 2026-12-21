@@ -409,7 +409,7 @@ fn command(root: &Path, platform: &PlatformSpec, executable: &Path) -> Command {
     } else {
         root.join(executable)
     };
-    let mut command = Command::new(executable);
+    let mut command = crate::locate::command_for_executable(&root, platform.platform, &executable);
     let mut paths = vec![root.join("bin"), root.join("libexec"), root.join("lib")];
     if platform.platform == Platform::WindowsX64 {
         paths.insert(0, root.join("python"));
@@ -420,27 +420,37 @@ fn command(root: &Path, platform: &PlatformSpec, executable: &Path) -> Command {
     if let Ok(path) = std::env::join_paths(paths) {
         command.env("PATH", path);
     }
-    let mut libs: Vec<_> = platform
-        .lib_dirs
-        .iter()
-        .map(|directory| root.join(directory))
-        .collect();
-    if let Some(existing) = std::env::var_os(&platform.lib_env) {
-        libs.extend(std::env::split_paths(&existing));
-    }
-    if let Ok(value) = std::env::join_paths(libs) {
-        command.env(&platform.lib_env, value);
+    if crate::locate::ld_linux_path(&root, platform.platform).is_none() {
+        let mut libs: Vec<_> = platform
+            .lib_dirs
+            .iter()
+            .map(|directory| root.join(directory))
+            .collect();
+        if let Some(existing) = std::env::var_os(&platform.lib_env) {
+            libs.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(value) = std::env::join_paths(libs) {
+            command.env(&platform.lib_env, value);
+        }
     }
     command
         .env("VERILATOR_ROOT", root.join("share/verilator"))
         .env("YOSYS_DATDIR", root.join("share/yosys"));
-    if platform.platform == Platform::WindowsX64 {
-        command.env("PYTHONHOME", root.join("python"));
-        command.env("LIBPYTHON_LOC", root.join("python/python311.dll"));
-    } else {
-        command
-            .env("PYTHONHOME", &root)
-            .env("LIBPYTHON_LOC", root.join("lib/libpython3.11.so"));
+    match platform.platform {
+        Platform::WindowsX64 => {
+            command.env("PYTHONHOME", root.join("python"));
+            command.env("LIBPYTHON_LOC", root.join("python/python311.dll"));
+        }
+        Platform::DarwinArm64 => {
+            command
+                .env("PYTHONHOME", &root)
+                .env("LIBPYTHON_LOC", root.join("lib/libpython3.11.dylib"));
+        }
+        Platform::LinuxX64 | Platform::LinuxArm64 => {
+            command
+                .env("PYTHONHOME", &root)
+                .env("LIBPYTHON_LOC", root.join("lib/libpython3.11.so"));
+        }
     }
     command
 }

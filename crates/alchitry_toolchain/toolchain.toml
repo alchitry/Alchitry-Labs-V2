@@ -168,8 +168,8 @@ size = 15869431
 [profiles.sim]
 budget_mb = { "linux-x64" = 350, "linux-arm64" = 350, "darwin-arm64" = 400, "windows-x64" = 500 }
 keep_globs = [
-  "bin/iverilog*", "bin/vvp*", "bin/ivl*", "bin/verilator_bin*", "bin/fst2vcd*",
-  "libexec/iverilog*", "libexec/vvp*", "libexec/ivl*", "libexec/verilator_bin*", "libexec/fst2vcd*",
+  "bin/iverilog*", "bin/vvp*", "bin/ivl*", "bin/verilator_bin*", "bin/fst2vcd*", "bin/tabbypy3",
+  "libexec/iverilog*", "libexec/vvp*", "libexec/ivl*", "libexec/verilator_bin*", "libexec/fst2vcd*", "libexec/realpath",
   "lib/ivl/**", "lib/libvvp*", "share/iverilog/**", "share/verilator/**",
   "lib/ld-linux*", "share/verilator/include/**", "share/verilator/include/verilated.mk",
   "libexec/python3.11*", "bin/python3.11*", "lib/python3.11/**",
@@ -193,6 +193,7 @@ budget_mb = { "linux-x64" = 450, "linux-arm64" = 450, "darwin-arm64" = 450, "win
 keep_globs = [
   "bin/yosys*", "libexec/yosys*", "bin/nextpnr-ice40*", "libexec/nextpnr-ice40*",
   "bin/icepack*", "libexec/icepack*", "bin/icetime*", "libexec/icetime*",
+  "libexec/realpath", "lib/ld-linux*",
   "lib/python3.11/**", "share/yosys/ice40/**", "share/yosys/include/**", "share/yosys/*.v",
   "share/yosys/plugins/slang.*", "share/icebox/chipdb-8k.txt", "share/icebox/timings_hx8k.txt"
 ]
@@ -200,7 +201,7 @@ keep_globs = [
 [profiles.artix7]
 budget_mb = { "linux-x64" = 500, "linux-arm64" = 500, "darwin-arm64" = 500, "windows-x64" = 500 }
 keep_globs = [
-  "bin/yosys*", "libexec/yosys*", "share/yosys/xilinx/**",
+  "bin/yosys*", "libexec/yosys*", "libexec/realpath", "lib/ld-linux*", "share/yosys/xilinx/**",
   "lib/python3.11/**", "share/yosys/include/**", "share/yosys/*.v", "share/yosys/plugins/slang.*",
   "include/**"
 ]

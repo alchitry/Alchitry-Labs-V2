@@ -163,7 +163,11 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
         window.click("settings-section-open-source", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-cu-open-source-build").is_none());
-        assert!(window.try_find("settings-au-pt-open-source-build").is_none());
+        assert!(
+            window
+                .try_find("settings-au-pt-open-source-build")
+                .is_none()
+        );
         window.click("settings-section-stale-build", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-stale-build-ask").is_some());
@@ -984,9 +988,17 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
         // Configure Editor Text Size to 16 px.
         window.click("settings-section-editor-text-size", cx);
         window.render_frame(cx);
-        assert!(window.try_find("settings-editor-font-size-slider").is_some());
+        assert!(
+            window
+                .try_find("settings-editor-font-size-slider")
+                .is_some()
+        );
         assert!(window.try_find("settings-editor-font-size-input").is_some());
-        assert!(window.try_find("settings-editor-font-size-preview").is_some());
+        assert!(
+            window
+                .try_find("settings-editor-font-size-preview")
+                .is_some()
+        );
         window.click(("settings-editor-font-size-preset", 16_usize), cx);
         window.render_frame(cx);
 

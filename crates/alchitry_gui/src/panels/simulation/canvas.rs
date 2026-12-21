@@ -4,10 +4,7 @@ use alchitry_sim::{
     BitState, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix, WaveSignal,
     format_time_ps,
 };
-use gpui_kit::{
-    component::ActiveTheme,
-    *,
-};
+use gpui_kit::{component::ActiveTheme, *};
 
 use crate::ui::waveform_graph::{
     DragPanInteraction, paint_analog_step_segments, paint_time_ruler, paint_vertical_marker,
@@ -93,13 +90,13 @@ impl Element for WaveformCanvas {
         let viewport = self.simulation.borrow().viewport.clone();
         let theme = cx.theme().clone();
         let mono_font = font(theme.mono_font_family.clone());
-        let ruler_bounds = Bounds::new(
-            bounds.origin,
-            size(bounds.size.width, px(RULER_HEIGHT_PX)),
-        );
+        let ruler_bounds = Bounds::new(bounds.origin, size(bounds.size.width, px(RULER_HEIGHT_PX)));
         let body_bounds = Bounds::new(
             point(bounds.origin.x, bounds.origin.y + px(RULER_HEIGHT_PX)),
-            size(bounds.size.width, px((height_px - RULER_HEIGHT_PX).max(0.0))),
+            size(
+                bounds.size.width,
+                px((height_px - RULER_HEIGHT_PX).max(0.0)),
+            ),
         );
 
         // Background
@@ -114,126 +111,134 @@ impl Element for WaveformCanvas {
         ));
 
         // Paint ruler ticks & labels
-        window.with_content_mask(Some(ContentMask { bounds: ruler_bounds }), |window| {
-            paint_ruler(
-                ruler_bounds,
-                &viewport,
-                &mono_font,
-                theme.muted_foreground,
-                theme.border,
-                window,
-                cx,
-            );
-        });
-
-        // Paint body rows & waveforms clipped cleanly below ruler
-        window.with_content_mask(Some(ContentMask { bounds: body_bounds }), |window| {
-            let body_h = f32::from(body_bounds.size.height);
-            let first_visible = (self.scroll_y / ROW_HEIGHT_PX).floor().max(0.0) as usize;
-            let visible_count = (body_h / ROW_HEIGHT_PX).ceil() as usize + 2;
-            let last_visible = (first_visible + visible_count).min(self.rows.len());
-
-            // 1. Row zebra striping & selected row highlight
-            for (row_idx, row) in self
-                .rows
-                .iter()
-                .enumerate()
-                .take(last_visible)
-                .skip(first_visible)
-            {
-                let row_y =
-                    f32::from(body_bounds.origin.y) + row_idx as f32 * ROW_HEIGHT_PX - self.scroll_y;
-                let row_bounds = Bounds::new(
-                    point(body_bounds.origin.x, px(row_y)),
-                    size(body_bounds.size.width, px(ROW_HEIGHT_PX)),
-                );
-                match row {
-                    VisibleRow::GroupHeader { .. } => {
-                        window.paint_quad(fill(row_bounds, theme.muted.alpha(0.32)));
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(body_bounds.origin.x, px(row_y + ROW_HEIGHT_PX - 1.0)),
-                                size(body_bounds.size.width, px(1.0)),
-                            ),
-                            theme.border.alpha(0.45),
-                        ));
-                    }
-                    VisibleRow::Signal { signal, .. } => {
-                        let is_selected = viewport
-                            .selected_signal_id
-                            .as_deref()
-                            == Some(signal.id.as_str());
-                        if is_selected {
-                            window.paint_quad(fill(row_bounds, theme.primary.alpha(0.10)));
-                        } else if row_idx % 2 == 1 {
-                            window.paint_quad(fill(row_bounds, theme.muted.alpha(0.16)));
-                        }
-                    }
-                }
-            }
-
-            // 2. Subtle clock rising-edge vertical gridlines
-            paint_clock_gridlines(
-                body_bounds,
-                &viewport,
-                &self.wave.clock_rising_edges_ps,
-                theme.border.alpha(0.28),
-                window,
-            );
-
-            // 3. Delta span band between cursor A and ref cursor B
-            if let (Some(a), Some(b)) = (viewport.cursor_ps, viewport.ref_cursor_ps) {
-                let x_a = viewport.time_to_x(a as f64, width_px);
-                let x_b = viewport.time_to_x(b as f64, width_px);
-                let left = x_a.min(x_b).clamp(0.0, width_px);
-                let right = x_a.max(x_b).clamp(0.0, width_px);
-                if right > left {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(body_bounds.origin.x + px(left), body_bounds.origin.y),
-                            size(px(right - left), body_bounds.size.height),
-                        ),
-                        theme.info.alpha(0.10),
-                    ));
-                }
-            }
-
-            // 4. Signal traces
-            for (row_idx, row) in self
-                .rows
-                .iter()
-                .enumerate()
-                .take(last_visible)
-                .skip(first_visible)
-            {
-                let VisibleRow::Signal { signal, radix, .. } = row else {
-                    continue;
-                };
-                let row_y =
-                    f32::from(body_bounds.origin.y) + row_idx as f32 * ROW_HEIGHT_PX - self.scroll_y;
-                let row_bounds = Bounds::new(
-                    point(body_bounds.origin.x, px(row_y)),
-                    size(body_bounds.size.width, px(ROW_HEIGHT_PX)),
-                );
-                let base_color = signal_color(signal, &theme);
-                let stroke_color = if signal.is_static && !signal.is_clock {
-                    base_color.alpha(0.58)
-                } else {
-                    base_color
-                };
-                paint_signal_row(
-                    row_bounds,
-                    signal,
-                    *radix,
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: ruler_bounds,
+            }),
+            |window| {
+                paint_ruler(
+                    ruler_bounds,
                     &viewport,
-                    stroke_color,
                     &mono_font,
-                    &theme,
+                    theme.muted_foreground,
+                    theme.border,
                     window,
                     cx,
                 );
-            }
-        });
+            },
+        );
+
+        // Paint body rows & waveforms clipped cleanly below ruler
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: body_bounds,
+            }),
+            |window| {
+                let body_h = f32::from(body_bounds.size.height);
+                let first_visible = (self.scroll_y / ROW_HEIGHT_PX).floor().max(0.0) as usize;
+                let visible_count = (body_h / ROW_HEIGHT_PX).ceil() as usize + 2;
+                let last_visible = (first_visible + visible_count).min(self.rows.len());
+
+                // 1. Row zebra striping & selected row highlight
+                for (row_idx, row) in self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .take(last_visible)
+                    .skip(first_visible)
+                {
+                    let row_y = f32::from(body_bounds.origin.y) + row_idx as f32 * ROW_HEIGHT_PX
+                        - self.scroll_y;
+                    let row_bounds = Bounds::new(
+                        point(body_bounds.origin.x, px(row_y)),
+                        size(body_bounds.size.width, px(ROW_HEIGHT_PX)),
+                    );
+                    match row {
+                        VisibleRow::GroupHeader { .. } => {
+                            window.paint_quad(fill(row_bounds, theme.muted.alpha(0.32)));
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(body_bounds.origin.x, px(row_y + ROW_HEIGHT_PX - 1.0)),
+                                    size(body_bounds.size.width, px(1.0)),
+                                ),
+                                theme.border.alpha(0.45),
+                            ));
+                        }
+                        VisibleRow::Signal { signal, .. } => {
+                            let is_selected =
+                                viewport.selected_signal_id.as_deref() == Some(signal.id.as_str());
+                            if is_selected {
+                                window.paint_quad(fill(row_bounds, theme.primary.alpha(0.10)));
+                            } else if row_idx % 2 == 1 {
+                                window.paint_quad(fill(row_bounds, theme.muted.alpha(0.16)));
+                            }
+                        }
+                    }
+                }
+
+                // 2. Subtle clock rising-edge vertical gridlines
+                paint_clock_gridlines(
+                    body_bounds,
+                    &viewport,
+                    &self.wave.clock_rising_edges_ps,
+                    theme.border.alpha(0.28),
+                    window,
+                );
+
+                // 3. Delta span band between cursor A and ref cursor B
+                if let (Some(a), Some(b)) = (viewport.cursor_ps, viewport.ref_cursor_ps) {
+                    let x_a = viewport.time_to_x(a as f64, width_px);
+                    let x_b = viewport.time_to_x(b as f64, width_px);
+                    let left = x_a.min(x_b).clamp(0.0, width_px);
+                    let right = x_a.max(x_b).clamp(0.0, width_px);
+                    if right > left {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(body_bounds.origin.x + px(left), body_bounds.origin.y),
+                                size(px(right - left), body_bounds.size.height),
+                            ),
+                            theme.info.alpha(0.10),
+                        ));
+                    }
+                }
+
+                // 4. Signal traces
+                for (row_idx, row) in self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .take(last_visible)
+                    .skip(first_visible)
+                {
+                    let VisibleRow::Signal { signal, radix, .. } = row else {
+                        continue;
+                    };
+                    let row_y = f32::from(body_bounds.origin.y) + row_idx as f32 * ROW_HEIGHT_PX
+                        - self.scroll_y;
+                    let row_bounds = Bounds::new(
+                        point(body_bounds.origin.x, px(row_y)),
+                        size(body_bounds.size.width, px(ROW_HEIGHT_PX)),
+                    );
+                    let base_color = signal_color(signal, &theme);
+                    let stroke_color = if signal.is_static && !signal.is_clock {
+                        base_color.alpha(0.58)
+                    } else {
+                        base_color
+                    };
+                    paint_signal_row(
+                        row_bounds,
+                        signal,
+                        *radix,
+                        &viewport,
+                        stroke_color,
+                        &mono_font,
+                        &theme,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
 
         // 5. Full-height overlays (failure marker, hover crosshair, ref cursor B, primary cursor A)
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -260,7 +265,10 @@ impl Element for WaveformCanvas {
                 if x >= 0.0 && x <= width_px {
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(bounds.origin.x + px(x), bounds.origin.y + px(RULER_HEIGHT_PX)),
+                            point(
+                                bounds.origin.x + px(x),
+                                bounds.origin.y + px(RULER_HEIGHT_PX),
+                            ),
                             size(px(1.0), px((height_px - RULER_HEIGHT_PX).max(0.0))),
                         ),
                         theme.foreground.alpha(0.22),
@@ -618,27 +626,10 @@ fn paint_signal_row(
             window,
         );
     } else if radix == ValueRadix::Analog {
-        paint_analog_trace(
-            row_bounds,
-            signal,
-            slice,
-            viewport,
-            color,
-            theme,
-            window,
-        );
+        paint_analog_trace(row_bounds, signal, slice, viewport, color, theme, window);
     } else {
         paint_bus_trace(
-            row_bounds,
-            signal,
-            slice,
-            radix,
-            viewport,
-            color,
-            mono_font,
-            theme,
-            window,
-            cx,
+            row_bounds, signal, slice, radix, viewport, color, mono_font, theme, window, cx,
         );
     }
     let _ = width_px;

@@ -235,7 +235,11 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
                     .unwrap();
                 }
             }
-            writeln!(sv, "                    end else if ({sel_expr} === 1'bx) begin").unwrap();
+            writeln!(
+                sv,
+                "                    end else if ({sel_expr} === 1'bx) begin"
+            )
+            .unwrap();
             for (seg, seg_slot) in io.segments.iter().enumerate() {
                 if seg_slot.is_some() {
                     let flat = digit * 8 + seg;

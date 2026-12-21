@@ -398,7 +398,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let panels = self.board_simulations.drain(..).collect::<Vec<_>>();
+        let panels = std::mem::take(&mut self.board_simulations);
         if panels.is_empty() {
             return;
         }
@@ -966,11 +966,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(crate) fn open_register_interface(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_register_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_closed_editor_panels(cx);
         if let Some(panel) = self.register_interfaces.first().cloned() {
             self.dock_area.update(cx, |area, cx| {

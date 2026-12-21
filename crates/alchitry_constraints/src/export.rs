@@ -449,10 +449,7 @@ mod tests {
             selectors: vec![Selector::Member("bit".to_owned())],
         };
         struct_constraints.pins[0].resolved_port = Some("flag".to_owned());
-        assert_eq!(
-            to_pcf(&struct_constraints, &scalar_top),
-            "set_io flag M1\n"
-        );
+        assert_eq!(to_pcf(&struct_constraints, &scalar_top), "set_io flag M1\n");
         assert!(
             to_xdc(&struct_constraints, &scalar_top, 2)
                 .contains("set_property PACKAGE_PIN {M1} [get_ports {flag}]")

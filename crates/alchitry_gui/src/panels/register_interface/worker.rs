@@ -16,9 +16,17 @@ use super::protocol::{group_contiguous_ranges, read_register, read_registers, wr
 
 #[derive(Debug)]
 pub(super) enum RegisterCommand {
-    Read { address: u32 },
-    Write { address: u32, value: i32 },
-    UpdateWatch { addresses: Vec<u32>, collecting: bool },
+    Read {
+        address: u32,
+    },
+    Write {
+        address: u32,
+        value: i32,
+    },
+    UpdateWatch {
+        addresses: Vec<u32>,
+        collecting: bool,
+    },
     ResetTime,
 }
 

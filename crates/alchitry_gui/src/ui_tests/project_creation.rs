@@ -366,7 +366,11 @@ fn module_testbench_creation_uses_the_module_name_and_generated_template(cx: &mu
             );
         }
         window.click("application-menu", cx);
-        assert!(window.try_find_by_label("New SystemVerilog Testbench").is_some());
+        assert!(
+            window
+                .try_find_by_label("New SystemVerilog Testbench")
+                .is_some()
+        );
     })
     .unwrap();
 }

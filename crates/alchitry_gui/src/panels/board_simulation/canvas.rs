@@ -497,7 +497,16 @@ fn paint_seven_seg(
 
     // Paint soft outer red glow stroke first, then sharp filled segment on top.
     let glow_px = (glow_width_svg * sx).max(1.2);
-    if let Ok(glow_path) = build_segment_path(PathBuilder::stroke(px(glow_px)), ops, dx, dy, ox, oy, sx, sy) {
+    if let Ok(glow_path) = build_segment_path(
+        PathBuilder::stroke(px(glow_px)),
+        ops,
+        dx,
+        dy,
+        ox,
+        oy,
+        sx,
+        sy,
+    ) {
         window.paint_path(glow_path, color.alpha(alpha * 0.30));
     }
     if let Ok(fill_path) = build_segment_path(PathBuilder::fill(), ops, dx, dy, ox, oy, sx, sy) {
@@ -556,7 +565,10 @@ fn paint_button_overlay(
     let cy = oy + button.press_cy * sy;
     let rx = button.press_r * sx;
     let ry = button.press_r * sy;
-    let circle_bounds = Bounds::new(point(px(cx - rx), px(cy - ry)), size(px(rx * 2.0), px(ry * 2.0)));
+    let circle_bounds = Bounds::new(
+        point(px(cx - rx), px(cy - ry)),
+        size(px(rx * 2.0), px(ry * 2.0)),
+    );
     let radius = px(rx.min(ry));
 
     if pressed {

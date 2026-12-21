@@ -79,27 +79,12 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
     .unwrap();
     let constraint =
         create_project_file(&alp, "constraints/new_pins.acf", NewFileKind::Acf, "\n").unwrap();
-    let xdc = create_project_file(
-        &alp,
-        "constraints/board.xdc",
-        NewFileKind::Xdc,
-        "# xdc\n",
-    )
-    .unwrap();
-    let pcf = create_project_file(
-        &alp,
-        "constraints/board.pcf",
-        NewFileKind::Pcf,
-        "# pcf\n",
-    )
-    .unwrap();
-    let sdc = create_project_file(
-        &alp,
-        "constraints/timing.sdc",
-        NewFileKind::Sdc,
-        "# sdc\n",
-    )
-    .unwrap();
+    let xdc =
+        create_project_file(&alp, "constraints/board.xdc", NewFileKind::Xdc, "# xdc\n").unwrap();
+    let pcf =
+        create_project_file(&alp, "constraints/board.pcf", NewFileKind::Pcf, "# pcf\n").unwrap();
+    let sdc =
+        create_project_file(&alp, "constraints/timing.sdc", NewFileKind::Sdc, "# sdc\n").unwrap();
     let testbench =
         create_project_file(&alp, "tests/new_test.py", NewFileKind::PythonTest, "\n").unwrap();
     let sv_testbench = create_project_file(

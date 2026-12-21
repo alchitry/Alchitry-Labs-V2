@@ -300,10 +300,7 @@ impl Element for RealtimeGraphCanvas {
             size(bounds.size.width, px(GRAPH_RULER_HEIGHT_PX)),
         );
         let plot_bounds = Bounds::new(
-            point(
-                bounds.origin.x,
-                bounds.origin.y + px(GRAPH_RULER_HEIGHT_PX),
-            ),
+            point(bounds.origin.x, bounds.origin.y + px(GRAPH_RULER_HEIGHT_PX)),
             size(
                 bounds.size.width,
                 px((height_px - GRAPH_RULER_HEIGHT_PX).max(0.0)),
@@ -349,23 +346,28 @@ impl Element for RealtimeGraphCanvas {
         let view_end = x_offset + visible_span;
 
         // Paint shared time ruler
-        window.with_content_mask(Some(ContentMask { bounds: ruler_bounds }), |window| {
-            let step = pick_nice_step(visible_span, width_px, 110.0);
-            paint_time_ruler(
-                ruler_bounds,
-                x_offset,
-                view_end,
-                step,
-                GRAPH_RULER_HEIGHT_PX,
-                true,
-                &mono_font,
-                theme.muted_foreground,
-                theme.border,
-                format_time_seconds,
-                window,
-                cx,
-            );
-        });
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: ruler_bounds,
+            }),
+            |window| {
+                let step = pick_nice_step(visible_span, width_px, 110.0);
+                paint_time_ruler(
+                    ruler_bounds,
+                    x_offset,
+                    view_end,
+                    step,
+                    GRAPH_RULER_HEIGHT_PX,
+                    true,
+                    &mono_font,
+                    theme.muted_foreground,
+                    theme.border,
+                    format_time_seconds,
+                    window,
+                    cx,
+                );
+            },
+        );
 
         let origin_x = f32::from(plot_bounds.origin.x);
         let y_top = f32::from(plot_bounds.origin.y) + GRAPH_VERTICAL_PAD_PX;
@@ -373,18 +375,23 @@ impl Element for RealtimeGraphCanvas {
             f32::from(plot_bounds.origin.y + plot_bounds.size.height) - GRAPH_VERTICAL_PAD_PX;
 
         // Subtle horizontal reference gridlines
-        window.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |window| {
-            let y_mid = (y_top + y_bot) * 0.5;
-            for y in [y_top, y_mid, y_bot] {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(plot_bounds.origin.x, px(y)),
-                        size(plot_bounds.size.width, px(1.0)),
-                    ),
-                    theme.border.alpha(0.25),
-                ));
-            }
-        });
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: plot_bounds,
+            }),
+            |window| {
+                let y_mid = (y_top + y_bot) * 0.5;
+                for y in [y_top, y_mid, y_bot] {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(plot_bounds.origin.x, px(y)),
+                            size(plot_bounds.size.width, px(1.0)),
+                        ),
+                        theme.border.alpha(0.25),
+                    ));
+                }
+            },
+        );
 
         if !data.is_empty() && y_bot > y_top {
             let first_idx = data.index_at_or_after(x_offset).saturating_sub(1);
@@ -409,83 +416,88 @@ impl Element for RealtimeGraphCanvas {
                 }
                 drop(link_ref);
 
-                window.with_content_mask(Some(ContentMask { bounds: plot_bounds }), |window| {
-                    paint_analog_polyline(
-                        origin_x,
-                        y_top,
-                        y_bot,
-                        min_v,
-                        max_v,
-                        &screen_points,
-                        theme.primary,
-                        1.8,
-                        0.12,
-                        window,
-                    );
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: plot_bounds,
+                    }),
+                    |window| {
+                        paint_analog_polyline(
+                            origin_x,
+                            y_top,
+                            y_bot,
+                            min_v,
+                            max_v,
+                            &screen_points,
+                            theme.primary,
+                            1.8,
+                            0.12,
+                            window,
+                        );
 
-                    // Paint Y-axis min/max annotations in the left corner
-                    let max_raw = points[first_idx..=last_idx]
-                        .iter()
-                        .max_by(|a, b| {
-                            raw_to_f64(a.raw_value, self.fractional_bits, self.signed)
-                                .total_cmp(&raw_to_f64(
-                                    b.raw_value,
-                                    self.fractional_bits,
-                                    self.signed,
-                                ))
-                        })
-                        .map(|p| p.raw_value);
-                    let min_raw = points[first_idx..=last_idx]
-                        .iter()
-                        .min_by(|a, b| {
-                            raw_to_f64(a.raw_value, self.fractional_bits, self.signed)
-                                .total_cmp(&raw_to_f64(
-                                    b.raw_value,
-                                    self.fractional_bits,
-                                    self.signed,
-                                ))
-                        })
-                        .map(|p| p.raw_value);
-                    let include_prefix = self.radix != Radix::Decimal;
-                    if let Some(raw) = max_raw {
-                        let text = format_value(
-                            raw,
-                            self.fractional_bits,
-                            self.signed,
-                            self.radix,
-                            include_prefix,
-                        );
-                        paint_axis_label(
-                            point(plot_bounds.origin.x + px(6.0), px(y_top - 6.0)),
-                            text,
-                            &mono_font,
-                            theme.muted_foreground,
-                            theme.background.alpha(0.75),
-                            window,
-                            cx,
-                        );
-                    }
-                    if let Some(raw) = min_raw
-                        && (max_v - min_v).abs() > f64::EPSILON
-                    {
-                        let text = format_value(
-                            raw,
-                            self.fractional_bits,
-                            self.signed,
-                            self.radix,
-                            include_prefix,
-                        );
-                        paint_axis_label(
-                            point(plot_bounds.origin.x + px(6.0), px(y_bot - 10.0)),
-                            text,
-                            &mono_font,
-                            theme.muted_foreground,
-                            theme.background.alpha(0.75),
-                            window,
-                            cx,
-                        );
-                    }
-                });
+                        // Paint Y-axis min/max annotations in the left corner
+                        let max_raw = points[first_idx..=last_idx]
+                            .iter()
+                            .max_by(|a, b| {
+                                raw_to_f64(a.raw_value, self.fractional_bits, self.signed)
+                                    .total_cmp(&raw_to_f64(
+                                        b.raw_value,
+                                        self.fractional_bits,
+                                        self.signed,
+                                    ))
+                            })
+                            .map(|p| p.raw_value);
+                        let min_raw = points[first_idx..=last_idx]
+                            .iter()
+                            .min_by(|a, b| {
+                                raw_to_f64(a.raw_value, self.fractional_bits, self.signed)
+                                    .total_cmp(&raw_to_f64(
+                                        b.raw_value,
+                                        self.fractional_bits,
+                                        self.signed,
+                                    ))
+                            })
+                            .map(|p| p.raw_value);
+                        let include_prefix = self.radix != Radix::Decimal;
+                        if let Some(raw) = max_raw {
+                            let text = format_value(
+                                raw,
+                                self.fractional_bits,
+                                self.signed,
+                                self.radix,
+                                include_prefix,
+                            );
+                            paint_axis_label(
+                                point(plot_bounds.origin.x + px(6.0), px(y_top - 6.0)),
+                                text,
+                                &mono_font,
+                                theme.muted_foreground,
+                                theme.background.alpha(0.75),
+                                window,
+                                cx,
+                            );
+                        }
+                        if let Some(raw) = min_raw
+                            && (max_v - min_v).abs() > f64::EPSILON
+                        {
+                            let text = format_value(
+                                raw,
+                                self.fractional_bits,
+                                self.signed,
+                                self.radix,
+                                include_prefix,
+                            );
+                            paint_axis_label(
+                                point(plot_bounds.origin.x + px(6.0), px(y_bot - 10.0)),
+                                text,
+                                &mono_font,
+                                theme.muted_foreground,
+                                theme.background.alpha(0.75),
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                );
 
                 // Hover cursor line + nearest point dot + tooltip pill
                 if let Some(cx_px) = cursor_x

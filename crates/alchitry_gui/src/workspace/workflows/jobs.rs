@@ -9,9 +9,7 @@ use alchitry_sim::Simulator;
 use crate::{
     panels::simulation::SimulationRunState,
     services::{
-        jobs::{
-            JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget, SimulationJobConfig,
-        },
+        jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget, SimulationJobConfig},
         settings::StaleBuildBehavior,
     },
     ui::{StaleBuildChoice, StaleBuildPrompt},
@@ -175,7 +173,11 @@ impl WorkspaceShell {
                 };
                 let library = shell.settings_store.settings().component_library();
                 let title = config.status_title();
-                shell.shared.simulation.borrow_mut().begin_run(config.clone());
+                shell
+                    .shared
+                    .simulation
+                    .borrow_mut()
+                    .begin_run(config.clone());
                 shell.open_simulation_panel(window, cx);
                 shell.active_job_is_simulation = true;
                 shell.launch_job(

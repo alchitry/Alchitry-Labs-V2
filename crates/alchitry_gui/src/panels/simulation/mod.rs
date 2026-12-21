@@ -1,6 +1,8 @@
 mod canvas;
 pub(crate) mod state;
 
+#[cfg(not(test))]
+use std::thread;
 use std::{
     cell::Cell,
     cell::RefCell,
@@ -10,8 +12,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-#[cfg(not(test))]
-use std::thread;
 
 use alchitry_sim::{
     NameMap, SignalRole, Simulator, TestStatus, ValueRadix, WaveformLoadOptions, format_time_ps,
@@ -473,13 +473,7 @@ impl SimulationPanel {
         });
     }
 
-    fn open_source_location(
-        &self,
-        path: PathBuf,
-        line: u32,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn open_source_location(&self, path: PathBuf, line: u32, window: &mut Window, cx: &mut App) {
         self.defer_shell(window, cx, move |shell, window, cx| {
             shell.open_file_path_at_line(&path, line, window, cx);
         });
@@ -672,51 +666,55 @@ impl SimulationPanel {
                             },
                         )))
                     })
-                    .child(
-                        small_btn("sim-panel-simulator", sim_label).dropdown_menu({
-                            let view = view.clone();
-                            move |menu, window, _cx| {
-                                menu.item(
-                                    PopupMenuItem::new("Auto (Icarus default)")
-                                        .checked(preferred_sim.is_none())
-                                        .on_click(window.listener_for(&view, |this, _, _, cx| {
-                                            this.shared.simulation.borrow_mut().preferred_simulator =
-                                                None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Icarus Verilog")
-                                        .checked(preferred_sim == Some(Simulator::Icarus))
-                                        .on_click(window.listener_for(&view, |this, _, _, cx| {
-                                            this.shared.simulation.borrow_mut().preferred_simulator =
-                                                Some(Simulator::Icarus);
-                                            cx.notify();
-                                        })),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Verilator")
-                                        .checked(preferred_sim == Some(Simulator::Verilator))
-                                        .on_click(window.listener_for(&view, |this, _, _, cx| {
-                                            this.shared.simulation.borrow_mut().preferred_simulator =
-                                                Some(Simulator::Verilator);
-                                            cx.notify();
-                                        })),
-                                )
-                            }
-                        }),
-                    )
+                    .child(small_btn("sim-panel-simulator", sim_label).dropdown_menu({
+                        let view = view.clone();
+                        move |menu, window, _cx| {
+                            menu.item(
+                                PopupMenuItem::new("Auto (Icarus default)")
+                                    .checked(preferred_sim.is_none())
+                                    .on_click(window.listener_for(&view, |this, _, _, cx| {
+                                        this.shared.simulation.borrow_mut().preferred_simulator =
+                                            None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .item(
+                                PopupMenuItem::new("Icarus Verilog")
+                                    .checked(preferred_sim == Some(Simulator::Icarus))
+                                    .on_click(window.listener_for(&view, |this, _, _, cx| {
+                                        this.shared.simulation.borrow_mut().preferred_simulator =
+                                            Some(Simulator::Icarus);
+                                        cx.notify();
+                                    })),
+                            )
+                            .item(
+                                PopupMenuItem::new("Verilator")
+                                    .checked(preferred_sim == Some(Simulator::Verilator))
+                                    .on_click(window.listener_for(&view, |this, _, _, cx| {
+                                        this.shared.simulation.borrow_mut().preferred_simulator =
+                                            Some(Simulator::Verilator);
+                                        cx.notify();
+                                    })),
+                            )
+                        }
+                    }))
                     .when(test_count > 1, |this| {
                         this.child(
                             chip(
                                 "sim-toggle-test-list",
-                                if test_list_visible { "Tests ▾" } else { "Tests ▸" },
+                                if test_list_visible {
+                                    "Tests ▾"
+                                } else {
+                                    "Tests ▸"
+                                },
                                 test_list_visible,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_test_list = Some(!test_list_visible);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.show_test_list = Some(!test_list_visible);
+                                    cx.notify();
+                                },
+                            )),
                         )
                     })
                     .child(status_summary),
@@ -738,15 +736,19 @@ impl SimulationPanel {
                                         SignalScopeFilter::Ports.label(),
                                         scope_filter == SignalScopeFilter::Ports,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let mut sim = this.shared.simulation.borrow_mut();
-                                        let wave = sim.selected_waveform().cloned();
-                                        sim.viewport
-                                            .set_scope_filter(SignalScopeFilter::Ports, wave.as_deref());
-                                        this.signal_scroll_y = 0.0;
-                                        drop(sim);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let mut sim = this.shared.simulation.borrow_mut();
+                                            let wave = sim.selected_waveform().cloned();
+                                            sim.viewport.set_scope_filter(
+                                                SignalScopeFilter::Ports,
+                                                wave.as_deref(),
+                                            );
+                                            this.signal_scroll_y = 0.0;
+                                            drop(sim);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     chip(
@@ -754,17 +756,19 @@ impl SimulationPanel {
                                         SignalScopeFilter::WithInternal.label(),
                                         scope_filter == SignalScopeFilter::WithInternal,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let mut sim = this.shared.simulation.borrow_mut();
-                                        let wave = sim.selected_waveform().cloned();
-                                        sim.viewport.set_scope_filter(
-                                            SignalScopeFilter::WithInternal,
-                                            wave.as_deref(),
-                                        );
-                                        this.signal_scroll_y = 0.0;
-                                        drop(sim);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let mut sim = this.shared.simulation.borrow_mut();
+                                            let wave = sim.selected_waveform().cloned();
+                                            sim.viewport.set_scope_filter(
+                                                SignalScopeFilter::WithInternal,
+                                                wave.as_deref(),
+                                            );
+                                            this.signal_scroll_y = 0.0;
+                                            drop(sim);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     chip(
@@ -772,15 +776,19 @@ impl SimulationPanel {
                                         SignalScopeFilter::All.label(),
                                         scope_filter == SignalScopeFilter::All,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let mut sim = this.shared.simulation.borrow_mut();
-                                        let wave = sim.selected_waveform().cloned();
-                                        sim.viewport
-                                            .set_scope_filter(SignalScopeFilter::All, wave.as_deref());
-                                        this.signal_scroll_y = 0.0;
-                                        drop(sim);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            let mut sim = this.shared.simulation.borrow_mut();
+                                            let wave = sim.selected_waveform().cloned();
+                                            sim.viewport.set_scope_filter(
+                                                SignalScopeFilter::All,
+                                                wave.as_deref(),
+                                            );
+                                            this.signal_scroll_y = 0.0;
+                                            drop(sim);
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         )
                         .child(
@@ -908,9 +916,7 @@ impl SimulationPanel {
                                 .child(format!("t {}", format_time_ps(inspect_ps)))
                                 .when_some(delta_label, |this, delta| {
                                     this.child(
-                                        div()
-                                            .text_color(theme.info)
-                                            .child(format!("· {delta}")),
+                                        div().text_color(theme.info).child(format!("· {delta}")),
                                     )
                                 }),
                         )
@@ -1229,9 +1235,7 @@ impl SimulationPanel {
                         .value_at(inspect_ps)
                         .map(|val| val.format(*radix, signal.signed))
                         .unwrap_or_else(|| "—".to_owned());
-                    let value_has_x = signal
-                        .value_at(inspect_ps)
-                        .is_some_and(|val| val.has_x());
+                    let value_has_x = signal.value_at(inspect_ps).is_some_and(|val| val.has_x());
                     let value_color = if value_has_x {
                         theme.danger
                     } else if signal.is_static && !signal.is_clock {
@@ -1261,8 +1265,11 @@ impl SimulationPanel {
                             .bg(row_bg)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.shared.simulation.borrow_mut().viewport.selected_signal_id =
-                                    Some(sig_id.clone());
+                                this.shared
+                                    .simulation
+                                    .borrow_mut()
+                                    .viewport
+                                    .selected_signal_id = Some(sig_id.clone());
                                 cx.notify();
                             }))
                             .context_menu(move |menu, window, _cx| {
@@ -1442,20 +1449,15 @@ impl SimulationPanel {
                     ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .relative()
-                            .top(px(-scroll_y))
-                            .flex()
-                            .flex_col()
-                            .children(signal_row_elements),
-                    ),
+                div().flex_1().min_h_0().relative().overflow_hidden().child(
+                    div()
+                        .w_full()
+                        .relative()
+                        .top(px(-scroll_y))
+                        .flex()
+                        .flex_col()
+                        .children(signal_row_elements),
+                ),
             );
 
         let canvas = WaveformCanvas {
@@ -1864,7 +1866,8 @@ impl SimulationPanel {
                         Some(editor) => {
                             let state = editor.read(cx);
                             let line = state.cursor_position().line as usize;
-                            let menu = default_context_menu(menu, state.context_menu_capabilities());
+                            let menu =
+                                default_context_menu(menu, state.context_menu_capabilities());
                             (menu, Some(line))
                         }
                         None => (menu, None),
@@ -1881,10 +1884,8 @@ impl SimulationPanel {
                             );
                         }
                         if let Some((path, line_num)) = loc {
-                            let file_label = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file");
+                            let file_label =
+                                path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                             menu = menu.menu(
                                 format!("Open {file_label}:{line_num}"),
                                 Box::new(SimOpenConsoleLocation),

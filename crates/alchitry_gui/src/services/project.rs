@@ -8,9 +8,9 @@ use alchitry_diagnostics::Diagnostic;
 #[cfg(test)]
 use alchitry_diagnostics::FileId;
 use alchitry_library::{ComponentLibrary, Template, create_project};
-use alchitry_project::{FileRole, ProjectInfo, Workspace};
 #[cfg(test)]
 use alchitry_project::ProjectFileInfo;
+use alchitry_project::{FileRole, ProjectInfo, Workspace};
 use alchitry_sim::TyChecker;
 
 use super::{analysis::AnalysisController, document::DocumentStore};

@@ -327,9 +327,9 @@ def _copy_icarus_waveform(
         if fst2vcd is None:
             tc_root = Path(manifest["toolchain"]["root"])
             for candidate in (
-                tc_root / "libexec" / "fst2vcd",
                 tc_root / "bin" / "fst2vcd",
                 tc_root / "bin" / "fst2vcd.exe",
+                tc_root / "libexec" / "fst2vcd",
             ):
                 if candidate.is_file():
                     fst2vcd = str(candidate)

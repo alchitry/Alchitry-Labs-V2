@@ -171,7 +171,11 @@ fn register_interface_monitors_live_values_plots_graphs_and_shows_connection_ind
             let connect_btn = window.find("register-connect-toggle");
             assert_eq!(connect_btn.disabled(), Some(true));
             assert_eq!(connect_btn.checked(), Some(false));
-            assert!(window.try_find("register-interface-link-indicator").is_none());
+            assert!(
+                window
+                    .try_find("register-interface-link-indicator")
+                    .is_none()
+            );
 
             // Connect to the mock FPGA register device.
             panel.update(cx, |panel, cx| {
@@ -186,7 +190,11 @@ fn register_interface_monitors_live_values_plots_graphs_and_shows_connection_ind
             let connect_btn = window.find("register-connect-toggle");
             assert_ne!(connect_btn.disabled(), Some(true));
             assert_eq!(connect_btn.checked(), Some(true));
-            assert!(window.try_find("register-interface-link-indicator").is_some());
+            assert!(
+                window
+                    .try_find("register-interface-link-indicator")
+                    .is_some()
+            );
             assert_eq!(panel.read(cx).rows.len(), 2);
 
             // Reordering moves address 1 before address 0 and back.
@@ -222,7 +230,11 @@ fn register_interface_monitors_live_values_plots_graphs_and_shows_connection_ind
             });
             window.render_frame(cx);
             assert!(panel.read(cx).collecting_values);
-            assert!(window.try_find(("register-graph-container", 0usize)).is_some());
+            assert!(
+                window
+                    .try_find(("register-graph-container", 0usize))
+                    .is_some()
+            );
 
             // Step several live monitoring polls and verify the values stream into the graph.
             for _ in 0..4 {
@@ -251,7 +263,11 @@ fn register_interface_monitors_live_values_plots_graphs_and_shows_connection_ind
             assert!(!panel.read(cx).collecting_values);
             assert!(!panel.read(cx).is_connected());
             assert!(panel.read(cx).rows[0].graph_data.borrow().is_empty());
-            assert!(window.try_find("register-interface-link-indicator").is_none());
+            assert!(
+                window
+                    .try_find("register-interface-link-indicator")
+                    .is_none()
+            );
             panel
         })
         .unwrap();
@@ -275,9 +291,21 @@ fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_
             window.render_frame(cx);
 
             // Initially: labels & watch controls & graph are unmounted; config is visible at full width.
-            assert!(window.try_find(("register-row-label-visibility", 0usize)).is_none());
-            assert!(window.try_find("register-toolbar-watch-visibility").is_none());
-            assert!(window.try_find(("register-row-graph-visibility", 0usize)).is_none());
+            assert!(
+                window
+                    .try_find(("register-row-label-visibility", 0usize))
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("register-toolbar-watch-visibility")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find(("register-row-graph-visibility", 0usize))
+                    .is_none()
+            );
             let config_width = window
                 .find(("register-row-config-visibility", 0usize))
                 .bounds()
@@ -341,10 +369,26 @@ fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_
             panel.toggle_graph(0, cx);
         });
         window.render_frame(cx);
-        assert!(window.try_find(("register-row-label-visibility", 0usize)).is_some());
-        assert!(window.try_find(("register-row-config-visibility", 0usize)).is_some());
-        assert!(window.try_find("register-toolbar-watch-visibility").is_some());
-        assert!(window.try_find(("register-row-graph-visibility", 0usize)).is_some());
+        assert!(
+            window
+                .try_find(("register-row-label-visibility", 0usize))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(("register-row-config-visibility", 0usize))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("register-toolbar-watch-visibility")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(("register-row-graph-visibility", 0usize))
+                .is_some()
+        );
     })
     .unwrap();
 
@@ -610,7 +654,10 @@ fn register_row_drag_shrinks_source_grows_drop_placeholder_and_settles_solid(
             );
 
             // Drag pointer onto drop slot 2 (between Address 2 and Address 3).
-            let slot2_center = window.find(("register-drop-slot", 2usize)).bounds().center();
+            let slot2_center = window
+                .find(("register-drop-slot", 2usize))
+                .bounds()
+                .center();
             let _ = window.dispatch_event(
                 gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseMoveEvent {
                     position: slot2_center,

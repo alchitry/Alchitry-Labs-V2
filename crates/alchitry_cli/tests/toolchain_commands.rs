@@ -93,7 +93,11 @@ fn remove_deletes_active_and_last_installs() {
 
     // Removing the active install falls back to the remaining install.
     let removed_active = alchitry(&store, &["remove", "new"]);
-    assert!(removed_active.status.success(), "{}", stderr(&removed_active));
+    assert!(
+        removed_active.status.success(),
+        "{}",
+        stderr(&removed_active)
+    );
     assert!(!store.join("new").exists());
     let status = alchitry(&store, &["status", "--json"]);
     assert!(status.status.success(), "{}", stderr(&status));
