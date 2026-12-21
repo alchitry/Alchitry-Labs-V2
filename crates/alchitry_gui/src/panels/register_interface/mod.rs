@@ -17,16 +17,16 @@ use std::{
 use alchitry_boards::Board;
 #[cfg(not(test))]
 use alchitry_interface::UsbUtil;
+use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
     base::{Disableable, Selectable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Icon,
+        ActiveTheme, Colorize, Icon,
         button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
-        scroll::ScrollableElement,
-        switch::Switch,
+        scroll::{ScrollableElement, ScrollbarAxis},
     },
     prelude::FluentBuilder as _,
     *,
@@ -34,7 +34,9 @@ use gpui_kit::{
 
 use crate::{
     ui::{
-        SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button, tab_close_button,
+        ActiveReorderDrag, BoundsObserver, DragSessionListener, MultiSliderOption,
+        ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, VisibilityTransition,
+        animated_visibility, fading_tab_close_button, multi_slider, tab_close_button,
         toggle_icon_button, waveform_graph::DragPanInteraction,
     },
     workspace::WorkspaceShell,
@@ -43,6 +45,15 @@ use crate::{
 pub(crate) use graph::{GraphLinkState, RealtimeGraphCanvas, RealtimeGraphData};
 pub(crate) use number::{MAX_FRACTIONAL_BITS, NumberFieldState, Radix};
 use worker::{RegisterCommand, RegisterEvent, register_worker};
+
+#[cfg(test)]
+pub(crate) fn test_switch_colors(
+    progress: f32,
+    disabled: bool,
+    theme: &gpui_kit::component::Theme,
+) -> (Hsla, Hsla) {
+    switch_colors(progress, disabled, theme)
+}
 
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;
 const GRAPH_HEIGHT_PX: f32 = 160.0;
@@ -65,35 +76,21 @@ struct TestWorkerHarness {
     event_rx: async_channel::Receiver<RegisterEvent>,
 }
 
-#[derive(Clone, Debug)]
-struct DragRegisterRow {
+struct RowRenderSnapshot {
     address: u32,
-}
-
-struct DragRowPreview {
-    address: u32,
-    label: String,
-}
-
-impl Render for DragRowPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let text = if self.label.is_empty() {
-            format!("Address: {} (0x{:08X})", self.address, self.address)
-        } else {
-            format!("{} · 0x{:08X}", self.label, self.address)
-        };
-        div()
-            .px_3()
-            .py_1p5()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.primary)
-            .bg(theme.popover.alpha(0.95))
-            .text_sm()
-            .text_color(theme.foreground)
-            .child(text)
-    }
+    label_input: Entity<InputState>,
+    value_input: Entity<InputState>,
+    frac_bits_input: Entity<InputState>,
+    radix: Radix,
+    signed: bool,
+    frac_bits: u32,
+    valid: bool,
+    frac_valid: bool,
+    running: bool,
+    watching: bool,
+    show_graph: bool,
+    graph_data: Rc<RefCell<RealtimeGraphData>>,
+    graph_interaction: Rc<RefCell<DragPanInteraction>>,
 }
 
 pub(crate) struct RegisterRowState {
@@ -129,7 +126,10 @@ pub(crate) struct RegisterInterfacePanel {
     pub(crate) show_config: bool,
     pub(crate) show_labels: bool,
     status: String,
+    toolbar_scroll: SmoothScrollHandle,
     scroll: SmoothScrollHandle,
+    drag: Option<ActiveReorderDrag<u32>>,
+    drag_bounds: ReorderBoundsRegistry<u32>,
     tab_group: Option<WeakEntity<TabGroup>>,
     pub(crate) title_hovered: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
@@ -281,7 +281,10 @@ impl RegisterInterfacePanel {
             show_config: true,
             show_labels: false,
             status: "Searching for attached boards…".to_owned(),
+            toolbar_scroll: SmoothScrollHandle::default(),
             scroll: SmoothScrollHandle::default(),
+            drag: None,
+            drag_bounds: ReorderBoundsRegistry::default(),
             tab_group: None,
             title_hovered: Rc::new(Cell::new(false)),
             _subscriptions: vec![addr_sub],
@@ -298,6 +301,16 @@ impl RegisterInterfacePanel {
     #[cfg(test)]
     pub(crate) fn status(&self) -> &str {
         &self.status
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_handle(&self) -> &ScrollHandle {
+        self.scroll.scroll_handle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn toolbar_scroll_handle(&self) -> &ScrollHandle {
+        self.toolbar_scroll.scroll_handle()
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -716,7 +729,11 @@ impl RegisterInterfacePanel {
     }
 
     pub(crate) fn remove_register(&mut self, address: u32, cx: &mut Context<Self>) {
+        if self.drag.as_ref().is_some_and(|drag| drag.key == address) {
+            self.drag = None;
+        }
         self.rows.retain(|row| row.address != address);
+        self.drag_bounds.rows.borrow_mut().remove(&address);
         self.graph_link.borrow_mut().remove_data_range(address);
         if !self.rows.iter().any(|row| row.watching) {
             self.collecting_values = false;
@@ -738,12 +755,86 @@ impl RegisterInterfacePanel {
         else {
             return;
         };
-        if from_index == target_index || target_index >= self.rows.len() {
+        let row = self.rows.remove(from_index);
+        let insert_at = target_index.min(self.rows.len());
+        self.rows.insert(insert_at, row);
+        cx.notify();
+    }
+
+    pub(crate) fn start_drag(&mut self, address: u32, pointer_y: Pixels, cx: &mut Context<Self>) {
+        if self.drag.is_some() || self.rows.len() <= 1 {
             return;
         }
-        let row = self.rows.remove(from_index);
-        self.rows.insert(target_index, row);
+        if !self.rows.iter().any(|row| row.address == address) {
+            return;
+        }
+        let Some(row_bounds) = self.drag_bounds.rows.borrow().get(&address).copied() else {
+            return;
+        };
+        let viewport_bounds = self.drag_bounds.viewport.get();
+        let now = cx.background_executor().now();
+        self.drag_bounds.clear_slots();
+        self.drag = Some(ActiveReorderDrag::start(
+            address,
+            self.rows.len().saturating_sub(1),
+            row_bounds,
+            viewport_bounds,
+            pointer_y,
+            now,
+        ));
         cx.notify();
+    }
+
+    pub(crate) fn update_drag_pointer(&mut self, pointer_y: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        if !drag.is_dragging() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let viewport_bounds = self.drag_bounds.viewport.get();
+        let slots = self.drag_bounds.slots.borrow();
+        drag.update_pointer(pointer_y, viewport_bounds, &slots, now);
+        cx.notify();
+    }
+
+    pub(crate) fn finish_drag(&mut self, cancel: bool, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        if !drag.is_dragging() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let viewport_bounds = self.drag_bounds.viewport.get();
+        let slots = self.drag_bounds.slots.borrow();
+        let orig_bounds = self.drag_bounds.rows.borrow().get(&drag.key).copied();
+        drag.begin_settle(viewport_bounds, &slots, orig_bounds, cancel, now);
+        cx.notify();
+    }
+
+    fn advance_drag_settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let finished = self
+            .drag
+            .as_ref()
+            .and_then(|drag| drag.finished_settle(now).map(|slot| (drag.key, slot)));
+        if let Some((key, commit_slot)) = finished {
+            self.drag = None;
+            self.drag_bounds.clear_slots();
+            if let Some(slot) = commit_slot {
+                self.reorder_row(key, slot, cx);
+            }
+            return;
+        }
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.is_animating(now))
+        {
+            window.request_animation_frame();
+        }
     }
 
     pub(crate) fn trigger_read(&mut self, address: u32, cx: &mut Context<Self>) {
@@ -900,64 +991,173 @@ impl Drop for RegisterInterfacePanel {
     }
 }
 
+fn switch_colors(
+    progress: f32,
+    disabled: bool,
+    theme: &gpui_kit::component::Theme,
+) -> (Hsla, Hsla) {
+    let t = progress.clamp(0.0, 1.0);
+    let mut track = theme.switch.mix(theme.primary, t);
+    if disabled {
+        track = track.alpha(0.5);
+    }
+    let thumb = theme.switch_thumb.mix(theme.primary_foreground, t);
+    (track, thumb)
+}
+
+fn signed_switch(
+    id: impl Into<ElementId>,
+    checked: bool,
+    disabled: bool,
+    accessibility_label: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    on_change: Option<Rc<dyn Fn(bool, &mut Window, &mut App)>>,
+) -> AnyElement {
+    let id: ElementId = id.into();
+    let progress = spring(
+        (id.clone(), "thumb"),
+        if checked { 1.0_f32 } else { 0.0_f32 },
+        cx.theme().motion_tokens().spring_move.with_travel(!disabled),
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
+    let theme = cx.theme();
+    let (track_bg, thumb_bg) = switch_colors(progress, disabled, theme);
+    let bg_width = px(36.);
+    let bg_height = px(20.);
+    let thumb_size = px(16.);
+    let inset = px(2.);
+    let travel = bg_width - thumb_size - inset * 2.0;
+    let thumb_x = travel * progress;
+
+    BaseSwitch::new(id.clone())
+        .checked(checked)
+        .disabled(disabled)
+        .accessibility_label(accessibility_label)
+        .when(!disabled, |this| this.cursor_pointer())
+        .when(disabled, |this| this.cursor_not_allowed())
+        .when_some(on_change, |this, on_change| {
+            this.on_change(move |next, _, window, cx| on_change(next, window, cx))
+        })
+        .child(
+            SwitchTrack::new((id, "track"))
+                .checked(checked)
+                .disabled(disabled)
+                .w(bg_width)
+                .h(bg_height)
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .rounded(bg_height)
+                .p(inset)
+                .bg(track_bg)
+                .child(
+                    SwitchThumb::new(checked)
+                        .rounded(bg_height)
+                        .size(thumb_size)
+                        .ml(thumb_x)
+                        .bg(thumb_bg),
+                ),
+        )
+        .into_any_element()
+}
+
+fn register_wide_toggle_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> Button {
+    let theme = cx.theme();
+    let tooltip = tooltip.into();
+    let (bg, hover_bg, active_bg, fg, hover_fg, border) = if active {
+        (
+            theme.button_primary,
+            theme.button_primary_hover,
+            theme.button_primary_active,
+            theme.button_primary_foreground,
+            theme.button_primary_foreground,
+            theme.button_primary,
+        )
+    } else {
+        (
+            theme.muted,
+            theme.accent,
+            theme.muted.blend(theme.foreground.alpha(0.14)),
+            theme.foreground.alpha(0.85),
+            theme.foreground,
+            theme.border,
+        )
+    };
+
+    // Match the old Compose RegisterRow toggle buttons (70dp x 45dp ≈ 1.56:1)
+    // at the exact same `h_8()` height as the adjacent Read / Write buttons.
+    Button::new(id)
+        .selected(active)
+        .toggled(active)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(bg)
+                .foreground(fg)
+                .hover(hover_bg)
+                .hover_foreground(hover_fg)
+                .active(active_bg),
+        )
+        .rounded(ButtonRounded::Medium)
+        .border_1()
+        .border_color(border)
+        .flex_shrink_0()
+        .w(rems(2.0 * 70.0 / 45.0))
+        .h_8()
+        .p_0()
+        .child(icon.into().size_6())
+        .accessibility_label(tooltip.clone())
+        .tooltip(tooltip)
+}
+
 fn radix_selector(
     id_prefix: String,
     active_radix: Radix,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
     on_select: impl Fn(Radix, &mut Window, &mut App) + Clone + 'static,
-) -> impl IntoElement {
-    let theme = cx.theme();
+) -> Div {
+    let title_color = cx.theme().foreground;
+    let options = Radix::ALL
+        .into_iter()
+        .map(|radix| MultiSliderOption {
+            value: radix,
+            label: radix.prefix().into(),
+            tooltip: Some(radix.name().into()),
+            id: ElementId::Name(format!("{id_prefix}-radix-{}", radix.prefix()).into()),
+        })
+        .collect();
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .items_center()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .font_semibold()
+                .text_color(title_color)
                 .child("Radix"),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .rounded_md()
-                .bg(theme.muted.alpha(0.6))
-                .border_1()
-                .border_color(theme.border)
-                .p(px(2.))
-                .gap(px(2.))
-                .children(Radix::ALL.into_iter().map(|radix| {
-                    let active = radix == active_radix;
-                    let on_select = on_select.clone();
-                    let variant = if active {
-                        ButtonCustomVariant::new(cx)
-                            .color(theme.button_primary)
-                            .foreground(theme.button_primary_foreground)
-                            .hover(theme.button_primary_hover)
-                            .hover_foreground(theme.button_primary_foreground)
-                            .active(theme.button_primary_active)
-                    } else {
-                        ButtonCustomVariant::new(cx)
-                            .color(transparent_black())
-                            .foreground(theme.muted_foreground)
-                            .hover(theme.foreground.alpha(0.08))
-                            .hover_foreground(theme.foreground)
-                            .active(theme.foreground.alpha(0.14))
-                    };
-                    Button::new(format!("{id_prefix}-radix-{}", radix.prefix()))
-                        .selected(active)
-                        .toggled(active)
-                        .custom(variant)
-                        .rounded(ButtonRounded::Small)
-                        .px_2()
-                        .h(px(22.))
-                        .label(radix.prefix())
-                        .tooltip(radix.name())
-                        .on_click(move |_, window, cx| on_select(radix, window, cx))
-                })),
-        )
+        .child(multi_slider(
+            format!("{id_prefix}-radix-slider"),
+            options,
+            active_radix,
+            px(124.),
+            window,
+            cx,
+            on_select,
+        ))
 }
 
 fn labeled_field(
@@ -971,6 +1171,7 @@ fn labeled_field(
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .gap_0p5()
         .w(width)
         .child(
@@ -991,9 +1192,560 @@ fn labeled_field(
         )
 }
 
+impl RegisterInterfacePanel {
+    #[allow(clippy::too_many_arguments)]
+    fn render_register_row(
+        &self,
+        snapshot: RowRenderSnapshot,
+        connected: bool,
+        show_labels: bool,
+        show_config: bool,
+        is_overlay: bool,
+        theme: &gpui_kit::component::Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let RowRenderSnapshot {
+            address,
+            label_input,
+            value_input,
+            frac_bits_input,
+            radix: row_radix,
+            signed: row_signed,
+            frac_bits: row_frac_bits,
+            valid: row_valid,
+            frac_valid,
+            running,
+            watching,
+            show_graph,
+            graph_data,
+            graph_interaction,
+        } = snapshot;
+
+        let panel_weak = cx.entity().downgrade();
+        let id_prefix = if is_overlay {
+            format!("overlay-register-row-{address}")
+        } else {
+            format!("register-row-{address}")
+        };
+
+        let mut value_input_view = Input::new(&value_input).disabled(running || is_overlay);
+        if row_radix != Radix::Decimal {
+            value_input_view = value_input_view.prefix(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(row_radix.prefix()),
+            );
+        }
+
+        let label_slot = if is_overlay {
+            show_labels.then(|| {
+                div()
+                    .flex_none()
+                    .pl_3()
+                    .child(labeled_field(
+                        "Label",
+                        px(150.),
+                        false,
+                        Input::new(&label_input).disabled(true),
+                        cx,
+                    ))
+                    .into_any_element()
+            })
+        } else {
+            animated_visibility(
+                ("register-row-label-visibility", address as usize),
+                show_labels,
+                VisibilityTransition::expand_horizontally(),
+                window,
+                cx,
+                |_, cx| {
+                    div().flex_none().pl_3().child(labeled_field(
+                        "Label",
+                        px(150.),
+                        false,
+                        Input::new(&label_input),
+                        cx,
+                    ))
+                },
+            )
+        };
+
+        let config_slot = if is_overlay {
+            show_config.then(|| {
+                let muted = cx.theme().muted_foreground;
+                div()
+                    .flex_none()
+                    .pl_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(radix_selector(
+                        id_prefix.clone(),
+                        row_radix,
+                        window,
+                        cx,
+                        |_, _, _| {},
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .text_color(muted)
+                                    .child("Signed:"),
+                            )
+                            .child(signed_switch(
+                                ("overlay-register-signed", address as usize),
+                                row_signed,
+                                true,
+                                format!("Signed for address {address}"),
+                                window,
+                                cx,
+                                None,
+                            )),
+                    )
+                    .child(labeled_field(
+                        "Fractional Bits",
+                        px(108.),
+                        !frac_valid,
+                        Input::new(&frac_bits_input).disabled(true),
+                        cx,
+                    ))
+                    .into_any_element()
+            })
+        } else {
+            animated_visibility(
+                ("register-row-config-visibility", address as usize),
+                show_config,
+                VisibilityTransition::expand_horizontally(),
+                window,
+                cx,
+                |window, cx| {
+                    let muted = cx.theme().muted_foreground;
+                    div()
+                        .flex_none()
+                        .pl_3()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(radix_selector(
+                            id_prefix.clone(),
+                            row_radix,
+                            window,
+                            cx,
+                            {
+                                let view = panel_weak.clone();
+                                move |radix, _, cx| {
+                                    let _ = view.update(cx, |panel, cx| {
+                                        panel.set_row_radix(address, radix, cx);
+                                    });
+                                }
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .whitespace_nowrap()
+                                        .text_color(muted)
+                                        .child("Signed:"),
+                                )
+                                .child(signed_switch(
+                                    ("register-signed", address as usize),
+                                    row_signed,
+                                    false,
+                                    format!("Signed for address {address}"),
+                                    window,
+                                    cx,
+                                    Some({
+                                        let view = panel_weak.clone();
+                                        Rc::new(move |checked, _, cx| {
+                                            let _ = view.update(cx, |panel, cx| {
+                                                panel.set_row_signed(address, checked, cx);
+                                            });
+                                        })
+                                    }),
+                                )),
+                        )
+                        .child(labeled_field(
+                            "Fractional Bits",
+                            px(108.),
+                            !frac_valid,
+                            Input::new(&frac_bits_input),
+                            cx,
+                        ))
+                },
+            )
+        };
+
+        let graph_link = self.graph_link.clone();
+        let graph_border = theme.border;
+        let on_graph_change: Rc<dyn Fn(&mut App)> = {
+            let view = panel_weak.clone();
+            Rc::new(move |cx| {
+                let _ = view.update(cx, |_, cx| cx.notify());
+            })
+        };
+        let graph_slot = if is_overlay {
+            show_graph.then(|| {
+                div()
+                    .w_full()
+                    .h(px(GRAPH_HEIGHT_PX))
+                    .pr_3()
+                    .pb_2p5()
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(graph_border)
+                            .child(RealtimeGraphCanvas {
+                                id: ElementId::Name(
+                                    format!("overlay-register-graph-canvas-{address}").into(),
+                                ),
+                                address,
+                                data: graph_data,
+                                link: graph_link,
+                                interaction: graph_interaction,
+                                radix: row_radix,
+                                signed: row_signed,
+                                fractional_bits: row_frac_bits,
+                                on_change: on_graph_change,
+                            }),
+                    )
+                    .into_any_element()
+            })
+        } else {
+            animated_visibility(
+                ("register-row-graph-visibility", address as usize),
+                show_graph,
+                VisibilityTransition::expand_vertically(),
+                window,
+                cx,
+                move |_, _| {
+                    div()
+                        .id(("register-graph-container", address as usize))
+                        .test_support()
+                        .w_full()
+                        .h(px(GRAPH_HEIGHT_PX))
+                        .pr_3()
+                        .pb_2p5()
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(graph_border)
+                                .child(RealtimeGraphCanvas {
+                                    id: ElementId::Name(
+                                        format!("register-graph-canvas-{address}").into(),
+                                    ),
+                                    address,
+                                    data: graph_data,
+                                    link: graph_link,
+                                    interaction: graph_interaction,
+                                    radix: row_radix,
+                                    signed: row_signed,
+                                    fractional_bits: row_frac_bits,
+                                    on_change: on_graph_change,
+                                }),
+                        )
+                },
+            )
+        };
+
+        let drag_handle = div()
+            .id((
+                if is_overlay {
+                    "overlay-register-drag-handle"
+                } else {
+                    "register-drag-handle"
+                },
+                address as usize,
+            ))
+            .test_support()
+            .w(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(is_overlay, |this| this.cursor_grabbing())
+            .when(!is_overlay, |this| {
+                this.cursor_grab()
+                    .hover(|this| this.text_color(theme.foreground))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |panel, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            panel.start_drag(address, event.position.y, cx);
+                        }),
+                    )
+            })
+            .text_color(theme.muted_foreground.alpha(0.75))
+            .child(
+                Icon::default()
+                    .path("alchitry/icons/drag_indicator.svg")
+                    .size_4(),
+            );
+
+        let read_btn = Button::new((
+            if is_overlay {
+                "overlay-register-read"
+            } else {
+                "register-read"
+            },
+            address as usize,
+        ))
+        .label("Read")
+        .outline()
+        .disabled(!connected || running || is_overlay)
+        .when(!is_overlay, |btn| {
+            btn.on_click(cx.listener(move |panel, _, _, cx| {
+                panel.trigger_read(address, cx);
+            }))
+        });
+
+        let write_btn = Button::new((
+            if is_overlay {
+                "overlay-register-write"
+            } else {
+                "register-write"
+            },
+            address as usize,
+        ))
+        .label("Write")
+        .outline()
+        .disabled(!connected || running || !row_valid || is_overlay)
+        .when(!is_overlay, |btn| {
+            btn.on_click(cx.listener(move |panel, _, _, cx| {
+                panel.trigger_write(address, cx);
+            }))
+        });
+
+        let watch_btn = register_wide_toggle_button(
+            (
+                if is_overlay {
+                    "overlay-register-watch"
+                } else {
+                    "register-watch"
+                },
+                address as usize,
+            ),
+            Icon::default().path("alchitry/icons/glasses.svg"),
+            "Watch Register",
+            watching,
+            cx,
+        )
+        .disabled((running && !watching) || is_overlay)
+        .when(!is_overlay, |btn| {
+            btn.on_click(cx.listener(move |panel, _, _, cx| {
+                panel.toggle_watch(address, cx);
+            }))
+        });
+
+        let graph_btn = register_wide_toggle_button(
+            (
+                if is_overlay {
+                    "overlay-register-graph"
+                } else {
+                    "register-graph"
+                },
+                address as usize,
+            ),
+            Icon::default().path("alchitry/icons/chart.svg"),
+            "Show Graph",
+            show_graph,
+            cx,
+        )
+        .disabled(is_overlay)
+        .when(!is_overlay, |btn| {
+            btn.on_click(cx.listener(move |panel, _, _, cx| {
+                panel.toggle_graph(address, cx);
+            }))
+        });
+
+        let remove_btn = toggle_icon_button(
+            (
+                if is_overlay {
+                    "overlay-register-remove"
+                } else {
+                    "register-remove"
+                },
+                address as usize,
+            ),
+            Icon::default().path("alchitry/icons/close.svg"),
+            "Remove Register",
+            false,
+            cx,
+        )
+        .disabled(is_overlay)
+        .when(!is_overlay, |btn| {
+            btn.on_click(cx.listener(move |panel, _, _, cx| {
+                panel.remove_register(address, cx);
+            }))
+        });
+
+        let row_bounds_map = self.drag_bounds.rows.clone();
+        div()
+            .id((
+                if is_overlay {
+                    "overlay-register-row"
+                } else {
+                    "register-row"
+                },
+                address as usize,
+            ))
+            .test_support()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_row()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(if is_overlay {
+                theme.tab_active
+            } else {
+                theme.muted.alpha(0.14)
+            })
+            .when(!is_overlay, |this| {
+                this.child(BoundsObserver::new(move |bounds| {
+                    row_bounds_map.borrow_mut().insert(address, bounds);
+                }))
+            })
+            .child(drag_handle)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id((
+                                if is_overlay {
+                                    "overlay-register-row-controls"
+                                } else {
+                                    "register-row-controls"
+                                },
+                                address as usize,
+                            ))
+                            .test_support()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .py_2p5()
+                            .pr_3()
+                            .child(
+                                div()
+                                    .id((
+                                        if is_overlay {
+                                            "overlay-register-row-address"
+                                        } else {
+                                            "register-row-address"
+                                        },
+                                        address as usize,
+                                    ))
+                                    .test_support()
+                                    .w(px(195.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_1p5()
+                                    .whitespace_nowrap()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_sm()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .child(format!("Address: {address}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("0x{address:08X}")),
+                                    ),
+                            )
+                            .children(label_slot)
+                            .children(config_slot)
+                            .child(div().flex_none().pl_3().child(labeled_field(
+                                "Value",
+                                px(160.),
+                                !row_valid,
+                                value_input_view,
+                                cx,
+                            )))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .pl_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(read_btn)
+                                    .child(write_btn)
+                                    .child(watch_btn)
+                                    .child(graph_btn),
+                            )
+                            .child(div().flex_1().min_w(px(12.)))
+                            .child(remove_btn),
+                    )
+                    .children(graph_slot),
+            )
+            .into_any_element()
+    }
+
+    fn render_drop_slot(
+        &self,
+        slot_index: usize,
+        height_px: f32,
+        alpha: f32,
+        theme: &gpui_kit::component::Theme,
+    ) -> AnyElement {
+        let slots = self.drag_bounds.slots.clone();
+        let display_h = height_px.max(1.0);
+        div()
+            .id(("register-drop-slot", slot_index))
+            .test_support()
+            .aria_label(format!("drop-slot:{height_px:.1}:{alpha:.2}"))
+            .relative()
+            .w_full()
+            .h(px(display_h))
+            .overflow_hidden()
+            .child(BoundsObserver::new(move |bounds| {
+                let mut guard = slots.borrow_mut();
+                if guard.len() <= slot_index {
+                    guard.resize(slot_index + 1, None);
+                }
+                guard[slot_index] = Some(bounds);
+            }))
+            .when(alpha > 0.005, |this| {
+                this.bg(theme.foreground.alpha(0.10 * alpha))
+                    .border_y_1()
+                    .border_color(theme.primary.alpha(0.45 * alpha))
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for RegisterInterfacePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.synchronize_inputs(window, cx);
+        self.advance_drag_settle(window, cx);
         let theme = cx.theme().clone();
         let connected = self.connection.is_some();
         let devices = self.devices.clone();
@@ -1030,6 +1782,7 @@ impl Render for RegisterInterfacePanel {
         let mut add_btn = Button::new("register-add-address")
             .label("Add Address")
             .outline()
+            .flex_shrink_0()
             .disabled(!can_add)
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.add_current_address(window, cx);
@@ -1038,24 +1791,80 @@ impl Render for RegisterInterfacePanel {
             add_btn = add_btn.tooltip(format!("Address \"{addr_value}\" is already in use."));
         }
 
-        let toolbar = div()
+        let watch_toolbar_controls = animated_visibility(
+            "register-toolbar-watch-visibility",
+            any_watching,
+            VisibilityTransition::expand_horizontally(),
+            window,
+            cx,
+            |_, cx| {
+                div()
+                    .pl_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        toggle_icon_button(
+                            "register-toggle-collecting",
+                            Icon::default().path(if collecting {
+                                "alchitry/icons/pause.svg"
+                            } else {
+                                "alchitry/icons/play.svg"
+                            }),
+                            if collecting { "Pause" } else { "Start" },
+                            collecting,
+                            cx,
+                        )
+                        .disabled(!connected)
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.toggle_collecting(cx);
+                        })),
+                    )
+                    .child(
+                        toggle_icon_button(
+                            "register-reset-data",
+                            Icon::default().path("alchitry/icons/replay.svg"),
+                            "Reset",
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.reset_all_data(cx);
+                        })),
+                    )
+            },
+        );
+
+        let address_radix_view = cx.entity().downgrade();
+        let address_radix_slider = radix_selector(
+            "register-address".to_owned(),
+            address_radix,
+            window,
+            cx,
+            move |radix, _, cx| {
+                let _ = address_radix_view.update(cx, |panel, cx| panel.set_address_radix(radix, cx));
+            },
+        );
+
+        let toolbar_content = div()
+            .flex_none()
+            .min_w_full()
             .flex()
-            .flex_wrap()
+            .flex_row()
             .items_end()
             .gap_3()
             .px_3()
             .py_2()
-            .bg(theme.tab_active)
-            .border_b_1()
-            .border_color(theme.border)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(
                         div()
                             .text_xs()
+                            .whitespace_nowrap()
                             .text_color(theme.muted_foreground)
                             .child("Device"),
                     )
@@ -1099,6 +1908,9 @@ impl Render for RegisterInterfacePanel {
             ))
             .child(
                 Button::new("register-connect-toggle")
+                    .flex_shrink_0()
+                    .toggled(connected)
+                    .disabled(!connected && selected.is_none())
                     .icon(Icon::default().path(if connected {
                         "alchitry/icons/link-off.svg"
                     } else {
@@ -1107,25 +1919,17 @@ impl Render for RegisterInterfacePanel {
                     .tooltip(if connected { "Disconnect" } else { "Connect" })
                     .accessibility_label(if connected { "Disconnect" } else { "Connect" })
                     .when(connected, |button| {
-                        button.on_click(cx.listener(|panel, _, _, cx| panel.disconnect(cx)))
+                        button
+                            .primary()
+                            .on_click(cx.listener(|panel, _, _, cx| panel.disconnect(cx)))
                     })
                     .when(!connected, |button| {
                         button
-                            .primary()
+                            .outline()
                             .on_click(cx.listener(|panel, _, _, cx| panel.connect(cx)))
                     }),
             )
-            .child(radix_selector(
-                "register-address".to_owned(),
-                address_radix,
-                cx,
-                {
-                    let view = cx.entity().downgrade();
-                    move |radix, _, cx| {
-                        let _ = view.update(cx, |panel, cx| panel.set_address_radix(radix, cx));
-                    }
-                },
-            ))
+            .child(address_radix_slider)
             .child(labeled_field(
                 "Address",
                 px(136.),
@@ -1135,341 +1939,242 @@ impl Render for RegisterInterfacePanel {
             ))
             .child(add_btn)
             .child(
-                toggle_icon_button(
-                    "register-toggle-labels",
-                    Icon::default().path("alchitry/icons/label.svg"),
-                    "Show Labels",
-                    show_labels,
-                    cx,
-                )
-                .on_click(cx.listener(|panel, _, _, cx| {
-                    panel.show_labels = !panel.show_labels;
-                    cx.notify();
-                })),
-            )
-            .child(
-                toggle_icon_button(
-                    "register-toggle-config",
-                    Icon::default().path("alchitry/icons/gear.svg"),
-                    "Show Configuration",
-                    show_config,
-                    cx,
-                )
-                .on_click(cx.listener(|panel, _, _, cx| {
-                    panel.show_config = !panel.show_config;
-                    cx.notify();
-                })),
-            )
-            .when(any_watching, |bar| {
-                bar.child(
-                    toggle_icon_button(
-                        "register-toggle-collecting",
-                        Icon::default().path(if collecting {
-                            "alchitry/icons/pause.svg"
-                        } else {
-                            "alchitry/icons/play.svg"
-                        }),
-                        if collecting { "Pause" } else { "Start" },
-                        collecting,
-                        cx,
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                toggle_icon_button(
+                                    "register-toggle-labels",
+                                    Icon::default().path("alchitry/icons/label.svg"),
+                                    "Show Labels",
+                                    show_labels,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    panel.show_labels = !panel.show_labels;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                toggle_icon_button(
+                                    "register-toggle-config",
+                                    Icon::default().path("alchitry/icons/gear.svg"),
+                                    "Show Configuration",
+                                    show_config,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    panel.show_config = !panel.show_config;
+                                    cx.notify();
+                                })),
+                            ),
                     )
-                    .disabled(!connected)
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.toggle_collecting(cx);
-                    })),
-                )
-                .child(
-                    toggle_icon_button(
-                        "register-reset-data",
-                        Icon::default().path("alchitry/icons/replay.svg"),
-                        "Reset",
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.reset_all_data(cx);
-                    })),
-                )
-            })
+                    .children(watch_toolbar_controls),
+            )
             .child(
                 div()
                     .id("register-interface-status")
                     .test_support()
                     .flex_1()
                     .min_w(px(120.))
+                    .whitespace_nowrap()
                     .text_right()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(self.status.clone()),
             );
 
-        let panel_weak = cx.entity().downgrade();
-        let row_elements = self.rows.iter().enumerate().map(|(row_index, row)| {
-            let address = row.address;
-            let row_radix = row.value_state.radix;
-            let row_signed = row.value_state.signed;
-            let row_frac_bits = row.value_state.fractional_bits;
-            let row_valid = row.value_state.valid;
-            let frac_valid = row.frac_bits_valid;
-            let running = row.running;
-            let watching = row.watching;
-            let show_graph = row.show_graph;
-            let label_preview = row.label_input.read(cx).value().to_string();
+        let toolbar = div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .bg(theme.tab_active)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("register-toolbar-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(toolbar_content)
+                    .smooth_scroll(&self.toolbar_scroll)
+                    .map_vertical_wheel_to_horizontal(),
+            )
+            .horizontal_scrollbar(self.toolbar_scroll.scroll_handle());
 
-            let mut value_input_view = Input::new(&row.value_input).disabled(running);
-            if row_radix != Radix::Decimal {
-                value_input_view = value_input_view.prefix(
-                    div()
-                        .text_xs()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_color(theme.muted_foreground)
-                        .child(row_radix.prefix()),
-                );
-            }
+        let now = cx.background_executor().now();
+        let row_snapshots = self
+            .rows
+            .iter()
+            .map(|row| RowRenderSnapshot {
+                address: row.address,
+                label_input: row.label_input.clone(),
+                value_input: row.value_input.clone(),
+                frac_bits_input: row.frac_bits_input.clone(),
+                radix: row.value_state.radix,
+                signed: row.value_state.signed,
+                frac_bits: row.value_state.fractional_bits,
+                valid: row.value_state.valid,
+                frac_valid: row.frac_bits_valid,
+                running: row.running,
+                watching: row.watching,
+                show_graph: row.show_graph,
+                graph_data: row.graph_data.clone(),
+                graph_interaction: row.graph_interaction.clone(),
+            })
+            .collect::<Vec<_>>();
 
-            let on_graph_change: Rc<dyn Fn(&mut App)> = {
-                let view = panel_weak.clone();
-                Rc::new(move |cx| {
-                    let _ = view.update(cx, |_, cx| cx.notify());
-                })
+        let drag_snapshot = self.drag.clone();
+        let mut list_items: Vec<AnyElement> = Vec::new();
+        let mut dragged_overlay_snapshot: Option<RowRenderSnapshot> = None;
+
+        if let Some(drag) = &drag_snapshot {
+            let slot_h = |slot: usize| {
+                drag.slot_heights
+                    .get(slot)
+                    .map(|t| t.value(now) * drag.dragged_height)
+                    .unwrap_or(0.0)
+            };
+            let slot_a = |slot: usize| {
+                drag.slot_alphas
+                    .get(slot)
+                    .map(|t| t.value(now))
+                    .unwrap_or(0.0)
             };
 
-            div()
-                .id(("register-row", usize::try_from(address).unwrap_or(row_index)))
-                .test_support()
-                .w_full()
-                .flex()
-                .flex_row()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.muted.alpha(0.14))
-                .drag_over::<DragRegisterRow>(|this, _, _, cx| {
-                    this.border_t_2().border_color(cx.theme().primary)
-                })
-                .on_drop(cx.listener(move |panel, drag: &DragRegisterRow, _, cx| {
-                    panel.reorder_row(drag.address, row_index, cx);
-                }))
-                .child(
-                    div()
-                        .id(("register-drag-handle", row_index))
-                        .w(px(36.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_grab()
-                        .text_color(theme.muted_foreground.alpha(0.75))
-                        .hover(|this| this.text_color(theme.foreground))
-                        .on_drag(DragRegisterRow { address }, move |drag, _, _, cx| {
-                            cx.new(|_| DragRowPreview {
-                                address: drag.address,
-                                label: label_preview.clone(),
-                            })
-                        })
-                        .child(
-                            Icon::default()
-                                .path("alchitry/icons/drag_indicator.svg")
-                                .size_4(),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_end()
-                                .gap_3()
-                                .py_2p5()
-                                .pr_3()
-                                .child(
-                                    div()
-                                        .w(px(195.))
-                                        .flex_none()
-                                        .flex()
-                                        .items_baseline()
-                                        .gap_1p5()
-                                        .pb_1()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_sm()
-                                        .child(
-                                            div()
-                                                .font_semibold()
-                                                .child(format!("Address: {address}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("0x{address:08X}")),
-                                        ),
-                                )
-                                .when(show_labels, |this| {
-                                    this.child(labeled_field(
-                                        "Label",
-                                        px(150.),
-                                        false,
-                                        Input::new(&row.label_input),
-                                        cx,
-                                    ))
-                                })
-                                .when(show_config, |this| {
-                                    this.child(radix_selector(
-                                        format!("register-row-{address}"),
-                                        row_radix,
-                                        cx,
-                                        {
-                                            let view = panel_weak.clone();
-                                            move |radix, _, cx| {
-                                                let _ = view.update(cx, |panel, cx| {
-                                                    panel.set_row_radix(address, radix, cx);
-                                                });
-                                            }
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .pb_1()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("Signed:"),
-                                            )
-                                            .child(
-                                                Switch::new(("register-signed", address as usize))
-                                                    .checked(row_signed)
-                                                    .accessibility_label(format!(
-                                                        "Signed for address {address}"
-                                                    ))
-                                                    .on_click({
-                                                        let view = panel_weak.clone();
-                                                        move |checked, _, cx| {
-                                                            let checked = *checked;
-                                                            let _ = view.update(cx, |panel, cx| {
-                                                                panel.set_row_signed(
-                                                                    address, checked, cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }),
-                                            ),
-                                    )
-                                    .child(labeled_field(
-                                        "Fractional Bits",
-                                        px(108.),
-                                        !frac_valid,
-                                        Input::new(&row.frac_bits_input),
-                                        cx,
-                                    ))
-                                })
-                                .child(labeled_field(
-                                    "Value",
-                                    px(160.),
-                                    !row_valid,
-                                    value_input_view,
-                                    cx,
-                                ))
-                                .child(
-                                    Button::new(("register-read", address as usize))
-                                        .label("Read")
-                                        .outline()
-                                        .disabled(!connected || running)
-                                        .on_click(cx.listener(move |panel, _, _, cx| {
-                                            panel.trigger_read(address, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("register-write", address as usize))
-                                        .label("Write")
-                                        .outline()
-                                        .disabled(!connected || running || !row_valid)
-                                        .on_click(cx.listener(move |panel, _, _, cx| {
-                                            panel.trigger_write(address, cx);
-                                        })),
-                                )
-                                .child(
-                                    toggle_icon_button(
-                                        ("register-watch", address as usize),
-                                        Icon::default().path("alchitry/icons/glasses.svg"),
-                                        "Watch Register",
-                                        watching,
-                                        cx,
-                                    )
-                                    .disabled(running && !watching)
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
-                                        panel.toggle_watch(address, cx);
-                                    })),
-                                )
-                                .child(
-                                    toggle_icon_button(
-                                        ("register-graph", address as usize),
-                                        Icon::default().path("alchitry/icons/chart.svg"),
-                                        "Show Graph",
-                                        show_graph,
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
-                                        panel.toggle_graph(address, cx);
-                                    })),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    toggle_icon_button(
-                                        ("register-remove", address as usize),
-                                        Icon::default().path("alchitry/icons/close.svg"),
-                                        "Remove Register",
-                                        false,
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
-                                        panel.remove_register(address, cx);
-                                    })),
-                                ),
-                        )
-                        .when(show_graph, |this| {
-                            this.child(
-                                div()
-                                    .id(("register-graph-container", address as usize))
-                                    .test_support()
-                                    .w_full()
-                                    .h(px(GRAPH_HEIGHT_PX))
-                                    .pr_3()
-                                    .pb_2p5()
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .rounded_sm()
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .child(RealtimeGraphCanvas {
-                                                id: ElementId::Name(
-                                                    format!("register-graph-canvas-{address}")
-                                                        .into(),
-                                                ),
-                                                address,
-                                                data: row.graph_data.clone(),
-                                                link: self.graph_link.clone(),
-                                                interaction: row.graph_interaction.clone(),
-                                                radix: row_radix,
-                                                signed: row_signed,
-                                                fractional_bits: row_frac_bits,
-                                                on_change: on_graph_change,
-                                            }),
-                                    ),
-                            )
-                        }),
-                )
-        });
+            list_items.push(self.render_drop_slot(0, slot_h(0), slot_a(0), &theme));
+            let mut slot_cursor = 1usize;
 
+            for snapshot in row_snapshots {
+                if snapshot.address == drag.key {
+                    let collapse_h = drag.orig_collapse.value(now) * drag.dragged_height;
+                    let row_bounds_map = self.drag_bounds.rows.clone();
+                    let address = snapshot.address;
+                    list_items.push(
+                        div()
+                            .id(("register-drag-source-spacer", address as usize))
+                            .test_support()
+                            .aria_label(format!("drag-source-spacer:{collapse_h:.1}"))
+                            .relative()
+                            .w_full()
+                            .h(px(collapse_h))
+                            .overflow_hidden()
+                            .child(BoundsObserver::new(move |bounds| {
+                                row_bounds_map.borrow_mut().insert(address, bounds);
+                            }))
+                            .into_any_element(),
+                    );
+                    dragged_overlay_snapshot = Some(snapshot);
+                } else {
+                    list_items.push(self.render_register_row(
+                        snapshot,
+                        connected,
+                        show_labels,
+                        show_config,
+                        false,
+                        &theme,
+                        window,
+                        cx,
+                    ));
+                    list_items.push(self.render_drop_slot(
+                        slot_cursor,
+                        slot_h(slot_cursor),
+                        slot_a(slot_cursor),
+                        &theme,
+                    ));
+                    slot_cursor += 1;
+                }
+            }
+        } else {
+            for snapshot in row_snapshots {
+                list_items.push(self.render_register_row(
+                    snapshot,
+                    connected,
+                    show_labels,
+                    show_config,
+                    false,
+                    &theme,
+                    window,
+                    cx,
+                ));
+            }
+        }
+
+        let overlay_element = if let (Some(drag), Some(snapshot)) =
+            (&drag_snapshot, dragged_overlay_snapshot)
+        {
+            let viewport_bounds = self.drag_bounds.viewport.get();
+            let slots = self.drag_bounds.slots.borrow();
+            let orig_bounds = self.drag_bounds.rows.borrow().get(&drag.key).copied();
+            let overlay_y = drag.overlay_y(viewport_bounds, &slots, orig_bounds, now);
+            let overlay_alpha = drag.overlay_alpha(now);
+            drop(slots);
+            let content = self.render_register_row(
+                snapshot,
+                connected,
+                show_labels,
+                show_config,
+                true,
+                &theme,
+                window,
+                cx,
+            );
+            let scroll_x = self.scroll.scroll_handle().offset().x;
+            Some(
+                div()
+                    .id("register-drag-overlay")
+                    .test_support()
+                    .aria_label(format!("drag-overlay:{overlay_y:.1}:{overlay_alpha:.2}"))
+                    .absolute()
+                    .top(px(overlay_y))
+                    .left(scroll_x)
+                    .w(px(drag.dragged_width))
+                    .opacity(overlay_alpha)
+                    .shadow_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(content),
+            )
+        } else {
+            None
+        };
+
+        let drag_listener = drag_snapshot
+            .as_ref()
+            .is_some_and(ActiveReorderDrag::is_dragging)
+            .then(|| {
+                let view_move = cx.entity().downgrade();
+                let view_up = cx.entity().downgrade();
+                DragSessionListener::new(
+                    move |pointer_y, _, cx| {
+                        let _ = view_move.update(cx, |panel, cx| {
+                            panel.update_drag_pointer(pointer_y, cx);
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = view_up.update(cx, |panel, cx| {
+                            panel.finish_drag(false, cx);
+                        });
+                    },
+                )
+            });
+
+        let viewport_cell = self.drag_bounds.viewport.clone();
         let body: AnyElement = if self.rows.is_empty() {
             div()
                 .id("register-interface-empty")
@@ -1489,18 +2194,30 @@ impl Render for RegisterInterfacePanel {
                 .min_h_0()
                 .relative()
                 .overflow_hidden()
+                .child(BoundsObserver::new(move |bounds| {
+                    viewport_cell.set(bounds);
+                }))
                 .child(
                     div()
                         .id("register-rows-scroll")
                         .size_full()
                         .flex()
-                        .flex_col()
-                        .overflow_y_scroll()
-                        .restrict_scroll_to_axis()
-                        .children(row_elements)
+                        .flex_row()
+                        .items_start()
+                        .overflow_scroll()
+                        .child(
+                            div()
+                                .flex_none()
+                                .min_w_full()
+                                .flex()
+                                .flex_col()
+                                .children(list_items),
+                        )
                         .smooth_scroll(&self.scroll),
                 )
-                .vertical_scrollbar(self.scroll.scroll_handle())
+                .children(overlay_element)
+                .children(drag_listener)
+                .scrollbar(self.scroll.scroll_handle(), ScrollbarAxis::Both)
                 .into_any_element()
         };
 
@@ -1508,7 +2225,13 @@ impl Render for RegisterInterfacePanel {
             .id("register-interface-panel")
             .test_support()
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    panel.finish_drag(true, cx);
+                }
+            }))
             .size_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()

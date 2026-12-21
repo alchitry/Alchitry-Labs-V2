@@ -3,18 +3,22 @@
 //! Modules in this directory are decoupled from workspace state and project
 //! logic so they can be composed freely across panels, dialogs, and windows.
 
+pub(crate) mod animated_visibility;
 pub(crate) mod buttons;
 pub(crate) mod card;
 pub(crate) mod dialog;
 pub(crate) mod dock_skin;
+pub(crate) mod drag_reorder;
 pub(crate) mod editor;
 pub(crate) mod expand_shrink;
 pub(crate) mod frame_rate;
+pub(crate) mod multi_slider;
 pub(crate) mod smooth_scroll;
 pub mod svg_image;
 pub(crate) mod tree_view;
 pub(crate) mod waveform_graph;
 
+pub(crate) use animated_visibility::{VisibilityTransition, animated_visibility};
 #[allow(unused_imports)]
 pub(crate) use buttons::toggle_icon_button;
 pub(crate) use buttons::{
@@ -28,6 +32,9 @@ pub(crate) use dialog::{
     section_description,
 };
 pub(crate) use dock_skin::{AlchitryDockRenderer, TabHoverHandler, sash_handle_appearance};
+pub(crate) use drag_reorder::{
+    ActiveReorderDrag, BoundsObserver, DragSessionListener, ReorderBoundsRegistry,
+};
 #[cfg(test)]
 pub(crate) use editor::band_side_strips;
 pub(crate) use editor::{
@@ -35,6 +42,7 @@ pub(crate) use editor::{
     horizontal_only_scrollbar_renderer,
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
+pub(crate) use multi_slider::{MultiSliderOption, multi_slider};
 pub(crate) use smooth_scroll::{
     SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
     smooth_vertical_scroll_region,
