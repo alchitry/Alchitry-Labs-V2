@@ -965,11 +965,6 @@ impl EditorTabPanel {
             }
             (doc.path.clone(), doc.language, doc.text.clone())
         };
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("testbench")
-            .to_owned();
         let py_tests = if language == Language::Python {
             extract_python_test_functions(&text)
         } else {
