@@ -685,3 +685,41 @@ async def sleeps_forever(dut):
     );
     let _ = fs::remove_dir_all(out);
 }
+
+#[test]
+fn embedded_python_package_passes_python_unit_tests() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let package_dir = alchitry_sim::python_package_dir().unwrap();
+    for rel in [
+        "alchitry/__init__.py",
+        "alchitry/lucid.py",
+        "alchitry/runner.py",
+        "alchitry/py.typed",
+    ] {
+        assert!(
+            package_dir.join(rel).is_file(),
+            "missing extracted embedded file {rel} in {}",
+            package_dir.display()
+        );
+    }
+    let tests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("alchitry_python/python/tests");
+    let output = alchitry_sim::python_command(&toolchain)
+        .unwrap()
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .args(["-m", "unittest", "discover", "-s"])
+        .arg(&tests_dir)
+        .arg("-v")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "python unit tests failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

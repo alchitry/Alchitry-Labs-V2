@@ -6,7 +6,7 @@ use sv_adapter::{SvOptions, SvSource, analyze};
 
 fn translate_fixture(name: &str) -> String {
     let path = path_of(name);
-    let text = fs::read_to_string(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
     let db = AnalysisDatabase::default();
     let source = SourceFile::new(&db, FileId(1), path, text);
     let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);

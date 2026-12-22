@@ -489,7 +489,7 @@ mod tests {
                 "ctrl-z"
             };
             let default_format = if os == OperatingSystem::Mac {
-                "cmd-alt-l"
+                "alt-cmd-l"
             } else {
                 "ctrl-alt-l"
             };

@@ -258,6 +258,11 @@ def _ensure_built(
         return False, build_dir, _read_text_lossy(build_log)
 
 
+_COCOTB_LOG_LINE_RE = re.compile(
+    r"^\s*[\d.-]+\s*[a-zA-Z]*\s+(?:INFO|WARNING|ERROR|CRITICAL|DEBUG)\b"
+)
+
+
 def _extract_traceback(log_text: str, fullname: str, test_file: str) -> tuple[str | None, list[Any] | None]:
     lines = log_text.splitlines()
     start_idx = 0
@@ -265,12 +270,20 @@ def _extract_traceback(log_text: str, fullname: str, test_file: str) -> tuple[st
         if f"running {fullname}" in line:
             start_idx = i
     end_idx = len(lines)
+    seen_failed = False
     for i in range(start_idx + 1, len(lines)):
-        if "running " in lines[i] and "INFO" in lines[i]:
+        line = lines[i]
+        if "running " in line and "INFO" in line:
             end_idx = i
             break
-        if f"{fullname} failed" in lines[i] or f"{fullname} passed" in lines[i]:
+        if f"{fullname} passed" in line:
             end_idx = i + 1
+            break
+        if f"{fullname} failed" in line:
+            seen_failed = True
+            continue
+        if seen_failed and _COCOTB_LOG_LINE_RE.match(line):
+            end_idx = i
             break
 
     section = lines[start_idx:end_idx]
@@ -283,7 +296,7 @@ def _extract_traceback(log_text: str, fullname: str, test_file: str) -> tuple[st
 
     tb_lines: list[str] = []
     for line in section[tb_start:]:
-        if f"{fullname} failed" in line:
+        if f"{fullname} failed" in line or _COCOTB_LOG_LINE_RE.match(line):
             break
         tb_lines.append(line)
     # Strip cocotb's fixed-width log column padding so tracebacks render cleanly.

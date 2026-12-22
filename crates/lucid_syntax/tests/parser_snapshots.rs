@@ -12,7 +12,7 @@ fn snapshot_directory(group: &str) {
     files.sort();
 
     for file in files {
-        let input = fs::read_to_string(&file).unwrap();
+        let input = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
         let parsed = parse(&input);
         assert_eq!(parsed.syntax_node().text().to_string(), input);
         if group == "ok" {

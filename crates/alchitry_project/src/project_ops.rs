@@ -372,15 +372,12 @@ pub fn rename_project_file(
     new_name: &str,
 ) -> io::Result<PathBuf> {
     let project_path = project_file_path(project_path.as_ref())?;
-    let project_root = project_path
-        .parent()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Project file has no parent directory.",
-            )
-        })?
-        .canonicalize()?;
+    let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?)?;
     let target_path = target_path.as_ref();
     let old_relative = project_relative_existing_path(&project_root, target_path)?;
     ensure_no_symlink_parents(&project_root, &old_relative)?;
@@ -442,15 +439,12 @@ pub fn rename_project_file(
 
 pub fn delete_project_ip_core(project_path: impl AsRef<Path>, core_name: &str) -> io::Result<()> {
     let project_path = project_file_path(project_path.as_ref())?;
-    let project_root = project_path
-        .parent()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Project file has no parent directory.",
-            )
-        })?
-        .canonicalize()?;
+    let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?)?;
 
     let mut json = read_project_json(&project_path)?;
     let project = project_data_mut(&mut json)?;
@@ -502,15 +496,12 @@ pub fn delete_project_file(
     target_path: impl AsRef<Path>,
 ) -> io::Result<()> {
     let project_path = project_file_path(project_path.as_ref())?;
-    let project_root = project_path
-        .parent()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Project file has no parent directory.",
-            )
-        })?
-        .canonicalize()?;
+    let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?)?;
     let target_path = target_path.as_ref();
 
     let mut json = read_project_json(&project_path)?;
@@ -576,10 +567,10 @@ pub fn save_project_as(
     destination_directory: impl AsRef<Path>,
 ) -> io::Result<PathBuf> {
     let source_project = project_file_path(source_project.as_ref())?;
-    let source_root = source_project
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Project has no parent."))?
-        .canonicalize()?;
+    let source_root =
+        canonicalize_path(source_project.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Project has no parent.")
+        })?)?;
     let destination_directory = destination_directory.as_ref();
     let parent = existing_parent(destination_directory)?;
     let name = destination_directory
@@ -678,6 +669,22 @@ fn validate_relative_file_path(path: &Path, kind: NewFileKind) -> io::Result<Pat
     Ok(path.to_owned())
 }
 
+fn canonicalize_path(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if let Some(text) = canonical.to_str() {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return Ok(PathBuf::from(rest));
+            }
+        }
+    }
+    Ok(canonical)
+}
+
 fn project_file_path(path: &Path) -> io::Result<PathBuf> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -692,7 +699,7 @@ fn project_file_path(path: &Path) -> io::Result<PathBuf> {
             "Project file must have the .alp extension.",
         ));
     }
-    path.canonicalize()
+    canonicalize_path(path)
 }
 
 fn read_project_json(path: &Path) -> io::Result<Value> {
@@ -941,7 +948,7 @@ fn existing_parent(path: &Path) -> io::Result<PathBuf> {
             format!("Destination parent {} does not exist.", parent.display()),
         ));
     }
-    parent.canonicalize()
+    canonicalize_path(parent)
 }
 
 fn path_exists(path: &Path) -> io::Result<bool> {
@@ -1102,7 +1109,7 @@ fn rebase_file_reference(
     } else {
         source_root.join(original)
     };
-    let target = target.canonicalize().map_err(|error| {
+    let target = canonicalize_path(&target).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -1204,7 +1211,7 @@ fn project_relative_existing_path(project_root: &Path, target: &Path) -> io::Res
     } else {
         project_root.join(target)
     };
-    let canonical = resolved.canonicalize()?;
+    let canonical = canonicalize_path(&resolved)?;
     let relative = canonical.strip_prefix(project_root).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1319,7 +1326,7 @@ fn replace_registered_disk_path(
     old_target: &Path,
     new_relative: &Path,
 ) -> io::Result<bool> {
-    let old_canonical = old_target.canonicalize()?;
+    let old_canonical = canonicalize_path(old_target)?;
     let new_value = new_relative.to_string_lossy().replace('\\', "/");
     for key in ["sourceFiles", "constraintFiles", "testFiles"] {
         let Some(files) = project.get_mut(key).and_then(Value::as_array_mut) else {
@@ -1330,8 +1337,7 @@ fn replace_registered_disk_path(
                 continue;
             };
             let candidate = resolve_disk_candidate(project_root, registered);
-            let matches = candidate
-                .canonicalize()
+            let matches = canonicalize_path(&candidate)
                 .is_ok_and(|canonical| canonical == old_canonical)
                 || paths_equal(
                     &normalized_path(&candidate),
@@ -1352,7 +1358,7 @@ fn remove_registered_reference(
     target: &Path,
 ) -> io::Result<Option<Option<PathBuf>>> {
     let target_string = target.to_string_lossy();
-    let target_canonical = target.canonicalize().ok();
+    let target_canonical = canonicalize_path(target).ok();
     for key in ["sourceFiles", "constraintFiles", "testFiles"] {
         let Some(files) = project.get_mut(key).and_then(Value::as_array_mut) else {
             continue;
@@ -1363,9 +1369,7 @@ fn remove_registered_reference(
             if let Some(registered) = disk_reference_path(reference) {
                 let candidate = resolve_disk_candidate(project_root, registered);
                 let matches = target_canonical.as_ref().is_some_and(|canonical| {
-                    candidate
-                        .canonicalize()
-                        .is_ok_and(|resolved| resolved == *canonical)
+                    canonicalize_path(&candidate).is_ok_and(|resolved| resolved == *canonical)
                 }) || paths_equal(
                     &normalized_path(&candidate),
                     &normalized_path(&if target.is_absolute() {
@@ -1376,7 +1380,7 @@ fn remove_registered_reference(
                 );
                 if matches {
                     removed_index = Some(index);
-                    disk_path_to_delete = Some(candidate.canonicalize().unwrap_or(candidate));
+                    disk_path_to_delete = Some(canonicalize_path(&candidate).unwrap_or(candidate));
                     break;
                 }
             } else if let Some((kind, virtual_path)) = virtual_reference_path(reference) {

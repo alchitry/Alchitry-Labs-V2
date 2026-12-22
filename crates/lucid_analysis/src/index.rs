@@ -235,9 +235,13 @@ fn emit_name_case(
 }
 
 fn is_component_path(path: &Path) -> bool {
-    path.to_string_lossy().contains("/components/")
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .contains("/components/")
 }
 
 fn is_example_path(path: &Path) -> bool {
-    path.to_string_lossy().contains("/projects/Lucid/")
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .contains("/projects/Lucid/")
 }

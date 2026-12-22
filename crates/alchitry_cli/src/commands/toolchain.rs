@@ -517,7 +517,9 @@ impl Progress for LineProgress {
 mod tests {
     use alchitry_toolchain::Profile;
 
-    use super::{TyAction, parse_profiles, parse_ty_action, paths_match};
+    #[cfg(unix)]
+    use super::paths_match;
+    use super::{TyAction, parse_profiles, parse_ty_action};
 
     #[test]
     fn parse_profiles_deduplicates_trims_and_rejects_empty_or_unknown() {

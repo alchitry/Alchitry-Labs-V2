@@ -6,10 +6,10 @@ use alchitry_sim::{
     BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, Layout, PortShape, SimCommand, TestKind,
     TestReport, TestStatus,
 };
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use gpui_kit::test::TestQueryExt;
 use gpui_kit::{
-    AppContext, Entity, Focusable, TestAppContext, WindowHandle,
-    base::Root,
-    test::{TestQueryExt, TestWindowExt},
+    AppContext, Entity, Focusable, TestAppContext, WindowHandle, base::Root, test::TestWindowExt,
 };
 
 use crate::{
@@ -527,14 +527,31 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
         .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find_by_label("Copy").is_some());
-        assert!(window.try_find_by_label("Select All").is_some());
-        let wrap_item = window.find_by_label("Wrap Lines");
-        window.click(wrap_item.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Copy").is_some());
+            assert!(window.try_find_by_label("Select All").is_some());
+            let wrap_item = window.find_by_label("Wrap Lines");
+            window.click(wrap_item.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        // Native OS context menus (AppKit NSMenu / Win32 TrackPopupMenuEx) are
+        // skipped in headless TestWindow without a real OS window handle, so
+        // dispatch the menu item's action directly.
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.focus(&console_editor.focus_handle(cx), cx);
+            window.dispatch_action(
+                Box::new(crate::panels::simulation::SimToggleConsoleLineWrap),
+                cx,
+            );
+        })
+        .unwrap();
+    }
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -552,19 +569,33 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
         );
 
         // Toggle Wrap Lines back off via the right-click context menu.
-        let editor_id = ("input", console_editor.entity_id());
-        window.right_click(editor_id, cx);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let editor_id = ("input", console_editor.entity_id());
+            window.right_click(editor_id, cx);
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            window.focus(&console_editor.focus_handle(cx), cx);
+            window.dispatch_action(
+                Box::new(crate::panels::simulation::SimToggleConsoleLineWrap),
+                cx,
+            );
+        }
     })
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let wrap_item = window.find_by_label("Wrap Lines");
-        window.click(wrap_item.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let wrap_item = window.find_by_label("Wrap Lines");
+            window.click(wrap_item.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);

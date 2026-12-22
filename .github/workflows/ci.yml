@@ -106,7 +106,7 @@ jobs:
         run: |
           ty_bin=$(find target/tools/ty -mindepth 2 -maxdepth 2 -name ty -type f | head -n 1)
           test -n "$ty_bin"
-          ALCHITRY_TY="$PWD/$ty_bin" cargo test -p alchitry_sim --lib ty_checker::tests::environment_ty_ -- --nocapture
+          ALCHITRY_TY="$PWD/$ty_bin" cargo test -p alchitry_python --lib ty_checker::tests::environment_ty_ -- --nocapture
       - name: Run ty Python type-checker tests (Windows)
         if: matrix.platform == 'windows-x64'
         shell: pwsh
@@ -114,7 +114,7 @@ jobs:
           $ty_bin = (Get-ChildItem -Path target\tools\ty -Recurse -Filter ty.exe | Select-Object -First 1).FullName
           if (-not $ty_bin) { throw "ty.exe not found under target\tools\ty" }
           $env:ALCHITRY_TY = $ty_bin
-          cargo test -p alchitry_sim --lib ty_checker::tests::environment_ty_ -- --nocapture
+          cargo test -p alchitry_python --lib ty_checker::tests::environment_ty_ -- --nocapture
       - name: Run Python unit tests
         if: matrix.platform != 'windows-x64'
         shell: bash
@@ -122,7 +122,7 @@ jobs:
           py=$(find target/toolchain -path '*/bin/python3' | head -n 1)
           test -n "$py"
           root=$(dirname "$(dirname "$py")")
-          PYTHONHOME="$root" PYTHONPATH="$PWD/crates/alchitry_sim/python" "$py" -m unittest discover -s crates/alchitry_sim/python/tests -v
+          PYTHONHOME="$root" PYTHONPATH="$PWD/crates/alchitry_python/python" "$py" -m unittest discover -s crates/alchitry_python/python/tests -v
       - name: Run Python unit tests (Windows)
         if: matrix.platform == 'windows-x64'
         shell: pwsh
@@ -130,6 +130,6 @@ jobs:
           $py = (Get-ChildItem -Path target\toolchain -Recurse -Filter python.exe | Select-Object -First 1).FullName
           $root = Split-Path -Parent $py
           $env:PYTHONHOME = $root
-          $env:PYTHONPATH = "$PWD\crates\alchitry_sim\python"
-          & $py -m unittest discover -s crates\alchitry_sim\python\tests -v
+          $env:PYTHONPATH = "$PWD\crates\alchitry_python\python"
+          & $py -m unittest discover -s crates\alchitry_python\python\tests -v
 
