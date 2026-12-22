@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(fasm_command.get_program(), root.join("python/python.exe"));
         assert_eq!(
             fasm_command.get_args().next(),
-            Some(openxc7_root.join("libexec/fasm2frames").as_os_str())
+            Some(openxc7_root.join("libexec").join("fasm2frames").as_os_str())
         );
 
         let env = toolchain.env();
@@ -504,8 +504,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("alchitry-ld-linux-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let ld = root.join("lib/ld-linux-aarch64.so.1");
-        let tool = root.join("libexec/iverilog");
+        let ld = root.join("lib").join("ld-linux-aarch64.so.1");
+        let tool = root.join("libexec").join("iverilog");
         fs::create_dir_all(ld.parent().unwrap()).unwrap();
         fs::create_dir_all(tool.parent().unwrap()).unwrap();
         fs::write(&ld, b"elf").unwrap();

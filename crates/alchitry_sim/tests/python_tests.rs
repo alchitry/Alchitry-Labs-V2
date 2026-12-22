@@ -615,7 +615,10 @@ fn embedded_python_package_passes_python_unit_tests() {
             package_dir.display()
         );
     }
-    let tests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/tests");
+    let tests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("alchitry_python/python/tests");
     let output = alchitry_sim::python_command(&toolchain)
         .unwrap()
         .env("PYTHONDONTWRITEBYTECODE", "1")

@@ -2,10 +2,9 @@ use std::fs;
 
 use alchitry_project::{NewFileKind, create_project_file};
 use alchitry_sim::{Layout, PortShape, TestKind, TestReport, TestStatus};
-use gpui_kit::{
-    AppContext, Focusable, TestAppContext,
-    test::{TestQueryExt, TestWindowExt},
-};
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use gpui_kit::test::TestQueryExt;
+use gpui_kit::{AppContext, Focusable, TestAppContext, test::TestWindowExt};
 
 use crate::{
     panels::simulation::SignalScopeFilter,
