@@ -10,3 +10,6 @@
 /conveyor-local-beta.conf
 /conveyor-ci.conf
 
+
+__pycache__/
+*.pyc
