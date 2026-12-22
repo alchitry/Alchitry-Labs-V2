@@ -1,7 +1,9 @@
 use gpui_kit::{Context, Render, Window, *};
 
 use crate::services::settings::{LineWrapTarget, clean_path};
-use crate::ui::{AlchitryDialogOptions, open_alchitry_dialog};
+use crate::ui::{
+    AlchitryDialogOptions, TelemetryConsentChoice, TelemetryConsentDialog, open_alchitry_dialog,
+};
 
 use crate::windows::SettingsWindow;
 
@@ -145,6 +147,19 @@ impl WorkspaceShell {
         let next_user_library = clean_path(updated.user_library_path.as_deref());
         let user_library_changed = previous_user_library != next_user_library;
         self.settings_store.update(updated)?;
+        alchitry_analytics::set_analytics_enabled(
+            self.settings_store
+                .settings()
+                .send_analytics
+                .unwrap_or(false),
+        );
+        alchitry_analytics::set_crash_reporting_enabled(
+            self.settings_store
+                .settings()
+                .send_crash_reports
+                .unwrap_or(false),
+        );
+        self.track_labs_opened(window);
         apply_keybindings(&shortcuts, cx);
         crate::theme::LabsTheme::from_settings(self.settings_store.settings()).apply(cx);
         cx.refresh_windows();
@@ -165,6 +180,57 @@ impl WorkspaceShell {
         self.notify_panels(cx);
         cx.notify();
         Ok(())
+    }
+
+    pub(crate) fn open_telemetry_consent_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_analytics = self.settings_store.settings().send_analytics;
+        let initial_crash_reports = self.settings_store.settings().send_crash_reports;
+        let shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new("Analytics & Crash Reporting"),
+            window,
+            cx,
+            move |_window, cx| {
+                TelemetryConsentDialog::new(
+                    initial_analytics,
+                    initial_crash_reports,
+                    move |choice, cx| {
+                        let Some(choice) = choice else {
+                            return;
+                        };
+                        let _ = main_window.update(cx, |_, main_window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.apply_telemetry_consent(choice, main_window, cx);
+                            });
+                        });
+                    },
+                    cx,
+                )
+            },
+        );
+    }
+
+    fn apply_telemetry_consent(
+        &mut self,
+        choice: TelemetryConsentChoice,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self
+            .settings_store
+            .set_telemetry_preferences(choice.send_analytics, choice.send_crash_reports)
+        {
+            *self.shared.status.borrow_mut() = format!("Could not save privacy settings: {error}");
+        }
+        alchitry_analytics::set_analytics_enabled(choice.send_analytics);
+        alchitry_analytics::set_crash_reporting_enabled(choice.send_crash_reports);
+        self.track_labs_opened(window);
+        cx.notify();
     }
 
     fn apply_line_wrap(

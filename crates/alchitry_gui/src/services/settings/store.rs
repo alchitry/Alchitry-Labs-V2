@@ -183,6 +183,16 @@ impl SettingsStore {
         self.write_to_disk(&self.settings)
     }
 
+    pub fn set_telemetry_preferences(
+        &mut self,
+        send_analytics: bool,
+        send_crash_reports: bool,
+    ) -> Result<(), String> {
+        self.settings.send_analytics = Some(send_analytics);
+        self.settings.send_crash_reports = Some(send_crash_reports);
+        self.write_to_disk(&self.settings)
+    }
+
     fn write_to_disk(&self, settings: &ToolSettings) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());

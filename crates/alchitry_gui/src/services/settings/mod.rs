@@ -115,6 +115,8 @@ mod tests {
                 ("build.build_project".to_owned(), Some("f7".to_owned())),
                 ("file.open_project".to_owned(), None),
             ]),
+            send_analytics: Some(true),
+            send_crash_reports: Some(false),
         };
         store.update(saved.clone()).unwrap();
 
@@ -509,6 +511,27 @@ mod tests {
             };
             assert!(store.update(invalid).is_err());
         }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn telemetry_preferences_default_to_none_and_persist() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-gui-telemetry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+
+        fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(store.settings().send_analytics, None);
+        assert_eq!(store.settings().send_crash_reports, None);
+
+        store.set_telemetry_preferences(true, false).unwrap();
+        let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(reloaded.settings().send_analytics, Some(true));
+        assert_eq!(reloaded.settings().send_crash_reports, Some(false));
 
         let _ = fs::remove_dir_all(root);
     }

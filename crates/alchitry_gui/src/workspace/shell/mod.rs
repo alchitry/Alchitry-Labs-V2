@@ -30,7 +30,7 @@ use crate::{
     services::{
         document::DocumentStore,
         jobs::{JobControl, LoadTarget},
-        settings::{LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore},
+        settings::{LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode},
     },
     ui::{
         AlchitryDockRenderer, FrameRateMonitor, FrameRateSample, SmoothScrollHandle,
@@ -103,6 +103,7 @@ pub(crate) struct WorkspaceShell {
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
     pub(crate) displayed_fps: FrameRateSample,
+    pub(crate) labs_opened_tracked: bool,
     pub(super) project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize, u64, usize)>,
     #[cfg(test)]
     pub(crate) toolchain_stores_override: Option<crate::services::toolchain::Stores>,
@@ -333,6 +334,7 @@ impl WorkspaceShell {
             _activation_subscription: activation_subscription,
             frame_rate,
             displayed_fps,
+            labs_opened_tracked: false,
             project_panel_cache_key: None,
             #[cfg(test)]
             toolchain_stores_override: None,
@@ -385,10 +387,49 @@ impl WorkspaceShell {
             .detach();
         }
         #[cfg(not(test))]
-        if let Some(last_project) = shell.settings_store.settings().last_project.clone() {
-            shell.open_project_path(last_project, window, cx);
+        {
+            if let Some(last_project) = shell.settings_store.settings().last_project.clone() {
+                shell.open_project_path_with_source(last_project, "startup", window, cx);
+            }
+            let needs_telemetry_consent = shell.settings_store.settings().send_analytics.is_none()
+                || shell.settings_store.settings().send_crash_reports.is_none();
+            if needs_telemetry_consent {
+                let weak_shell = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.open_telemetry_consent_dialog(window, cx);
+                    });
+                });
+            } else {
+                shell.track_labs_opened(window);
+            }
         }
         shell
+    }
+
+    pub(crate) fn track_labs_opened(&mut self, window: &Window) {
+        if self.labs_opened_tracked || !alchitry_analytics::is_analytics_enabled() {
+            return;
+        }
+        self.labs_opened_tracked = true;
+        let settings = self.settings_store.settings();
+        let bounds = window.bounds();
+        let window_size = format!(
+            "{}x{}",
+            f32::from(bounds.size.width).round() as i32,
+            f32::from(bounds.size.height).round() as i32
+        );
+        let theme = match settings.theme {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        alchitry_analytics::track_event(
+            "alchitry_labs_opened",
+            alchitry_analytics::Props::new()
+                .with("uiScale", settings.ui_scale)
+                .with("windowSize", window_size)
+                .with("theme", theme),
+        );
     }
 
     pub(super) fn dialog_modal_blocked(&self) -> bool {

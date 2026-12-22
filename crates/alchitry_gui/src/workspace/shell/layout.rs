@@ -915,6 +915,7 @@ impl WorkspaceShell {
     }
 
     pub(crate) fn open_serial_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        alchitry_analytics::track("open_serial_terminal");
         self.prune_closed_editor_panels(cx);
         if let Some(panel) = self.serial_terminals.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
@@ -967,6 +968,7 @@ impl WorkspaceShell {
     }
 
     pub(crate) fn open_register_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        alchitry_analytics::track("open_register_interface");
         self.prune_closed_editor_panels(cx);
         if let Some(panel) = self.register_interfaces.first().cloned() {
             self.dock_area.update(cx, |area, cx| {

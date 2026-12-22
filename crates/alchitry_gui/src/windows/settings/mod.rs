@@ -55,6 +55,7 @@ pub(super) enum SettingsSection {
     Theme,
     UiScale,
     Shortcuts,
+    Telemetry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,6 +66,7 @@ pub(super) enum SettingsGroup {
     Editor,
     Appearance,
     Keyboard,
+    Privacy,
 }
 
 impl SettingsGroup {
@@ -76,6 +78,7 @@ impl SettingsGroup {
             Self::Editor => "settings-group-editor",
             Self::Appearance => "settings-group-appearance",
             Self::Keyboard => "settings-group-keyboard",
+            Self::Privacy => "settings-group-privacy",
         }
     }
 }
@@ -115,6 +118,8 @@ pub(crate) struct SettingsWindow {
     _shortcut_search_subscription: Subscription,
     _shortcut_keystroke_interceptor: Subscription,
     stale_build_behavior: StaleBuildBehavior,
+    pub(super) send_analytics: Option<bool>,
+    pub(super) send_crash_reports: Option<bool>,
     toolchain_manager: ToolchainManager,
     toolchain_snapshot: ToolchainSnapshot,
     toolchain_busy: bool,
@@ -366,6 +371,8 @@ impl SettingsWindow {
             _shortcut_search_subscription: shortcut_search_subscription,
             _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
             stale_build_behavior: settings.stale_build_behavior,
+            send_analytics: settings.send_analytics,
+            send_crash_reports: settings.send_crash_reports,
             toolchain_manager,
             toolchain_snapshot,
             toolchain_busy: false,
@@ -865,6 +872,8 @@ impl SettingsWindow {
             ui_scale,
             editor_font_size,
             shortcuts: self.shortcuts.clone(),
+            send_analytics: self.send_analytics,
+            send_crash_reports: self.send_crash_reports,
             ..self.base_settings.clone()
         };
         let shell = self.shell.clone();
@@ -899,6 +908,7 @@ impl SettingsWindow {
             SettingsSection::Theme => "settings-section-theme",
             SettingsSection::UiScale => "settings-section-ui-scale",
             SettingsSection::Shortcuts => "settings-section-shortcuts",
+            SettingsSection::Telemetry => "settings-section-telemetry",
         };
         TreeItem::leaf(id, id, label)
             .no_icon()
@@ -977,6 +987,11 @@ impl SettingsWindow {
                     "Keyboard",
                     vec![self.section_tree_item(SettingsSection::Shortcuts, "Shortcuts")],
                 ),
+                self.render_tree_group(
+                    SettingsGroup::Privacy,
+                    "Privacy",
+                    vec![self.section_tree_item(SettingsSection::Telemetry, "Analytics & Crashes")],
+                ),
             ],
             Self::tree_state_mut,
         )
@@ -998,6 +1013,7 @@ impl SettingsWindow {
             SettingsSection::Theme => "Theme",
             SettingsSection::UiScale => "UI Scale",
             SettingsSection::Shortcuts => "Shortcuts",
+            SettingsSection::Telemetry => "Analytics & Crash Reporting",
         }
     }
 

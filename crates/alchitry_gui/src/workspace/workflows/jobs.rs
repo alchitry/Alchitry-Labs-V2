@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use alchitry_boards::{Board, FpgaFamily};
-use alchitry_build::{BitstreamStatus, bitstream_status, board_bin_path};
+use alchitry_build::{
+    Artix7Backend, BitstreamStatus, BuildConfig, Ice40Backend, bitstream_status, board_bin_path,
+};
 use alchitry_sim::Simulator;
 
 use crate::{
@@ -55,12 +57,12 @@ impl WorkspaceShell {
             window,
             cx,
             |shell, window, cx| {
-                let Some(project) = shell
+                let Some((project, board)) = shell
                     .shared
                     .session
                     .borrow()
                     .as_ref()
-                    .map(|session| session.info.path.clone())
+                    .map(|session| (session.info.path.clone(), session.info.board))
                 else {
                     *shell.shared.status.borrow_mut() =
                         "Open a project before building.".to_owned();
@@ -69,6 +71,18 @@ impl WorkspaceShell {
                 };
                 let config = shell.settings_store.settings().to_build_config();
                 let library = shell.settings_store.settings().component_library();
+                let board_name = board.map_or("Unknown", Board::name);
+                let toolchain = build_toolchain_name(board, &config);
+                alchitry_analytics::track_event(
+                    "build_project",
+                    alchitry_analytics::Props::new()
+                        .with("board", board_name)
+                        .with("toolchain", toolchain),
+                );
+                alchitry_analytics::add_breadcrumb(
+                    "build",
+                    format!("Started build ({board_name}, {toolchain})"),
+                );
                 shell.focus_output_panel(window, cx);
                 *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
                 #[cfg(test)]
@@ -137,6 +151,18 @@ impl WorkspaceShell {
                     .borrow()
                     .preferred_simulator
                     .unwrap_or(Simulator::Icarus);
+                let board_name = board.map_or("Unknown", Board::name);
+                let sim_name = simulator_name(Some(simulator));
+                alchitry_analytics::track_event(
+                    "simulate_project",
+                    alchitry_analytics::Props::new()
+                        .with("board", board_name)
+                        .with("simulator", sim_name),
+                );
+                alchitry_analytics::add_breadcrumb(
+                    "simulation",
+                    format!("Started interactive simulation ({board_name}, {sim_name})"),
+                );
                 shell.open_board_simulation_panel(project, board, library, simulator, window, cx);
             },
         );
@@ -159,12 +185,12 @@ impl WorkspaceShell {
             window,
             cx,
             move |shell, window, cx| {
-                let Some(project) = shell
+                let Some((project, board)) = shell
                     .shared
                     .session
                     .borrow()
                     .as_ref()
-                    .map(|session| session.info.path.clone())
+                    .map(|session| (session.info.path.clone(), session.info.board))
                 else {
                     *shell.shared.status.borrow_mut() =
                         "Open a project before simulating.".to_owned();
@@ -172,6 +198,18 @@ impl WorkspaceShell {
                     return;
                 };
                 let library = shell.settings_store.settings().component_library();
+                let board_name = board.map_or("Unknown", Board::name);
+                let sim_name = simulator_name(config.simulator);
+                alchitry_analytics::track_event(
+                    "run_simulation",
+                    alchitry_analytics::Props::new()
+                        .with("board", board_name)
+                        .with("simulator", sim_name),
+                );
+                alchitry_analytics::add_breadcrumb(
+                    "simulation",
+                    format!("Started testbench simulation ({board_name}, {sim_name})"),
+                );
                 let title = config.status_title();
                 shell
                     .shared
@@ -338,6 +376,19 @@ impl WorkspaceShell {
         self.board_picker_open = false;
         self.backend_picker_open = false;
         self.load_status = Some(LoadUiState::new_starting(board, target));
+        let board_name = board.map_or("Unknown", Board::name);
+        let event_name = match target {
+            LoadTarget::Flash => "load_flash",
+            LoadTarget::Ram => "load_ram",
+            LoadTarget::Erase => "erase_board",
+        };
+        alchitry_analytics::track_event(
+            event_name,
+            alchitry_analytics::Props::new()
+                .with("board", board_name)
+                .with("source", "labs"),
+        );
+        alchitry_analytics::add_breadcrumb("board", format!("{event_name} ({board_name})"));
         #[cfg(test)]
         let job = if let Some(hook) = self.test_load_hook.clone() {
             hook.borrow_mut()(target)
@@ -686,5 +737,27 @@ impl WorkspaceShell {
             let excess = lines.len() - 2_000;
             lines.drain(0..excess);
         }
+    }
+}
+
+fn build_toolchain_name(board: Option<Board>, config: &BuildConfig) -> &'static str {
+    match board.map(Board::family) {
+        Some(FpgaFamily::Artix7) => match config.artix7_backend {
+            Artix7Backend::Vivado => "Vivado",
+            Artix7Backend::OpenSource => "OpenXC7",
+        },
+        Some(FpgaFamily::Ice40) => match config.ice40_backend {
+            Ice40Backend::IceCube => "IceCube2",
+            Ice40Backend::OpenSource => "IceStorm",
+        },
+        None => "Unknown",
+    }
+}
+
+fn simulator_name(simulator: Option<Simulator>) -> &'static str {
+    match simulator {
+        Some(Simulator::Icarus) => "Icarus",
+        Some(Simulator::Verilator) => "Verilator",
+        None => "Auto",
     }
 }

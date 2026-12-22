@@ -52,6 +52,10 @@ pub(crate) struct ToolSettings {
     pub editor_layouts: BTreeMap<PathBuf, EditorLayout>,
     #[serde(default)]
     pub shortcuts: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub send_analytics: Option<bool>,
+    #[serde(default)]
+    pub send_crash_reports: Option<bool>,
 }
 
 impl Default for ToolSettings {
@@ -76,6 +80,8 @@ impl Default for ToolSettings {
             layout: WorkspaceLayout::default(),
             editor_layouts: BTreeMap::new(),
             shortcuts: BTreeMap::new(),
+            send_analytics: None,
+            send_crash_reports: None,
         }
     }
 }

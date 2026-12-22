@@ -1060,3 +1060,82 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
     assert_eq!(persisted.settings().ui_scale, 1.0);
     assert_eq!(persisted.settings().editor_font_size, 24.0);
 }
+
+#[gpui_kit::test]
+fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAppContext) {
+    use crate::services::settings::SettingsStore;
+
+    let directory = TestDirectory::new();
+    let settings_file = directory.0.join("gui_settings.json");
+    let (main_window, shell) = workspace(cx);
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            shell.open_telemetry_consent_dialog(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let consent_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("telemetry consent dialog should open");
+    cx.update_window(consent_window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let fitted_size = cx
+        .update_window(consent_window, |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.simulate_window_resize(consent_window, fitted_size);
+    cx.run_until_parked();
+    cx.update_window(consent_window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("telemetry-consent-analytics").is_some());
+        assert!(window.try_find("telemetry-consent-crashes").is_some());
+        // Uncheck crash reports, keep analytics enabled, and allow selected.
+        window.click("telemetry-consent-crashes", cx);
+        window.render_frame(cx);
+        window.click("telemetry-consent-allow", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    let persisted = SettingsStore::load_from(settings_file.clone());
+    assert_eq!(persisted.settings().send_analytics, Some(true));
+    assert_eq!(persisted.settings().send_crash_reports, Some(false));
+
+    // Open Settings -> Privacy -> Analytics & Crashes and flip both toggles.
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should open");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-telemetry", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-send-analytics").is_some());
+        assert!(window.try_find("settings-send-crash-reports").is_some());
+        window.click("settings-send-analytics", cx);
+        window.click("settings-send-crash-reports", cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let persisted = SettingsStore::load_from(settings_file);
+    assert_eq!(persisted.settings().send_analytics, Some(false));
+    assert_eq!(persisted.settings().send_crash_reports, Some(true));
+}

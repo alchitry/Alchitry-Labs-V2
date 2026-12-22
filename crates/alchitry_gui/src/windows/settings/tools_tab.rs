@@ -666,6 +666,61 @@ impl SettingsWindow {
             SettingsSection::Shortcuts => {
                 form = form.child(self.render_shortcuts_section(cx));
             }
+            SettingsSection::Telemetry => {
+                form = form
+                    .child(section_description(
+                        "Control whether Alchitry Labs sends anonymous usage data and crash reports.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Checkbox::new("settings-send-analytics")
+                                    .label("Send anonymous usage analytics")
+                                    .checked(self.send_analytics.unwrap_or(false))
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.send_analytics = Some(*checked);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl_6()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Helps us understand which boards, toolchains, and features are used. Data is held privately by Aptabase and is never shared or sold to third parties.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Checkbox::new("settings-send-crash-reports")
+                                    .label("Send crash reports")
+                                    .checked(self.send_crash_reports.unwrap_or(false))
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.send_crash_reports = Some(*checked);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl_6()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Automatically sends panic backtraces and error diagnostics to Sentry to help us diagnose and fix bugs.",
+                                    ),
+                            ),
+                    );
+            }
         }
 
         if let Some(error) = &self.error {

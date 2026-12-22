@@ -1,0 +1,13 @@
+[package]
+name = "alchitry_analytics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sentry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sys-locale.workspace = true
+time.workspace = true
+ureq.workspace = true

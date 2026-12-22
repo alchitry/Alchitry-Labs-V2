@@ -64,13 +64,34 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_project_path_with_source(path, "open", window, cx);
+    }
+
+    pub(crate) fn open_project_path_with_source(
+        &mut self,
+        path: PathBuf,
+        source: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let library = self.settings_store.settings().component_library();
         match ProjectSession::open_with_library(&path, &library) {
             Ok(session) => {
                 let name = session.info.name.clone();
+                let board_name = session.info.board.map_or("Unknown", Board::name);
                 let file_count = session.info.files.len();
                 let diagnostic_count = session.diagnostic_count;
                 self.set_session(session, window, cx);
+                alchitry_analytics::track_event(
+                    "project_opened",
+                    alchitry_analytics::Props::new()
+                        .with("board", board_name)
+                        .with("source", source),
+                );
+                alchitry_analytics::add_breadcrumb(
+                    "project",
+                    format!("Opened project ({board_name}, source={source})"),
+                );
                 *self.shared.status.borrow_mut() =
                     format!("Opened {name} · {file_count} files · {diagnostic_count} diagnostics");
                 self.notify_panels(cx);
@@ -179,6 +200,16 @@ impl WorkspaceShell {
         let diagnostic_count = session.diagnostic_count;
         self.set_session(session, window, cx);
         self.settings_store.set_workspace(workspace);
+        alchitry_analytics::track_event(
+            "project_created",
+            alchitry_analytics::Props::new()
+                .with("board", board.name())
+                .with("template", template.name.clone()),
+        );
+        alchitry_analytics::add_breadcrumb(
+            "project",
+            format!("Created project ({}, {})", board.name(), template.name),
+        );
         let cores_dir = project_path
             .parent()
             .map(|parent| parent.join(CORES_DIR))
@@ -274,7 +305,12 @@ impl WorkspaceShell {
         }) {
             Ok(session) => {
                 let new_name = session.info.name.clone();
+                let board_name = session.info.board.map_or("Unknown", Board::name);
                 self.set_session(session, window, cx);
+                alchitry_analytics::track_event(
+                    "project_copied",
+                    alchitry_analytics::Props::new().with("board", board_name),
+                );
                 *self.shared.status.borrow_mut() = format!("Created independent copy: {new_name}");
                 self.notify_panels(cx);
             }
