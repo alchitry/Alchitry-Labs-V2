@@ -7,9 +7,9 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_project::SOURCE_DIR;
-use alchitry_toolchain::{Profile, Tool, Toolchain, require};
+use alchitry_toolchain::{Profile, Tool, Toolchain, process, require};
 
-use crate::{BuildError, PreparedBuild, board_bin_path, freshness::build_meta_path, process};
+use crate::{BuildError, PreparedBuild, board_bin_path, freshness::build_meta_path};
 
 const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
 
@@ -111,7 +111,7 @@ fn run_tool(
     output: &mut impl FnMut(&str),
 ) -> Result<ExitStatus, BuildError> {
     process::run(command, cancelled, output).map_err(|error| match error {
-        BuildError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
+        process::ProcessError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
             BuildError::MissingTool {
                 tool: tool.to_owned(),
                 detail: format!(
@@ -120,7 +120,7 @@ fn run_tool(
                 ),
             }
         }
-        other => other,
+        other => BuildError::from(other),
     })
 }
 

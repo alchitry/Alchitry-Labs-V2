@@ -22,8 +22,7 @@ pub use check::{
     SignalFact, SignalKind, check_module, module_types, module_types_in,
 };
 pub use completion::{
-    LucidCompletion, LucidCompletionKind, completion_match_positions, completion_match_score,
-    lucid_completions,
+    LucidCompletion, LucidCompletionKind, completion_match_score, lucid_completions,
 };
 pub use db::{
     AnalysisDatabase, Db, Direction, ExternalModule, GlobalId, ModuleId, ModuleInterface,

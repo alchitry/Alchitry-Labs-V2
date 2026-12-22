@@ -132,3 +132,42 @@ fn lint_can_be_disabled_and_lowrisc_is_disabled_without_disabling_correctness() 
         "{with_lint:#?}"
     );
 }
+
+#[test]
+fn variable_initializer_warning_is_suppressed_in_testbench_files() {
+    let source = "module top_tb;\n    logic clk = 0;\n    logic q;\n    always_ff @(posedge clk) q = 1'b1;\nendmodule\n";
+    let normal = run(
+        source,
+        SvOptions {
+            lint: true,
+            ..SvOptions::default()
+        },
+    );
+    assert!(
+        normal
+            .iter()
+            .any(|diagnostic| diagnostic.code == "variable-initializer"),
+        "{normal:#?}"
+    );
+
+    let testbench = run(
+        source,
+        SvOptions {
+            lint: true,
+            testbench_files: [FileId(7)].into_iter().collect(),
+            ..SvOptions::default()
+        },
+    );
+    assert!(
+        testbench
+            .iter()
+            .all(|diagnostic| diagnostic.code != "variable-initializer"),
+        "{testbench:#?}"
+    );
+    assert!(
+        testbench
+            .iter()
+            .any(|diagnostic| diagnostic.code == "always-ff-non-blocking"),
+        "{testbench:#?}"
+    );
+}

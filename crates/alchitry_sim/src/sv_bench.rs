@@ -4,9 +4,8 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-use alchitry_build::BuildError;
 use alchitry_diagnostics::FileId;
-use alchitry_toolchain::Toolchain;
+use alchitry_toolchain::{Toolchain, process::ProcessError};
 use sha2::{Digest, Sha256};
 use sv_adapter::{SvOptions, SvSource, analyze};
 
@@ -270,6 +269,7 @@ pub fn run_sv_bench_with_cancel(
         toolchain,
         top_module: &run_top,
         sources: &all_sources,
+        includes: &staged.includes,
         backend,
     };
     let run_output = match compile_and_run_sim(&config, cancelled) {
@@ -361,7 +361,7 @@ fn classify_run(
     simulator: Simulator,
     bench: &Path,
     top: &str,
-    run_result: Result<std::process::ExitStatus, BuildError>,
+    run_result: Result<std::process::ExitStatus, ProcessError>,
     wall_ms: u64,
     output: String,
     waveform: Option<PathBuf>,
@@ -386,7 +386,7 @@ fn classify_run(
 
     let status = match run_result {
         Ok(status) => status,
-        Err(BuildError::Cancelled) => {
+        Err(ProcessError::Cancelled) => {
             return make_report(
                 TestStatus::Errored,
                 Some("simulation cancelled".to_owned()),

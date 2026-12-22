@@ -1,12 +1,11 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
-use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 
-use crate::{Release, SmokeReport, ToolchainError, platform::Profile};
+use crate::{Release, SmokeReport, ToolchainError, platform::Profile, store_util};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,11 +31,6 @@ pub struct Installed {
 pub struct Store {
     root: PathBuf,
     kind: InstallKind,
-}
-
-#[derive(Serialize, Deserialize)]
-struct State {
-    active: String,
 }
 
 pub struct InstallLock {
@@ -74,16 +68,8 @@ pub(crate) fn dev_target_dir() -> PathBuf {
 impl Store {
     /// The per-user store. `ALCHITRY_TOOLCHAIN_STORE` relocates it (used by tests and CI).
     pub fn user() -> Self {
-        let root = std::env::var_os("ALCHITRY_TOOLCHAIN_STORE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_local_dir()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("alchitry")
-                    .join("toolchains")
-            });
         Self {
-            root,
+            root: store_util::user_store_root("ALCHITRY_TOOLCHAIN_STORE", &["toolchains"]),
             kind: InstallKind::User,
         }
     }
@@ -113,31 +99,12 @@ impl Store {
     }
 
     pub fn lock(&self) -> Result<InstallLock, ToolchainError> {
-        fs::create_dir_all(&self.root)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join(".install.lock"))?;
-        FileExt::lock(&file)?;
-        Ok(InstallLock { _file: file })
+        store_util::lock_dir(&self.root)
     }
 
     /// Like [`Store::lock`], but fails with [`ToolchainError::Busy`] instead of waiting.
     pub fn try_lock(&self) -> Result<InstallLock, ToolchainError> {
-        fs::create_dir_all(&self.root)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join(".install.lock"))?;
-        match FileExt::try_lock(&file) {
-            Ok(()) => Ok(InstallLock { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(ToolchainError::Busy),
-            Err(TryLockError::Error(error)) => Err(error.into()),
-        }
+        store_util::try_lock_dir(&self.root)
     }
 
     /// Deletes an install. If it was active, switches to the newest remaining install
@@ -152,14 +119,9 @@ impl Store {
             })?;
         let was_active = self.active().is_some_and(|active| active.id == id);
         let _lock = self.lock()?;
-        // Move it aside first so a partial delete never leaves a half-valid install behind.
         let doomed = self.staging_dir(&format!("{id}.removing"));
-        if doomed.exists() {
-            fs::remove_dir_all(&doomed)?;
-        }
-        fs::create_dir_all(doomed.parent().unwrap_or(&self.root))?;
-        fs::rename(&install.root, &doomed).map_err(|error| in_use_error(id, error))?;
-        fs::remove_dir_all(&doomed)?;
+        store_util::remove_dir_via_staging(&self.root, &install.root, &doomed)
+            .map_err(|error| in_use_error(id, error))?;
         if was_active {
             if let Some(next) = self.list().into_iter().max_by(|left, right| {
                 left.release
@@ -198,11 +160,10 @@ impl Store {
     }
 
     pub fn active(&self) -> Option<Installed> {
-        let state: State =
-            serde_json::from_slice(&fs::read(self.root.join("state.json")).ok()?).ok()?;
+        let active = store_util::read_active_id(&self.root)?;
         self.list()
             .into_iter()
-            .find(|install| install.id == state.active)
+            .find(|install| install.id == active)
     }
 
     pub fn set_active(&self, id: &str) -> Result<(), ToolchainError> {
@@ -213,22 +174,12 @@ impl Store {
             .ok_or_else(|| {
                 ToolchainError::InvalidConfig(format!("toolchain `{id}` is not installed"))
             })?;
-        let state_path = self.root.join("state.json");
-        let temp_path = self.root.join(format!(".state-{}.tmp", std::process::id()));
-        let data = serde_json::to_vec(&State { active: install.id })
-            .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
-        fs::write(&temp_path, data)?;
-        // `rename` replaces the destination atomically on every platform, Windows included.
-        fs::rename(temp_path, state_path)?;
-        Ok(())
+        store_util::write_active_id(&self.root, install.id)
     }
 
     /// Forgets the active selection, so locating falls back to the dev install.
     pub fn clear_active(&self) -> Result<(), ToolchainError> {
-        match fs::remove_file(self.root.join("state.json")) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
+        store_util::clear_active_id(&self.root)
     }
 
     pub(crate) fn staging_dir(&self, id: &str) -> PathBuf {
@@ -240,10 +191,7 @@ impl Store {
     }
 
     pub(crate) fn write_install(&self, install: &Installed) -> Result<(), ToolchainError> {
-        let file = File::create(install.root.join("toolchain.json"))?;
-        serde_json::to_writer_pretty(file, install)
-            .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
-        Ok(())
+        store_util::write_json_pretty(&install.root.join("toolchain.json"), install)
     }
 }
 

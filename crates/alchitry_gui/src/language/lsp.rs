@@ -1,10 +1,8 @@
 use std::{ops::Range as ByteRange, path::Path, rc::Rc, time::Duration};
 
 use alchitry_diagnostics::FileId;
-use alchitry_project::{
-    WorkspaceCompletion, WorkspaceHover,
-    lsp_convert::{LineIndex, to_lsp_completion, to_lsp_hover, to_lsp_range},
-};
+use alchitry_lsp::lsp_convert::{LineIndex, to_lsp_completion, to_lsp_hover, to_lsp_range};
+use alchitry_project::{WorkspaceCompletion, WorkspaceHover};
 use gpui_kit::{
     base::input::{
         CompletionProvider, DefinitionProvider, HoverProvider, Rope, ShowDocumentHandler,

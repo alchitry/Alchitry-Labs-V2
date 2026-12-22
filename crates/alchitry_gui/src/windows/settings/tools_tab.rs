@@ -1,10 +1,13 @@
+use std::rc::Rc;
+
+use alchitry_project::default_board_bitstream_xdc;
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
+    base::{Disableable, StyledExt, TestSupportExt, input::RopeExt as _},
     component::{
         ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::NumberInput,
+        input::{Editor, NumberInput},
         radio::Radio,
         slider::Slider,
     },
@@ -13,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    panels::{code_editor_style, code_gutter_style},
     services::settings::{
         ScrollbarStyle, StaleBuildBehavior, ThemeMode, clean_input_path, icecube_license_status,
         icecube_status, user_library_status, vivado_status,
@@ -21,7 +25,7 @@ use crate::{
         APP_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_SCALE, MAX_EDITOR_FONT_SIZE,
         MAX_UI_SCALE, MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE,
     },
-    ui::{form_error, section_description},
+    ui::{EditorChrome, SmoothScrollEditor, form_error, section_description},
 };
 
 use super::{SettingsSection, SettingsWindow};
@@ -235,6 +239,89 @@ impl SettingsWindow {
                                     ),
                             ),
                     );
+            }
+            SettingsSection::Bitstream => {
+                if let Some(state) = &self.project_bitstream {
+                    let default_xdc = default_board_bitstream_xdc(state.board);
+                    let current_xdc = state.editor.read(cx).value().replace("\r\n", "\n");
+                    let is_default =
+                        current_xdc.trim_end_matches('\n') == default_xdc.trim_end_matches('\n');
+                    let board_name = state.board.name();
+                    let editor_view = SmoothScrollEditor::new(
+                        "settings-bitstream-xdc-scroll",
+                        &state.smooth_scroll,
+                        Editor::new(&state.editor)
+                            .gutter_style(code_gutter_style(cx))
+                            .aria_label("Vivado Bitstream XDC")
+                            .size_full()
+                            .bordered(false)
+                            .rounded_none()
+                            .appearance(false),
+                    );
+                    let editor_for_bands = state.editor.clone();
+                    let editor_chrome =
+                        EditorChrome::new(&state.editor, &state.smooth_scroll, editor_view)
+                            .editor_style(Rc::new(code_editor_style))
+                            .line_bands(Rc::new(move |cx| {
+                                let mut bands = Vec::new();
+                                if let Some(color) =
+                                    cx.theme().highlight_theme.style.editor_active_line
+                                {
+                                    let state = editor_for_bands.read(cx);
+                                    let row = state.text().offset_to_position(state.cursor()).line
+                                        as usize;
+                                    bands.push((row, color));
+                                }
+                                bands
+                            }));
+                    let theme = cx.theme();
+                    let editor_bg = theme
+                        .highlight_theme
+                        .style
+                        .editor_background
+                        .unwrap_or(theme.background);
+                    let mono_font_family = theme.mono_font_family.clone();
+                    let mono_font_size = theme.mono_font_size;
+
+                    form = form
+                        .child(section_description(
+                            "XDC constraints injected into builds. This is local to your project. Invalid settings may cause your project to fail to build or load. Leave it as the default to allow it to change with the board target."
+                            ,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("settings-bitstream-xdc-editor")
+                                .test_support()
+                                .w_full()
+                                .h(px(280.))
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(editor_bg)
+                                .font_family(mono_font_family)
+                                .text_size(mono_font_size)
+                                .overflow_hidden()
+                                .child(editor_chrome),
+                        )
+                        .child(
+                            div().flex().items_center().gap_2().child(
+                                Button::new("settings-bitstream-reset")
+                                    .outline()
+                                    .small()
+                                    .label("Reset to Default")
+                                    .disabled(is_default)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_project_bitstream(window, cx);
+                                    })),
+                            ),
+                        );
+                } else {
+                    form = form.child(section_description(
+                        "Open a Xilinx Artix-7 project (Alchitry Au or Pt) to edit project-level Vivado bitstream XDC constraints.",
+                        cx,
+                    ));
+                }
             }
             SettingsSection::UserLibrary => {
                 let path = clean_input_path(&self.user_library_path_input.read(cx).value());

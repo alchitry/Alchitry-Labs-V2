@@ -10,9 +10,9 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_interface::{SerialDevice, UsbUtil};
-
-use super::protocol::{group_contiguous_ranges, read_register, read_registers, write_register};
+use alchitry_interface::{
+    SerialDevice, UsbUtil, group_contiguous_ranges, read_register, read_registers, write_register,
+};
 
 #[derive(Debug)]
 pub(super) enum RegisterCommand {
@@ -172,7 +172,7 @@ pub(super) fn step_worker(
             if stop.load(Ordering::Relaxed) {
                 return Ok(true);
             }
-            let values = read_registers(device, start, end)?;
+            let values = read_registers(device, start, end).map_err(|error| error.to_string())?;
             for (offset, value) in values.into_iter().enumerate() {
                 batch.push((start + offset as u32, value));
             }
@@ -196,7 +196,7 @@ pub(super) fn step_worker(
         did_work = true;
         match op {
             RegisterCommand::Read { address } => {
-                let result = read_register(device, address);
+                let result = read_register(device, address).map_err(|error| error.to_string());
                 if events
                     .send_blocking(RegisterEvent::ReadComplete { address, result })
                     .is_err()
@@ -205,7 +205,8 @@ pub(super) fn step_worker(
                 }
             }
             RegisterCommand::Write { address, value } => {
-                let result = write_register(device, address, value);
+                let result =
+                    write_register(device, address, value).map_err(|error| error.to_string());
                 if events
                     .send_blocking(RegisterEvent::WriteComplete { address, result })
                     .is_err()

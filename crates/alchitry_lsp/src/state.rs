@@ -13,7 +13,7 @@ use alchitry_build::BuildConfig;
 use alchitry_diagnostics::FileId;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
-use alchitry_sim::TyChecker;
+use alchitry_python::TyChecker;
 use lsp_types::{InitializeParams, Uri};
 use serde_json::Value;
 
@@ -347,20 +347,29 @@ impl ServerState {
         Ok(file_id)
     }
 
+    pub(crate) fn role_for_path(&self, path: &Path) -> FileRole {
+        if is_component_path(path) {
+            return FileRole::Library;
+        }
+        if let Some(file_id) = self.file_ids.get(path).copied()
+            && let Some(existing) = self.workspace.file(file_id)
+        {
+            return existing.role;
+        }
+        if self.extern_paths.contains(path) {
+            FileRole::Extern
+        } else {
+            FileRole::Source
+        }
+    }
+
     pub(crate) fn upsert_text(
         &mut self,
         path: &Path,
         text: String,
     ) -> Result<(PathBuf, FileId), String> {
         let path = normalize_path(path);
-        let is_component = is_component_path(&path);
-        let role = if is_component {
-            FileRole::Library
-        } else if self.extern_paths.contains(&path) {
-            FileRole::Extern
-        } else {
-            FileRole::Source
-        };
+        let role = self.role_for_path(&path);
         let file_id = self
             .workspace
             .upsert_file(path.clone(), text.clone(), role)

@@ -1,0 +1,11 @@
+[package]
+name = "alchitry_waveform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lucid_sv = { path = "../lucid_sv" }
+num-bigint.workspace = true
+serde.workspace = true
+wellen = "0.25.7"

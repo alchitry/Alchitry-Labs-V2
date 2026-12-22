@@ -59,8 +59,7 @@ use diagnostics::{DiagnosticLineProvider, severity_band_color, severity_rank};
 pub(crate) use formatting::minimal_text_edit;
 use formatting::{editor_language, map_offset_across_format, word_at_offset};
 use hover::{PanelHoverProvider, SymbolHover};
-use style::code_editor_style;
-pub(crate) use style::code_gutter_style;
+pub(crate) use style::{code_editor_style, code_gutter_style};
 
 struct CachedMinimapMarkers {
     palette: (Hsla, Hsla, Hsla),

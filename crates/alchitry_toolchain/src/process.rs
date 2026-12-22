@@ -1,4 +1,6 @@
 use std::{
+    error::Error,
+    fmt,
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
@@ -11,19 +13,47 @@ use std::{
     time::Duration,
 };
 
-use crate::BuildError;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputStream {
     Stdout,
     Stderr,
 }
 
+#[derive(Debug)]
+pub enum ProcessError {
+    Cancelled,
+    Io(std::io::Error),
+}
+
+impl fmt::Display for ProcessError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("process was cancelled"),
+            Self::Io(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl Error for ProcessError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Cancelled => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+impl From<std::io::Error> for ProcessError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 pub fn run(
     command: &mut Command,
     cancelled: &AtomicBool,
     output: &mut impl FnMut(&str),
-) -> Result<ExitStatus, BuildError> {
+) -> Result<ExitStatus, ProcessError> {
     run_split(command, cancelled, &mut |stream, line| match stream {
         OutputStream::Stdout => output(line),
         OutputStream::Stderr => output(line),
@@ -34,7 +64,7 @@ pub fn run_split(
     command: &mut Command,
     cancelled: &AtomicBool,
     output: &mut impl FnMut(OutputStream, &str),
-) -> Result<ExitStatus, BuildError> {
+) -> Result<ExitStatus, ProcessError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -75,7 +105,7 @@ pub fn run_split(
             while let Ok((stream, line)) = receiver.try_recv() {
                 output(stream, &line);
             }
-            return Err(BuildError::Cancelled);
+            return Err(ProcessError::Cancelled);
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -99,7 +129,7 @@ pub fn run_to_file(
     stdout_path: &Path,
     cancelled: &AtomicBool,
     output: &mut impl FnMut(&str),
-) -> Result<ExitStatus, BuildError> {
+) -> Result<ExitStatus, ProcessError> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -135,7 +165,7 @@ pub fn run_to_file(
             while let Ok((_, line)) = receiver.try_recv() {
                 output(&line);
             }
-            return Err(BuildError::Cancelled);
+            return Err(ProcessError::Cancelled);
         }
         if let Some(status) = child.try_wait()? {
             break status;
@@ -286,7 +316,7 @@ impl Drop for WindowsJob {
 mod tests {
     use std::{process::Command, sync::atomic::AtomicBool};
 
-    use super::{run, run_to_file};
+    use super::{ProcessError, run, run_to_file};
 
     #[test]
     fn windows_and_unix_line_reading_normalizes_crlf() {
@@ -328,7 +358,7 @@ mod tests {
     #[test]
     fn captures_binary_stdout_without_text_conversion() {
         let output_path =
-            std::env::temp_dir().join(format!("build-stdout-{}.bin", std::process::id()));
+            std::env::temp_dir().join(format!("toolchain-stdout-{}.bin", std::process::id()));
         let mut command = Command::new("sh");
         command.args(["-c", r#"printf '\000\377A'"#]);
 
@@ -354,8 +384,6 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        use crate::BuildError;
-
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = cancelled.clone();
         let cancel_thread = thread::spawn(move || {
@@ -368,7 +396,7 @@ mod tests {
         let result = run(&mut command, &cancelled, &mut |_| {});
         let _ = cancel_thread.join();
 
-        assert!(matches!(result, Err(BuildError::Cancelled)));
+        assert!(matches!(result, Err(ProcessError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -380,8 +408,6 @@ mod tests {
             thread,
             time::{Duration, Instant},
         };
-
-        use crate::BuildError;
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = cancelled.clone();
@@ -398,7 +424,7 @@ mod tests {
         let result = run(&mut command, &cancelled, &mut |_| {});
         let _ = cancel_thread.join();
 
-        assert!(matches!(result, Err(BuildError::Cancelled)));
+        assert!(matches!(result, Err(ProcessError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

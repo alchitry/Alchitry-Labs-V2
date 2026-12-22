@@ -6,13 +6,14 @@ use std::{
 };
 
 use alchitry_boards::{Board, FpgaFamily};
+use alchitry_toolchain::process;
 
 use crate::{
     Artix7Backend, BuildConfig, BuildError, BuildResult, Ice40Backend, PreparedBuild,
     TimingSummary, UtilizationSummary,
     freshness::{build_meta_path, write_build_meta},
     icecube, icestorm, parse_icecube_timing, parse_icecube_utilization, parse_nextpnr_report,
-    parse_vivado_timing, parse_vivado_utilization, process, tools, xray,
+    parse_vivado_timing, parse_vivado_utilization, tools, xray,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -190,7 +191,7 @@ fn run_tool(
     output: &mut impl FnMut(&str),
 ) -> Result<ExitStatus, BuildError> {
     process::run(command, cancelled, output).map_err(|error| match error {
-        BuildError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
+        process::ProcessError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
             BuildError::MissingTool {
                 tool: tool.to_owned(),
                 detail: format!(
@@ -199,7 +200,7 @@ fn run_tool(
                 ),
             }
         }
-        other => other,
+        other => BuildError::from(other),
     })
 }
 

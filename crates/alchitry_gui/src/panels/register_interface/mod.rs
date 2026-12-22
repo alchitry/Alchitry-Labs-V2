@@ -1,6 +1,5 @@
 mod graph;
 mod number;
-mod protocol;
 mod worker;
 
 use std::{

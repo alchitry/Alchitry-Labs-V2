@@ -6,11 +6,13 @@ use std::{
 };
 
 use alchitry_boards::FpgaFamily;
-use alchitry_constraints::{to_pcf, to_sdc, to_xdc};
+use alchitry_constraints::{
+    default_board_bitstream_xdc, to_pcf, to_sdc, to_xdc_with_bitstream_xdc,
+};
 use alchitry_diagnostics::Severity;
 use alchitry_project::{CONSTRAINT_DIR, CORES_DIR, Language, SOURCE_DIR, Workspace};
 
-use crate::{BuildError, PreparedBuild, StageTarget, StagedSources, scripts};
+use crate::{BuildError, PreparedBuild, StagedSources, scripts};
 
 fn reset_directory(directory: &Path) -> Result<(), std::io::Error> {
     if directory.exists() {
@@ -25,9 +27,12 @@ pub(crate) fn prepare(
 ) -> Result<PreparedBuild, BuildError> {
     let started_at = SystemTime::now();
     let directory = std::path::absolute(directory.as_ref())?;
-    let staged = stage_sources(workspace, &directory, StageTarget::Build)?;
+    let staged = stage_sources(workspace, &directory)?;
     let inputs = workspace.build_inputs();
     let board = inputs.board.ok_or(BuildError::MissingBoard)?;
+    let bitstream_xdc = workspace
+        .effective_bitstream_xdc()
+        .unwrap_or_else(|| default_board_bitstream_xdc(board));
     let top = inputs.top.clone().ok_or(BuildError::MissingTop)?;
     let top_ports = workspace
         .top_ports()
@@ -58,7 +63,7 @@ pub(crate) fn prepare(
     if board.family() == FpgaFamily::Artix7 {
         fs::write(
             constraint_directory.join("alchitry.xdc"),
-            to_xdc(&constraint_set, &top_ports, board.spi_bus_width()),
+            to_xdc_with_bitstream_xdc(&constraint_set, &top_ports, &bitstream_xdc),
         )?;
     } else {
         fs::write(
@@ -125,20 +130,7 @@ pub(crate) fn prepare(
 pub fn stage_sources(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
-    target: StageTarget,
 ) -> Result<StagedSources, BuildError> {
-    let simulation = target == StageTarget::Simulation;
-    if simulation {
-        let inouts = workspace
-            .top_inout_ports()
-            .into_iter()
-            .map(|name| format!("top-level inout port '{name}' is not supported"))
-            .collect::<Vec<_>>();
-        if !inouts.is_empty() {
-            return Err(BuildError::Unsupported(inouts));
-        }
-    }
-
     let diagnostics = workspace.diagnostics();
     let errors = diagnostics
         .into_iter()
@@ -149,7 +141,7 @@ pub fn stage_sources(
     }
 
     let inputs = workspace.build_inputs();
-    let options = lucid_sv::TranslateOptions { simulation };
+    let options = lucid_sv::TranslateOptions { simulation: false };
     let translation = workspace.translate_with(&options);
     let errors = translation
         .diagnostics
@@ -179,94 +171,6 @@ pub fn stage_sources(
         sources.push(destination);
     }
 
-    let mut extra_toplevels = Vec::new();
-    if simulation {
-        let instances = workspace.instantiated_modules();
-        let instantiated = instances
-            .iter()
-            .map(|(name, _, _)| name.clone())
-            .collect::<HashSet<_>>();
-        let mut unsupported = instances
-            .iter()
-            .filter(|(name, _, _)| unsupported_clock_primitive(name))
-            .map(|(name, _, _)| format!("clock-generation primitive '{name}'"))
-            .collect::<Vec<_>>();
-
-        for (index, core) in inputs.ip_cores.iter().enumerate() {
-            let module_names = core
-                .stub
-                .map(|stub| workspace.sv_module_names(stub))
-                .unwrap_or_default();
-            let is_instantiated = instantiated.contains(&core.name)
-                || module_names.iter().any(|name| instantiated.contains(name));
-            if !is_instantiated {
-                continue;
-            }
-            let is_unsupported_ip = core.name.starts_with("clk_wiz")
-                || core.name.starts_with("mig_")
-                || module_names
-                    .iter()
-                    .any(|name| name.starts_with("clk_wiz") || name.starts_with("mig_"));
-            if is_unsupported_ip {
-                unsupported.push(format!(
-                    "IP core '{}' does not have a supported simulation model",
-                    core.name
-                ));
-                continue;
-            }
-            if core.sim_sources.is_empty() {
-                unsupported.push(format!(
-                    "instantiated IP core '{}' has no simulation netlist",
-                    core.name
-                ));
-                continue;
-            }
-            for (source_index, source) in core.sim_sources.iter().enumerate() {
-                let extension = source
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or("v");
-                let id = (index as u32 + 1) * 100_000 + source_index as u32;
-                let destination = source_directory.join(staged_name(id, source, extension));
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(source, &destination)?;
-                sources.push(destination);
-            }
-        }
-
-        if !unsupported.is_empty() {
-            unsupported.sort();
-            unsupported.dedup();
-            return Err(BuildError::Unsupported(unsupported));
-        }
-
-        for (index, (file_name, text)) in workspace
-            .primitive_models(
-                &instances
-                    .iter()
-                    .map(|(name, _, _)| name.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .into_iter()
-            .enumerate()
-        {
-            let path = PathBuf::from(&file_name);
-            let extension = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or("v");
-            let destination =
-                source_directory.join(staged_name(900_000 + index as u32, &path, extension));
-            fs::write(&destination, text)?;
-            if file_name == "glbl.v" {
-                extra_toplevels.push("glbl".to_owned());
-            }
-            sources.push(destination);
-        }
-    }
-
     for generated in &translation.files {
         let destination = source_directory.join(&generated.name);
         fs::write(&destination, &generated.text)?;
@@ -280,7 +184,6 @@ pub fn stage_sources(
     Ok(StagedSources {
         source_directory,
         sources,
-        extra_toplevels,
         translation,
     })
 }
@@ -544,20 +447,6 @@ fn copy_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn unsupported_clock_primitive(name: &str) -> bool {
-    matches!(
-        name,
-        "PLLE2_BASE"
-            | "PLLE2_ADV"
-            | "MMCME2_BASE"
-            | "MMCME2_ADV"
-            | "SB_PLL40_CORE"
-            | "SB_PLL40_PAD"
-            | "SB_PLL40_2F_CORE"
-            | "SB_PLL40_2_PAD"
-    )
-}
-
 fn staged_name(id: u32, path: &Path, fallback_extension: &str) -> String {
     let stem = path
         .file_stem()
@@ -588,10 +477,10 @@ mod tests {
     use alchitry_project::{FileRole, Workspace};
 
     use super::{
-        prepare, resolve_relative_reference, stage_ip_core, stage_sources, stage_xci_references,
+        prepare, resolve_relative_reference, stage_ip_core, stage_xci_references,
         xci_file_references,
     };
-    use crate::{BuildError, StageTarget};
+    use crate::BuildError;
 
     #[test]
     fn prepare_stages_translated_sources_constraints_and_name_map() {
@@ -924,123 +813,6 @@ mod tests {
 
         assert!(matches!(error, BuildError::Diagnostics(_)));
         assert!(!directory.exists());
-    }
-
-    #[test]
-    fn simulation_staging_enables_is_sim_and_includes_only_required_primitives() {
-        let mut workspace = Workspace::new();
-        workspace
-            .upsert_file(
-                "top.luc",
-                "module top (input data, output positive, output negative, output simulation) {\n    OBUFDS buffer (.I(data), .O(positive), .OB(negative))\n    always {\n        simulation = $is_sim()\n    }\n}\n",
-                FileRole::Source,
-            )
-            .unwrap();
-        workspace.set_top(Some("top".to_owned()));
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target")
-            .join(format!("sim-stage-test-{}", std::process::id()));
-
-        let staged = stage_sources(&mut workspace, &directory, StageTarget::Simulation).unwrap();
-
-        let translated = staged
-            .translation
-            .files
-            .iter()
-            .find(|file| file.name == "top.sv")
-            .unwrap();
-        assert!(translated.text.contains("simulation = 1'b1"));
-        assert!(staged.sources.iter().any(|source| {
-            source
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("OBUFDS"))
-        }));
-        assert!(staged.extra_toplevels.contains(&"glbl".to_owned()));
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn simulation_staging_rejects_top_level_inouts() {
-        let mut workspace = Workspace::new();
-        workspace
-            .upsert_file("top.luc", "module top (inout io) {}\n", FileRole::Source)
-            .unwrap();
-        workspace.set_top(Some("top".to_owned()));
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target")
-            .join(format!("sim-inout-test-{}", std::process::id()));
-
-        let error = stage_sources(&mut workspace, &directory, StageTarget::Simulation).unwrap_err();
-
-        assert!(
-            error.to_string().contains("top-level inout port 'io'"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn simulation_staging_uses_ip_simulation_netlists_instead_of_stubs() {
-        use alchitry_library::ComponentLibrary;
-
-        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target")
-            .join(format!("sim-ip-stage-test-{}", std::process::id()));
-        let ip_directory = project_root.join("ip");
-        std::fs::create_dir_all(&ip_directory).unwrap();
-        std::fs::write(
-            ip_directory.join("simple_ip.sv"),
-            "module simple_ip(input logic a, output logic y); assign y = a; endmodule\n",
-        )
-        .unwrap();
-        std::fs::write(
-            ip_directory.join("simple_core.xci"),
-            r#"{"vlnv":"vendor:library:simple_ip:1.0"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            ip_directory.join("simple_core_sim_netlist.v"),
-            "module simple_ip(input a, output y); assign y = ~a; endmodule\n",
-        )
-        .unwrap();
-        let mut workspace = Workspace::new();
-        workspace.load_project(
-            project_root.join("project.alp"),
-            r#"{"project":{"type":"V1.3","projectName":"Simulation IP","top":"top","sourceFiles":[{"file":{"type":"StringFile","path":"top.luc","content":"module top (input data, output result) {\n    simple_ip instance (.a(data), .y(result))\n}\n"}}],"ipCores":[{"name":"simple_core","stub":{"type":"DiskFile","path":"ip/simple_ip.sv"},"files":[{"path":"ip/simple_core.xci"}]}]}}"#,
-            &ComponentLibrary::default(),
-        );
-
-        let staged = stage_sources(
-            &mut workspace,
-            project_root.join("build"),
-            StageTarget::Simulation,
-        )
-        .unwrap();
-
-        let staged_text = staged
-            .sources
-            .iter()
-            .map(|source| std::fs::read_to_string(source).unwrap_or_default())
-            .collect::<String>();
-        assert!(staged_text.contains("assign y = ~a"));
-        assert!(!staged_text.contains("assign y = a;"));
-        assert!(staged.sources.iter().any(|source| {
-            source
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("simple_core_sim_netlist"))
-        }));
-        std::fs::remove_dir_all(project_root).unwrap();
     }
 
     #[test]

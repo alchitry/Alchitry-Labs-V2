@@ -1,4 +1,4 @@
-use alchitry_boards::Board;
+use alchitry_boards::{BOARD_DISPLAY_ORDER, Board, FpgaFamily};
 
 use crate::usb::ftdi::enums::PortInterfaceType;
 
@@ -19,16 +19,7 @@ impl UsbDescriptor {
 }
 
 /// All boards in the same detection order as Kotlin's `Board.All`.
-pub const ALL_BOARDS: [Board; 8] = [
-    Board::CuV2,
-    Board::AuV2T35,
-    Board::AuV2T50,
-    Board::PtV2T100,
-    Board::PtV2T200,
-    Board::Au,
-    Board::AuPlus,
-    Board::Cu,
-];
+pub const ALL_BOARDS: [Board; 8] = BOARD_DISPLAY_ORDER;
 
 const BRIDGE_AU: &[u8] = include_bytes!("../resources/bridges/au.bin");
 const BRIDGE_AU_PLUS: &[u8] = include_bytes!("../resources/bridges/au_plus.bin");
@@ -104,11 +95,11 @@ impl BoardHardwareExt for Board {
     }
 
     fn is_xilinx(&self) -> bool {
-        !matches!(self, Board::Cu | Board::CuV2)
+        self.family() == FpgaFamily::Artix7
     }
 
     fn is_lattice(&self) -> bool {
-        matches!(self, Board::Cu | Board::CuV2)
+        self.family() == FpgaFamily::Ice40
     }
 
     fn id_code(self) -> Option<&'static str> {

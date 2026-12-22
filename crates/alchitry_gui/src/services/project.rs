@@ -11,7 +11,7 @@ use alchitry_library::{ComponentLibrary, Template, create_project};
 #[cfg(test)]
 use alchitry_project::ProjectFileInfo;
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
-use alchitry_sim::TyChecker;
+use alchitry_python::TyChecker;
 
 use super::{analysis::AnalysisController, document::DocumentStore};
 

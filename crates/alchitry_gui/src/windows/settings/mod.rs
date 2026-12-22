@@ -2,14 +2,17 @@ mod shortcuts_tab;
 mod toolchain_tab;
 mod tools_tab;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
+
+use alchitry_boards::{Board, FpgaFamily};
+use alchitry_project::default_board_bitstream_xdc;
 
 use gpui_kit::{
     base::TestSupportExt,
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
-        input::{InputEvent, InputState},
+        input::{EditorState, InputEvent, InputState, TabSize},
         slider::{SliderEvent, SliderState, SliderValue},
     },
     prelude::FluentBuilder,
@@ -18,6 +21,7 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::{
+    language::highlighter_factory,
     services::{
         settings::{ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings, clean_input_path},
         toolchain::{
@@ -31,8 +35,8 @@ use crate::{
     },
     ui::{
         AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, PathField,
-        SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer, modal_backdrop,
-        open_alchitry_dialog, path_input_state, smooth_vertical_scroll_region,
+        SmoothEditorScroll, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
+        modal_backdrop, open_alchitry_dialog, path_input_state, smooth_vertical_scroll_region,
     },
     workspace::{
         WorkspaceShell,
@@ -44,38 +48,46 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SettingsSection {
-    Vivado,
-    IceCube,
-    OpenSource,
-    StaleBuild,
-    UserLibrary,
-    LineWrap,
-    Scrollbars,
-    EditorTextSize,
     Theme,
     UiScale,
+    EditorTextSize,
+    LineWrap,
+    Scrollbars,
     Shortcuts,
+    OpenSource,
+    Vivado,
+    IceCube,
+    StaleBuild,
+    UserLibrary,
+    Bitstream,
+}
+
+pub(super) struct ProjectBitstreamState {
+    pub(super) project_path: PathBuf,
+    pub(super) board: Board,
+    pub(super) initial: String,
+    pub(super) editor: Entity<EditorState>,
+    pub(super) smooth_scroll: SmoothEditorScroll,
+    _subscription: Subscription,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SettingsGroup {
-    Toolchains,
-    BuildAndLoad,
-    Library,
-    Editor,
     Appearance,
-    Keyboard,
+    Editor,
+    Toolchains,
+    BuildAndLibrary,
+    Project,
 }
 
 impl SettingsGroup {
     fn key(self) -> &'static str {
         match self {
-            Self::Toolchains => "settings-group-toolchains",
-            Self::BuildAndLoad => "settings-group-build-and-load",
-            Self::Library => "settings-group-library",
-            Self::Editor => "settings-group-editor",
             Self::Appearance => "settings-group-appearance",
-            Self::Keyboard => "settings-group-keyboard",
+            Self::Editor => "settings-group-editor",
+            Self::Toolchains => "settings-group-toolchains",
+            Self::BuildAndLibrary => "settings-group-build-and-library",
+            Self::Project => "settings-group-project",
         }
     }
 }
@@ -115,6 +127,7 @@ pub(crate) struct SettingsWindow {
     _shortcut_search_subscription: Subscription,
     _shortcut_keystroke_interceptor: Subscription,
     stale_build_behavior: StaleBuildBehavior,
+    pub(super) project_bitstream: Option<ProjectBitstreamState>,
     toolchain_manager: ToolchainManager,
     toolchain_snapshot: ToolchainSnapshot,
     toolchain_busy: bool,
@@ -320,6 +333,57 @@ impl SettingsWindow {
             }
         })
         .detach();
+        let project_bitstream = shell
+            .upgrade()
+            .and_then(|shell| {
+                let shell = shell.read(cx);
+                let session = shell.shared.session.borrow();
+                let info = &session.as_ref()?.info;
+                let board = info.board?;
+                if board.family() != FpgaFamily::Artix7 {
+                    return None;
+                }
+                let xdc = info
+                    .bitstream_xdc
+                    .clone()
+                    .unwrap_or_else(|| default_board_bitstream_xdc(board));
+                Some((info.path.clone(), board, xdc))
+            })
+            .map(|(project_path, board, initial)| {
+                let editor = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language("xdc")
+                        .searchable(false)
+                        .line_number(true)
+                        .folding(true)
+                        .indent_guides(true)
+                        .soft_wrap(false)
+                        .tab_size(TabSize {
+                            tab_size: 4,
+                            hard_tabs: false,
+                        })
+                        .default_value(initial.clone())
+                });
+                editor.update(cx, |state, cx| {
+                    state.set_highlighter_factory(highlighter_factory(), cx);
+                    state.set_highlighter("xdc", cx);
+                });
+                let subscription = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.error = None;
+                        cx.notify();
+                    }
+                });
+                let smooth_scroll = SmoothEditorScroll::new(&editor);
+                ProjectBitstreamState {
+                    project_path,
+                    board,
+                    initial,
+                    editor,
+                    smooth_scroll,
+                    _subscription: subscription,
+                }
+            });
         let toolchain_snapshot = toolchain_manager.snapshot();
         let toolchain_events = toolchain_manager.events();
         let settings_entity = cx.entity().downgrade();
@@ -337,7 +401,7 @@ impl SettingsWindow {
             focus_handle: cx.focus_handle(),
             content_scroll: SmoothScrollHandle::default(),
             base_settings: settings.clone(),
-            selected_section: SettingsSection::Vivado,
+            selected_section: SettingsSection::Theme,
             tree_state: TreeViewState::default(),
             vivado_path_input,
             icecube_path_input,
@@ -366,6 +430,7 @@ impl SettingsWindow {
             _shortcut_search_subscription: shortcut_search_subscription,
             _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
             stale_build_behavior: settings.stale_build_behavior,
+            project_bitstream,
             toolchain_manager,
             toolchain_snapshot,
             toolchain_busy: false,
@@ -483,6 +548,13 @@ impl SettingsWindow {
     #[cfg(test)]
     pub(crate) fn is_toolchain_busy(&self) -> bool {
         self.toolchain_busy
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bitstream_editor(&self) -> Option<Entity<EditorState>> {
+        self.project_bitstream
+            .as_ref()
+            .map(|state| state.editor.clone())
     }
 
     fn confirm_modal_blocked(&self) -> bool {
@@ -808,6 +880,29 @@ impl SettingsWindow {
         self.set_editor_font_size(DEFAULT_EDITOR_FONT_SIZE, true, true, window, cx);
     }
 
+    pub(super) fn reset_project_bitstream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.project_bitstream.as_mut() else {
+            return;
+        };
+        let default_xdc = default_board_bitstream_xdc(state.board);
+        state
+            .editor
+            .update(cx, |editor, cx| editor.set_value(default_xdc, window, cx));
+        self.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn current_project_bitstream(
+        &self,
+        cx: &App,
+    ) -> Option<(PathBuf, Board, String, bool)> {
+        let state = self.project_bitstream.as_ref()?;
+        let xdc = state.editor.read(cx).value().replace("\r\n", "\n");
+        let initial = state.initial.replace("\r\n", "\n");
+        let changed = xdc != initial;
+        Some((state.project_path.clone(), state.board, xdc, changed))
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recording_shortcut = None;
         self.recording_error = None;
@@ -851,6 +946,10 @@ impl SettingsWindow {
                 return;
             }
         };
+        let bitstream_update = match self.current_project_bitstream(cx) {
+            Some((path, board, xdc, true)) => Some((path, board, xdc)),
+            _ => None,
+        };
         let updated = ToolSettings {
             vivado_path: clean_input_path(&self.vivado_path_input.read(cx).value()),
             icecube_path: clean_input_path(&self.icecube_path_input.read(cx).value()),
@@ -870,6 +969,9 @@ impl SettingsWindow {
         let shell = self.shell.clone();
         match self.main_window.update(cx, |_, main_window, cx| {
             shell.update(cx, |shell, cx| {
+                if let Some((path, board, xdc)) = bitstream_update {
+                    shell.apply_project_bitstream_xdc(&path, board, xdc, main_window, cx)?;
+                }
                 shell.apply_settings(updated, main_window, cx)
             })
         }) {
@@ -892,6 +994,7 @@ impl SettingsWindow {
             SettingsSection::IceCube => "settings-section-icecube",
             SettingsSection::OpenSource => "settings-section-open-source",
             SettingsSection::StaleBuild => "settings-section-stale-build",
+            SettingsSection::Bitstream => "settings-section-bitstream",
             SettingsSection::UserLibrary => "settings-section-user-library",
             SettingsSection::LineWrap => "settings-section-line-wrap",
             SettingsSection::Scrollbars => "settings-section-scrollbars",
@@ -925,7 +1028,7 @@ impl SettingsWindow {
         &mut self.tree_state
     }
 
-    fn render_toolchains_tree(
+    fn render_settings_tree(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -933,37 +1036,6 @@ impl SettingsWindow {
         let tree = TreeView::new(
             "settings-tree",
             vec![
-                self.render_tree_group(
-                    SettingsGroup::Toolchains,
-                    "Toolchains",
-                    vec![
-                        self.section_tree_item(SettingsSection::Vivado, "Vivado"),
-                        self.section_tree_item(SettingsSection::IceCube, "iCEcube2"),
-                        self.section_tree_item(
-                            SettingsSection::OpenSource,
-                            "Open Source Toolchain",
-                        ),
-                    ],
-                ),
-                self.render_tree_group(
-                    SettingsGroup::BuildAndLoad,
-                    "Build & Load",
-                    vec![self.section_tree_item(SettingsSection::StaleBuild, "Stale Bin Files")],
-                ),
-                self.render_tree_group(
-                    SettingsGroup::Library,
-                    "Library",
-                    vec![self.section_tree_item(SettingsSection::UserLibrary, "User Library")],
-                ),
-                self.render_tree_group(
-                    SettingsGroup::Editor,
-                    "Editor",
-                    vec![
-                        self.section_tree_item(SettingsSection::LineWrap, "Line Wrapping"),
-                        self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
-                        self.section_tree_item(SettingsSection::EditorTextSize, "Text Size"),
-                    ],
-                ),
                 self.render_tree_group(
                     SettingsGroup::Appearance,
                     "Appearance",
@@ -973,31 +1045,62 @@ impl SettingsWindow {
                     ],
                 ),
                 self.render_tree_group(
-                    SettingsGroup::Keyboard,
-                    "Keyboard",
-                    vec![self.section_tree_item(SettingsSection::Shortcuts, "Shortcuts")],
+                    SettingsGroup::Editor,
+                    "Editor",
+                    vec![
+                        self.section_tree_item(SettingsSection::EditorTextSize, "Text Size"),
+                        self.section_tree_item(SettingsSection::LineWrap, "Line Wrapping"),
+                        self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
+                        self.section_tree_item(SettingsSection::Shortcuts, "Shortcuts"),
+                    ],
+                ),
+                self.render_tree_group(
+                    SettingsGroup::Toolchains,
+                    "Toolchains",
+                    vec![
+                        self.section_tree_item(
+                            SettingsSection::OpenSource,
+                            "Open Source Toolchain",
+                        ),
+                        self.section_tree_item(SettingsSection::Vivado, "Vivado"),
+                        self.section_tree_item(SettingsSection::IceCube, "iCEcube2"),
+                    ],
+                ),
+                self.render_tree_group(
+                    SettingsGroup::BuildAndLibrary,
+                    "Build & Library",
+                    vec![
+                        self.section_tree_item(SettingsSection::StaleBuild, "Stale Bin Files"),
+                        self.section_tree_item(SettingsSection::UserLibrary, "User Library"),
+                    ],
+                ),
+                self.render_tree_group(
+                    SettingsGroup::Project,
+                    "Project",
+                    vec![self.section_tree_item(SettingsSection::Bitstream, "Vivado Bitstream")],
                 ),
             ],
             Self::tree_state_mut,
         )
-        .indent_step(0.0)
+        .indent_step(14.0)
         .render(&self.tree_state, window, cx);
         div().p_2().text_sm().child(tree)
     }
 
     fn section_title(&self) -> &'static str {
         match self.selected_section {
-            SettingsSection::Vivado => "Vivado",
-            SettingsSection::IceCube => "iCEcube2",
-            SettingsSection::OpenSource => "Open Source Toolchain",
-            SettingsSection::StaleBuild => "Rebuild Stale Bin Files",
-            SettingsSection::UserLibrary => "User Library",
-            SettingsSection::LineWrap => "Line Wrapping",
-            SettingsSection::Scrollbars => "Scroll Bars",
-            SettingsSection::EditorTextSize => "Text Size",
             SettingsSection::Theme => "Theme",
             SettingsSection::UiScale => "UI Scale",
+            SettingsSection::EditorTextSize => "Text Size",
+            SettingsSection::LineWrap => "Line Wrapping",
+            SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Shortcuts => "Shortcuts",
+            SettingsSection::OpenSource => "Open Source Toolchain",
+            SettingsSection::Vivado => "Vivado",
+            SettingsSection::IceCube => "iCEcube2",
+            SettingsSection::StaleBuild => "Rebuild Stale Bin Files",
+            SettingsSection::UserLibrary => "User Library",
+            SettingsSection::Bitstream => "Vivado Bitstream",
         }
     }
 
@@ -1047,13 +1150,13 @@ impl Render for SettingsWindow {
                     .child(
                         div()
                             .id("settings-navigation")
-                            .w(rems(12.))
+                            .w(rems(13.5))
                             .flex_shrink_0()
                             .overflow_y_scroll()
                             .border_r_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().tab_active)
-                            .child(self.render_toolchains_tree(window, cx)),
+                            .child(self.render_settings_tree(window, cx)),
                     )
                     .child(
                         div()

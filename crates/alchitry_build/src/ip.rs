@@ -7,8 +7,9 @@ use std::{
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_library::mig_project;
+use alchitry_toolchain::process;
 
-use crate::{BuildError, process, resolve_vivado_executable};
+use crate::{BuildError, resolve_vivado_executable};
 
 pub fn ip_regeneration_script(board: Board, cores_dir: &Path, xci_files: &[PathBuf]) -> String {
     let project_directory = cores_dir.join("managed_ip_project");

@@ -4,7 +4,7 @@ use text_size::{TextRange, TextSize};
 
 pub use alchitry_diagnostics::LineIndex;
 
-use crate::{CompletionKind, Language, WorkspaceCompletion, WorkspaceHover};
+use alchitry_project::{CompletionKind, Language, WorkspaceCompletion, WorkspaceHover};
 
 pub fn to_lsp_position(index: &LineIndex, offset: TextSize) -> lsp_types::Position {
     let (line, character) = index.line_col_utf16(offset);
@@ -159,7 +159,9 @@ mod tests {
     use alchitry_diagnostics::{Diagnostic, FileId, Origin, Severity};
     use text_size::{TextRange, TextSize};
 
-    use crate::{CompletionKind, HoverDeclaration, Language, WorkspaceCompletion, WorkspaceHover};
+    use alchitry_project::{
+        CompletionKind, HoverDeclaration, Language, WorkspaceCompletion, WorkspaceHover,
+    };
 
     use super::{
         LineIndex, from_lsp_position, from_lsp_range, to_lsp_completion, to_lsp_completion_kind,
@@ -357,5 +359,63 @@ mod tests {
                 value: "```lucid\nsig count\n```".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn hover_prioritizes_highest_severity_diagnostic_and_formats_markdown() {
+        use alchitry_project::{FileRole, Workspace};
+        use lsp_types::{HoverContents, MarkupKind};
+
+        let text = "module top (input clk, output led) {\n    sig err_sig[4]\n    always {\n        err_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", text, FileRole::Source)
+            .unwrap();
+        let err_offset = TextSize::from(text.rfind("err_sig =").unwrap() as u32 + 2);
+        let hover = workspace
+            .hover(file, err_offset)
+            .expect("diagnostic hover on err_sig");
+        assert!(hover.declaration.is_none());
+        assert!(hover.text.starts_with("error: "), "{}", hover.text);
+        let lsp_hover = to_lsp_hover(&LineIndex::new(text), &hover);
+        match lsp_hover.contents {
+            HoverContents::Markup(markup) => {
+                assert_eq!(markup.kind, MarkupKind::Markdown);
+                assert!(markup.value.starts_with("**Error:** "));
+                assert!(markup.value.contains("err\\_sig"));
+            }
+            other => panic!("expected markdown diagnostic hover, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn struct_member_hover_formats_without_width_detail() {
+        use alchitry_project::{FileRole, Workspace};
+        use lsp_types::{HoverContents, MarkupKind};
+
+        let globals = "global Types {\n    struct packet {\n        data[8]\n    }\n}\n";
+        let top = "module top (\n    input in_pkt<Types.packet>,\n    output out_data[8]\n) {\n    always {\n        out_data = in_pkt.data\n    }\n}\n";
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file("globals.luc", globals, FileRole::Source)
+            .unwrap();
+        let top_file = workspace
+            .upsert_file("top.luc", top, FileRole::Source)
+            .unwrap();
+        let offset = TextSize::from(top.find("in_pkt.data").unwrap() as u32 + 7);
+        let hover = workspace
+            .hover(top_file, offset)
+            .expect("hover on struct member");
+
+        let lsp_hover = to_lsp_hover(&LineIndex::new(top), &hover);
+        match lsp_hover.contents {
+            HoverContents::Markup(markup) => {
+                assert_eq!(markup.kind, MarkupKind::Markdown);
+                assert!(markup.value.contains("struct Types.packet"));
+                assert!(markup.value.contains("data[8]"));
+                assert!(!markup.value.contains("Width:"));
+            }
+            other => panic!("expected markdown hover, got {other:?}"),
+        }
     }
 }

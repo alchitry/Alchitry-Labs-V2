@@ -1,0 +1,14 @@
+[package]
+name = "alchitry_python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+alchitry_project = { path = "../alchitry_project" }
+alchitry_toolchain = { path = "../alchitry_toolchain" }
+serde_json.workspace = true
+sha2.workspace = true
+text-size.workspace = true
+url.workspace = true

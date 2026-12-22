@@ -10,9 +10,6 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_build::{prepare as prepare_build, run_prepared};
-use alchitry_project::lsp_convert::{
-    LineIndex, from_lsp_position, to_lsp_completion, to_lsp_hover, to_lsp_range,
-};
 use lsp_server::{Connection, Message, Notification, Request};
 use lsp_types::{
     CompletionParams, CompletionResponse, DocumentFormattingParams, DocumentHighlight,
@@ -23,6 +20,7 @@ use serde_json::{Value, json};
 use text_size::{TextRange, TextSize};
 
 use crate::{
+    lsp_convert::{LineIndex, from_lsp_position, to_lsp_completion, to_lsp_hover, to_lsp_range},
     server::{ServerError, decode_params},
     state::{ActiveBuild, ServerState, has_extension, path_to_uri, uri_to_path},
 };

@@ -701,3 +701,107 @@ fn alp_test_files_are_tracked_and_excluded_from_build_inputs() {
         "{diagnostics:#?}"
     );
 }
+
+#[test]
+fn bitstream_xdc_is_saved_only_when_deviating_from_defaults_and_bumps_version_to_v1_4() {
+    use alchitry_project::{default_board_bitstream_xdc, set_project_bitstream_xdc};
+
+    let dir = std::env::temp_dir().join(format!(
+        "alchitry-bitstream-alp-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let alp_path = dir.join("bitstream.alp");
+    std::fs::write(
+        &alp_path,
+        r#"{
+  "template": null,
+  "project": {
+    "type": "V1.3",
+    "projectName": "Bitstream Test",
+    "board": "Alchitry Au",
+    "sourceFiles": [
+      { "file": { "type": "StringFile", "path": "top.luc", "content": "module top () {}\n" }, "top": true }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    // Saving defaults keeps V1.3 and omits bitstreamXdc.
+    let defaults = default_board_bitstream_xdc(Board::Au);
+    set_project_bitstream_xdc(&alp_path, Board::Au, &defaults).unwrap();
+    let saved_default = std::fs::read_to_string(&alp_path).unwrap();
+    assert!(!saved_default.contains("bitstreamXdc"), "{saved_default}");
+    assert!(saved_default.contains("\"V1.3\""), "{saved_default}");
+
+    // Saving custom XDC writes bitstreamXdc and bumps to V1.4.
+    let custom = "set_property BITSTREAM.GENERAL.COMPRESS FALSE [current_design]\n";
+    set_project_bitstream_xdc(&alp_path, Board::Au, custom).unwrap();
+    let saved_custom = std::fs::read_to_string(&alp_path).unwrap();
+    assert!(saved_custom.contains("\"V1.4\""), "{saved_custom}");
+    assert!(saved_custom.contains("\"bitstreamXdc\""), "{saved_custom}");
+    assert!(
+        saved_custom.contains("BITSTREAM.GENERAL.COMPRESS FALSE"),
+        "{saved_custom}"
+    );
+
+    // Loading V1.4 restores the custom XDC with zero project errors.
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(&alp_path, &saved_custom, &ComponentLibrary::default());
+    assert_eq!(info.bitstream_xdc.as_deref(), Some(custom));
+    assert_eq!(workspace.effective_bitstream_xdc().as_deref(), Some(custom));
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{diagnostics:#?}"
+    );
+
+    // Clearing to empty string is also persisted so users can remove all injected constraints.
+    set_project_bitstream_xdc(&alp_path, Board::Au, "").unwrap();
+    let saved_empty = std::fs::read_to_string(&alp_path).unwrap();
+    assert!(saved_empty.contains("\"bitstreamXdc\": \"\""), "{saved_empty}");
+
+    // Resetting back to defaults removes bitstreamXdc.
+    set_project_bitstream_xdc(&alp_path, Board::Au, &defaults).unwrap();
+    let saved_reset = std::fs::read_to_string(&alp_path).unwrap();
+    assert!(!saved_reset.contains("bitstreamXdc"), "{saved_reset}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sv_testbench_suppresses_variable_initializer_warning_while_design_source_keeps_it() {
+    let mut workspace = Workspace::new();
+    let design_file = workspace
+        .upsert_file(
+            "source/design.sv",
+            "module design_mod(output logic y);\n    logic a = 1'b0;\n    assign y = a;\nendmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let tb_file = workspace
+        .upsert_file(
+            "tests/design_tb.sv",
+            "module design_tb;\n    logic clk = 1'b0;\n    initial begin\n        #5 clk = 1'b1;\n        $finish;\n    end\nendmodule\n",
+            FileRole::Test,
+        )
+        .unwrap();
+
+    let diagnostics = workspace.diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.file == design_file && d.code == "variable-initializer"),
+        "expected variable-initializer warning on synthesis source: {diagnostics:#?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| !(d.file == tb_file && d.code == "variable-initializer")),
+        "did not expect variable-initializer warning on SV testbench: {diagnostics:#?}"
+    );
+}

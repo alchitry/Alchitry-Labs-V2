@@ -5,9 +5,11 @@ mod locate;
 mod openxc7;
 mod overlay;
 mod platform;
+pub mod process;
 mod shims;
 mod smoke;
 mod store;
+mod store_util;
 mod trim;
 mod ty;
 mod update;
@@ -25,6 +27,7 @@ pub use platform::{
     default_profiles_for_host, openxc7_release, profile_specs, supported_profiles, ty_artifact,
     ty_version,
 };
+pub use process::ProcessError;
 pub use smoke::{SmokeReport, SmokeResult};
 pub use store::{InstallKind, InstallLock, Installed, Store};
 pub use ty::{

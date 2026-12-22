@@ -59,6 +59,7 @@ pub struct ProjectInfo {
     pub files: Vec<ProjectFileInfo>,
     pub ip_cores: Vec<IpCoreInfo>,
     pub candidates: Vec<PathBuf>,
+    pub bitstream_xdc: Option<String>,
 }
 
 #[derive(Clone)]
@@ -82,6 +83,7 @@ impl Workspace {
         self.project_default_top = None;
         self.top_override = None;
         self.board = None;
+        self.bitstream_xdc = None;
         self.project_info = None;
         if self.project.top(&self.db).is_some() {
             self.project.set_top(&mut self.db).to(None);
@@ -120,6 +122,7 @@ impl Workspace {
                     files: Vec::new(),
                     ip_cores: Vec::new(),
                     candidates: project_candidates(&path),
+                    bitstream_xdc: None,
                 };
                 self.project_info = Some(info.clone());
                 return info;
@@ -137,7 +140,9 @@ impl Workspace {
         }
 
         let version = project.get("type").and_then(Value::as_str);
-        if version.is_some_and(|version| !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3")) {
+        if version.is_some_and(|version| {
+            !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3" | "V1.4")
+        }) {
             let version = version.unwrap_or_default();
             self.project_load_diagnostics.push(project_diagnostic(
                 Severity::Error,
@@ -448,6 +453,11 @@ impl Workspace {
             })
         };
 
+        let bitstream_xdc = project
+            .get("bitstreamXdc")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.bitstream_xdc = bitstream_xdc.clone();
         self.project_default_top = top_name.clone();
         self.top_override = None;
         self.apply_effective_top();
@@ -461,6 +471,7 @@ impl Workspace {
             files,
             ip_cores,
             candidates: project_candidates(&path),
+            bitstream_xdc,
         };
         self.project_info = Some(info.clone());
         self.constraint_cache = None;

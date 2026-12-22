@@ -2,6 +2,7 @@ pub mod alchitry_ft;
 pub mod board;
 pub mod error;
 pub mod log;
+pub mod register_interface;
 pub mod usb;
 
 pub use alchitry_boards::{BOARDS, Board, FpgaFamily};
@@ -11,6 +12,10 @@ pub use error::{D2xxStatus, D3xxStatus, InterfaceError, Result};
 pub use log::{
     LoadStage, Log, LogListener, NoopLogger, ProgressBarHandle, StdoutLogger, log_listener,
     set_log_listener,
+};
+pub use register_interface::{
+    MAX_BURST_COUNT, chunk_range, encode_burst_read_request, encode_read_request,
+    encode_write_request, group_contiguous_ranges, read_register, read_registers, write_register,
 };
 pub use usb::board_loader::{
     BoardLoader, create_loader, erase, erase_with_backend, load_bytes, load_bytes_with_backend,

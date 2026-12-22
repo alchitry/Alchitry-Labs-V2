@@ -1,10 +1,13 @@
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "sim-models")]
+use std::io::Read as _;
+
 use alchitry_boards::{BOARDS, Board, FpgaFamily};
+#[cfg(feature = "sim-models")]
 use flate2::read::GzDecoder;
 use include_dir::{Dir, DirEntry, include_dir};
 use serde::Deserialize;
@@ -13,12 +16,14 @@ mod catalog;
 
 pub use catalog::LibraryComponent;
 
+#[cfg(feature = "sim-models")]
 include!(concat!(env!("OUT_DIR"), "/primitive_models.rs"));
 
 static COMPONENTS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/library/components");
 static PROJECTS: Dir<'static> = include_dir!("$OUT_DIR/projects");
 const XILINX_STUBS: &str = include_str!("../library/primitives/xilinx_7series/stubs.v");
 const ICE40_STUBS: &str = include_str!("../library/primitives/ice40/stubs.v");
+#[cfg(feature = "sim-models")]
 const ICE40_MODELS: &str = include_str!("../library/primitives/ice40/cells_sim.v");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,6 +258,7 @@ impl ComponentLibrary {
         stubs
     }
 
+    #[cfg(feature = "sim-models")]
     pub fn primitive_model(&self, family: FpgaFamily, module: &str) -> Option<String> {
         match family {
             FpgaFamily::Artix7 => decode_xilinx_model(module),
@@ -261,6 +267,7 @@ impl ComponentLibrary {
         }
     }
 
+    #[cfg(feature = "sim-models")]
     pub fn primitive_models(
         &self,
         family: Option<FpgaFamily>,
@@ -656,6 +663,7 @@ fn create_staging_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
     ))
 }
 
+#[cfg(feature = "sim-models")]
 fn decode_xilinx_model(module: &str) -> Option<String> {
     let (_, compressed) = XILINX_MODELS.iter().find(|(name, _)| *name == module)?;
     let mut text = String::new();

@@ -7,9 +7,8 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-use alchitry_build::BuildError;
 use alchitry_constraints::PortDirection;
-use alchitry_toolchain::Toolchain;
+use alchitry_toolchain::{Toolchain, process::ProcessError};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -385,6 +384,7 @@ pub fn build_harness(
         toolchain,
         top_module: "alchitry_interactive_tb",
         sources: &sources,
+        includes: &staged.includes,
         backend,
     };
     let cancelled = AtomicBool::new(false);
@@ -411,7 +411,7 @@ fn compile_error_to_sim_error(simulator: Simulator, error: SimCompileError) -> S
         }
         SimCompileError::Cancelled { .. } => SimError::Build(format!(
             "failed to compile {label} harness: {}",
-            BuildError::Cancelled
+            ProcessError::Cancelled
         )),
         SimCompileError::ToolExec { error, .. } => {
             SimError::Build(format!("failed to compile {label} harness: {error}"))

@@ -20,7 +20,7 @@ pub(crate) fn code_gutter_style(cx: &App) -> GutterStyle {
     style
 }
 
-pub(super) fn code_editor_style(cx: &App) -> InputEditorStyle {
+pub(crate) fn code_editor_style(cx: &App) -> InputEditorStyle {
     let theme = cx.theme();
     let highlight = &theme.highlight_theme.style;
     let mut style = InputEditorStyle {

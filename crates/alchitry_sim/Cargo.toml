@@ -6,11 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 alchitry_boards = { path = "../alchitry_boards" }
-alchitry_build = { path = "../alchitry_build" }
 alchitry_constraints = { path = "../alchitry_constraints" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+alchitry_library = { path = "../alchitry_library", features = ["sim-models"] }
 alchitry_project = { path = "../alchitry_project" }
+alchitry_python = { path = "../alchitry_python" }
 alchitry_toolchain = { path = "../alchitry_toolchain" }
+alchitry_waveform = { path = "../alchitry_waveform" }
 lucid_analysis = { path = "../lucid_analysis" }
 lucid_sv = { path = "../lucid_sv" }
 num-bigint.workspace = true
@@ -20,7 +22,3 @@ sha2.workspace = true
 sv_adapter = { path = "../sv_adapter" }
 text-size.workspace = true
 url.workspace = true
-wellen = "0.25.7"
-
-[dev-dependencies]
-alchitry_library = { path = "../alchitry_library" }

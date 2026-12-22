@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use alchitry_sim::{
+use alchitry_waveform::{
     BitState, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix, WaveSignal,
     format_time_ps,
 };

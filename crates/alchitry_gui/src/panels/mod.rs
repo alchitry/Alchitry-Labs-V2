@@ -8,9 +8,10 @@ pub(crate) mod serial_terminal;
 pub(crate) mod simulation;
 
 pub(crate) use board_simulation::BoardSimulationPanel;
-#[cfg(test)]
-pub(crate) use editor::code_gutter_style;
-pub(crate) use editor::{DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel};
+pub(crate) use editor::{
+    DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel, code_editor_style,
+    code_gutter_style,
+};
 pub(crate) use output::OutputPanel;
 pub(crate) use project::ProjectPanel;
 #[cfg(test)]
