@@ -272,8 +272,18 @@ fn summary(installed: &Installed, active_root: Option<&std::path::Path>) -> Inst
             .map(|profile| profile.key().to_owned())
             .collect(),
         size_mib: installed.size_bytes as f64 / (1024.0 * 1024.0),
-        active: active_root == Some(installed.root.as_path()),
+        active: active_root.is_some_and(|root| paths_match(root, &installed.root)),
         root: installed.root.display().to_string(),
+    }
+}
+
+fn paths_match(left: &std::path::Path, right: &std::path::Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -505,7 +515,7 @@ impl Progress for LineProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::{TyAction, parse_ty_action};
+    use super::{TyAction, parse_ty_action, paths_match};
 
     #[test]
     fn ty_command_accepts_only_status_and_install() {
@@ -520,5 +530,21 @@ mod tests {
         assert!(parse_ty_action(&[]).is_err());
         assert!(parse_ty_action(&["remove".to_owned()]).is_err());
         assert!(parse_ty_action(&["install".to_owned(), "--force".to_owned()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_match_handles_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("alchitry-paths-match-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = real.canonicalize().unwrap();
+        assert!(paths_match(&canonical, &link));
+        assert!(paths_match(&link, &canonical));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

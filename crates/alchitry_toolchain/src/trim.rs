@@ -204,9 +204,9 @@ fn close_dependencies(
     kept: &mut HashSet<PathBuf>,
     platform: &PlatformSpec,
 ) -> Result<(), ToolchainError> {
-    let mut libraries = BTreeMap::<String, PathBuf>::new();
+    let mut libraries = BTreeMap::<String, Vec<PathBuf>>::new();
     for path in all_paths {
-        if !path.is_file() {
+        if !path.is_file() || is_pruned_python(path, platform) {
             continue;
         }
         let Ok(relative) = path.strip_prefix(root) else {
@@ -221,14 +221,15 @@ fn close_dependencies(
         };
         if platform.lib_dirs.iter().any(|directory| directory == first)
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
-            && platform
+        {
+            let lower = name.to_ascii_lowercase();
+            if platform
                 .lib_exts
                 .iter()
-                .any(|extension| name.contains(extension))
-        {
-            libraries
-                .entry(name.to_ascii_lowercase())
-                .or_insert_with(|| path.clone());
+                .any(|extension| lower.contains(extension))
+            {
+                libraries.entry(lower).or_default().push(path.clone());
+            }
         }
     }
     let mut pending: VecDeque<_> = kept.iter().cloned().collect();
@@ -274,10 +275,12 @@ fn close_dependencies(
                 .and_then(|name| name.to_str())
                 .unwrap_or(&dependency)
                 .to_ascii_lowercase();
-            if let Some(library) = libraries.get(&basename)
-                && kept.insert(library.clone())
-            {
-                pending.push_back(library.clone());
+            if let Some(matches) = libraries.get(&basename) {
+                for library in matches {
+                    if kept.insert(library.clone()) {
+                        pending.push_back(library.clone());
+                    }
+                }
                 continue;
             }
             if is_system_library(&dependency, platform.platform) {
@@ -372,11 +375,9 @@ fn dependency_names(bytes: &[u8], format: crate::BinaryFormat) -> Vec<String> {
             .iter()
             .map(|name| (*name).to_owned())
             .collect(),
-        (crate::BinaryFormat::Pe, Object::PE(pe)) => pe
-            .imports
-            .iter()
-            .map(|import| import.name.to_string())
-            .collect(),
+        (crate::BinaryFormat::Pe, Object::PE(pe)) => {
+            pe.libraries.iter().map(|name| (*name).to_owned()).collect()
+        }
         (crate::BinaryFormat::Macho, Object::Mach(Mach::Binary(macho))) => {
             macho.libs.iter().map(|name| (*name).to_owned()).collect()
         }
@@ -519,6 +520,22 @@ mod tests {
         assert!(globs.is_match("lib/ld-linux-x86-64.so.2"));
         assert!(globs.is_match("libexec/realpath"));
         assert!(globs.is_match("bin/tabbypy3"));
+    }
+
+    #[test]
+    fn yosys_keep_lists_include_lib_yosys_abc() {
+        for profile in [Profile::Ice40, Profile::Artix7] {
+            let specs = crate::platform::profile_specs()
+                .unwrap()
+                .into_iter()
+                .filter(|spec| spec.profile == profile)
+                .collect::<Vec<_>>();
+            let globs = build_globs(&specs).unwrap();
+            assert!(
+                globs.is_match("lib/yosys-abc"),
+                "profile {profile} must keep lib/yosys-abc"
+            );
+        }
     }
 
     #[test]

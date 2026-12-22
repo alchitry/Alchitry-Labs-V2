@@ -191,7 +191,7 @@ python_keep = ["test", "idlelib", "tkinter", "ensurepip", "lib2to3"]
 [profiles.ice40]
 budget_mb = { "linux-x64" = 450, "linux-arm64" = 450, "darwin-arm64" = 450, "windows-x64" = 600 }
 keep_globs = [
-  "bin/yosys*", "libexec/yosys*", "bin/nextpnr-ice40*", "libexec/nextpnr-ice40*",
+  "bin/yosys*", "libexec/yosys*", "lib/yosys*", "bin/nextpnr-ice40*", "libexec/nextpnr-ice40*",
   "bin/icepack*", "libexec/icepack*", "bin/icetime*", "libexec/icetime*",
   "libexec/realpath", "lib/ld-linux*",
   "lib/python3.11/**", "share/yosys/ice40/**", "share/yosys/include/**", "share/yosys/*.v",
@@ -201,7 +201,7 @@ keep_globs = [
 [profiles.artix7]
 budget_mb = { "linux-x64" = 500, "linux-arm64" = 500, "darwin-arm64" = 500, "windows-x64" = 500 }
 keep_globs = [
-  "bin/yosys*", "libexec/yosys*", "libexec/realpath", "lib/ld-linux*", "share/yosys/xilinx/**",
+  "bin/yosys*", "libexec/yosys*", "lib/yosys*", "libexec/realpath", "lib/ld-linux*", "share/yosys/xilinx/**",
   "lib/python3.11/**", "share/yosys/include/**", "share/yosys/*.v", "share/yosys/plugins/slang.*",
   "include/**"
 ]

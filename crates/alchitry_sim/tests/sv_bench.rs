@@ -121,13 +121,23 @@ fn counter_sv_bench_passes_on_icarus_and_verilator_with_waveforms() {
             v_report.message,
             v_report.output
         );
-        assert!(
-            v_report
-                .waveform
-                .as_ref()
-                .is_some_and(|path| path.is_file()),
-            "Verilator FST wave missing: {v_report:#?}"
-        );
+        let v_wave = v_report
+            .waveform
+            .as_ref()
+            .expect("Verilator FST wave missing");
+        assert!(v_wave.is_file());
+        let v_vcd = out.join("counter_tb_verilator.vcd");
+        let v_status = toolchain
+            .command(Tool::Fst2vcd)
+            .arg("-f")
+            .arg(v_wave)
+            .arg("-o")
+            .arg(&v_vcd)
+            .status()
+            .unwrap();
+        assert!(v_status.success());
+        let v_vcd_text = fs::read_to_string(&v_vcd).unwrap();
+        assert!(v_vcd_text.contains("D_ctr_q"));
     }
 
     let _ = fs::remove_dir_all(out);

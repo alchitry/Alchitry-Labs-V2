@@ -128,7 +128,12 @@ fn ffi_struct_layouts_match_c_headers() {
 
 #[test]
 fn native_backends_load_and_detect_cleanly() {
-    assert!(has_libusb(), "libusb should initialize cleanly");
+    let has_linux_usb = !cfg!(target_os = "linux")
+        || std::path::Path::new("/dev/bus/usb").exists()
+        || std::path::Path::new("/sys/bus/usb").exists();
+    if has_linux_usb {
+        assert!(has_libusb(), "libusb should initialize cleanly");
+    }
 
     let has_usbfs = !cfg!(target_os = "linux") || std::path::Path::new("/dev/bus/usb").exists();
     if has_usbfs {
@@ -155,8 +160,10 @@ fn native_backends_load_and_detect_cleanly() {
             .expect("bundled D3XX library should load cleanly");
     }
 
-    let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::LibUsb)
-        .expect("libusb board detection should succeed");
+    if has_linux_usb {
+        let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::LibUsb)
+            .expect("libusb board detection should succeed");
+    }
 }
 
 #[test]

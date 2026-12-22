@@ -29,6 +29,157 @@ esac
 exec "$REAL" "$@"
 "#;
 
+/// Self-contained header-only LZ4 block encoder for Verilator 5.055+ `fstcpp_writer.cpp`, so
+/// `--trace-fst` works with only a standard C++20 compiler and zlib (no host `liblz4-dev` needed).
+const LZ4_SHIM_H: &str = r#"#ifndef ALCHITRY_VERILATOR_LZ4_H
+#define ALCHITRY_VERILATOR_LZ4_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static inline int LZ4_compressBound(int inputSize) {
+    if (inputSize < 0 || inputSize > 0x7E000000) {
+        return 0;
+    }
+    return inputSize + (inputSize / 255) + 16;
+}
+
+static inline int LZ4_compress_default(
+    const char* src,
+    char* dst,
+    int srcSize,
+    int dstCapacity
+) {
+    if (srcSize < 0 || dstCapacity <= 0) {
+        return 0;
+    }
+    const uint8_t* in = (const uint8_t*)src;
+    uint8_t* out = (uint8_t*)dst;
+    uint8_t* op = out;
+    uint8_t* const oend = out + dstCapacity;
+
+    if (srcSize == 0) {
+        *op++ = 0;
+        return 1;
+    }
+
+    const int min_match = 4;
+    const int last_literals = 5;
+    const int mf_limit = 12;
+    const int hash_bits = 12;
+    uint32_t table[1 << 12];
+    memset(table, 0, sizeof(table));
+
+    int anchor = 0;
+    int pos = 0;
+    const int mflimit_pos = srcSize - mf_limit;
+    const int match_limit = srcSize - last_literals;
+
+    if (srcSize >= mf_limit) {
+        while (pos <= mflimit_pos) {
+            uint32_t seq;
+            memcpy(&seq, in + pos, 4);
+            uint32_t hash = (seq * 2654435761u) >> (32 - hash_bits);
+            uint32_t ref = table[hash];
+            table[hash] = (uint32_t)pos;
+
+            uint32_t ref_seq = 0;
+            int offset = pos - (int)ref;
+            if (offset > 0 && offset <= 65535 && ref < (uint32_t)pos) {
+                memcpy(&ref_seq, in + ref, 4);
+            }
+            if (offset > 0 && offset <= 65535 && ref < (uint32_t)pos && ref_seq == seq) {
+                int match_len = min_match;
+                while (pos + match_len < match_limit
+                    && in[ref + (uint32_t)match_len] == in[pos + match_len])
+                {
+                    match_len++;
+                }
+
+                int lit_len = pos - anchor;
+                int ml_extra = match_len - min_match;
+                int needed = 1 + (lit_len >= 15 ? (lit_len - 15) / 255 + 1 : 0) + lit_len
+                    + 2 + (ml_extra >= 15 ? (ml_extra - 15) / 255 + 1 : 0);
+                if (op + needed > oend) {
+                    return 0;
+                }
+
+                uint8_t* token = op++;
+                if (lit_len >= 15) {
+                    *token = (uint8_t)(15 << 4);
+                    int rem = lit_len - 15;
+                    while (rem >= 255) {
+                        *op++ = 255;
+                        rem -= 255;
+                    }
+                    *op++ = (uint8_t)rem;
+                } else {
+                    *token = (uint8_t)(lit_len << 4);
+                }
+
+                if (lit_len > 0) {
+                    memcpy(op, in + anchor, (size_t)lit_len);
+                    op += lit_len;
+                }
+
+                *op++ = (uint8_t)(offset & 0xFF);
+                *op++ = (uint8_t)((offset >> 8) & 0xFF);
+
+                if (ml_extra >= 15) {
+                    *token |= 15;
+                    int rem = ml_extra - 15;
+                    while (rem >= 255) {
+                        *op++ = 255;
+                        rem -= 255;
+                    }
+                    *op++ = (uint8_t)rem;
+                } else {
+                    *token |= (uint8_t)ml_extra;
+                }
+
+                pos += match_len;
+                anchor = pos;
+                continue;
+            }
+            pos++;
+        }
+    }
+
+    int last_lit = srcSize - anchor;
+    int needed = 1 + (last_lit >= 15 ? (last_lit - 15) / 255 + 1 : 0) + last_lit;
+    if (op + needed > oend) {
+        return 0;
+    }
+    if (last_lit >= 15) {
+        *op++ = (uint8_t)(15 << 4);
+        int rem = last_lit - 15;
+        while (rem >= 255) {
+            *op++ = 255;
+            rem -= 255;
+        }
+        *op++ = (uint8_t)rem;
+    } else {
+        *op++ = (uint8_t)(last_lit << 4);
+    }
+    if (last_lit > 0) {
+        memcpy(op, in + anchor, (size_t)last_lit);
+        op += last_lit;
+    }
+    return (int)(op - out);
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+"#;
+
 pub(crate) fn install(root: &Path, spec: &PlatformSpec) -> Result<(), ToolchainError> {
     let bin = root.join("bin");
     fs::create_dir_all(&bin)?;
@@ -75,25 +226,64 @@ pub(crate) fn install(root: &Path, spec: &PlatformSpec) -> Result<(), ToolchainE
         }
     }
 
-    if spec.platform != Platform::WindowsX64 {
-        let mk = root.join("share/verilator/include/verilated.mk");
-        if mk.is_file() {
-            let text = fs::read_to_string(&mk)?;
-            let patched = text
-                .lines()
-                .map(|line| {
-                    if line.trim_start().starts_with("PYTHON3 =") {
-                        // Relative to VERILATOR_ROOT so it survives renaming the install, and
-                        // independent of PATH, which the make shim strips of the toolchain.
-                        "PYTHON3 = $(VERILATOR_ROOT)/../../bin/python3".to_owned()
-                    } else {
-                        line.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(mk, patched)?;
+    let mk = root.join("share/verilator/include/verilated.mk");
+    if mk.is_file() {
+        let needs_lz4_shim = root
+            .join("share/verilator/include/fstcpp/fstcpp_writer.cpp")
+            .is_file();
+        if needs_lz4_shim {
+            fs::write(root.join("share/verilator/include/lz4.h"), LZ4_SHIM_H)?;
         }
+        let text = fs::read_to_string(&mk)?;
+        let patched = text
+            .lines()
+            .map(|line| {
+                if spec.platform != Platform::WindowsX64
+                    && line.trim_start().starts_with("PYTHON3 =")
+                {
+                    // Relative to VERILATOR_ROOT so it survives renaming the install, and
+                    // independent of PATH, which the make shim strips of the toolchain.
+                    "PYTHON3 = $(VERILATOR_ROOT)/../../bin/python3".to_owned()
+                } else if needs_lz4_shim && line.contains("-llz4") {
+                    line.replace("-llz4 ", "").replace("-llz4", "")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(mk, patched)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use crate::{Platform, platform::platform_spec};
+
+    #[test]
+    fn install_provides_lz4_header_and_strips_llz4_for_fstcpp() {
+        let root = std::env::temp_dir().join(format!("alchitry-shims-lz4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let inc = root.join("share/verilator/include");
+        fs::create_dir_all(inc.join("fstcpp")).unwrap();
+        fs::write(inc.join("fstcpp/fstcpp_writer.cpp"), "// fstcpp\n").unwrap();
+        fs::write(
+            inc.join("verilated.mk"),
+            "PYTHON3 = python3\n    LDLIBS += -llz4 -lz\n",
+        )
+        .unwrap();
+
+        let spec = platform_spec(Platform::WindowsX64).unwrap();
+        super::install(&root, &spec).unwrap();
+
+        assert!(inc.join("lz4.h").is_file());
+        let mk = fs::read_to_string(inc.join("verilated.mk")).unwrap();
+        assert!(!mk.contains("-llz4"), "{mk}");
+        assert!(mk.contains("-lz"), "{mk}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

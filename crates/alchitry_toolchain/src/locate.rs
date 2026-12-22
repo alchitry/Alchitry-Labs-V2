@@ -246,7 +246,8 @@ impl Toolchain {
             env.push((OsString::from("PATH"), path));
         }
 
-        if ld_linux_path(root, self.platform.platform).is_none() {
+        if self.platform.lib_env != "PATH" && ld_linux_path(root, self.platform.platform).is_none()
+        {
             let mut libraries: Vec<_> = self
                 .platform
                 .lib_dirs
@@ -467,6 +468,18 @@ mod tests {
             fasm_command.get_args().next(),
             Some(openxc7_root.join("libexec/fasm2frames").as_os_str())
         );
+
+        let env = toolchain.env();
+        let path_entries: Vec<_> = env
+            .iter()
+            .filter(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(path_entries.len(), 1);
+        let parts: Vec<_> = std::env::split_paths(path_entries[0]).collect();
+        assert!(parts.contains(&root.join("bin")));
+        assert!(parts.contains(&root.join("lib")));
+        assert!(parts.contains(&root.join("python")));
     }
 
     #[test]

@@ -271,18 +271,14 @@ fn run_ice40_smoke(
     let bitstream = temp.join("blinky.bin");
     fs::write(&source, include_str!("../smoke/blinky.sv"))?;
     fs::write(&pcf, include_str!("../smoke/blinky.pcf"))?;
-    let script = format!(
-        "read_slang -top blinky {}; synth_ice40 -top blinky -json {}",
-        source.display(),
-        json.display()
-    );
     let yosys_check = run_check(
         "yosys-slang-synth-ice40",
         command(root, platform, &yosys)
             .arg("-m")
             .arg("slang")
             .arg("-p")
-            .arg(script)
+            .arg("read_slang -top blinky blinky.sv; synth_ice40 -top blinky -json blinky.json")
+            .current_dir(temp)
             .env("YOSYS_DATDIR", root.join("share/yosys")),
         None,
     );
@@ -420,7 +416,9 @@ fn command(root: &Path, platform: &PlatformSpec, executable: &Path) -> Command {
     if let Ok(path) = std::env::join_paths(paths) {
         command.env("PATH", path);
     }
-    if crate::locate::ld_linux_path(&root, platform.platform).is_none() {
+    if platform.lib_env != "PATH"
+        && crate::locate::ld_linux_path(&root, platform.platform).is_none()
+    {
         let mut libs: Vec<_> = platform
             .lib_dirs
             .iter()
