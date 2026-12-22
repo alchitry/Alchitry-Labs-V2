@@ -1,10 +1,13 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 
 use crate::error::{InterfaceError, Result};
+
+static EXTRACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 const D2XX_BYTES: Option<(&str, &[u8])> = Some((
@@ -116,7 +119,8 @@ fn extract_library(sub_dir: &str, file_name: &str, bytes: &[u8]) -> Result<PathB
         return Ok(target);
     }
 
-    let tmp_name = format!("{file_name}.{}.tmp", std::process::id());
+    let seq = EXTRACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{file_name}.{}.{seq}.tmp", std::process::id());
     let tmp_path = dir.join(tmp_name);
     {
         let mut file = fs::File::create(&tmp_path)?;
@@ -137,7 +141,7 @@ fn extract_library(sub_dir: &str, file_name: &str, bytes: &[u8]) -> Result<PathB
             // Fallback: keep unique file if target is locked (e.g. Windows DLL already loaded).
             if target.exists() {
                 let _ = fs::remove_file(&tmp_path);
-                let unique = dir.join(format!("{}.{}", std::process::id(), file_name));
+                let unique = dir.join(format!("{}.{seq}.{file_name}", std::process::id()));
                 fs::write(&unique, bytes)?;
                 ensure_executable(&unique)?;
                 Ok(unique)
@@ -157,4 +161,34 @@ fn ensure_executable(_path: &Path) -> Result<()> {
         fs::set_permissions(_path, perms)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_library;
+
+    #[test]
+    fn concurrent_extractions_do_not_collide_on_temp_files() {
+        let sub_dir = format!("test-concurrent-{}", std::process::id());
+        let dir = std::env::temp_dir()
+            .join(format!("alchitry-interface-{}", env!("CARGO_PKG_VERSION")))
+            .join(&sub_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let sub_dir = sub_dir.clone();
+                std::thread::spawn(move || {
+                    let path = extract_library(&sub_dir, "dummy.so", b"payload-bytes")
+                        .expect("concurrent extract_library should succeed");
+                    assert_eq!(std::fs::read(path).unwrap(), b"payload-bytes");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
