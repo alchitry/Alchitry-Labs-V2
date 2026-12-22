@@ -7,6 +7,9 @@ rust-version.workspace = true
 [dependencies]
 alchitry_toolchain = { path = "../crates/alchitry_toolchain" }
 ctrlc.workspace = true
+dirs.workspace = true
 flate2.workspace = true
+sha2.workspace = true
 tar.workspace = true
+ureq.workspace = true
 zip.workspace = true

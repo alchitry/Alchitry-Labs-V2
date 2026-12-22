@@ -1,4 +1,12 @@
 /target
+/dist
+/output
+/.conveyor
 /.idea
 /.junie
 /.worktrees/
+/secrets.properties
+/conveyor-local.conf
+/conveyor-local-beta.conf
+/conveyor-ci.conf
+

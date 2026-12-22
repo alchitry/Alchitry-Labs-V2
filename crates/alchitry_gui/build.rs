@@ -13,6 +13,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets");
 
+    // Linker flags required by Hydraulic Conveyor for native apps:
+    // - macOS: rpath into Contents/Frameworks + headerpad space for Sparkle update hook injection.
+    // - Linux: relocatable rpath into ../lib.
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => {
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../Frameworks");
+            println!("cargo:rustc-link-arg-bins=-Wl,-headerpad,0xFF");
+        }
+        Ok("linux") => {
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/../lib");
+        }
+        _ => {}
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let assets_dir = manifest_dir.join("assets");

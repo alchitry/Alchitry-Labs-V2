@@ -1,0 +1,377 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (stable -> Alchitry-Labs-V2, beta -> Alchitry-Labs-V2-Beta)
+        type: choice
+        default: beta
+        options:
+          - beta
+          - stable
+      action:
+        description: "Conveyor target: site (build artifact only), copied-site (GitHub Release + gh-pages), or publish (+ MS Store + AUR)"
+        type: choice
+        default: site
+        options:
+          - site
+          - copied-site
+          - publish
+      version:
+        description: Optional version override (defaults to workspace.package.version in Cargo.toml)
+        type: string
+        required: false
+        default: ""
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        default: beta
+      action:
+        type: string
+        default: site
+      version:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.channel || 'beta' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
+            platform: darwin-arm64
+          - os: windows-latest
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.platform }}
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libudev-dev libvulkan1 vulkan-validationlayers
+      - name: Build and stage release binaries
+        run: cargo xtask stage --platform ${{ matrix.platform }}
+      - name: Upload staged binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage-${{ matrix.platform }}
+          path: dist/stage/${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Package with Conveyor (${{ inputs.channel || 'beta' }})
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ inputs.channel || 'beta' }}
+    permissions:
+      contents: write
+    outputs:
+      channel: ${{ steps.config.outputs.channel }}
+      version: ${{ steps.config.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download staged binaries (linux-x64)
+        uses: actions/download-artifact@v8
+        with:
+          name: stage-linux-x64
+          path: dist/stage/linux-x64
+
+      - name: Download staged binaries (linux-arm64)
+        uses: actions/download-artifact@v8
+        with:
+          name: stage-linux-arm64
+          path: dist/stage/linux-arm64
+
+      - name: Download staged binaries (darwin-arm64)
+        uses: actions/download-artifact@v8
+        with:
+          name: stage-darwin-arm64
+          path: dist/stage/darwin-arm64
+
+      - name: Download staged binaries (windows-x64)
+        uses: actions/download-artifact@v8
+        with:
+          name: stage-windows-x64
+          path: dist/stage/windows-x64
+
+      - name: Restore Unix executable permissions
+        shell: bash
+        run: |
+          chmod +x \
+            dist/stage/linux-x64/alchitry-labs \
+            dist/stage/linux-x64/alchitry \
+            dist/stage/linux-arm64/alchitry-labs \
+            dist/stage/linux-arm64/alchitry \
+            dist/stage/darwin-arm64/alchitry-labs \
+            dist/stage/darwin-arm64/alchitry
+          ls -la dist/stage/*
+
+      - name: Resolve release configuration
+        id: config
+        shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel || 'beta' }}
+          INPUT_ACTION: ${{ inputs.action || 'site' }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+        run: |
+          if [ "$INPUT_CHANNEL" = "stable" ]; then
+            CONFIG_FILE="stable.conf"
+            LOCAL_CONF="conveyor-local.conf"
+          else
+            CONFIG_FILE="beta.conf"
+            LOCAL_CONF="conveyor-local-beta.conf"
+          fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          else
+            VERSION="$(python3 packaging/print-version.py)"
+          fi
+
+          if [ "$INPUT_ACTION" = "site" ]; then
+            COMMAND="make site"
+          else
+            COMMAND="make copied-site"
+          fi
+
+          echo "channel=$INPUT_CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "action=$INPUT_ACTION" >> "$GITHUB_OUTPUT"
+          echo "config_file=$CONFIG_FILE" >> "$GITHUB_OUTPUT"
+          echo "local_conf=$LOCAL_CONF" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
+          echo "Packaging channel=$INPUT_CHANNEL action=$INPUT_ACTION version=$VERSION config=$CONFIG_FILE"
+
+      - name: Write optional Conveyor signing and store config
+        id: secrets
+        shell: bash
+        env:
+          LOCAL_CONF: ${{ steps.config.outputs.local_conf }}
+          CONVEYOR_LOCAL_CONF: ${{ secrets.CONVEYOR_LOCAL_CONF }}
+          MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+        run: |
+          HAS_MS_STORE=false
+
+          if [ -n "$CONVEYOR_LOCAL_CONF" ]; then
+            printf '%s\n' "$CONVEYOR_LOCAL_CONF" > "$LOCAL_CONF"
+            if grep -Eq 'windows\.store|store\s*\{' "$LOCAL_CONF"; then
+              HAS_MS_STORE=true
+            fi
+          fi
+
+          : > conveyor-ci.conf
+
+          if [ -n "$MAC_CERTIFICATE" ]; then
+            printf '%s\n' "$MAC_CERTIFICATE" > apple.cer
+            echo 'app.mac.certificate = "apple.cer"' >> conveyor-ci.conf
+          fi
+
+          if [ -n "$WINDOWS_CERTIFICATE" ]; then
+            printf '%s\n' "$WINDOWS_CERTIFICATE" > windows.cer
+            echo 'app.windows.certificate = "windows.cer"' >> conveyor-ci.conf
+          fi
+
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+            cat >> conveyor-ci.conf <<'EOF'
+          app.mac.notarization {
+              apple-id = ${env.APPLE_ID}
+              team-id = ${env.APPLE_TEAM_ID}
+              app-specific-password = ${env.APPLE_APP_SPECIFIC_PASSWORD}
+          }
+          EOF
+          fi
+
+          if [ -n "$MS_STORE_IDENTITY_NAME" ] && [ -n "$MS_STORE_PUBLISHER" ] && [ -n "$MS_STORE_STORE_ID" ]; then
+            HAS_MS_STORE=true
+            cat >> conveyor-ci.conf <<'EOF'
+          app.windows.store {
+              identity-name = ${env.MS_STORE_IDENTITY_NAME}
+              publisher = ${env.MS_STORE_PUBLISHER}
+              publisher-display-name = ${?env.MS_STORE_PUBLISHER_DISPLAY_NAME}
+              store-id = ${env.MS_STORE_STORE_ID}
+              client-id = ${?env.MS_STORE_CLIENT_ID}
+              client-secret = ${?env.MS_STORE_CLIENT_SECRET}
+              tenant-id = ${?env.MS_STORE_TENANT_ID}
+          }
+          EOF
+          fi
+
+          echo "has_ms_store=$HAS_MS_STORE" >> "$GITHUB_OUTPUT"
+
+      - name: Run Hydraulic Conveyor (${{ steps.config.outputs.command }})
+        uses: hydraulic-software/conveyor/actions/build@v22.4
+        env:
+          CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+        with:
+          command: ${{ steps.config.outputs.command }}
+          signing_key: ${{ secrets.CONVEYOR_SIGNING_KEY }}
+          agree_to_license: 1
+          cache_key: conveyor-${{ steps.config.outputs.channel }}
+          extra_flags: -f ${{ steps.config.outputs.config_file }} -Kapp.version=${{ steps.config.outputs.version }}
+
+      - name: Upload generated site artifact (dry-run)
+        if: steps.config.outputs.action == 'site'
+        uses: actions/upload-artifact@v7
+        with:
+          name: conveyor-site-${{ steps.config.outputs.channel }}-${{ steps.config.outputs.version }}
+          path: output
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish to Microsoft Store
+        if: steps.config.outputs.action == 'publish' && steps.secrets.outputs.has_ms_store == 'true'
+        uses: hydraulic-software/conveyor/actions/build@v22.4
+        env:
+          CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+        with:
+          command: make ms-store-release
+          signing_key: ${{ secrets.CONVEYOR_SIGNING_KEY }}
+          agree_to_license: 1
+          cache_key: conveyor-${{ steps.config.outputs.channel }}
+          extra_flags: -f ${{ steps.config.outputs.config_file }} -Kapp.version=${{ steps.config.outputs.version }}
+
+      - name: Clean up temporary secret files
+        if: always()
+        shell: bash
+        run: rm -f conveyor-ci.conf conveyor-local.conf conveyor-local-beta.conf apple.cer windows.cer
+
+  update-aur:
+    name: Update AUR (${{ needs.package.outputs.channel }})
+    needs: [package]
+    if: inputs.action == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.channel || 'beta' }}
+    steps:
+      - name: Update AUR PKGBUILD and .SRCINFO
+        shell: bash
+        env:
+          CHANNEL: ${{ needs.package.outputs.channel }}
+          VERSION: ${{ needs.package.outputs.version }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ secrets.AUR_GIT_NAME || 'Alchitry Release Bot' }}
+          AUR_GIT_EMAIL: ${{ secrets.AUR_GIT_EMAIL || 'support@alchitry.com' }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY is not configured; skipping automated AUR update. Run 'cargo xtask update-aur' locally instead."
+            exit 0
+          fi
+
+          if [ "$CHANNEL" = "stable" ]; then
+            PKG="alchitry-labs-bin"
+            URL="https://github.com/alchitry/Alchitry-Labs-V2/releases/download/${VERSION}/alchitry-labs-${VERSION}-linux-amd64.tar.gz"
+          else
+            PKG="alchitry-labs-beta-bin"
+            URL="https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/${VERSION}/alchitry-labs-beta-${VERSION}-linux-amd64.tar.gz"
+          fi
+
+          echo "Downloading $URL to compute SHA256..."
+          SHA256="$(curl -fsSL "$URL" | sha256sum | awk '{print $1}')"
+          echo "SHA256=$SHA256"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts
+
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone "ssh://aur@aur.archlinux.org/${PKG}.git" aur-repo
+          cd aur-repo
+
+          python3 - "$VERSION" "$SHA256" "$URL" <<'PY'
+          import pathlib, re, sys
+
+          version, sha256, url = sys.argv[1:4]
+
+          pkgbuild = pathlib.Path("PKGBUILD")
+          text = pkgbuild.read_text(encoding="utf-8")
+          text = re.sub(r"(?m)^pkgver=.*$", f"pkgver={version}", text)
+          text = re.sub(r"(?m)^pkgrel=.*$", "pkgrel=1", text)
+          text = re.sub(r'(?m)^sha256sums=\(".*"\)', f'sha256sums=("{sha256}")', text)
+          pkgbuild.write_text(text, encoding="utf-8")
+
+          srcinfo = pathlib.Path(".SRCINFO")
+          if srcinfo.exists():
+              s = srcinfo.read_text(encoding="utf-8")
+              s = re.sub(r"(?m)^(\s*pkgver\s*=\s*).*$", rf"\g<1>{version}", s)
+              s = re.sub(r"(?m)^(\s*pkgrel\s*=\s*).*$", r"\g<1>1", s)
+              s = re.sub(
+                  r"(?m)^(\s*source\s*=\s*)([^:]+::)?https://.*$",
+                  lambda m: m.group(1)
+                  + (
+                      re.sub(r"-[0-9][^:/]*\.tar\.gz::", f"-{version}.tar.gz::", m.group(2))
+                      if m.group(2)
+                      else ""
+                  )
+                  + url,
+                  s,
+              )
+              s = re.sub(r"(?m)^(\s*sha256sums\s*=\s*).*$", rf"\g<1>{sha256}", s)
+              srcinfo.write_text(s, encoding="utf-8")
+          PY
+
+          git config user.name "$AUR_GIT_NAME"
+          git config user.email "$AUR_GIT_EMAIL"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package is already at $VERSION."
+          else
+            git commit -m "Updated to ${VERSION}"
+            git push
+          fi
