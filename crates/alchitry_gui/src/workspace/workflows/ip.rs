@@ -176,13 +176,7 @@ impl WorkspaceShell {
         let job = if let Some(hook) = self.test_regenerate_ip_hook.clone() {
             hook.borrow_mut()(board, xci_files)
         } else {
-            JobHandle::regenerate_ip_cores(
-                project,
-                board,
-                cores_dir,
-                xci_files,
-                config.vivado_path,
-            )
+            JobHandle::regenerate_ip_cores(project, board, cores_dir, xci_files, config.vivado_path)
         };
         #[cfg(not(test))]
         let job = JobHandle::regenerate_ip_cores(
@@ -320,13 +314,7 @@ impl WorkspaceShell {
         let job = if let Some(hook) = self.test_regenerate_ip_hook.clone() {
             hook.borrow_mut()(board, xci_files)
         } else {
-            JobHandle::regenerate_ip_cores(
-                project,
-                board,
-                cores_dir,
-                xci_files,
-                config.vivado_path,
-            )
+            JobHandle::regenerate_ip_cores(project, board, cores_dir, xci_files, config.vivado_path)
         };
         #[cfg(not(test))]
         let job = JobHandle::regenerate_ip_cores(

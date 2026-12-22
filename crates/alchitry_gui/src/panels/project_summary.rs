@@ -89,24 +89,15 @@ fn collect_summary_problems(
                 .find(|core| core.xci_file == Some(diagnostic.file));
             let location = match documents.get(diagnostic.file) {
                 Some(document) => {
-                    let path = root
-                        .as_deref()
-                        .and_then(|root| document.path.strip_prefix(root).ok())
-                        .unwrap_or(&document.path);
+                    let path = format_summary_path(&document.path, root.as_deref());
                     let (line, column) = line_column(&document.text, offset);
-                    format!("{}:{line}:{column}", path.display())
+                    format!("{path}:{line}:{column}")
                 }
                 None => match ip_core {
                     Some(core) => core
                         .xci
                         .as_deref()
-                        .map(|xci| {
-                            root.as_deref()
-                                .and_then(|root| xci.strip_prefix(root).ok())
-                                .unwrap_or(xci)
-                                .display()
-                                .to_string()
-                        })
+                        .map(|xci| format_summary_path(xci, root.as_deref()))
                         .unwrap_or_else(|| core.name.clone()),
                     None => "Unknown file".to_owned(),
                 },
@@ -124,6 +115,17 @@ fn collect_summary_problems(
             }
         })
         .collect()
+}
+
+fn format_summary_path(path: &Path, root: Option<&Path>) -> String {
+    match root.and_then(|root| path.strip_prefix(root).ok()) {
+        Some(relative) => relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        None => path.display().to_string(),
+    }
 }
 
 fn line_column(text: &str, offset: usize) -> (usize, usize) {
@@ -599,9 +601,9 @@ mod tests {
     #[test]
     fn problems_sort_strip_root_resolve_ip_and_unknown_locations_and_gate_regenerate() {
         let root = PathBuf::from("/tmp/demo_proj");
-        let a_path = root.join("source/a.luc");
-        let b_path = root.join("source/b.luc");
-        let xci_path = root.join("cores/clk_wiz/clk_wiz.xci");
+        let a_path = root.join("source").join("a.luc");
+        let b_path = root.join("source").join("b.luc");
+        let xci_path = root.join("cores").join("clk_wiz").join("clk_wiz.xci");
 
         let mut workspace = Workspace::new();
         let a_id = workspace

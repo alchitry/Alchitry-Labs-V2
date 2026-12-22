@@ -1179,10 +1179,16 @@ mod tests {
 
     #[test]
     fn stage_xci_references_escapes_xml_skips_absolute_and_deduplicates() {
+        assert_eq!(super::escape_xml_text("a&b<c>"), "a&amp;b&lt;c&gt;");
+
         let root =
             std::env::temp_dir().join(format!("alchitry-stage-xml-ref-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let special_root = root.join("a&b<c>");
+        #[cfg(windows)]
+        let (special_name, expected_escaped) = ("a&b", "a&amp;b");
+        #[cfg(not(windows))]
+        let (special_name, expected_escaped) = ("a&b<c>", "a&amp;b&lt;c&gt;");
+        let special_root = root.join(special_name);
         let source_xci = special_root.join("cores/test_ip/test_ip.xci");
         let staged_xci = special_root.join("build/cores/test_ip/test_ip.xci");
         let cores_dir = special_root.join("build/cores");
@@ -1202,7 +1208,7 @@ mod tests {
 
         stage_xci_references(&source_xci, &staged_xci, &cores_dir).unwrap();
         let rewritten = std::fs::read_to_string(&staged_xci).unwrap();
-        assert!(rewritten.contains("a&amp;b&lt;c&gt;"), "{rewritten}");
+        assert!(rewritten.contains(expected_escaped), "{rewritten}");
         assert!(rewritten.contains("/abs/keep.prj"), "{rewritten}");
 
         let _ = std::fs::remove_dir_all(&root);

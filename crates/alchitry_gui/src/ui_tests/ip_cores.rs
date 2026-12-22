@@ -65,12 +65,13 @@ fn setup_au_project_with_ip_core(
                 ..Default::default()
             };
             shell.settings_store = crate::services::settings::SettingsStore::in_memory(settings);
-            shell.test_regenerate_ip_hook =
-                Some(Rc::new(RefCell::new(move |board, xci_files: Vec<PathBuf>| {
+            shell.test_regenerate_ip_hook = Some(Rc::new(RefCell::new(
+                move |board, xci_files: Vec<PathBuf>| {
                     let (tx, job) = JobHandle::for_test_regenerating_ip(xci_files.clone());
                     hook_records.borrow_mut().push((board, xci_files, tx));
                     job
-                })));
+                },
+            )));
             open_project_for_ui_test(shell, alp_path, window, cx);
         });
         window.render_frame(cx);
@@ -489,12 +490,13 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
                 settings.vivado_path = Some(directory.0.join("missing-vivado"));
                 shell.settings_store =
                     crate::services::settings::SettingsStore::in_memory(settings);
-                shell.test_regenerate_ip_hook =
-                    Some(Rc::new(RefCell::new(move |board, xci_files: Vec<PathBuf>| {
+                shell.test_regenerate_ip_hook = Some(Rc::new(RefCell::new(
+                    move |board, xci_files: Vec<PathBuf>| {
                         let (tx, job) = JobHandle::for_test_regenerating_ip(xci_files.clone());
                         hook_records.borrow_mut().push((board, xci_files, tx));
                         job
-                    })));
+                    },
+                )));
                 open_project_for_ui_test(shell, alp_path.clone(), window, cx);
                 let summary_id = PanelId::from(shell.summary_panel.entity_id());
                 shell.output_dock_area.update(cx, |area, cx| {

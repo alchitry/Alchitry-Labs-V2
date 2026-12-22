@@ -397,9 +397,9 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
-    use super::{
-        TySource, TyStore, compare_versions, extract_binary, locate_ty_from, ty_version_of,
-    };
+    #[cfg(unix)]
+    use super::ty_version_of;
+    use super::{TySource, TyStore, compare_versions, extract_binary, locate_ty_from};
     use crate::{Platform, ToolchainError};
 
     struct TestDirectory(PathBuf);

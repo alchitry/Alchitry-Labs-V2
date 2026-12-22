@@ -1,10 +1,10 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt::Write as _,
-    fs,
-    path::PathBuf,
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::atomic::AtomicBool,
+    sync::{Arc, Mutex, OnceLock, PoisonError, atomic::AtomicBool},
 };
 
 use alchitry_constraints::PortDirection;
@@ -324,6 +324,16 @@ fn bit_expr(bit_ref: &BitRef, binding: &BoardBinding) -> String {
     }
 }
 
+fn cache_dir_mutex(cache_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .entry(cache_dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 pub fn build_harness(
     staged: &StagedDesign,
     binding: &BoardBinding,
@@ -337,6 +347,18 @@ pub fn build_harness(
         .join("alchitry-interactive")
         .join(format!("{:?}_{}", simulator, &hash[..16]).to_ascii_lowercase());
     fs::create_dir_all(&cache_dir)?;
+
+    let in_process_lock = cache_dir_mutex(&cache_dir);
+    let _in_process_guard = in_process_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(cache_dir.join(".build.lock"))?;
+    lock_file.lock()?;
 
     let artifact = match simulator {
         Simulator::Icarus => cache_dir.join("interactive.vvp"),
