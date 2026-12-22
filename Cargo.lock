@@ -9906,8 +9906,11 @@ version = "2.1.0"
 dependencies = [
  "alchitry_toolchain",
  "ctrlc",
+ "dirs 7.0.0",
  "flate2",
+ "sha2",
  "tar",
+ "ureq",
  "zip",
 ]
 

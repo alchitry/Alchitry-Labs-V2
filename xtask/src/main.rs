@@ -1,8 +1,9 @@
 use std::{
     env,
     error::Error,
+    fmt::Write as _,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -12,6 +13,7 @@ use alchitry_toolchain::{
     CancelToken, InstallStage, Installer, OpenXc7Store, Pinned, Profile, Progress, ReleaseSource,
     Store, default_profiles_for_host, install_openxc7_to,
 };
+use sha2::{Digest, Sha256};
 
 fn main() {
     if let Err(error) = run() {
@@ -25,7 +27,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     match args.next().as_deref() {
         Some("toolchain") => toolchain(args.collect()),
         Some("dist") => dist(args.collect()),
-        _ => Err("usage: cargo xtask toolchain|dist [options]".into()),
+        Some("stage") => stage(args.collect()),
+        Some("conveyor") => conveyor(args.collect()),
+        Some("update-aur") => update_aur(args.collect()),
+        Some("publish") => publish(args.collect()),
+        _ => Err(
+            "usage: cargo xtask toolchain|dist|stage|conveyor|update-aur|publish [options]".into(),
+        ),
     }
 }
 
@@ -166,6 +174,501 @@ fn dist(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct StageOptions {
+    platform: String,
+    target: Option<String>,
+    output_dir: PathBuf,
+}
+
+fn parse_stage_args(args: &[String], root: &Path) -> Result<StageOptions, Box<dyn Error>> {
+    let mut platform = None;
+    let mut target = None;
+    let mut output_dir = root.join("dist").join("stage");
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--platform" => {
+                index += 1;
+                platform = Some(
+                    args.get(index)
+                        .ok_or("--platform needs a value (e.g. linux-x64)")?
+                        .clone(),
+                );
+            }
+            "--target" => {
+                index += 1;
+                target = Some(
+                    args.get(index)
+                        .ok_or("--target needs a Rust target triple")?
+                        .clone(),
+                );
+            }
+            "--output" => {
+                index += 1;
+                output_dir = PathBuf::from(args.get(index).ok_or("--output needs a directory")?);
+            }
+            option => return Err(format!("unknown stage option `{option}`").into()),
+        }
+        index += 1;
+    }
+    let platform = match platform {
+        Some(value) => value,
+        None => host_platform_key()?.to_owned(),
+    };
+    validate_stage_platform(&platform)?;
+    Ok(StageOptions {
+        platform,
+        target,
+        output_dir,
+    })
+}
+
+fn validate_stage_platform(platform: &str) -> Result<(), Box<dyn Error>> {
+    match platform {
+        "windows-x64" | "linux-x64" | "linux-arm64" | "darwin-arm64" => Ok(()),
+        other => Err(format!(
+            "unsupported stage platform `{other}` (expected windows-x64, linux-x64, linux-arm64, or darwin-arm64)"
+        )
+        .into()),
+    }
+}
+
+fn host_platform_key() -> Result<&'static str, Box<dyn Error>> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("windows-x64"),
+        ("linux", "x86_64") => Ok("linux-x64"),
+        ("linux", "aarch64") => Ok("linux-arm64"),
+        ("macos", "aarch64") => Ok("darwin-arm64"),
+        (os, arch) => Err(format!("unsupported host platform `{os}-{arch}`").into()),
+    }
+}
+
+/// Builds release binaries (`alchitry-labs` GUI and `alchitry` CLI) and stages them into
+/// `dist/stage/<platform>/` for Hydraulic Conveyor.
+fn stage(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let root = workspace_root();
+    let options = parse_stage_args(&args, &root)?;
+
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command.current_dir(&root).args([
+        "build",
+        "--release",
+        "-p",
+        "alchitry_gui",
+        "-p",
+        "alchitry_cli",
+    ]);
+    if let Some(triple) = &options.target {
+        command.args(["--target", triple]);
+    }
+    let status = command.status()?;
+    if !status.success() {
+        return Err("release build failed".into());
+    }
+
+    let release_dir = match &options.target {
+        Some(triple) => target_dir(&root).join(triple).join("release"),
+        None => target_dir(&root).join("release"),
+    };
+    let is_windows = options.platform.starts_with("windows-");
+    let binaries = if is_windows {
+        ["alchitry-labs.exe", "alchitry.exe"]
+    } else {
+        ["alchitry-labs", "alchitry"]
+    };
+
+    let stage_dir = options.output_dir.join(&options.platform);
+    if stage_dir.exists() {
+        fs::remove_dir_all(&stage_dir)?;
+    }
+    fs::create_dir_all(&stage_dir)?;
+
+    for binary_name in binaries {
+        let source = release_dir.join(binary_name);
+        if !source.is_file() {
+            return Err(format!("release binary was not produced at {}", source.display()).into());
+        }
+        let destination = stage_dir.join(binary_name);
+        fs::copy(&source, &destination)?;
+    }
+
+    println!(
+        "Staged {} binaries in {}",
+        options.platform,
+        stage_dir.display()
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Stable,
+    Beta,
+}
+
+impl Channel {
+    const fn config_file(self) -> &'static str {
+        match self {
+            Self::Stable => "stable.conf",
+            Self::Beta => "beta.conf",
+        }
+    }
+
+    const fn aur_package(self) -> &'static str {
+        match self {
+            Self::Stable => "alchitry-labs-bin",
+            Self::Beta => "alchitry-labs-beta-bin",
+        }
+    }
+
+    fn linux_tarball_url(self, version: &str) -> String {
+        match self {
+            Self::Stable => format!(
+                "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/{version}/alchitry-labs-{version}-linux-amd64.tar.gz"
+            ),
+            Self::Beta => format!(
+                "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/{version}/alchitry-labs-beta-{version}-linux-amd64.tar.gz"
+            ),
+        }
+    }
+}
+
+fn conveyor(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let mut task = None;
+    let mut channel = Channel::Stable;
+    let mut conveyor_bin = None;
+    let mut extra_args = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--beta" => channel = Channel::Beta,
+            "--stable" => channel = Channel::Stable,
+            "--conveyor" => {
+                index += 1;
+                conveyor_bin = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or("--conveyor needs a path to the conveyor executable")?,
+                ));
+            }
+            "--" => {
+                extra_args.extend(args[index + 1..].iter().cloned());
+                break;
+            }
+            arg if arg.starts_with('-') => {
+                extra_args.push(arg.to_owned());
+            }
+            arg => {
+                if task.is_none() {
+                    task = Some(arg.to_owned());
+                } else {
+                    extra_args.push(arg.to_owned());
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let task = task.ok_or(
+        "usage: cargo xtask conveyor <version|app|site|copied-site|windows-msix|windows-app|ms-store-release|mac-app|debian-package|...> [--beta] [-- <extra-args...>]",
+    )?;
+    run_conveyor(
+        &workspace_root(),
+        &task,
+        channel,
+        conveyor_bin.as_deref(),
+        &extra_args,
+    )
+}
+
+fn run_conveyor(
+    root: &Path,
+    task: &str,
+    channel: Channel,
+    explicit_bin: Option<&Path>,
+    extra_args: &[String],
+) -> Result<(), Box<dyn Error>> {
+    let binary = find_conveyor_binary(explicit_bin)?;
+    let mut command = Command::new(&binary);
+    command.current_dir(root);
+
+    if task == "version" {
+        command.arg("--version");
+    } else {
+        command.args(["-f", channel.config_file()]);
+        if let Some(root_key) =
+            read_secret_property(&root.join("secrets.properties"), "conveyorRootKey")?
+        {
+            command.arg(format!("--passphrase={root_key}"));
+        } else if let Ok(signing_key) = env::var("CONVEYOR_SIGNING_KEY")
+            && !signing_key.is_empty()
+        {
+            command.arg(format!("-Kapp.signing-key={signing_key}"));
+        }
+        if task == "mac-app"
+            && !extra_args
+                .iter()
+                .any(|arg| arg.starts_with("-Kapp.machines="))
+        {
+            command.arg("-Kapp.machines=mac.aarch64");
+        }
+        command.args(extra_args);
+        command.args(["make", task]);
+    }
+
+    let status = command.status()?;
+    if !status.success() {
+        return Err(format!("conveyor `{task}` failed with status {status}").into());
+    }
+    Ok(())
+}
+
+fn find_conveyor_binary(explicit: Option<&Path>) -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(path) = env::var_os("CONVEYOR_BIN")
+        && !path.is_empty()
+    {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let npm_global = home.join(".npm-global").join("bin").join("conveyor");
+        if npm_global.is_file() {
+            return Ok(npm_global);
+        }
+    }
+    Ok(PathBuf::from("conveyor"))
+}
+
+fn read_secret_property(path: &Path, key: &str) -> Result<Option<String>, Box<dyn Error>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let contents = fs::read_to_string(path)?;
+    Ok(parse_properties_value(&contents, key))
+}
+
+fn parse_properties_value(contents: &str, key: &str) -> Option<String> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            let value = v.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn update_aur(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let mut channel = Channel::Stable;
+    let mut version = env!("CARGO_PKG_VERSION").to_owned();
+    let mut aur_dir = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--beta" => channel = Channel::Beta,
+            "--stable" => channel = Channel::Stable,
+            "--version" => {
+                index += 1;
+                version = args.get(index).ok_or("--version needs a value")?.clone();
+            }
+            "--aur-dir" => {
+                index += 1;
+                aur_dir = Some(PathBuf::from(
+                    args.get(index).ok_or("--aur-dir needs a directory")?,
+                ));
+            }
+            option => return Err(format!("unknown update-aur option `{option}`").into()),
+        }
+        index += 1;
+    }
+
+    run_update_aur(channel, &version, aur_dir.as_deref())
+}
+
+fn run_update_aur(
+    channel: Channel,
+    version: &str,
+    explicit_aur_dir: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let aur_dir = match explicit_aur_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => dirs::home_dir()
+            .ok_or("could not determine home directory for ~/AUR")?
+            .join("AUR")
+            .join(channel.aur_package()),
+    };
+    let pkgbuild_path = aur_dir.join("PKGBUILD");
+    if !pkgbuild_path.is_file() {
+        return Err(format!("PKGBUILD not found at {}", pkgbuild_path.display()).into());
+    }
+
+    let download_url = channel.linux_tarball_url(version);
+    println!("Downloading {download_url} to calculate SHA256...");
+    let sha256sum = download_sha256(&download_url)?;
+    println!("New SHA256: {sha256sum}");
+
+    let original = fs::read_to_string(&pkgbuild_path)?;
+    let updated = update_pkgbuild_contents(&original, version, &sha256sum)?;
+    fs::write(&pkgbuild_path, updated)?;
+
+    let srcinfo = Command::new("makepkg")
+        .current_dir(&aur_dir)
+        .arg("--printsrcinfo")
+        .output()?;
+    if !srcinfo.status.success() {
+        return Err(format!(
+            "makepkg --printsrcinfo failed: {}",
+            String::from_utf8_lossy(&srcinfo.stderr)
+        )
+        .into());
+    }
+    fs::write(aur_dir.join(".SRCINFO"), &srcinfo.stdout)?;
+
+    for git_args in [
+        vec!["add", "PKGBUILD", ".SRCINFO"],
+        vec!["commit", "-m", &format!("Updated to {version}")],
+        vec!["push"],
+    ] {
+        println!("Executing: git {}", git_args.join(" "));
+        let status = Command::new("git")
+            .current_dir(&aur_dir)
+            .args(&git_args)
+            .status()?;
+        if !status.success() {
+            return Err(format!("git {} failed with status {status}", git_args.join(" ")).into());
+        }
+    }
+
+    Ok(())
+}
+
+fn download_sha256(url: &str) -> Result<String, Box<dyn Error>> {
+    let response = ureq::get(url).call()?;
+    let mut reader = response.into_body().into_reader();
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn update_pkgbuild_contents(
+    contents: &str,
+    version: &str,
+    sha256sum: &str,
+) -> Result<String, Box<dyn Error>> {
+    let mut saw_pkgver = false;
+    let mut saw_pkgrel = false;
+    let mut saw_sha256 = false;
+    let mut out = String::with_capacity(contents.len());
+
+    for line in contents.split_inclusive('\n') {
+        let (body, ending) = match line.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (line, ""),
+        };
+        if body.starts_with("pkgver=") {
+            saw_pkgver = true;
+            out.push_str("pkgver=");
+            out.push_str(version);
+            out.push_str(ending);
+        } else if body.starts_with("pkgrel=") {
+            saw_pkgrel = true;
+            out.push_str("pkgrel=1");
+            out.push_str(ending);
+        } else if body.starts_with("sha256sums=(") {
+            saw_sha256 = true;
+            out.push_str("sha256sums=(\"");
+            out.push_str(sha256sum);
+            out.push_str("\")");
+            out.push_str(ending);
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    if !saw_pkgver || !saw_pkgrel || !saw_sha256 {
+        return Err("PKGBUILD is missing one of pkgver=, pkgrel=, or sha256sums=(".into());
+    }
+    Ok(out)
+}
+
+/// Mirrors `publish` / `publish-beta` from the main branch:
+/// 1. `conveyor make copied-site`
+/// 2. `conveyor make ms-store-release`
+/// 3. `update-aur`
+fn publish(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let mut channel = Channel::Stable;
+    let mut version = env!("CARGO_PKG_VERSION").to_owned();
+    let mut conveyor_bin = None;
+    let mut skip_ms_store = false;
+    let mut skip_aur = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--beta" => channel = Channel::Beta,
+            "--stable" => channel = Channel::Stable,
+            "--version" => {
+                index += 1;
+                version = args.get(index).ok_or("--version needs a value")?.clone();
+            }
+            "--conveyor" => {
+                index += 1;
+                conveyor_bin = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or("--conveyor needs a path to the conveyor executable")?,
+                ));
+            }
+            "--skip-ms-store" => skip_ms_store = true,
+            "--skip-aur" => skip_aur = true,
+            option => return Err(format!("unknown publish option `{option}`").into()),
+        }
+        index += 1;
+    }
+
+    let root = workspace_root();
+    let version_flag = vec![format!("-Kapp.version={version}")];
+    run_conveyor(
+        &root,
+        "copied-site",
+        channel,
+        conveyor_bin.as_deref(),
+        &version_flag,
+    )?;
+    if !skip_ms_store {
+        run_conveyor(
+            &root,
+            "ms-store-release",
+            channel,
+            conveyor_bin.as_deref(),
+            &version_flag,
+        )?;
+    }
+    if !skip_aur {
+        run_update_aur(channel, &version, None)?;
+    }
+    Ok(())
+}
+
 fn write_tar_gz(directory: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     let file = fs::File::create(output)?;
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
@@ -262,5 +765,72 @@ impl Progress for TerminalProgress {
 
     fn log(&self, line: &str) {
         eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_secret_properties_ignoring_comments() {
+        let props = "# comment\n! alt comment\nconveyorRootKey = my secret words \nother=1\n";
+        assert_eq!(
+            parse_properties_value(props, "conveyorRootKey").as_deref(),
+            Some("my secret words")
+        );
+        assert_eq!(parse_properties_value(props, "missing"), None);
+    }
+
+    #[test]
+    fn updates_pkgbuild_version_and_sha256() {
+        let input = "pkgname=alchitry-labs-bin\npkgver=2.0.64\npkgrel=3\nsha256sums=(\"old\")\n";
+        let updated = update_pkgbuild_contents(input, "2.1.0", "deadbeef").unwrap();
+        assert_eq!(
+            updated,
+            "pkgname=alchitry-labs-bin\npkgver=2.1.0\npkgrel=1\nsha256sums=(\"deadbeef\")\n"
+        );
+    }
+
+    #[test]
+    fn parses_stage_options_and_validates_platform() {
+        let root = Path::new("/repo");
+        let parsed = parse_stage_args(
+            &[
+                "--platform".to_owned(),
+                "darwin-arm64".to_owned(),
+                "--target".to_owned(),
+                "aarch64-apple-darwin".to_owned(),
+                "--output".to_owned(),
+                "/tmp/stage".to_owned(),
+            ],
+            root,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            StageOptions {
+                platform: "darwin-arm64".to_owned(),
+                target: Some("aarch64-apple-darwin".to_owned()),
+                output_dir: PathBuf::from("/tmp/stage"),
+            }
+        );
+        assert!(
+            parse_stage_args(&["--platform".to_owned(), "freebsd-x64".to_owned()], root).is_err()
+        );
+    }
+
+    #[test]
+    fn channel_urls_and_configs_match_main_branch() {
+        assert_eq!(Channel::Stable.config_file(), "stable.conf");
+        assert_eq!(Channel::Beta.config_file(), "beta.conf");
+        assert_eq!(
+            Channel::Stable.linux_tarball_url("2.1.0"),
+            "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/2.1.0/alchitry-labs-2.1.0-linux-amd64.tar.gz"
+        );
+        assert_eq!(
+            Channel::Beta.linux_tarball_url("2.1.0"),
+            "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/2.1.0/alchitry-labs-beta-2.1.0-linux-amd64.tar.gz"
+        );
     }
 }
