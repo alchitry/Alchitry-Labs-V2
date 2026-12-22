@@ -580,6 +580,10 @@ fn materialize_template(
             message: "missing project object".to_owned(),
         })?;
     project.insert(
+        "type".to_owned(),
+        serde_json::Value::String("V1.4".to_owned()),
+    );
+    project.insert(
         "projectName".to_owned(),
         serde_json::Value::String(name.to_owned()),
     );

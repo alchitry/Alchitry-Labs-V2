@@ -616,6 +616,7 @@ mod tests {
 
         let info = ProjectInfo {
             path: root.join("demo.alp"),
+            version: None,
             name: "demo".to_owned(),
             board: None,
             top: None,

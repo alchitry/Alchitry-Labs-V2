@@ -263,7 +263,7 @@ impl<'a> PathField<'a> {
         if let Some((status_text, status_ok)) = self.status {
             container = container.child(
                 div()
-                    .text_xs()
+                    .text_sm()
                     .text_color(if status_ok {
                         cx.theme().muted_foreground
                     } else {

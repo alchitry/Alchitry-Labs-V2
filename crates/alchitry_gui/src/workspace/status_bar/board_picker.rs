@@ -224,7 +224,7 @@ impl WorkspaceShell {
             .gap_0p5()
             .p_1p5()
             .font_family(theme.font_family.clone())
-            .text_xs()
+            .text_sm()
             .bg(theme.popover)
             .text_color(theme.popover_foreground)
             .border_1()

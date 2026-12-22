@@ -69,7 +69,7 @@ impl SettingsWindow {
                 div()
                     .id("settings-shortcut-recording-error")
                     .test_support()
-                    .text_xs()
+                    .text_sm()
                     .text_color(cx.theme().warning)
                     .child(recording_error.clone()),
             );
@@ -163,7 +163,7 @@ impl SettingsWindow {
                 if recording {
                     recorder = recorder.child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .font_medium()
                             .text_color(cx.theme().foreground)
                             .child("Press shortcut…"),
@@ -173,7 +173,7 @@ impl SettingsWindow {
                         if stroke_ix > 0 {
                             recorder = recorder.child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child("/"),
                             );
@@ -183,7 +183,7 @@ impl SettingsWindow {
                 } else {
                     recorder = recorder.child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child("Not set"),
                     );
@@ -198,7 +198,7 @@ impl SettingsWindow {
                         .when(modified, |row| {
                             row.child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().primary)
                                     .child("Modified"),
                             )
@@ -210,7 +210,7 @@ impl SettingsWindow {
                         div()
                             .id(format!("settings-shortcut-conflict-{}", spec.id))
                             .test_support()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().warning)
                             .child(format!("Conflicts with {}", conflicting.join(", "))),
                     );

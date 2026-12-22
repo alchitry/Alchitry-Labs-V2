@@ -6,7 +6,7 @@
         "priority": 6
     },
     "project": {
-        "type": "V1.3",
+        "type": "V1.4",
         "projectName": "Io V1 Demo",
         "board": "Alchitry Au",
         "sourceFiles": [

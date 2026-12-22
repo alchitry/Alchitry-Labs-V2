@@ -6,7 +6,7 @@
         "priority": 9
     },
     "project": {
-        "type": "V1.3",
+        "type": "V1.4",
         "projectName": "Ft V2 Demo",
         "board": "Alchitry Au V2",
         "sourceFiles": [

@@ -12,11 +12,14 @@ use salsa::Setter as _;
 use serde_json::Value;
 use text_size::{TextRange, TextSize};
 
-use crate::{FileRole, Language, Workspace, WorkspaceFile};
+use crate::{
+    FileRole, Language, ProjectVersion, ProjectVersionError, Workspace, WorkspaceFile,
+    check_project_version,
+};
 
 const INVALID_JSON: &str = "P0001";
 const INVALID_PROJECT: &str = "P0002";
-const UNSUPPORTED_VERSION: &str = "P0003";
+pub const UNSUPPORTED_VERSION: &str = "P0003";
 const UNKNOWN_BOARD: &str = "P0004";
 const MISSING_FILE: &str = "P0005";
 const MISSING_TOP: &str = "P0006";
@@ -52,6 +55,7 @@ pub struct IpCoreInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectInfo {
     pub path: PathBuf,
+    pub version: Option<ProjectVersion>,
     pub name: String,
     pub board: Option<Board>,
     pub top: Option<String>,
@@ -97,61 +101,47 @@ impl Workspace {
         let root = match serde_json::from_str::<Value>(&text) {
             Ok(value) => value,
             Err(error) => {
-                self.sync_primitive_stubs();
-                self.prune_project_files(&[path.clone()].into_iter().collect());
-                self.refresh_sv_analysis();
-                let externals = self.sync_external_modules();
-                self.sync_lucid_project_inputs(externals);
-                self.project_load_diagnostics.push(project_diagnostic(
-                    Severity::Error,
-                    INVALID_JSON,
-                    format!("Invalid project JSON: {error}"),
-                    alp_file,
-                    json_error_range(&text, &error),
-                ));
-                let info = ProjectInfo {
-                    path: path.clone(),
-                    name: path
-                        .file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("Project")
-                        .to_owned(),
-                    board: None,
-                    top: None,
-                    top_file: None,
-                    files: Vec::new(),
-                    ip_cores: Vec::new(),
-                    candidates: project_candidates(&path),
-                    bitstream_xdc: None,
-                };
-                self.project_info = Some(info.clone());
-                return info;
+                return self.finish_failed_project_load(
+                    path,
+                    project_diagnostic(
+                        Severity::Error,
+                        INVALID_JSON,
+                        format!("Invalid project JSON: {error}"),
+                        alp_file,
+                        json_error_range(&text, &error),
+                    ),
+                );
             }
         };
-        let project = root.get("project").unwrap_or(&root);
-        if !project.is_object() {
-            self.project_load_diagnostics.push(project_diagnostic(
-                Severity::Error,
-                INVALID_PROJECT,
-                "Project JSON must contain a project object or a ProjectData object.",
-                alp_file,
-                TextRange::new(TextSize::from(0), TextSize::from(text.len() as u32)),
-            ));
-        }
+        let Some(project) = root.get("project").unwrap_or(&root).as_object() else {
+            return self.finish_failed_project_load(
+                path,
+                project_diagnostic(
+                    Severity::Error,
+                    INVALID_PROJECT,
+                    "Project JSON must contain a project object or a ProjectData object.",
+                    alp_file,
+                    TextRange::new(TextSize::from(0), TextSize::from(text.len() as u32)),
+                ),
+            );
+        };
 
-        let version = project.get("type").and_then(Value::as_str);
-        if version
-            .is_some_and(|version| !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3" | "V1.4"))
-        {
-            let version = version.unwrap_or_default();
-            self.project_load_diagnostics.push(project_diagnostic(
-                Severity::Error,
-                UNSUPPORTED_VERSION,
-                format!("Unsupported Alchitry project version \"{version}\"."),
-                alp_file,
-                string_value_range(&text, version),
-            ));
-        }
+        let version = match check_project_version(project) {
+            Ok(version) => version,
+            Err(error) => {
+                let range = version_error_range(&text, &error);
+                return self.finish_failed_project_load(
+                    path,
+                    project_diagnostic(
+                        Severity::Error,
+                        UNSUPPORTED_VERSION,
+                        error.to_string(),
+                        alp_file,
+                        range,
+                    ),
+                );
+            }
+        };
 
         let project_name = project
             .get("projectName")
@@ -191,8 +181,15 @@ impl Workspace {
         if let Some(source_files) = project.get("sourceFiles").and_then(Value::as_array) {
             for source in source_files {
                 let top_marker = source.get("top").and_then(Value::as_bool).unwrap_or(false);
-                let candidate =
-                    self.load_reference(source, base, FileRole::Source, &text, alp_file);
+                let candidate = self.load_reference(
+                    source,
+                    base,
+                    FileRole::Source,
+                    version,
+                    false,
+                    &text,
+                    alp_file,
+                );
                 if let Some(file) = candidate {
                     files.push(project_file_info(&file));
                     if top_marker {
@@ -206,11 +203,19 @@ impl Workspace {
             }
         }
 
-        if let Some(test_files) = project.get("testFiles").and_then(Value::as_array) {
+        if version >= ProjectVersion::V1_3
+            && let Some(test_files) = project.get("testFiles").and_then(Value::as_array)
+        {
             for test_file in test_files {
-                if let Some(file) =
-                    self.load_reference(test_file, base, FileRole::Test, &text, alp_file)
-                {
+                if let Some(file) = self.load_reference(
+                    test_file,
+                    base,
+                    FileRole::Test,
+                    version,
+                    false,
+                    &text,
+                    alp_file,
+                ) {
                     files.push(project_file_info(&file));
                 }
             }
@@ -218,15 +223,23 @@ impl Workspace {
 
         if let Some(constraint_files) = project.get("constraintFiles").and_then(Value::as_array) {
             for source in constraint_files {
-                if let Some(file) =
-                    self.load_reference(source, base, FileRole::Source, &text, alp_file)
-                {
+                if let Some(file) = self.load_reference(
+                    source,
+                    base,
+                    FileRole::Source,
+                    version,
+                    true,
+                    &text,
+                    alp_file,
+                ) {
                     files.push(project_file_info(&file));
                 }
             }
         }
 
-        if let Some(cores) = project.get("ipCores").and_then(Value::as_array) {
+        if version >= ProjectVersion::V1_1
+            && let Some(cores) = project.get("ipCores").and_then(Value::as_array)
+        {
             for core in cores {
                 let name = core
                     .get("name")
@@ -238,7 +251,15 @@ impl Workspace {
                     .get("stub")
                     .filter(|stub| !stub.is_null())
                     .and_then(|stub| {
-                        self.load_reference(stub, base, FileRole::IpStub, &text, alp_file)
+                        self.load_reference(
+                            stub,
+                            base,
+                            FileRole::IpStub,
+                            version,
+                            false,
+                            &text,
+                            alp_file,
+                        )
                     })
                     .map(|file| {
                         files.push(project_file_info(&file));
@@ -453,10 +474,14 @@ impl Workspace {
             })
         };
 
-        let bitstream_xdc = project
-            .get("bitstreamXdc")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let bitstream_xdc = (version >= ProjectVersion::V1_4)
+            .then(|| {
+                project
+                    .get("bitstreamXdc")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten();
         self.bitstream_xdc = bitstream_xdc.clone();
         self.project_default_top = top_name.clone();
         self.top_override = None;
@@ -464,6 +489,7 @@ impl Workspace {
         let top_file = selected_top_file;
         let info = ProjectInfo {
             path: path.clone(),
+            version: Some(version),
             name: project_name,
             board,
             top: top_name,
@@ -475,6 +501,33 @@ impl Workspace {
         };
         self.project_info = Some(info.clone());
         self.constraint_cache = None;
+        info
+    }
+
+    fn finish_failed_project_load(&mut self, path: PathBuf, diagnostic: Diagnostic) -> ProjectInfo {
+        self.sync_primitive_stubs();
+        self.prune_project_files(&[path.clone()].into_iter().collect());
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+        self.project_load_diagnostics.push(diagnostic);
+        let info = ProjectInfo {
+            path: path.clone(),
+            version: None,
+            name: path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Project")
+                .to_owned(),
+            board: None,
+            top: None,
+            top_file: None,
+            files: Vec::new(),
+            ip_cores: Vec::new(),
+            candidates: project_candidates(&path),
+            bitstream_xdc: None,
+        };
+        self.project_info = Some(info.clone());
         info
     }
 
@@ -496,11 +549,14 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_reference(
         &mut self,
         reference: &Value,
         base: &Path,
         default_role: FileRole,
+        version: ProjectVersion,
+        is_constraint: bool,
         alp_text: &str,
         alp_file: FileId,
     ) -> Option<WorkspaceFile> {
@@ -518,7 +574,15 @@ impl Workspace {
                     FileRole::Test => FileRole::Test,
                     FileRole::Source | FileRole::Library => FileRole::Library,
                 };
-                let Some(component) = self.component_library.find(&source_path) else {
+                let lookup_path = if is_constraint
+                    && version < ProjectVersion::V1_3
+                    && source_path.replace('\\', "/") == "Constraints/io.acf"
+                {
+                    "Constraints/io_v1.acf"
+                } else {
+                    source_path.as_str()
+                };
+                let Some(component) = self.component_library.find(lookup_path) else {
                     self.project_load_diagnostics.push(project_diagnostic(
                         Severity::Error,
                         MISSING_FILE,
@@ -817,6 +881,17 @@ fn json_error_range(text: &str, error: &serde_json::Error) -> TextRange {
     let offset = line_start + error.column().saturating_sub(1).min(line.len());
     let offset = offset.min(text.len());
     TextRange::empty(TextSize::from(offset as u32))
+}
+
+fn version_error_range(text: &str, error: &ProjectVersionError) -> TextRange {
+    match error {
+        ProjectVersionError::Missing => key_value_range(text, "project"),
+        ProjectVersionError::NotAString => key_value_range(text, "type"),
+        ProjectVersionError::InvalidFormat(raw) => string_value_range(text, raw),
+        ProjectVersionError::TooNew(version) | ProjectVersionError::Unsupported(version) => {
+            string_value_range(text, &version.to_string())
+        }
+    }
 }
 
 fn project_diagnostic(

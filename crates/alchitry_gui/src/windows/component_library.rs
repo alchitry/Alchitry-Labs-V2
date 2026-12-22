@@ -172,7 +172,7 @@ impl ComponentLibraryWindow {
                 } else {
                     theme.muted
                 })
-                .text_xs()
+                .text_sm()
                 .font_medium()
                 .text_color(if is_user {
                     theme.foreground
@@ -198,7 +198,7 @@ impl ComponentLibraryWindow {
             if is_user {
                 header = header.child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(component.component.path.clone()),
                 );
@@ -270,7 +270,6 @@ fn component_tree_items(
         items.push(
             TreeItem::branch(key.clone(), key.clone(), name.clone())
                 .no_icon()
-                .large(true)
                 .children(component_tree_items(
                     child,
                     &path,
@@ -306,7 +305,6 @@ fn component_tree_items(
         .aria_label(format!("{} ({origin_label})", component.component.name))
         .checkbox(true)
         .check_locked(is_installed)
-        .large(true)
         .selected(selected_row)
         .on_click(move |this: &mut ComponentLibraryWindow, _, _, cx| {
             this.selected = Some(key.clone());
@@ -529,6 +527,7 @@ mod tests {
         ];
         let project = ProjectInfo {
             path: PathBuf::from("/tmp/demo/demo.alp"),
+            version: None,
             name: "demo".to_owned(),
             board: None,
             top: None,

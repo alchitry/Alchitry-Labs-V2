@@ -55,6 +55,7 @@ impl ProjectSession {
         path: impl AsRef<Path>,
         component_library: &ComponentLibrary,
     ) -> Result<Self, String> {
+        alchitry_project::upgrade_project(path.as_ref()).map_err(|error| error.to_string())?;
         let (mut workspace, info) =
             load_saved_workspace_without_python_checker(path, component_library)?;
         let diagnostics: Vec<Diagnostic> = workspace.diagnostics();
@@ -356,5 +357,69 @@ mod tests {
             .unwrap();
         assert_eq!(event.sequence, 1);
         assert_eq!(event.generation, refreshed.analysis.generation());
+    }
+
+    #[test]
+    fn open_rejects_incompatible_project_version_and_upgrades_older_version() {
+        let temp = TestDirectory::new();
+        let future_dir = temp.0.join("Future");
+        fs::create_dir_all(&future_dir).unwrap();
+        let future_alp = future_dir.join("Future.alp");
+        let future_bytes = serde_json::to_vec_pretty(&json!({
+            "project": {
+                "type": "V1.5",
+                "projectName": "Future",
+                "board": "Alchitry Au",
+                "sourceFiles": []
+            }
+        }))
+        .unwrap();
+        fs::write(&future_alp, &future_bytes).unwrap();
+        let error = match ProjectSession::open(&future_alp) {
+            Ok(_) => panic!("expected V1.5 project to be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("V1.5"), "{error}");
+        assert_eq!(fs::read(&future_alp).unwrap(), future_bytes);
+
+        let legacy_dir = temp.0.join("Legacy");
+        fs::create_dir_all(legacy_dir.join("source")).unwrap();
+        fs::write(
+            legacy_dir.join("source/top.luc"),
+            "module top (input clk) {}\n",
+        )
+        .unwrap();
+        let legacy_alp = legacy_dir.join("Legacy.alp");
+        fs::write(
+            &legacy_alp,
+            serde_json::to_vec_pretty(&json!({
+                "project": {
+                    "type": "V1.2",
+                    "projectName": "Legacy",
+                    "board": "Alchitry Au",
+                    "sourceFiles": [
+                        { "file": { "type": "DiskFile", "path": "source/top.luc" }, "top": true }
+                    ],
+                    "constraintFiles": [
+                        { "file": { "type": "Component", "path": "Constraints/io.acf" } }
+                    ],
+                    "ipCores": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let session = ProjectSession::open(&legacy_alp).unwrap();
+        assert_eq!(
+            session.info.version,
+            Some(alchitry_project::ProjectVersion::V1_4)
+        );
+        let upgraded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&legacy_alp).unwrap()).unwrap();
+        assert_eq!(upgraded["project"]["type"], "V1.4");
+        assert_eq!(
+            upgraded["project"]["constraintFiles"][0]["file"]["path"],
+            "Constraints/io_v1.acf"
+        );
     }
 }

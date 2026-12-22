@@ -7,7 +7,7 @@
         "requiresMig": true
     },
     "project": {
-        "type": "V1.3",
+        "type": "V1.4",
         "projectName": "DDR3 Base Project",
         "board": "Alchitry Au",
 "sourceFiles": [

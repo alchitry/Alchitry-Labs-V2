@@ -662,7 +662,7 @@ impl BoardSimulationPanel {
                 div()
                     .id("board-sim-rate-readout")
                     .test_support()
-                    .text_xs()
+                    .text_sm()
                     .font_semibold()
                     .text_color(color)
                     .child(format!("Running at {} Hz", rate_hz.round() as u64)),
@@ -720,7 +720,7 @@ impl BoardSimulationPanel {
                                     .when(!rate_valid, |this| {
                                         this.border_1().border_color(theme.danger)
                                     })
-                                    .child(Input::new(&self.rate_input).xsmall()),
+                                    .child(Input::new(&self.rate_input).small()),
                             )
                             .child(
                                 div()
@@ -799,7 +799,7 @@ impl Render for BoardSimulationPanel {
                 .child(div().text_sm().font_semibold().child(message.clone()))
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .child("Translating design and building interactive simulation harness…"),
                 )
                 .into_any_element(),
@@ -834,7 +834,7 @@ impl Render for BoardSimulationPanel {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .text_color(theme.foreground)
                                 .child(message.clone()),
                         )
@@ -842,7 +842,7 @@ impl Render for BoardSimulationPanel {
                             div().flex().justify_end().mt_1().child(
                                 Button::new("board-sim-retry")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .label("Retry")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let board = this.current_board_and_io().0;
@@ -952,7 +952,7 @@ impl Render for BoardSimulationPanel {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_sm()
                                                 .text_color(theme.muted_foreground)
                                                 .child(crash_message),
                                         )
@@ -960,7 +960,7 @@ impl Render for BoardSimulationPanel {
                                             div().flex().justify_end().gap_2().mt_1().child(
                                                 Button::new("board-sim-crash-restart")
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("Restart")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.send_sim_command(SimCommand::Restart);

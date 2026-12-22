@@ -1147,7 +1147,7 @@ fn radix_selector(
         .gap_1()
         .child(
             div()
-                .text_xs()
+                .text_sm()
                 .font_semibold()
                 .text_color(title_color)
                 .child("Radix"),
@@ -1179,7 +1179,7 @@ fn labeled_field(
         .w(width)
         .child(
             div()
-                .text_xs()
+                .text_sm()
                 .text_color(if invalid {
                     theme.danger
                 } else {
@@ -1236,7 +1236,7 @@ impl RegisterInterfacePanel {
         if row_radix != Radix::Decimal {
             value_input_view = value_input_view.prefix(
                 div()
-                    .text_xs()
+                    .text_sm()
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
                     .child(row_radix.prefix()),
@@ -1300,7 +1300,7 @@ impl RegisterInterfacePanel {
                             .gap_1p5()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .whitespace_nowrap()
                                     .text_color(muted)
                                     .child("Signed:"),
@@ -1355,7 +1355,7 @@ impl RegisterInterfacePanel {
                                 .gap_1p5()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_sm()
                                         .whitespace_nowrap()
                                         .text_color(muted)
                                         .child("Signed:"),
@@ -1670,7 +1670,7 @@ impl RegisterInterfacePanel {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_sm()
                                             .text_color(theme.muted_foreground)
                                             .child(format!("0x{address:08X}")),
                                     ),
@@ -1764,7 +1764,7 @@ impl Render for RegisterInterfacePanel {
             if address_radix != Radix::Decimal {
                 input = input.prefix(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .font_family(theme.mono_font_family.clone())
                         .text_color(theme.muted_foreground)
                         .child(address_radix.prefix()),
@@ -1858,7 +1858,7 @@ impl Render for RegisterInterfacePanel {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .whitespace_nowrap()
                             .text_color(theme.muted_foreground)
                             .child("Device"),
@@ -1985,7 +1985,7 @@ impl Render for RegisterInterfacePanel {
                     .min_w(px(120.))
                     .whitespace_nowrap()
                     .text_right()
-                    .text_xs()
+                    .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(self.status.clone()),
             );

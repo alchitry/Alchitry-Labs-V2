@@ -115,7 +115,7 @@ impl Render for TelemetryConsentDialog {
                                 div()
                                     .pl_6()
                                     .max_w(px(428.))
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
                                         "Records high-level actions such as builds, board loads, and simulations. Data is held privately by Aptabase and is never shared or sold to third parties.",
@@ -140,7 +140,7 @@ impl Render for TelemetryConsentDialog {
                                 div()
                                     .pl_6()
                                     .max_w(px(428.))
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
                                         "Automatically sends panic backtraces and error diagnostics to Sentry to help fix bugs.",
@@ -150,7 +150,7 @@ impl Render for TelemetryConsentDialog {
                     .child(
                         div()
                             .max_w(px(452.))
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child("Your choices can be changed at any time in Settings."),
                     ),

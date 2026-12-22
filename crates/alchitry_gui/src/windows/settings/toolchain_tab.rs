@@ -80,7 +80,7 @@ impl SettingsWindow {
             .border_1()
             .border_color(border)
             .bg(bg)
-            .text_xs()
+            .text_sm()
             .font_medium()
             .text_color(text_color);
         if show_dot {
@@ -139,7 +139,7 @@ impl SettingsWindow {
         if !meta_parts.is_empty() {
             left = left.child(
                 div()
-                    .text_xs()
+                    .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(meta_parts.join(" · ")),
             );
@@ -237,7 +237,7 @@ impl SettingsWindow {
             .child(title_row)
             .child(
                 div()
-                    .text_xs()
+                    .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(meta.description),
             );
@@ -321,7 +321,7 @@ impl SettingsWindow {
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .text_color(cx.theme().muted_foreground)
                                 .child("Managed outside Alchitry Labs"),
                         ),
@@ -415,7 +415,7 @@ impl SettingsWindow {
             if let Some(log) = &progress.log {
                 banner = banner.child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(log.clone()),
                 );
@@ -450,7 +450,7 @@ impl SettingsWindow {
         if let Some(message) = &self.toolchain_message {
             content = content.child(
                 div()
-                    .text_xs()
+                    .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(message.clone()),
             );

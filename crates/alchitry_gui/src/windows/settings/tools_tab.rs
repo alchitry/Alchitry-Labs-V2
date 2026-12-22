@@ -169,7 +169,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .pl_6()
-                                            .text_xs()
+                                            .text_sm()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(
                                                 "Ask whether to rebuild the project or load the stale file.",
@@ -201,7 +201,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .pl_6()
-                                            .text_xs()
+                                            .text_sm()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(
                                                 "Automatically rebuild the project before loading.",
@@ -233,7 +233,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .pl_6()
-                                            .text_xs()
+                                            .text_sm()
                                             .text_color(cx.theme().muted_foreground)
                                             .child("Load the stale .bin file without rebuilding."),
                                     ),
@@ -517,12 +517,13 @@ impl SettingsWindow {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
                                         "Range: {}–{} px (default {} px)",
@@ -574,7 +575,7 @@ impl SettingsWindow {
                             .bg(cx.theme().muted)
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Preview"),
                             )
@@ -675,12 +676,13 @@ impl SettingsWindow {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
                                         "Range: {}%–{}% (default {}%)",
@@ -731,7 +733,7 @@ impl SettingsWindow {
                             .bg(cx.theme().muted)
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("Preview ({scale_percent}%)")),
                             )
@@ -775,7 +777,7 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .pl_6()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
                                         "Helps us understand which boards, toolchains, and features are used. Data is held privately by Aptabase and is never shared or sold to third parties.",
@@ -799,7 +801,7 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .pl_6()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
                                         "Automatically sends panic backtraces and error diagnostics to Sentry to help us diagnose and fix bugs.",

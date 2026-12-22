@@ -172,18 +172,27 @@ impl WorkspaceShell {
         let config = self.settings_store.settings().to_build_config();
         self.refresh_project_after_job = true;
         self.focus_output_panel(window, cx);
-        self.launch_job(
+        #[cfg(test)]
+        let job = if let Some(hook) = self.test_regenerate_ip_hook.clone() {
+            hook.borrow_mut()(board, xci_files)
+        } else {
             JobHandle::regenerate_ip_cores(
                 project,
                 board,
                 cores_dir,
                 xci_files,
                 config.vivado_path,
-            ),
-            "Regenerating IP cores",
-            window,
-            cx,
+            )
+        };
+        #[cfg(not(test))]
+        let job = JobHandle::regenerate_ip_cores(
+            project,
+            board,
+            cores_dir,
+            xci_files,
+            config.vivado_path,
         );
+        self.launch_job(job, "Regenerating IP cores", window, cx);
     }
 
     pub(crate) fn request_regenerate_ip_core(
@@ -306,14 +315,29 @@ impl WorkspaceShell {
         let config = self.settings_store.settings().to_build_config();
         self.refresh_project_after_job = true;
         self.focus_output_panel(window, cx);
-        self.launch_job(
+        let xci_files = vec![xci_file];
+        #[cfg(test)]
+        let job = if let Some(hook) = self.test_regenerate_ip_hook.clone() {
+            hook.borrow_mut()(board, xci_files)
+        } else {
             JobHandle::regenerate_ip_cores(
                 project,
                 board,
                 cores_dir,
-                vec![xci_file],
+                xci_files,
                 config.vivado_path,
-            ),
+            )
+        };
+        #[cfg(not(test))]
+        let job = JobHandle::regenerate_ip_cores(
+            project,
+            board,
+            cores_dir,
+            xci_files,
+            config.vivado_path,
+        );
+        self.launch_job(
+            job,
             &format!("Regenerating IP core {core_name}"),
             window,
             cx,

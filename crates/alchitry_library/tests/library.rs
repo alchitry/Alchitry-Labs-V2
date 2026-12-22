@@ -495,6 +495,7 @@ fn bundled_templates_report_metadata_and_materialize_compatible_projects() {
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&project_path).unwrap()).unwrap();
     let project = json.get("project").unwrap();
+    assert_eq!(project["type"], "V1.4");
     assert_eq!(project["projectName"], "Created Project");
     assert_eq!(project["board"], board.name());
     assert_eq!(json.get("template"), None);

@@ -6,7 +6,7 @@
         "priority": 2
     },
     "project": {
-        "type": "V1.3",
+        "type": "V1.4",
         "projectName": "Blinker Demo",
         "board": "Alchitry Cu",
         "sourceFiles": [

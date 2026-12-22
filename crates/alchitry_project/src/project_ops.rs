@@ -10,6 +10,10 @@ use alchitry_boards::Board;
 use alchitry_constraints::default_board_bitstream_xdc;
 use serde_json::{Map, Value};
 
+use crate::version::{
+    ProjectVersion, camel_to_snake_case, check_project_version, upgrade_camel_case_identifiers,
+};
+
 pub const SOURCE_DIR: &str = "source";
 pub const CONSTRAINT_DIR: &str = "constraint";
 pub const TEST_DIR: &str = "tests";
@@ -119,7 +123,7 @@ pub fn create_project_file(
 
     let registration = project_data_mut(&mut json)
         .and_then(|project| register_reference(project, kind, &relative_path));
-    if let Err(error) = registration.and_then(|_| write_project_json(&project_path, &json)) {
+    if let Err(error) = registration.and_then(|_| write_project_json(&project_path, &mut json)) {
         let _ = fs::remove_file(&target);
         remove_empty_directories(&created_directories);
         return Err(error);
@@ -187,22 +191,21 @@ pub fn add_project_components(
             }
         }));
     }
-    write_project_json(&project_path, &json)
+    write_project_json(&project_path, &mut json)
 }
 
 pub fn set_project_board(project_path: impl AsRef<Path>, board: Board) -> io::Result<()> {
     let project_path = project_file_path(project_path.as_ref())?;
     let mut json = read_project_json(&project_path)?;
     project_data_mut(&mut json)?.insert("board".to_owned(), Value::String(board.name().to_owned()));
-    write_project_json(&project_path, &json)
+    write_project_json(&project_path, &mut json)
 }
 
 /// Persists project-level Vivado bitstream XDC overrides in the `.alp` file.
 ///
 /// `"bitstreamXdc"` is only written when the normalized XDC text differs from
 /// [`default_board_bitstream_xdc`]; when it matches the board default, `"bitstreamXdc"`
-/// is removed from the project JSON. When overrides are written, the project `"type"`
-/// version is bumped to `"V1.4"` so older Alchitry Labs releases do not trip over it.
+/// is removed from the project JSON.
 pub fn set_project_bitstream_xdc(
     project_path: impl AsRef<Path>,
     board: Board,
@@ -219,15 +222,8 @@ pub fn set_project_bitstream_xdc(
         project.remove("bitstreamXdc");
     } else {
         project.insert("bitstreamXdc".to_owned(), Value::String(normalized));
-        let should_bump = project
-            .get("type")
-            .and_then(Value::as_str)
-            .is_none_or(|version| matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3"));
-        if should_bump {
-            project.insert("type".to_owned(), Value::String("V1.4".to_owned()));
-        }
     }
-    write_project_json(&project_path, &json)
+    write_project_json(&project_path, &mut json)
 }
 
 pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCoreScan> {
@@ -323,7 +319,7 @@ pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCor
     }
 
     project_data_mut(&mut json)?.insert("ipCores".to_owned(), Value::Array(cores));
-    write_project_json(&project_path, &json)?;
+    write_project_json(&project_path, &mut json)?;
     Ok(scan)
 }
 
@@ -430,7 +426,7 @@ pub fn rename_project_file(
     }
 
     fs::rename(&old_target, &new_target)?;
-    if let Err(error) = write_project_json(&project_path, &json) {
+    if let Err(error) = write_project_json(&project_path, &mut json) {
         let _ = fs::rename(&new_target, &old_target);
         return Err(error);
     }
@@ -463,7 +459,7 @@ pub fn delete_project_ip_core(project_path: impl AsRef<Path>, core_name: &str) -
         ));
     }
 
-    write_project_json(&project_path, &json)?;
+    write_project_json(&project_path, &mut json)?;
 
     if is_safe_ip_core_dir_name(core_name) {
         let relative = Path::new(CORES_DIR).join(core_name);
@@ -517,7 +513,7 @@ pub fn delete_project_file(
         ));
     };
 
-    write_project_json(&project_path, &json)?;
+    write_project_json(&project_path, &mut json)?;
     if let Some(disk_path) = removed_disk_path
         && path_starts_with(&disk_path, &project_root)
         && let Ok(relative) = disk_path.strip_prefix(&project_root)
@@ -559,7 +555,7 @@ pub fn register_project_file(
     let project = project_data_mut(&mut json)?;
     ensure_no_registered_collision(project, &relative_path)?;
     register_reference(project, kind, &relative_path)?;
-    write_project_json(&project_path, &json)
+    write_project_json(&project_path, &mut json)
 }
 
 pub fn save_project_as(
@@ -609,7 +605,7 @@ pub fn save_project_as(
         let project = project_data_mut(&mut json)?;
         rebase_project_references(project, &source_root, &destination_directory)?;
         project.insert("projectName".to_owned(), Value::String(name.to_owned()));
-        write_new_json(&staged_project, &json)?;
+        write_new_json(&staged_project, &mut json)?;
         Ok::<(), io::Error>(())
     })();
     if let Err(error) = result {
@@ -638,6 +634,135 @@ pub fn save_project_as(
         return Err(error);
     }
     Ok(destination_directory.join(format!("{name}.alp")))
+}
+
+/// Checks a `.alp` project's version and upgrades older compatible projects (`V1.0`–`V1.3`)
+/// in place to [`ProjectVersion::LATEST`] (`V1.4`), returning the previous version if an
+/// upgrade was performed or `Ok(None)` if the project is already on the latest version.
+///
+/// Incompatible or newer versions fail immediately with [`io::ErrorKind::InvalidData`]
+/// without modifying any files on disk.
+pub fn upgrade_project(project_path: impl AsRef<Path>) -> io::Result<Option<ProjectVersion>> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?)?;
+    let mut json = read_project_json(&project_path)?;
+    let version = {
+        let project = project_data_mut(&mut json)?;
+        check_project_version(project)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
+    };
+    if version.is_latest() {
+        return Ok(None);
+    }
+
+    let project = project_data_mut(&mut json)?;
+    if version < ProjectVersion::V1_1 && !project.contains_key("ipCores") {
+        project.insert("ipCores".to_owned(), Value::Array(Vec::new()));
+    }
+    if version < ProjectVersion::V1_2 {
+        upgrade_v1_1_to_v1_2(project, &project_root)?;
+    }
+    if version < ProjectVersion::V1_3 {
+        upgrade_v1_2_to_v1_3(project);
+    }
+    write_project_json(&project_path, &mut json)?;
+    Ok(Some(version))
+}
+
+fn upgrade_v1_1_to_v1_2(project: &mut Map<String, Value>, project_root: &Path) -> io::Result<()> {
+    for (key, remap_io_ports) in [("sourceFiles", true), ("constraintFiles", false)] {
+        let Some(files) = project.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for reference in files {
+            if let Some(registered) = disk_reference_path(reference).map(str::to_owned) {
+                let Some(updated_path) =
+                    upgrade_v1_1_disk_file(project_root, &registered, remap_io_ports)?
+                else {
+                    continue;
+                };
+                set_disk_reference_path(reference, updated_path);
+            } else if let Some((kind, virtual_path)) =
+                virtual_reference_path(reference).map(|(k, p)| (k.to_owned(), p.to_owned()))
+                && kind == "Component"
+            {
+                let upgraded = upgrade_component_file_name(&virtual_path);
+                if upgraded != virtual_path {
+                    set_disk_reference_path(reference, upgraded);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upgrade_v1_1_disk_file(
+    project_root: &Path,
+    registered: &str,
+    remap_io_ports: bool,
+) -> io::Result<Option<String>> {
+    let candidate = resolve_disk_candidate(project_root, registered);
+    let Ok(relative) = project_relative_existing_path(project_root, &candidate) else {
+        return Ok(None);
+    };
+    ensure_no_symlink_parents(project_root, &relative)?;
+    let old_path = project_root.join(&relative);
+    let meta = fs::symlink_metadata(&old_path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+
+    let original_content = fs::read_to_string(&old_path)?;
+    let upgraded_content = upgrade_camel_case_identifiers(&original_content, remap_io_ports);
+    if upgraded_content != original_content {
+        fs::write(&old_path, &upgraded_content)?;
+    }
+
+    let Some(old_name) = old_path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let new_name = camel_to_snake_case(old_name);
+    if new_name == old_name {
+        return Ok(None);
+    }
+    let new_relative = match relative.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&new_name),
+        _ => PathBuf::from(&new_name),
+    };
+    ensure_no_symlink_parents(project_root, &new_relative)?;
+    let new_path = project_root.join(&new_relative);
+    fs::rename(&old_path, &new_path)?;
+    Ok(Some(new_relative.to_string_lossy().replace('\\', "/")))
+}
+
+fn upgrade_component_file_name(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    match normalized.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/{}", camel_to_snake_case(file)),
+        None => camel_to_snake_case(&normalized),
+    }
+}
+
+fn upgrade_v1_2_to_v1_3(project: &mut Map<String, Value>) {
+    let Some(files) = project
+        .get_mut("constraintFiles")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for reference in files {
+        if let Some((kind, virtual_path)) = virtual_reference_path(reference)
+            && kind == "Component"
+            && virtual_path.replace('\\', "/") == "Constraints/io.acf"
+        {
+            set_disk_reference_path(reference, "Constraints/io_v1.acf".to_owned());
+        }
+    }
 }
 
 fn validate_relative_file_path(path: &Path, kind: NewFileKind) -> io::Result<PathBuf> {
@@ -704,8 +829,12 @@ fn project_file_path(path: &Path) -> io::Result<PathBuf> {
 
 fn read_project_json(path: &Path) -> io::Result<Value> {
     let contents = fs::read_to_string(path)?;
-    serde_json::from_str(&contents)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    let mut json: Value = serde_json::from_str(&contents)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let project = project_data_mut(&mut json)?;
+    check_project_version(project)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(json)
 }
 
 fn project_data_mut(json: &mut Value) -> io::Result<&mut Map<String, Value>> {
@@ -715,10 +844,7 @@ fn project_data_mut(json: &mut Value) -> io::Result<&mut Map<String, Value>> {
             "Project JSON root must be an object.",
         )
     })?;
-    if root
-        .get("project")
-        .is_some_and(|project| project.is_object())
-    {
+    if root.contains_key("project") {
         root.get_mut("project")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid project object."))
@@ -866,7 +992,16 @@ fn remove_empty_directories(directories: &[PathBuf]) {
     }
 }
 
-fn write_project_json(path: &Path, json: &Value) -> io::Result<()> {
+fn set_project_version(json: &mut Value) -> io::Result<()> {
+    project_data_mut(json)?.insert(
+        "type".to_owned(),
+        Value::String(ProjectVersion::LATEST.to_string()),
+    );
+    Ok(())
+}
+
+fn write_project_json(path: &Path, json: &mut Value) -> io::Result<()> {
+    set_project_version(json)?;
     let temporary = write_temporary_json(path, json)?;
     #[cfg(not(windows))]
     {
@@ -892,7 +1027,8 @@ fn write_project_json(path: &Path, json: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn write_new_json(path: &Path, json: &Value) -> io::Result<()> {
+fn write_new_json(path: &Path, json: &mut Value) -> io::Result<()> {
+    set_project_version(json)?;
     let contents = serde_json::to_vec_pretty(json)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut file = fs::OpenOptions::new()

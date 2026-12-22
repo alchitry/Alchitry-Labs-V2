@@ -477,7 +477,7 @@ impl WorkspaceShell {
             .gap_2()
             .p_3()
             .font_family(theme.font_family.clone())
-            .text_xs()
+            .text_sm()
             .bg(theme.popover)
             .text_color(theme.popover_foreground)
             .border_1()
@@ -524,7 +524,7 @@ impl WorkspaceShell {
                             .child(
                                 Button::new("load-popover-collapse")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Close)
                                     .accessibility_label("Hide loader details")
                                     .on_click(cx.listener(|this, _, _, cx| {

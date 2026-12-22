@@ -814,7 +814,7 @@ fn create_temp_bitstream_project(tag: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn bitstream_xdc_matching_defaults_is_omitted_and_keeps_v1_3() {
+fn bitstream_xdc_matching_defaults_is_omitted_and_writes_v1_4() {
     use alchitry_project::{default_board_bitstream_xdc, set_project_bitstream_xdc};
 
     let (dir, alp_path) = create_temp_bitstream_project("defaults");
@@ -822,7 +822,7 @@ fn bitstream_xdc_matching_defaults_is_omitted_and_keeps_v1_3() {
     set_project_bitstream_xdc(&alp_path, Board::Au, &defaults).unwrap();
     let saved_default = std::fs::read_to_string(&alp_path).unwrap();
     assert!(!saved_default.contains("bitstreamXdc"), "{saved_default}");
-    assert!(saved_default.contains("\"V1.3\""), "{saved_default}");
+    assert!(saved_default.contains("\"V1.4\""), "{saved_default}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -875,7 +875,7 @@ fn empty_bitstream_xdc_persists_and_resetting_to_defaults_removes_it() {
 }
 
 #[test]
-fn project_load_reports_p0002_p0003_p0005_p0009_and_p0013_diagnostics() {
+fn project_load_reports_p0002_p0005_p0009_and_p0013_diagnostics() {
     let dir = std::env::temp_dir().join(format!("alchitry-alp-diags-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("ip")).unwrap();
@@ -884,16 +884,19 @@ fn project_load_reports_p0002_p0003_p0005_p0009_and_p0013_diagnostics() {
     let alp = dir.join("errors.alp");
     let lib = ComponentLibrary::default();
 
-    // P0002: non-object root
+    // P0002: non-object root stops before parsing any fields.
     let mut ws = Workspace::new();
-    ws.load_project(&alp, "[]", &lib);
-    assert!(ws.diagnostics().iter().any(|d| d.code == "P0002"));
+    let info = ws.load_project(&alp, "[]", &lib);
+    assert_eq!(info.version, None);
+    let root_diags = ws.diagnostics();
+    assert_eq!(root_diags.len(), 1, "{root_diags:#?}");
+    assert_eq!(root_diags[0].code, "P0002");
 
-    // P0003 (unsupported version), P0009 (unknown explicit top), P0002 (missing DiskFile path,
-    // unsupported file type), P0005 (missing component + missing XCI), P0013 (invalid XCI).
+    // P0009 (unknown explicit top), P0002 (missing DiskFile path, unsupported file type),
+    // P0005 (missing component + missing XCI), P0013 (invalid XCI).
     let text = r#"{
       "project": {
-        "type": "V9.9",
+        "type": "V1.4",
         "projectName": "Bad Project",
         "board": "Au",
         "top": "nonexistent_top",
@@ -918,7 +921,7 @@ fn project_load_reports_p0002_p0003_p0005_p0009_and_p0013_diagnostics() {
     }"#;
     ws.load_project(&alp, text, &lib);
     let diags = ws.diagnostics();
-    for code in ["P0002", "P0003", "P0005", "P0009", "P0013"] {
+    for code in ["P0002", "P0005", "P0009", "P0013"] {
         assert!(
             diags.iter().any(|d| d.code == code),
             "expected diagnostic {code} in {diags:#?}"
@@ -933,6 +936,110 @@ fn project_load_reports_p0002_p0003_p0005_p0009_and_p0013_diagnostics() {
     assert!(missing_component, "{diags:#?}");
     assert!(missing_xci, "{diags:#?}");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incompatible_version_stops_before_parsing_project_contents() {
+    let dir = std::env::temp_dir().join(format!("alchitry-alp-version-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let alp = dir.join("incompatible.alp");
+    let lib = ComponentLibrary::default();
+
+    let cases = [
+        (
+            r#"{"project":{"type":"V1.5","board":"Unknown Board","top":"missing","sourceFiles":[{"file":{"type":"DiskFile","path":"missing.luc"}}],"ipCores":[{"name":"broken"}]}}"#,
+            "update Alchitry Labs",
+        ),
+        (
+            r#"{"project":{"type":"V9.9","board":"Unknown Board","sourceFiles":[{"file":{"type":"DiskFile"}}]}}"#,
+            "V9.9",
+        ),
+        (
+            r#"{"project":{"board":"Unknown Board","sourceFiles":[{"file":{"type":"DiskFile"}}]}}"#,
+            "missing its version",
+        ),
+        (
+            r#"{"project":{"type":14,"board":"Unknown Board","sourceFiles":[]}}"#,
+            "must be a string",
+        ),
+        (
+            r#"{"project":{"type":"V0.9","board":"Unknown Board","sourceFiles":[]}}"#,
+            "V0.9",
+        ),
+        (
+            r#"{"project":{"type":"1.4","board":"Unknown Board","sourceFiles":[]}}"#,
+            "1.4",
+        ),
+    ];
+
+    for (text, expected_snippet) in cases {
+        let mut ws = Workspace::new();
+        let info = ws.load_project(&alp, text, &lib);
+        assert_eq!(info.version, None, "for {text}");
+        assert_eq!(info.board, None, "for {text}");
+        assert!(info.files.is_empty(), "for {text}");
+        assert!(info.ip_cores.is_empty(), "for {text}");
+        let diags = ws.diagnostics();
+        assert_eq!(
+            diags.len(),
+            1,
+            "should stop after P0003 without downstream errors for {text}: {diags:#?}"
+        );
+        assert_eq!(diags[0].code, alchitry_project::UNSUPPORTED_VERSION);
+        assert!(
+            diags[0]
+                .message
+                .to_ascii_lowercase()
+                .contains(&expected_snippet.to_ascii_lowercase()),
+            "unexpected message for {text}: {}",
+            diags[0].message
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v1_2_legacy_io_constraint_resolves_to_io_v1_acf() {
+    let dir = std::env::temp_dir().join(format!("alchitry-v1-2-io-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("top.luc"), "module top (input clk) {}\n").unwrap();
+    let alp = dir.join("legacy_io.alp");
+    let text = r#"{
+      "project": {
+        "type": "V1.2",
+        "projectName": "Legacy Io",
+        "board": "Alchitry Au",
+        "sourceFiles": [
+          { "file": { "type": "DiskFile", "path": "top.luc" }, "top": true }
+        ],
+        "constraintFiles": [
+          { "file": { "type": "Component", "path": "Constraints/alchitry.acf" } },
+          { "file": { "type": "Component", "path": "Constraints/io.acf" } }
+        ],
+        "ipCores": []
+      }
+    }"#;
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(&alp, text, &ComponentLibrary::default());
+    assert_eq!(info.version, Some(alchitry_project::ProjectVersion::V1_2));
+    assert!(
+        info.files
+            .iter()
+            .any(|file| file.path.ends_with("io_v1.acf") && file.role == FileRole::Library),
+        "{info:#?}"
+    );
+    assert!(
+        workspace
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code != "P0005"),
+        "{:#?}",
+        workspace.diagnostics()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -21,7 +21,7 @@ pub(crate) fn tab_close_button(id: impl Into<ElementId>, cx: &App) -> Button {
 
     Button::new(id)
         .icon(IconName::Close)
-        .xsmall()
+        .small()
         .custom(
             ButtonCustomVariant::new(cx)
                 .foreground(hover_foreground)

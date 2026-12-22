@@ -6,7 +6,7 @@
         "priority": 4
     },
     "project": {
-        "type": "V1.3",
+        "type": "V1.4",
         "projectName": "Hello RAM",
         "board": "Alchitry Cu",
         "sourceFiles": [

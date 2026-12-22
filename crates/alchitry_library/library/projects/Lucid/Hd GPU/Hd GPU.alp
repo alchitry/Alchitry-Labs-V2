@@ -7,7 +7,7 @@
         "requiresMig": true
     },
     "project": {
-        "type": "V1.3",
+        "type": "V1.4",
         "projectName": "Hd GPU",
         "board": "Alchitry Au V2",
         "sourceFiles": [

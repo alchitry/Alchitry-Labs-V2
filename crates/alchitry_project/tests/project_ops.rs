@@ -7,9 +7,9 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{
-    FileRole, NewFileKind, Workspace, add_project_components, create_project_file,
+    FileRole, NewFileKind, ProjectVersion, Workspace, add_project_components, create_project_file,
     delete_project_file, delete_project_ip_core, register_project_file, rename_project_file,
-    save_project_as, set_project_board, sync_project_ip_cores,
+    save_project_as, set_project_board, sync_project_ip_cores, upgrade_project,
 };
 use serde_json::{Value, json};
 
@@ -316,6 +316,7 @@ fn adding_components_registers_sources_and_constraints_idempotently() {
         &alp,
         serde_json::to_vec_pretty(&json!({
             "project": {
+                "type": "V1.3",
                 "sourceFiles": [],
                 "constraintFiles": []
             }
@@ -350,8 +351,10 @@ fn setting_project_board_persists_the_board_name_for_project_reload() {
     let alp = temp.0.join("board.alp");
     fs::write(
         &alp,
-        serde_json::to_vec_pretty(&json!({"project": {"board": "Alchitry Au", "sourceFiles": []}}))
-            .unwrap(),
+        serde_json::to_vec_pretty(
+            &json!({"project": {"type": "V1.3", "board": "Alchitry Au", "sourceFiles": []}}),
+        )
+        .unwrap(),
     )
     .unwrap();
 
@@ -374,8 +377,10 @@ fn syncing_project_ip_cores_scans_xci_and_stub_files_and_ignores_managed_project
     let alp = temp.0.join("ip_scan.alp");
     fs::write(
         &alp,
-        serde_json::to_vec_pretty(&json!({"project": {"board": "Alchitry Au", "sourceFiles": []}}))
-            .unwrap(),
+        serde_json::to_vec_pretty(
+            &json!({"project": {"type": "V1.3", "board": "Alchitry Au", "sourceFiles": []}}),
+        )
+        .unwrap(),
     )
     .unwrap();
     let cores = temp.0.join("cores");
@@ -449,6 +454,7 @@ fn save_as_copies_local_assets_rebases_external_paths_and_preserves_json_fields(
 
     let copied = project_json(&copied_alp);
     let project = &copied["project"];
+    assert_eq!(project["type"], "V1.4");
     assert_eq!(project["projectName"], "Independent Copy");
     assert_eq!(project["futureMetadata"], json!({"preserve": [1, "two"]}));
     assert_eq!(
@@ -498,7 +504,7 @@ fn syncing_ip_core_without_stub_omits_stub_field_and_reports_p0010() {
     fs::write(
         &alp,
         serde_json::to_vec_pretty(
-            &json!({"project": {"board": "Alchitry Au V2 (35T)", "sourceFiles": []}}),
+            &json!({"project": {"type": "V1.3", "board": "Alchitry Au V2 (35T)", "sourceFiles": []}}),
         )
         .unwrap(),
     )
@@ -538,7 +544,7 @@ fn deleting_ip_core_removes_it_from_project_and_disk() {
     fs::write(
         &alp,
         serde_json::to_vec_pretty(
-            &json!({"project": {"board": "Alchitry Au V2 (35T)", "sourceFiles": []}}),
+            &json!({"project": {"type": "V1.3", "board": "Alchitry Au V2 (35T)", "sourceFiles": []}}),
         )
         .unwrap(),
     )
@@ -573,6 +579,7 @@ fn delete_project_ip_core_rejects_missing_core_and_never_deletes_unsafe_dirs() {
         &alp,
         serde_json::to_vec_pretty(&json!({
             "project": {
+                "type": "V1.3",
                 "sourceFiles": [],
                 "ipCores": [
                     { "name": "managed_ip_project", "files": [] },
@@ -607,7 +614,7 @@ fn sync_project_ip_cores_handles_missing_cores_dir_missing_xci_and_fallback_stub
     fs::write(
         &alp,
         serde_json::to_vec_pretty(
-            &json!({"project": {"sourceFiles": [], "ipCores": [{"name": "stale"}]}}),
+            &json!({"project": {"type": "V1.3", "sourceFiles": [], "ipCores": [{"name": "stale"}]}}),
         )
         .unwrap(),
     )
@@ -680,6 +687,7 @@ fn save_project_as_skips_generated_assets_and_supports_bare_project_data() {
         assert!(!dest.join(ignored).exists(), "{ignored} should be skipped");
     }
     assert!(!dest.join("cache.pyc").exists());
+    assert_eq!(project_json(&copied_alp)["type"], "V1.4");
     assert_eq!(project_json(&copied_alp)["projectName"], "BareCopy");
 }
 
@@ -689,8 +697,10 @@ fn add_project_components_strips_prefix_and_routes_native_constraints() {
     let alp = temp.0.join("comp_routes.alp");
     fs::write(
         &alp,
-        serde_json::to_vec_pretty(&json!({"project": {"sourceFiles": [], "constraintFiles": []}}))
-            .unwrap(),
+        serde_json::to_vec_pretty(
+            &json!({"project": {"type": "V1.3", "sourceFiles": [], "constraintFiles": []}}),
+        )
+        .unwrap(),
     )
     .unwrap();
 
@@ -720,5 +730,210 @@ fn add_project_components_strips_prefix_and_routes_native_constraints() {
             "Constraints/pins.pcf",
             "Constraints/timing.sdc"
         ]
+    );
+}
+
+#[test]
+fn all_project_saves_write_version_v1_4() {
+    use alchitry_project::set_project_bitstream_xdc;
+
+    let write_legacy_project = |dir: &Path, version: Option<&str>| -> PathBuf {
+        fs::create_dir_all(dir.join("source")).unwrap();
+        fs::write(dir.join("source/top.luc"), "module top () {}\n").unwrap();
+        let alp = dir.join("legacy.alp");
+        let mut project = json!({
+            "projectName": "Legacy",
+            "board": "Alchitry Au",
+            "sourceFiles": [
+                { "file": { "type": "DiskFile", "path": "source/top.luc" }, "top": true }
+            ]
+        });
+        if let Some(version) = version {
+            project["type"] = Value::String(version.to_owned());
+        }
+        fs::write(
+            &alp,
+            serde_json::to_vec_pretty(&json!({ "project": project })).unwrap(),
+        )
+        .unwrap();
+        alp
+    };
+
+    let temp = TestDirectory::new();
+
+    // create_project_file
+    let alp = write_legacy_project(&temp.0.join("p_create"), Some("V1.0"));
+    let created = create_project_file(
+        &alp,
+        "source/added.luc",
+        NewFileKind::Lucid,
+        "module added () {}\n",
+    )
+    .unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // rename_project_file (reset version to V1.1 first)
+    let mut json = project_json(&alp);
+    json["project"]["type"] = json!("V1.1");
+    fs::write(&alp, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    let renamed = rename_project_file(&alp, &created, "renamed").unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // delete_project_file (reset version to V1.2 first)
+    let mut json = project_json(&alp);
+    json["project"]["type"] = json!("V1.2");
+    fs::write(&alp, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    delete_project_file(&alp, &renamed).unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // register_project_file
+    let dir = temp.0.join("p_register");
+    let alp = write_legacy_project(&dir, Some("V1.3"));
+    fs::write(dir.join("source/manual.luc"), "module manual () {}\n").unwrap();
+    register_project_file(&alp, "source/manual.luc", NewFileKind::Lucid).unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // add_project_components
+    let alp = write_legacy_project(&temp.0.join("p_components"), Some("V1.3"));
+    add_project_components(&alp, &["Conditioning/reset_conditioner.luc".to_owned()]).unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // set_project_board
+    let alp = write_legacy_project(&temp.0.join("p_board"), Some("V1.2"));
+    set_project_board(&alp, Board::CuV2).unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // set_project_bitstream_xdc (default XDC)
+    let alp = write_legacy_project(&temp.0.join("p_xdc"), Some("V1.3"));
+    let defaults = alchitry_project::default_board_bitstream_xdc(Board::Au);
+    set_project_bitstream_xdc(&alp, Board::Au, &defaults).unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // sync_project_ip_cores and delete_project_ip_core
+    let dir = temp.0.join("p_ip");
+    let alp = write_legacy_project(&dir, Some("V1.3"));
+    let core_dir = dir.join("cores/clk_wiz_0");
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::write(core_dir.join("clk_wiz_0.xci"), "{}").unwrap();
+    sync_project_ip_cores(&alp).unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    let mut json = project_json(&alp);
+    json["project"]["type"] = json!("V1.3");
+    fs::write(&alp, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    delete_project_ip_core(&alp, "clk_wiz_0").unwrap();
+    assert_eq!(project_json(&alp)["project"]["type"], "V1.4");
+
+    // save_project_as
+    let alp = write_legacy_project(&temp.0.join("p_save_as"), Some("V1.0"));
+    let copied = save_project_as(&alp, temp.0.join("CopiedProject")).unwrap();
+    assert_eq!(project_json(&copied)["project"]["type"], "V1.4");
+}
+
+#[test]
+fn project_ops_reject_incompatible_versions_without_modifying_files() {
+    let temp = TestDirectory::new();
+    for (dir_name, project) in [
+        (
+            "future_minor",
+            json!({"project": {"type": "V1.5", "projectName": "Future", "board": "Alchitry Au", "sourceFiles": []}}),
+        ),
+        (
+            "future_major",
+            json!({"project": {"type": "V2.0", "projectName": "Future", "board": "Alchitry Au", "sourceFiles": []}}),
+        ),
+        (
+            "missing_version",
+            json!({"project": {"projectName": "Missing", "board": "Alchitry Au", "sourceFiles": []}}),
+        ),
+        (
+            "bad_version",
+            json!({"project": {"type": "1.4", "projectName": "Bad", "board": "Alchitry Au", "sourceFiles": []}}),
+        ),
+    ] {
+        let dir = temp.0.join(dir_name);
+        fs::create_dir_all(&dir).unwrap();
+        let alp = dir.join("project.alp");
+        let original = serde_json::to_vec_pretty(&project).unwrap();
+        fs::write(&alp, &original).unwrap();
+
+        let err = upgrade_project(&alp).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(set_project_board(&alp, Board::Cu).is_err());
+        assert!(save_project_as(&alp, temp.0.join(format!("{dir_name}_copy"))).is_err());
+        assert_eq!(fs::read(&alp).unwrap(), original);
+    }
+}
+
+#[test]
+fn upgrade_project_migrates_v1_0_through_v1_4() {
+    let temp = TestDirectory::new();
+    let dir = temp.0.join("v1_0_project");
+    fs::create_dir_all(dir.join("source")).unwrap();
+    fs::create_dir_all(dir.join("constraint")).unwrap();
+    fs::write(
+        dir.join("source/alchitryTop.luc"),
+        "module alchitryTop (input clk, output ioSeg[8], output ioSel[4]) {\n    sig mySignal\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("constraint/myPins.acf"), "pin mySignal A1\n").unwrap();
+    let alp = dir.join("legacy.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({
+            "project": {
+                "type": "V1.0",
+                "projectName": "Legacy V1.0",
+                "board": "Alchitry Au",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/alchitryTop.luc" }, "top": true },
+                    { "file": { "type": "Component", "path": "Conditioning/resetConditioner.luc" } }
+                ],
+                "constraintFiles": [
+                    { "file": { "type": "DiskFile", "path": "constraint/myPins.acf" } },
+                    { "file": { "type": "Component", "path": "Constraints/io.acf" } }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let upgraded_from = upgrade_project(&alp).unwrap();
+    assert_eq!(upgraded_from, Some(ProjectVersion::V1_0));
+
+    // Second upgrade is a no-op once already on V1.4.
+    assert_eq!(upgrade_project(&alp).unwrap(), None);
+
+    let json = project_json(&alp);
+    let project = &json["project"];
+    assert_eq!(project["type"], "V1.4");
+    assert_eq!(project["ipCores"], json!([]));
+    assert_eq!(
+        project["sourceFiles"][0]["file"]["path"],
+        "source/alchitry_top.luc"
+    );
+    assert_eq!(
+        project["sourceFiles"][1]["file"]["path"],
+        "Conditioning/reset_conditioner.luc"
+    );
+    assert_eq!(
+        project["constraintFiles"][0]["file"]["path"],
+        "constraint/my_pins.acf"
+    );
+    assert_eq!(
+        project["constraintFiles"][1]["file"]["path"],
+        "Constraints/io_v1.acf"
+    );
+
+    assert!(!dir.join("source/alchitryTop.luc").exists());
+    assert!(!dir.join("constraint/myPins.acf").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("source/alchitry_top.luc")).unwrap(),
+        "module alchitry_top (input clk, output io_segment[8], output io_select[4]) {\n    sig my_signal\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("constraint/my_pins.acf")).unwrap(),
+        "pin my_signal A1\n"
     );
 }

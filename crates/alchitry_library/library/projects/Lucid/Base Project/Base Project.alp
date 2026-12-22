@@ -6,7 +6,7 @@
         "priority": 0
     },
     "project": {
-        "type": "V1.3",
+        "type": "V1.4",
         "projectName": "Base",
         "board": "Alchitry Au",
         "sourceFiles": [

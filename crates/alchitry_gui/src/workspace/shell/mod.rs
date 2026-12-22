@@ -58,6 +58,16 @@ pub(crate) type TestSimulationHook = Rc<
     >,
 >;
 
+#[cfg(test)]
+pub(crate) type TestRegenerateIpHook = Rc<
+    RefCell<
+        dyn FnMut(
+            alchitry_boards::Board,
+            Vec<std::path::PathBuf>,
+        ) -> crate::services::jobs::JobHandle,
+    >,
+>;
+
 pub(crate) struct WorkspaceShell {
     pub(crate) dock_area: Entity<DockArea>,
     pub(crate) _dock_skin: Rc<DockSkin>,
@@ -120,6 +130,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) test_load_hook: Option<TestLoadHook>,
     #[cfg(test)]
     pub(crate) test_simulation_hook: Option<TestSimulationHook>,
+    #[cfg(test)]
+    pub(crate) test_regenerate_ip_hook: Option<TestRegenerateIpHook>,
 }
 
 impl WorkspaceShell {
@@ -353,6 +365,8 @@ impl WorkspaceShell {
             test_load_hook: None,
             #[cfg(test)]
             test_simulation_hook: None,
+            #[cfg(test)]
+            test_regenerate_ip_hook: None,
             _horizontal_resize_subscription: horizontal_resize_subscription,
             _vertical_resize_subscription: vertical_resize_subscription,
         };

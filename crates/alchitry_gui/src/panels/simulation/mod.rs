@@ -527,7 +527,7 @@ impl SimulationPanel {
                 .rounded_sm()
                 .bg(theme.primary.alpha(0.14))
                 .text_color(theme.primary)
-                .text_xs()
+                .text_sm()
                 .font_semibold()
                 .child("Running…")
                 .into_any_element()
@@ -555,7 +555,7 @@ impl SimulationPanel {
                 .rounded_sm()
                 .bg(color.alpha(0.14))
                 .text_color(color)
-                .text_xs()
+                .text_sm()
                 .font_semibold()
                 .child(parts.join(" · "))
                 .into_any_element()
@@ -563,7 +563,7 @@ impl SimulationPanel {
             div()
                 .id("sim-status-summary")
                 .test_support()
-                .text_xs()
+                .text_sm()
                 .text_color(theme.muted_foreground)
                 .child("No simulation run yet")
                 .into_any_element()
@@ -589,7 +589,7 @@ impl SimulationPanel {
                         .hover_foreground(theme.foreground)
                         .active(theme.primary.alpha(0.30)),
                 )
-                .xsmall()
+                .small()
                 .label(label)
         };
 
@@ -603,14 +603,14 @@ impl SimulationPanel {
                         .hover_foreground(theme.foreground)
                         .active(theme.border),
                 )
-                .xsmall()
+                .small()
                 .label(label)
         };
 
         let run_or_cancel = if running {
             Button::new("sim-panel-cancel")
                 .danger()
-                .xsmall()
+                .small()
                 .label("Cancel")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.defer_shell(window, cx, |shell, _, cx| {
@@ -621,7 +621,7 @@ impl SimulationPanel {
         } else {
             Button::new("sim-panel-run-all")
                 .primary()
-                .xsmall()
+                .small()
                 .label("Run All")
                 .on_click(cx.listener(|this, _, window, cx| {
                     let simulator = this.shared.simulation.borrow().preferred_simulator;
@@ -817,7 +817,7 @@ impl SimulationPanel {
                                         .hover_foreground(theme.foreground)
                                         .active(theme.border),
                                 )
-                                .xsmall()
+                                .small()
                                 .label(radix_label)
                                 .dropdown_menu({
                                     let view = view.clone();
@@ -916,7 +916,7 @@ impl SimulationPanel {
                                 .rounded_sm()
                                 .bg(theme.muted.alpha(0.5))
                                 .font_family(theme.mono_font_family.clone())
-                                .text_xs()
+                                .text_sm()
                                 .text_color(theme.foreground)
                                 .child(format!("t {}", format_time_ps(inspect_ps)))
                                 .when_some(delta_label, |this, delta| {
@@ -963,7 +963,7 @@ impl SimulationPanel {
                         .px_2()
                         .pt_2()
                         .pb_0p5()
-                        .text_xs()
+                        .text_sm()
                         .font_semibold()
                         .text_color(theme.muted_foreground)
                         .overflow_hidden()
@@ -1007,7 +1007,7 @@ impl SimulationPanel {
                         div()
                             .flex_none()
                             .w(px(12.0))
-                            .text_xs()
+                            .text_sm()
                             .font_semibold()
                             .text_color(color)
                             .child(glyph),
@@ -1019,7 +1019,7 @@ impl SimulationPanel {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_xs()
+                            .text_sm()
                             .text_color(theme.foreground)
                             .child(test_name),
                     )
@@ -1028,7 +1028,7 @@ impl SimulationPanel {
                             div()
                                 .flex_none()
                                 .font_family(theme.mono_font_family.clone())
-                                .text_xs()
+                                .text_sm()
                                 .text_color(theme.muted_foreground)
                                 .child(format_time_ps(sim_time_ps)),
                         )
@@ -1194,7 +1194,7 @@ impl SimulationPanel {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_semibold()
                                     .text_color(theme.foreground)
                                     .child(label.clone()),
@@ -1202,7 +1202,7 @@ impl SimulationPanel {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child(format!("{signal_count}")),
                             )
@@ -1355,7 +1355,7 @@ impl SimulationPanel {
                                 div()
                                     .flex_none()
                                     .w(px(11.0))
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(dir_color)
                                     .child(dir_glyph),
                             )
@@ -1367,7 +1367,7 @@ impl SimulationPanel {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(name_color)
                                     .child(signal.name.clone()),
                             )
@@ -1376,7 +1376,7 @@ impl SimulationPanel {
                                     div()
                                         .flex_none()
                                         .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
+                                        .text_sm()
                                         .text_color(theme.muted_foreground.alpha(0.75))
                                         .child(tag),
                                 )
@@ -1389,7 +1389,7 @@ impl SimulationPanel {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(value_color)
                                     .child(live_value),
                             )
@@ -1448,7 +1448,7 @@ impl SimulationPanel {
                     .child(
                         Input::new(&self.filter_input)
                             .appearance(false)
-                            .xsmall()
+                            .small()
                             .cleanable(true)
                             .w_full(),
                     ),
@@ -1687,7 +1687,7 @@ impl SimulationPanel {
                         .hover_foreground(theme.foreground)
                         .active(theme.primary.alpha(0.30)),
                 )
-                .xsmall()
+                .small()
                 .label(target.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shared.simulation.borrow_mut().console_filter = target;
@@ -1712,7 +1712,7 @@ impl SimulationPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_xs()
+                    .text_sm()
                     .font_semibold()
                     .text_color(theme.foreground)
                     .child(header_title),
@@ -1735,7 +1735,7 @@ impl SimulationPanel {
                                     .hover_foreground(theme.foreground)
                                     .active(theme.border),
                             )
-                            .xsmall()
+                            .small()
                             .label(if self.console_collapsed { "▲" } else { "▼" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.console_collapsed = !this.console_collapsed;
@@ -1787,7 +1787,7 @@ impl SimulationPanel {
                             .flex_1()
                             .min_w_0()
                             .font_family(theme.mono_font_family.clone())
-                            .text_xs()
+                            .text_sm()
                             .text_color(theme.danger)
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1810,7 +1810,7 @@ impl SimulationPanel {
                                                 .hover_foreground(theme.foreground)
                                                 .active(theme.danger.alpha(0.45)),
                                         )
-                                        .xsmall()
+                                        .small()
                                         .label(format!("@ {}", format_time_ps(t_ps)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.shared
@@ -1838,7 +1838,7 @@ impl SimulationPanel {
                                                 .hover_foreground(theme.foreground)
                                                 .active(theme.border),
                                         )
-                                        .xsmall()
+                                        .small()
                                         .label(format!("{file_label}:{line}"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_source_location(
@@ -1913,7 +1913,7 @@ impl SimulationPanel {
             .min_h_0()
             .w_full()
             .font_family(theme.mono_font_family.clone())
-            .text_xs()
+            .text_sm()
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {

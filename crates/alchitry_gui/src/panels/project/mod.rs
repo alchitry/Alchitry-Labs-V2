@@ -224,7 +224,6 @@ impl ProjectPanel {
                     TreeItem::branch(key.clone(), format!("project-folder-{key}"), name.clone())
                         .icons(IconName::FolderClosed, IconName::FolderOpen)
                         .text_color(text_color)
-                        .large(*is_root)
                         .emphasized(*is_root)
                         .on_click(move |this: &mut ProjectPanel, _, _, cx| {
                             this.toggle_folder(&toggle_key, cx);

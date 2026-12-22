@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::{cell::RefCell, fs, path::PathBuf, rc::Rc};
 
 use alchitry_boards::Board;
 use alchitry_project::set_project_board;
@@ -7,9 +7,18 @@ use gpui_kit::{
     test::TestWindowExt,
 };
 
-use crate::{services::project::ProjectSession, workspace::WorkspaceShell};
+use crate::{
+    services::{
+        jobs::{JobEvent, JobHandle},
+        project::ProjectSession,
+    },
+    workspace::WorkspaceShell,
+};
 
 use super::support::{TestDirectory, open_project_for_ui_test, workspace};
+
+type RecordedIpRegenerations =
+    Rc<RefCell<Vec<(Board, Vec<PathBuf>, async_channel::Sender<JobEvent>)>>>;
 
 fn setup_au_project_with_ip_core(
     cx: &mut TestAppContext,
@@ -18,6 +27,7 @@ fn setup_au_project_with_ip_core(
     PathBuf,
     WindowHandle<Root>,
     Entity<WorkspaceShell>,
+    RecordedIpRegenerations,
 ) {
     let (directory, alp_path) = super::support::project();
     set_project_board(&alp_path, Board::Au).unwrap();
@@ -45,7 +55,8 @@ fn setup_au_project_with_ip_core(
     ]);
     fs::write(&alp_path, serde_json::to_vec_pretty(&alp).unwrap()).unwrap();
 
-    let settings_file = directory.0.join("gui_settings.json");
+    let recorded_regenerations: RecordedIpRegenerations = Rc::new(RefCell::new(Vec::new()));
+    let hook_records = recorded_regenerations.clone();
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
@@ -53,16 +64,26 @@ fn setup_au_project_with_ip_core(
                 vivado_path: Some(directory.0.join("missing-vivado")),
                 ..Default::default()
             };
-            shell.settings_store =
-                crate::services::settings::SettingsStore::load_from(settings_file);
-            let _ = shell.settings_store.update(settings);
+            shell.settings_store = crate::services::settings::SettingsStore::in_memory(settings);
+            shell.test_regenerate_ip_hook =
+                Some(Rc::new(RefCell::new(move |board, xci_files: Vec<PathBuf>| {
+                    let (tx, job) = JobHandle::for_test_regenerating_ip(xci_files.clone());
+                    hook_records.borrow_mut().push((board, xci_files, tx));
+                    job
+                })));
             open_project_for_ui_test(shell, alp_path, window, cx);
         });
         window.render_frame(cx);
     })
     .unwrap();
 
-    (directory, project_dir, window_handle, shell)
+    (
+        directory,
+        project_dir,
+        window_handle,
+        shell,
+        recorded_regenerations,
+    )
 }
 
 #[gpui_kit::test]
@@ -413,8 +434,6 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
     use alchitry_diagnostics::Severity;
     use gpui_kit::component::dock::PanelId;
 
-    use crate::services::jobs::{JobEvent, JobHandle};
-
     let directory = TestDirectory::new();
     let project_dir = directory.0.join("ip_mismatch_project");
     fs::create_dir_all(project_dir.join("source")).unwrap();
@@ -458,16 +477,24 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
     )
     .unwrap();
 
+    let recorded_regenerations: RecordedIpRegenerations = Rc::new(RefCell::new(Vec::new()));
+    let hook_records = recorded_regenerations.clone();
     let (window_handle, shell) = workspace(cx);
     let (problem_index, xci_path) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
-                // Point Vivado at a nonexistent path so confirming regeneration
-                // never spawns a real Vivado process during UI tests.
+                // Intercept IP regeneration so UI tests never spawn background OS
+                // threads or a real Vivado process against GPUI's test scheduler.
                 let mut settings = shell.settings_store.settings().clone();
                 settings.vivado_path = Some(directory.0.join("missing-vivado"));
                 shell.settings_store =
                     crate::services::settings::SettingsStore::in_memory(settings);
+                shell.test_regenerate_ip_hook =
+                    Some(Rc::new(RefCell::new(move |board, xci_files: Vec<PathBuf>| {
+                        let (tx, job) = JobHandle::for_test_regenerating_ip(xci_files.clone());
+                        hook_records.borrow_mut().push((board, xci_files, tx));
+                        job
+                    })));
                 open_project_for_ui_test(shell, alp_path.clone(), window, cx);
                 let summary_id = PanelId::from(shell.summary_panel.entity_id());
                 shell.output_dock_area.update(cx, |area, cx| {
@@ -519,7 +546,7 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
     });
 
     // While the IP core is currently being regenerated, clicking the error must not open a dialog.
-    let (job_tx, regen_job) = JobHandle::for_test_regenerating_ip(vec![xci_path]);
+    let (job_tx, regen_job) = JobHandle::for_test_regenerating_ip(vec![xci_path.clone()]);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.launch_job(regen_job, "Regenerating IP core clk_wiz_0", window, cx);
@@ -564,19 +591,30 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
     cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(shell.read(cx).dialog_window, None);
-        let status = shell.read(cx).shared.status.borrow().clone();
-        assert!(
-            status.contains("Regenerating IP core clk_wiz_0")
-                || status.contains("missing-vivado")
-                || status.contains("Vivado"),
-            "expected regeneration job to start after confirming, got status: {status}"
+        assert!(shell.read(cx).active_job.is_some());
+        assert_eq!(
+            shell.read(cx).shared.status.borrow().as_str(),
+            "Regenerating IP core clk_wiz_0"
         );
+    });
+    let confirmed_tx = {
+        let records = recorded_regenerations.borrow();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, Board::AuV2T50);
+        assert_eq!(records[0].1, vec![xci_path]);
+        records[0].2.clone()
+    };
+    let _ = confirmed_tx.send_blocking(JobEvent::Cancelled);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(shell.read(cx).active_job.is_none());
     });
 }
 
 #[gpui_kit::test]
 fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &mut TestAppContext) {
-    let (_directory, _project_dir, window_handle, shell) = setup_au_project_with_ip_core(cx);
+    let (_directory, project_dir, window_handle, shell, recorded_regenerations) =
+        setup_au_project_with_ip_core(cx);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.click("status-bar-board-pill", cx);
@@ -598,6 +636,7 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
     cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(shell.read(cx).active_job.is_none());
         assert_eq!(
             shell
                 .read(cx)
@@ -609,8 +648,9 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
             Some(Board::Au)
         );
     });
+    assert!(recorded_regenerations.borrow().is_empty());
 
-    // Confirming applies the new board.
+    // Confirming applies the new board and launches IP core regeneration.
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("status-bar-board-pill", cx);
@@ -630,6 +670,11 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
     cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(shell.read(cx).active_job.is_some());
+        assert_eq!(
+            shell.read(cx).shared.status.borrow().as_str(),
+            "Regenerating IP cores"
+        );
         assert_eq!(
             shell
                 .read(cx)
@@ -641,11 +686,27 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
             Some(Board::AuV2T35)
         );
     });
+    let regen_tx = {
+        let records = recorded_regenerations.borrow();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, Board::AuV2T35);
+        assert_eq!(
+            records[0].1,
+            vec![project_dir.join("cores/clk_wiz_0/clk_wiz_0.xci")]
+        );
+        records[0].2.clone()
+    };
+    let _ = regen_tx.send_blocking(JobEvent::Cancelled);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(shell.read(cx).active_job.is_none());
+    });
 }
 
 #[gpui_kit::test]
 fn delete_ip_core_prompts_confirmation_for_cancel_and_confirm(cx: &mut TestAppContext) {
-    let (_directory, project_dir, window_handle, shell) = setup_au_project_with_ip_core(cx);
+    let (_directory, project_dir, window_handle, shell, _recorded_regenerations) =
+        setup_au_project_with_ip_core(cx);
 
     // Requesting IP core deletion opens an Alchitry confirmation dialog; cancel preserves it.
     cx.update_window(window_handle.into(), |_, window, cx| {

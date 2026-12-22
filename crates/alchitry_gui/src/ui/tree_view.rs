@@ -146,7 +146,6 @@ pub(crate) struct TreeItem<V> {
     check_locked: bool,
     emphasized: bool,
     bold: bool,
-    large: bool,
     aria_label: Option<SharedString>,
     secondary_label: Option<SharedString>,
     secondary_color: Option<Hsla>,
@@ -193,7 +192,6 @@ impl<V: 'static> TreeItem<V> {
             check_locked: false,
             emphasized: false,
             bold: false,
-            large: false,
             aria_label: None,
             secondary_label: None,
             secondary_color: None,
@@ -269,11 +267,6 @@ impl<V: 'static> TreeItem<V> {
 
     pub(crate) fn emphasized(mut self, emphasized: bool) -> Self {
         self.emphasized = emphasized;
-        self
-    }
-
-    pub(crate) fn large(mut self, large: bool) -> Self {
-        self.large = large;
         self
     }
 
@@ -455,8 +448,7 @@ impl<V: 'static> TreeView<V> {
             })
             .hover(|style| style.bg(cx.theme().muted.alpha(0.5)))
             .text_color(label_color)
-            .when(item.large, |this| this.text_sm())
-            .when(!item.large, |this| this.text_xs())
+            .text_sm()
             .when(item.emphasized, |this| this.font_semibold())
             .when(item.bold, |this| this.font_bold())
             .when(has_children, |this| this.cursor_pointer());
@@ -464,12 +456,12 @@ impl<V: 'static> TreeView<V> {
             row = row.child(
                 Icon::new(IconName::ChevronRight)
                     .rotate(radians(progress * FRAC_PI_2))
-                    .xsmall()
+                    .small()
                     .text_color(cx.theme().muted_foreground),
             );
         }
         if let Some(icon) = row_icon {
-            row = row.child(Icon::new(icon).xsmall().text_color(label_color));
+            row = row.child(Icon::new(icon).small().text_color(label_color));
         }
         if self.checkable || (item.checkbox && !has_children) {
             let check_state = if item.check_locked {
@@ -507,7 +499,7 @@ impl<V: 'static> TreeView<V> {
                         .border_color(cx.theme().muted_foreground)
                 })
                 .when_some(check_icon, |this, icon| {
-                    this.child(Icon::new(icon).xsmall().text_color(if item.check_locked {
+                    this.child(Icon::new(icon).small().text_color(if item.check_locked {
                         cx.theme().background
                     } else {
                         cx.theme().primary_foreground
@@ -560,7 +552,7 @@ impl<V: 'static> TreeView<V> {
                     .border_color(badge.border)
                     .bg(badge.bg)
                     .text_color(badge.text_color)
-                    .text_xs()
+                    .text_sm()
                     .child(badge.label.clone()),
             );
         }

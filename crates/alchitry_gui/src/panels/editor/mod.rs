@@ -998,7 +998,7 @@ impl EditorTabPanel {
                 .rounded_sm()
                 .bg(color.alpha(0.14))
                 .text_color(color)
-                .text_xs()
+                .text_sm()
                 .font_semibold()
                 .child(label)
         });
@@ -1020,7 +1020,7 @@ impl EditorTabPanel {
                             .hover_foreground(theme.foreground)
                             .active(theme.border),
                     )
-                    .xsmall()
+                    .small()
                     .label(format!("▶ {test_name}"))
                     .on_click(move |_, window, cx| {
                         let path = path_for_test.clone();
@@ -1060,8 +1060,8 @@ impl EditorTabPanel {
                 .child(
                     Button::new("editor-run-testbench-file")
                         .primary()
-                        .xsmall()
-                        .label(format!("▶ Run {file_name}"))
+                        .small()
+                        .label("▶ Run File")
                         .on_click(move |_, window, cx| {
                             let path = path_for_file.clone();
                             let shell = shell_for_file.clone();
@@ -1090,7 +1090,7 @@ impl EditorTabPanel {
                                     .hover_foreground(theme.foreground)
                                     .active(theme.border),
                             )
-                            .xsmall()
+                            .small()
                             .label("View Results")
                             .on_click(move |_, window, cx| {
                                 let shell = shell_for_results.clone();
