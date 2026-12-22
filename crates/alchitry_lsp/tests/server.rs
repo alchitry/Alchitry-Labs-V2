@@ -1,367 +1,425 @@
-use std::{path::Path, thread, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::Uri;
 use serde_json::{Value, json};
 
-fn send_notification(client: &Connection, method: &str, params: Value) {
-    client
-        .sender
-        .send(Message::Notification(Notification::new(
-            method.to_owned(),
-            params,
-        )))
-        .unwrap();
-}
+const INVALID_PARAMS: i32 = -32602;
+const METHOD_NOT_FOUND: i32 = -32601;
 
-fn send_request(client: &Connection, id: i32, method: &str, params: Value) {
-    client
-        .sender
-        .send(Message::Request(Request::new(
-            RequestId::from(id),
-            method.to_owned(),
-            params,
-        )))
-        .unwrap();
-}
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn response(client: &Connection, id: i32) -> Response {
-    loop {
-        match client
-            .receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("server response")
-        {
-            Message::Response(response) if response.id == RequestId::from(id) => return response,
-            Message::Notification(_) => {}
-            message => panic!("unexpected message: {message:#?}"),
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "alchitry-lsp-test-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        Self(canonical)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let path = self.0.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
         }
+        fs::write(&path, content).unwrap();
+        path
     }
 }
 
-fn published_diagnostics(client: &Connection) -> Value {
-    loop {
-        match client
-            .receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("diagnostics notification")
-        {
-            Message::Notification(notification)
-                if notification.method == "textDocument/publishDiagnostics" =>
-            {
-                return notification.params;
-            }
-            Message::Notification(_) => {}
-            message => panic!("expected diagnostics, got {message:#?}"),
-        }
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn temp_uri(name: &str) -> Uri {
-    url::Url::from_file_path(std::env::temp_dir().join(name))
+fn path_uri(path: &Path) -> Uri {
+    url::Url::from_file_path(path)
         .unwrap()
         .as_str()
         .parse()
         .unwrap()
 }
 
-#[test]
-fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection() {
-    let (client, server) = Connection::memory();
-    let server_thread = thread::spawn(move || alchitry_lsp::run(server));
-    let uri = temp_uri("alchitry-lsp-smoke.luc");
-    let root_uri = temp_uri("alchitry-lsp-test-root");
-    let text = "module top () {\nsig total=unknown_signal\n}\n";
+fn dir_uri(path: &Path) -> Uri {
+    url::Url::from_directory_path(path)
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+}
 
-    send_request(
-        &client,
-        1,
-        "initialize",
-        json!({
-            "processId": null,
-            "rootUri": root_uri,
-            "workspaceFolders": [{
-                "uri": root_uri,
-                "name": "test"
-            }],
-            "capabilities": {},
-            "initializationOptions": { "lint": false }
-        }),
-    );
-    let initialized = response(&client, 1);
-    assert!(initialized.response_result.is_ok(), "{initialized:#?}");
-    assert!(initialized.response_result.unwrap()["capabilities"]["renameProvider"].is_object());
+struct TestServer {
+    client: Option<Connection>,
+    handle: Option<JoinHandle<Result<(), String>>>,
+    next_id: i32,
+}
 
-    send_notification(&client, "initialized", json!({}));
-    send_notification(
-        &client,
-        "textDocument/didOpen",
-        json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": "lucid",
-                "version": 1,
-                "text": text
+impl TestServer {
+    fn start(root: &Path, init_options: Value) -> (Self, Value) {
+        let (client, server) = Connection::memory();
+        let handle = thread::spawn(move || alchitry_lsp::run(server));
+        let mut harness = Self {
+            client: Some(client),
+            handle: Some(handle),
+            next_id: 1,
+        };
+        let root_uri = dir_uri(root);
+        let init_resp = harness.request(
+            "initialize",
+            json!({
+                "processId": null,
+                "rootUri": root_uri,
+                "workspaceFolders": [{ "uri": root_uri, "name": "test" }],
+                "capabilities": {},
+                "initializationOptions": init_options
+            }),
+        );
+        let result = init_resp.response_result.expect("initialize succeeded");
+        harness.notify("initialized", json!({}));
+        (harness, result)
+    }
+
+    fn conn(&self) -> &Connection {
+        self.client.as_ref().expect("client connection active")
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        self.conn()
+            .sender
+            .send(Message::Notification(Notification::new(
+                method.to_owned(),
+                params,
+            )))
+            .unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Response {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.conn()
+            .sender
+            .send(Message::Request(Request::new(
+                RequestId::from(id),
+                method.to_owned(),
+                params,
+            )))
+            .unwrap();
+        loop {
+            match self
+                .conn()
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("server response")
+            {
+                Message::Response(response) if response.id == RequestId::from(id) => {
+                    return response;
+                }
+                Message::Notification(_) => {}
+                message => panic!("unexpected message: {message:#?}"),
             }
-        }),
-    );
-    let diagnostics = published_diagnostics(&client);
-    assert_eq!(diagnostics["uri"], uri.as_str());
-    assert!(!diagnostics["diagnostics"].as_array().unwrap().is_empty());
+        }
+    }
 
-    send_request(&client, 7, "alchitry/build", Value::Null);
-    let build = response(&client, 7);
-    assert!(build.response_result.is_err());
-    assert!(
-        build
-            .response_result
-            .unwrap_err()
-            .message
-            .contains("error(s)"),
-        "build should refuse semantic errors before trying to launch a vendor tool"
-    );
-    send_request(&client, 8, "alchitry/cancelBuild", Value::Null);
-    let cancel = response(&client, 8);
-    assert_eq!(cancel.response_result.unwrap()["cancelled"], false);
+    fn next_notification(&self, method: &str) -> Value {
+        loop {
+            match self
+                .conn()
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("timed out waiting for {method}: {e}"))
+            {
+                Message::Notification(notification) if notification.method == method => {
+                    return notification.params;
+                }
+                Message::Notification(_) => {}
+                message => panic!("expected notification {method}, got {message:#?}"),
+            }
+        }
+    }
 
-    send_request(
-        &client,
-        2,
+    fn next_diagnostics_for(&self, uri: &Uri) -> Value {
+        loop {
+            let params = self.next_notification("textDocument/publishDiagnostics");
+            if params["uri"] == uri.as_str() {
+                return params;
+            }
+        }
+    }
+
+    fn open_doc(&self, uri: &Uri, language_id: &str, version: i32, text: &str) {
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": version,
+                    "text": text
+                }
+            }),
+        );
+    }
+
+    fn change_doc(&self, uri: &Uri, version: i32, text: &str) {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }]
+            }),
+        );
+    }
+
+    fn close_doc(&self, uri: &Uri) {
+        self.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+    }
+
+    fn shutdown(mut self) {
+        let resp = self.request("shutdown", Value::Null);
+        assert!(resp.response_result.is_ok(), "{resp:#?}");
+        self.notify("exit", Value::Null);
+        if let Some(handle) = self.handle.take() {
+            handle.join().unwrap().unwrap();
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        // Dropping the client connection closes the memory channels so the server thread exits cleanly.
+        self.client.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn clean_project_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_project/test_data/projects/clean")
+}
+
+// --- Split from initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection ---
+
+#[test]
+fn initialize_advertises_server_capabilities() {
+    let dir = TempDir::new("caps");
+    let (server, init) = TestServer::start(dir.path(), json!({ "lint": false }));
+    let caps = &init["capabilities"];
+    assert!(caps["renameProvider"].is_object());
+    assert_eq!(caps["renameProvider"]["prepareProvider"], true);
+    assert_eq!(caps["documentFormattingProvider"], true);
+    assert_eq!(caps["definitionProvider"], true);
+    assert_eq!(caps["referencesProvider"], true);
+    assert_eq!(caps["documentHighlightProvider"], true);
+    assert!(caps["completionProvider"].is_object());
+    assert_eq!(caps["hoverProvider"], true);
+    server.shutdown();
+}
+
+#[test]
+fn did_open_change_and_close_publish_and_clear_diagnostics() {
+    let dir = TempDir::new("diags");
+    let uri = path_uri(&dir.path().join("smoke.luc"));
+    let broken = "module top () {\nsig total=unknown_signal\n}\n";
+
+    let (server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+    server.open_doc(&uri, "lucid", 1, broken);
+    let open_diags = server.next_diagnostics_for(&uri);
+    assert_eq!(open_diags["version"], 1);
+    assert!(!open_diags["diagnostics"].as_array().unwrap().is_empty());
+
+    server.change_doc(&uri, 2, "module top () {}\n");
+    let clean_diags = server.next_diagnostics_for(&uri);
+    assert_eq!(clean_diags["version"], 2);
+    assert!(clean_diags["diagnostics"].as_array().unwrap().is_empty());
+
+    server.change_doc(&uri, 3, broken);
+    let broken_again = server.next_diagnostics_for(&uri);
+    assert_eq!(broken_again["version"], 3);
+    assert!(!broken_again["diagnostics"].as_array().unwrap().is_empty());
+
+    server.close_doc(&uri);
+    let closed_diags = server.next_diagnostics_for(&uri);
+    assert!(closed_diags["version"].is_null());
+    assert!(closed_diags["diagnostics"].as_array().unwrap().is_empty());
+
+    server.shutdown();
+}
+
+#[test]
+fn formatting_returns_full_document_edit() {
+    let dir = TempDir::new("fmt");
+    let uri = path_uri(&dir.path().join("fmt.luc"));
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+    server.open_doc(&uri, "lucid", 1, "module top () {\nsig total=1\n}\n");
+
+    let resp = server.request(
         "textDocument/formatting",
         json!({
             "textDocument": { "uri": uri },
             "options": { "tabSize": 4, "insertSpaces": true }
         }),
     );
-    let formatted = response(&client, 2);
-    assert!(formatted.response_result.is_ok(), "{formatted:#?}");
-    let edits = formatted.response_result.unwrap();
+    let edits = resp.response_result.unwrap();
     assert_eq!(
         edits[0]["newText"],
-        "module top () {\n    sig total = unknown_signal\n}\n"
+        "module top () {\n    sig total = 1\n}\n"
     );
-
-    send_request(
-        &client,
-        3,
-        "textDocument/rename",
-        json!({
-            "textDocument": { "uri": uri },
-            "position": { "line": 1, "character": 4 },
-            "newName": "result"
-        }),
-    );
-    let renamed = response(&client, 3);
-    assert!(renamed.response_result.is_ok(), "{renamed:#?}");
-    let edit = &renamed.response_result.unwrap()["changes"][uri.as_str()][0];
-    assert_eq!(edit["newText"], "result");
-    assert_eq!(edit["range"]["start"]["line"], 1);
-    assert_eq!(edit["range"]["start"]["character"], 4);
-
-    send_notification(
-        &client,
-        "textDocument/didChange",
-        json!({
-            "textDocument": { "uri": uri, "version": 2 },
-            "contentChanges": [{ "text": "module top () {}\n" }]
-        }),
-    );
-    assert!(
-        published_diagnostics(&client)["diagnostics"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-
-    send_notification(
-        &client,
-        "textDocument/didChange",
-        json!({
-            "textDocument": { "uri": uri, "version": 3 },
-            "contentChanges": [{ "text": text }]
-        }),
-    );
-    assert!(
-        !published_diagnostics(&client)["diagnostics"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-
-    send_notification(
-        &client,
-        "textDocument/didClose",
-        json!({ "textDocument": { "uri": uri } }),
-    );
-    assert!(
-        published_diagnostics(&client)["diagnostics"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-
-    send_request(&client, 4, "shutdown", Value::Null);
-    let shutdown = response(&client, 4);
-    assert!(shutdown.response_result.is_ok(), "{shutdown:#?}");
-    send_notification(&client, "exit", Value::Null);
-    server_thread.join().unwrap().unwrap();
+    server.shutdown();
 }
 
 #[test]
-fn completion_and_hover_use_shared_workspace_results() {
-    let (client, server) = Connection::memory();
-    let server_thread = thread::spawn(move || alchitry_lsp::run(server));
-    let uri = temp_uri("alchitry-lsp-completion.luc");
-    let root_uri = temp_uri("alchitry-lsp-completion-root");
-    let text = "module top () {\n    const WIDTH = $clog2(16)\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+fn rename_returns_workspace_edit() {
+    let dir = TempDir::new("rename");
+    let uri = path_uri(&dir.path().join("rename.luc"));
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+    server.open_doc(&uri, "lucid", 1, "module top () {\n    sig total\n}\n");
 
-    send_request(
-        &client,
+    let resp = server.request(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 1, "character": 8 },
+            "newName": "result"
+        }),
+    );
+    let edit = &resp.response_result.unwrap()["changes"][uri.as_str()][0];
+    assert_eq!(edit["newText"], "result");
+    assert_eq!(edit["range"]["start"]["line"], 1);
+    assert_eq!(edit["range"]["start"]["character"], 8);
+    server.shutdown();
+}
+
+#[test]
+fn build_rejects_workspace_with_errors_and_cancel_reports_false_when_idle() {
+    let dir = TempDir::new("build");
+    let uri = path_uri(&dir.path().join("broken.luc"));
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+    server.open_doc(
+        &uri,
+        "lucid",
         1,
-        "initialize",
-        json!({
-            "processId": null,
-            "rootUri": root_uri,
-            "workspaceFolders": [{
-                "uri": root_uri,
-                "name": "test"
-            }],
-            "capabilities": {},
-            "initializationOptions": { "lint": false }
-        }),
+        "module top () {\n    sig total = unknown_signal\n}\n",
     );
-    let initialized = response(&client, 1);
-    assert!(initialized.response_result.is_ok(), "{initialized:#?}");
-    let capabilities = initialized.response_result.unwrap()["capabilities"].clone();
-    assert!(capabilities["completionProvider"].is_object());
-    assert_eq!(capabilities["hoverProvider"], true);
+    let _ = server.next_diagnostics_for(&uri);
 
-    send_notification(&client, "initialized", json!({}));
-    send_notification(
-        &client,
-        "textDocument/didOpen",
-        json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": "lucid",
-                "version": 1,
-                "text": text
-            }
-        }),
+    let build = server.request("alchitry/build", Value::Null);
+    let err = build.response_result.unwrap_err();
+    assert!(
+        err.message.contains("error(s)"),
+        "expected error summary, got {}",
+        err.message
     );
-    send_request(
-        &client,
-        2,
+
+    let cancel = server.request("alchitry/cancelBuild", Value::Null);
+    assert_eq!(cancel.response_result.unwrap()["cancelled"], false);
+    server.shutdown();
+}
+
+// --- Split from completion_and_hover_use_shared_workspace_results ---
+
+#[test]
+fn completion_returns_workspace_items() {
+    let dir = TempDir::new("comp");
+    let uri = path_uri(&dir.path().join("comp.luc"));
+    let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+    server.open_doc(&uri, "lucid", 1, text);
+
+    let resp = server.request(
         "textDocument/completion",
         json!({
             "textDocument": { "uri": uri },
-            "position": { "line": 3, "character": 7 }
+            "position": { "line": 2, "character": 7 }
         }),
     );
-    send_request(
-        &client,
-        3,
+    let items = resp.response_result.unwrap();
+    let arr = items.as_array().unwrap();
+    assert!(arr.iter().any(|item| item["label"] == "always"));
+    // Verify monotonic sortText ordering.
+    for (idx, item) in arr.iter().enumerate() {
+        assert_eq!(item["sortText"], format!("{idx:08}"));
+    }
+    server.shutdown();
+}
+
+#[test]
+fn hover_returns_symbol_and_builtin_function_markdown() {
+    let dir = TempDir::new("hover");
+    let uri = path_uri(&dir.path().join("hover.luc"));
+    let text = "module top () {\n    const WIDTH = $clog2(16)\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+    server.open_doc(&uri, "lucid", 1, text);
+
+    let sym = server.request(
         "textDocument/hover",
         json!({
             "textDocument": { "uri": uri },
             "position": { "line": 3, "character": 13 }
         }),
     );
-
-    let completion = response(&client, 2);
-    assert!(completion.response_result.is_ok(), "{completion:#?}");
-    assert!(
-        completion
-            .response_result
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["label"] == "always")
-    );
-    let hover = response(&client, 3);
-    assert!(hover.response_result.is_ok(), "{hover:#?}");
     assert_eq!(
-        hover.response_result.unwrap()["contents"]["value"],
+        sym.response_result.unwrap()["contents"]["value"],
         "```lucid\nsig ready\n```"
     );
 
-    send_request(
-        &client,
-        4,
+    let builtin = server.request(
         "textDocument/hover",
         json!({
             "textDocument": { "uri": uri },
             "position": { "line": 1, "character": 20 }
         }),
     );
-    let function_hover = response(&client, 4);
-    assert!(
-        function_hover.response_result.is_ok(),
-        "{function_hover:#?}"
-    );
-    let value = function_hover.response_result.unwrap()["contents"]["value"]
+    let value = builtin.response_result.unwrap()["contents"]["value"]
         .as_str()
         .unwrap()
         .to_owned();
     assert!(value.contains("$clog2(expr)"), "{value}");
     assert!(value.contains("Calculates ceiling log base 2"), "{value}");
     assert!(value.contains("Arguments: expr"), "{value}");
-
-    send_request(&client, 5, "shutdown", Value::Null);
-    assert!(response(&client, 5).response_result.is_ok());
-    send_notification(&client, "exit", Value::Null);
-    assert!(server_thread.join().unwrap().is_ok());
+    server.shutdown();
 }
 
+// --- Split from project_info_component_sources_and_acf_formatting_work_over_memory_connection ---
+
 #[test]
-fn project_info_component_sources_and_acf_formatting_work_over_memory_connection() {
-    let project_directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_project/test_data/projects/clean");
-    let root_uri = url::Url::from_directory_path(&project_directory)
-        .unwrap()
-        .to_string();
-    let acf_path = project_directory.join("constraints/pins.acf");
-    let acf_uri: Uri = url::Url::from_file_path(&acf_path)
-        .unwrap()
-        .as_str()
-        .parse()
+fn project_info_reports_loaded_alp_board_files_and_ip_cores() {
+    let project_dir = clean_project_dir();
+    let (mut server, _) = TestServer::start(&project_dir, json!({ "lint": false }));
+
+    let info = server
+        .request("alchitry/projectInfo", Value::Null)
+        .response_result
         .unwrap();
-    let acf_text = std::fs::read_to_string(&acf_path).unwrap();
-    let (client, server) = Connection::memory();
-    let server_thread = thread::spawn(move || alchitry_lsp::run(server));
-
-    send_request(
-        &client,
-        1,
-        "initialize",
-        json!({
-            "processId": null,
-            "rootUri": root_uri,
-            "workspaceFolders": [{ "uri": root_uri, "name": "project" }],
-            "capabilities": {},
-            "initializationOptions": { "lint": false }
-        }),
-    );
-    let initialized = response(&client, 1);
-    assert!(initialized.response_result.is_ok(), "{initialized:#?}");
-    send_notification(&client, "initialized", json!({}));
-
-    send_request(&client, 2, "alchitry/projectInfo", Value::Null);
-    let project_info = response(&client, 2);
-    assert!(project_info.response_result.is_ok(), "{project_info:#?}");
-    assert_eq!(
-        project_info.response_result.as_ref().unwrap()["board"],
-        "Alchitry Au"
-    );
+    assert_eq!(info["board"], "Alchitry Au");
     assert!(
-        project_info.response_result.as_ref().unwrap()["files"]
+        info["files"]
             .as_array()
             .unwrap()
             .iter()
             .any(|file| file["language"] == "Acf")
     );
-    let ip_core = &project_info.response_result.as_ref().unwrap()["ipCores"][0];
+    let ip_core = &info["ipCores"][0];
     assert_eq!(ip_core["name"], "clk_wiz_0");
     assert_eq!(ip_core["vlnv"], "xilinx.com:ip:clk_wiz:6.0");
     assert!(
@@ -388,54 +446,47 @@ fn project_info_component_sources_and_acf_formatting_work_over_memory_connection
                     .ends_with("clk_wiz_0_sim_netlist.v")
             })
     );
+    server.shutdown();
+}
 
-    send_request(
-        &client,
-        3,
+#[test]
+fn component_source_resolves_component_uri() {
+    let project_dir = clean_project_dir();
+    let (mut server, _) = TestServer::start(&project_dir, json!({ "lint": false }));
+
+    let resp = server.request(
         "alchitry/componentSource",
         json!({ "uri": "alchitry-component:/Conditioning/reset_conditioner.luc" }),
     );
-    let component = response(&client, 3);
-    assert!(component.response_result.is_ok(), "{component:#?}");
+    let value = resp.response_result.unwrap();
     assert!(
-        component.response_result.unwrap()["text"]
+        value["text"]
             .as_str()
             .unwrap()
             .contains("module reset_conditioner")
     );
+    server.shutdown();
+}
 
-    send_notification(
-        &client,
-        "textDocument/didOpen",
-        json!({
-            "textDocument": {
-                "uri": acf_uri,
-                "languageId": "acf",
-                "version": 1,
-                "text": acf_text
-            }
-        }),
-    );
-    let acf_diagnostics = published_diagnostics(&client);
-    assert_eq!(acf_diagnostics["uri"], acf_uri.as_str());
-    assert!(
-        acf_diagnostics["diagnostics"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+#[test]
+fn acf_document_open_publishes_diagnostics_and_formats() {
+    let project_dir = clean_project_dir();
+    let acf_path = project_dir.join("constraints/pins.acf");
+    let acf_uri = path_uri(&acf_path);
+    let acf_text = fs::read_to_string(&acf_path).unwrap();
+    let (mut server, _) = TestServer::start(&project_dir, json!({ "lint": false }));
 
-    send_request(
-        &client,
-        4,
+    server.open_doc(&acf_uri, "acf", 1, &acf_text);
+    let diags = server.next_diagnostics_for(&acf_uri);
+    assert!(diags["diagnostics"].as_array().unwrap().is_empty());
+
+    let formatted = server.request(
         "textDocument/formatting",
         json!({
             "textDocument": { "uri": acf_uri },
             "options": { "tabSize": 4, "insertSpaces": true }
         }),
     );
-    let formatted = response(&client, 4);
-    assert!(formatted.response_result.is_ok(), "{formatted:#?}");
     assert!(
         !formatted
             .response_result
@@ -444,9 +495,450 @@ fn project_info_component_sources_and_acf_formatting_work_over_memory_connection
             .unwrap()
             .is_empty()
     );
+    server.shutdown();
+}
 
-    send_request(&client, 5, "shutdown", Value::Null);
-    assert!(response(&client, 5).response_result.is_ok());
-    send_notification(&client, "exit", Value::Null);
-    server_thread.join().unwrap().unwrap();
+// --- Coverage gap tests ---
+
+#[test]
+fn prepare_rename_returns_range_for_symbol_and_null_for_non_symbol() {
+    let dir = TempDir::new("prep-rename");
+    let uri = path_uri(&dir.path().join("top.luc"));
+    let text = "module top () {\n    sig count\n    always { count = 1 }\n}\n";
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+    server.open_doc(&uri, "lucid", 1, text);
+
+    let ok = server
+        .request(
+            "textDocument/prepareRename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 2, "character": 15 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert_eq!(ok["start"]["line"], 2);
+    assert_eq!(ok["start"]["character"], 13);
+    assert_eq!(ok["end"]["character"], 18);
+
+    // Keyword/whitespace is not a rename target -> null.
+    let none = server
+        .request(
+            "textDocument/prepareRename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 2, "character": 6 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert!(none.is_null(), "expected null, got {none}");
+    server.shutdown();
+}
+
+#[test]
+fn definition_resolves_same_file_cross_file_component_and_null() {
+    let dir = TempDir::new("def");
+    let helper_path = dir.write(
+        "helper.luc",
+        "module helper (\n    input a,\n    output b\n) {\n    always { b = a }\n}\n",
+    );
+    let top_path = dir.write(
+        "top.luc",
+        "module top (\n    input clk,\n    input rst\n) {\n    sig local_s\n    helper h (.a(local_s))\n    reset_conditioner rc (.clk(clk), .in(rst))\n    always { local_s = 1 }\n}\n",
+    );
+    let helper_uri = path_uri(&helper_path);
+    let top_uri = path_uri(&top_path);
+
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    // Same-file definition: `local_s` usage -> declaration on line 4.
+    let same = server
+        .request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": top_uri },
+                "position": { "line": 7, "character": 15 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert_eq!(same["uri"], top_uri.as_str());
+    assert_eq!(same["range"]["start"]["line"], 4);
+
+    // Cross-file definition: `helper` -> helper.luc line 0.
+    let cross = server
+        .request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": top_uri },
+                "position": { "line": 5, "character": 6 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert_eq!(cross["uri"], helper_uri.as_str());
+    assert_eq!(cross["range"]["start"]["line"], 0);
+
+    // Non-symbol position -> null.
+    let none = server
+        .request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": top_uri },
+                "position": { "line": 0, "character": 2 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert!(none.is_null(), "expected null, got {none}");
+    server.shutdown();
+
+    // Component URI definition in a loaded .alp project.
+    let project_dir = clean_project_dir();
+    let proj_top_uri = path_uri(&project_dir.join("source/alchitry_top.luc"));
+    let (mut proj_server, _) = TestServer::start(&project_dir, json!({ "lint": false }));
+    proj_server.open_doc(
+        &proj_top_uri,
+        "lucid",
+        1,
+        "module alchitry_top (input clk) {\n    reset_conditioner rc (.clk(clk), .in(0))\n}\n",
+    );
+    let comp_def = proj_server
+        .request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": proj_top_uri },
+                "position": { "line": 1, "character": 6 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert!(
+        comp_def["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("alchitry-component:"),
+        "expected component URI, got {comp_def}"
+    );
+    proj_server.shutdown();
+}
+
+#[test]
+fn references_honors_include_declaration_and_document_highlight_is_same_file_only() {
+    let dir = TempDir::new("refs");
+    let helper_path = dir.write(
+        "helper.luc",
+        "module helper (\n    input a,\n    output b\n) {\n    always { b = a }\n}\n",
+    );
+    let top_path = dir.write(
+        "top.luc",
+        "module top () {\n    helper h1 (.a(1))\n    helper h2 (.a(0))\n}\n",
+    );
+    let helper_uri = path_uri(&helper_path);
+    let top_uri = path_uri(&top_path);
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    let with_decl = server
+        .request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": top_uri },
+                "position": { "line": 1, "character": 6 },
+                "context": { "includeDeclaration": true }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert_eq!(with_decl.as_array().unwrap().len(), 3);
+
+    let without_decl = server
+        .request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": top_uri },
+                "position": { "line": 1, "character": 6 },
+                "context": { "includeDeclaration": false }
+            }),
+        )
+        .response_result
+        .unwrap();
+    let without_arr = without_decl.as_array().unwrap();
+    assert_eq!(without_arr.len(), 2);
+    assert!(without_arr.iter().all(|loc| loc["uri"] == top_uri.as_str()));
+
+    // documentHighlight on `helper` in top.luc returns only the 2 occurrences in top.luc, not helper.luc.
+    let highlights = server
+        .request(
+            "textDocument/documentHighlight",
+            json!({
+                "textDocument": { "uri": top_uri },
+                "position": { "line": 1, "character": 6 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert_eq!(highlights.as_array().unwrap().len(), 2);
+
+    // documentHighlight on `helper` in helper.luc returns only the 1 declaration in helper.luc.
+    let helper_highlights = server
+        .request(
+            "textDocument/documentHighlight",
+            json!({
+                "textDocument": { "uri": helper_uri },
+                "position": { "line": 0, "character": 8 }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert_eq!(helper_highlights.as_array().unwrap().len(), 1);
+    server.shutdown();
+}
+
+#[test]
+fn formatting_returns_empty_when_unchanged_and_errors_for_unsupported_languages() {
+    let dir = TempDir::new("fmt-edge");
+    let luc_uri = path_uri(&dir.write("clean.luc", "module top () {\n    sig a\n}\n"));
+    let xdc_uri =
+        path_uri(&dir.write("pins.xdc", "set_property PACKAGE_PIN N14 [get_ports clk]\n"));
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    let noop = server
+        .request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": luc_uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }),
+        )
+        .response_result
+        .unwrap();
+    assert!(noop.as_array().unwrap().is_empty());
+
+    let unsupported = server.request(
+        "textDocument/formatting",
+        json!({
+            "textDocument": { "uri": xdc_uri },
+            "options": { "tabSize": 4, "insertSpaces": true }
+        }),
+    );
+    assert_eq!(
+        unsupported.response_result.unwrap_err().code,
+        INVALID_PARAMS
+    );
+    server.shutdown();
+}
+
+#[test]
+fn rename_handles_multi_file_edits_and_rejects_invalid_requests() {
+    let dir = TempDir::new("rename-multi");
+    let helper_path = dir.write(
+        "helper.luc",
+        "module helper (\n    input a,\n    output b\n) {\n    always { b = a }\n}\n",
+    );
+    let top_path = dir.write("top.luc", "module top () {\n    helper h (.a(1))\n}\n");
+    let helper_uri = path_uri(&helper_path);
+    let top_uri = path_uri(&top_path);
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    let multi = server
+        .request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": top_uri },
+                "position": { "line": 1, "character": 6 },
+                "newName": "worker"
+            }),
+        )
+        .response_result
+        .unwrap();
+    let changes = multi["changes"].as_object().unwrap();
+    assert!(changes.contains_key(helper_uri.as_str()));
+    assert!(changes.contains_key(top_uri.as_str()));
+
+    // Invalid identifier name -> INVALID_PARAMS.
+    let bad_name = server.request(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": top_uri },
+            "position": { "line": 1, "character": 6 },
+            "newName": "module"
+        }),
+    );
+    assert_eq!(bad_name.response_result.unwrap_err().code, INVALID_PARAMS);
+
+    // Out-of-bounds position -> INVALID_PARAMS.
+    let oob = server.request(
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": top_uri },
+            "position": { "line": 99, "character": 0 },
+            "newName": "worker2"
+        }),
+    );
+    assert_eq!(oob.response_result.unwrap_err().code, INVALID_PARAMS);
+    server.shutdown();
+}
+
+#[test]
+fn component_source_supports_path_fallback_and_reports_errors() {
+    let project_dir = clean_project_dir();
+    let (mut server, _) = TestServer::start(&project_dir, json!({ "lint": false }));
+
+    let by_path = server
+        .request(
+            "alchitry/componentSource",
+            json!({ "path": "alchitry-component:/Conditioning/reset_conditioner.luc" }),
+        )
+        .response_result
+        .unwrap();
+    assert!(
+        by_path["text"]
+            .as_str()
+            .unwrap()
+            .contains("module reset_conditioner")
+    );
+
+    let missing_param = server.request("alchitry/componentSource", json!({}));
+    assert_eq!(
+        missing_param.response_result.unwrap_err().code,
+        INVALID_PARAMS
+    );
+
+    let not_found = server.request(
+        "alchitry/componentSource",
+        json!({ "uri": "alchitry-component:/Missing/nope.luc" }),
+    );
+    assert_eq!(not_found.response_result.unwrap_err().code, INVALID_PARAMS);
+    server.shutdown();
+}
+
+#[test]
+fn project_info_reports_folder_scan_mode_when_no_alp_is_present() {
+    let dir = TempDir::new("folder-info");
+    dir.write("top.luc", "module top () {}\n");
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    let info = server
+        .request("alchitry/projectInfo", Value::Null)
+        .response_result
+        .unwrap();
+    assert!(info["name"].is_null());
+    assert!(info["board"].is_null());
+    assert!(info["ipCores"].as_array().unwrap().is_empty());
+    assert!(info["candidates"].as_array().unwrap().is_empty());
+    server.shutdown();
+}
+
+#[test]
+fn unknown_method_and_invalid_params_return_jsonrpc_errors() {
+    let dir = TempDir::new("rpc-err");
+    let (mut server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    let unknown = server.request("alchitry/doesNotExist", Value::Null);
+    assert_eq!(unknown.response_result.unwrap_err().code, METHOD_NOT_FOUND);
+
+    let bad_params = server.request("textDocument/hover", json!({ "wrong": 123 }));
+    assert_eq!(bad_params.response_result.unwrap_err().code, INVALID_PARAMS);
+    server.shutdown();
+}
+
+#[test]
+fn watched_files_and_did_close_sync_disk_state() {
+    let dir = TempDir::new("watch");
+    let top_path = dir.write("top.luc", "module top () {}\n");
+    let helper_path = dir.path().join("helper.luc");
+    let top_uri = path_uri(&top_path);
+    let helper_uri = path_uri(&helper_path);
+
+    let (server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    // Open top.luc referencing a not-yet-created helper module -> diagnostic error.
+    server.open_doc(&top_uri, "lucid", 1, "module top () {\n    helper h\n}\n");
+    let initial = server.next_diagnostics_for(&top_uri);
+    assert!(!initial["diagnostics"].as_array().unwrap().is_empty());
+
+    // Create helper.luc on disk and notify didChangeWatchedFiles(CREATED=1).
+    fs::write(&helper_path, "module helper () {}\n").unwrap();
+    server.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": helper_uri, "type": 1 }] }),
+    );
+    let resolved = server.next_diagnostics_for(&top_uri);
+    assert!(resolved["diagnostics"].as_array().unwrap().is_empty());
+
+    // Delete helper.luc on disk and notify didChangeWatchedFiles(DELETED=3) -> error returns.
+    fs::remove_file(&helper_path).unwrap();
+    server.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": helper_uri, "type": 3 }] }),
+    );
+    let broken_again = server.next_diagnostics_for(&top_uri);
+    assert!(!broken_again["diagnostics"].as_array().unwrap().is_empty());
+
+    // Closing top.luc reverts workspace content to the clean saved disk file.
+    server.close_doc(&top_uri);
+    let cleared = server.next_diagnostics_for(&top_uri);
+    assert!(cleared["diagnostics"].as_array().unwrap().is_empty());
+
+    // Re-open with disk content; confirm workspace has clean disk version and no errors.
+    let disk_text = fs::read_to_string(&top_path).unwrap();
+    server.open_doc(&top_uri, "lucid", 1, &disk_text);
+    let after_reopen = server.next_diagnostics_for(&top_uri);
+    assert!(after_reopen["diagnostics"].as_array().unwrap().is_empty());
+    server.shutdown();
+}
+
+#[test]
+fn did_change_configuration_emits_project_changed_and_updates_lint() {
+    let dir = TempDir::new("config");
+    let sv_text = "module top (input logic clk, input logic data);\n    logic q;\n    always_ff @(posedge clk) q = data;\nendmodule\n";
+    let top_path = dir.write("top.sv", sv_text);
+    let top_uri = path_uri(&top_path);
+    let (server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    server.open_doc(&top_uri, "systemverilog", 1, sv_text);
+    let no_lint = server.next_diagnostics_for(&top_uri);
+    assert!(
+        no_lint["diagnostics"].as_array().unwrap().is_empty(),
+        "{no_lint}"
+    );
+    // First message after initialize also flushes the initial projectChanged notification.
+    let initial_proj = server.next_notification("alchitry/projectChanged");
+    assert!(initial_proj["files"].is_array());
+
+    // Enable lint via didChangeConfiguration -> publishes lint warning & projectChanged.
+    server.notify(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": { "alchitry": { "lint": true } } }),
+    );
+    let with_lint = server.next_diagnostics_for(&top_uri);
+    assert!(!with_lint["diagnostics"].as_array().unwrap().is_empty());
+    let updated_proj = server.next_notification("alchitry/projectChanged");
+    assert!(updated_proj["files"].is_array());
+    server.shutdown();
+}
+
+#[test]
+fn multi_label_diagnostics_populate_related_information() {
+    let dir = TempDir::new("related");
+    let uri = path_uri(&dir.path().join("dup.luc"));
+    let text = "module top () {\n    sig a\n    sig a\n}\n";
+    let (server, _) = TestServer::start(dir.path(), json!({ "lint": false }));
+
+    server.open_doc(&uri, "lucid", 1, text);
+    let published = server.next_diagnostics_for(&uri);
+    let diags = published["diagnostics"].as_array().unwrap();
+    let with_related = diags
+        .iter()
+        .find(|d| {
+            d.get("relatedInformation")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        })
+        .unwrap_or_else(|| panic!("expected relatedInformation in diagnostics: {diags:#?}"));
+    let related = with_related["relatedInformation"].as_array().unwrap();
+    assert_eq!(related[0]["location"]["uri"], uri.as_str());
+    server.shutdown();
 }

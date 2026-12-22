@@ -56,12 +56,17 @@ fn project_json(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-#[test]
-fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
+fn setup_clean_copy() -> (TestDirectory, PathBuf, PathBuf) {
     let temp = TestDirectory::new();
     let source = temp.0.join("source_project");
     copy_directory(fixture_project().parent().unwrap(), &source);
     let alp = source.join("clean.alp");
+    (temp, source, alp)
+}
+
+#[test]
+fn create_project_file_creates_and_registers_all_file_kinds() {
+    let (_temp, _source, alp) = setup_clean_copy();
 
     let lucid = create_project_file(
         &alp,
@@ -122,15 +127,6 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
     assert_eq!(project["testFiles"][1]["file"]["path"], "tests/new_tb.sv");
     assert_eq!(project["testFiles"][2]["file"]["path"], "tests/legacy_tb.v");
 
-    let renamed_xdc = rename_project_file(&alp, &xdc, "custom_pins").unwrap();
-    assert_eq!(renamed_xdc, source.join("constraints/custom_pins.xdc"));
-    assert!(renamed_xdc.is_file() && !xdc.exists());
-    assert!(rename_project_file(&alp, &renamed_xdc, "bad.pcf").is_err());
-    delete_project_file(&alp, &renamed_xdc).unwrap();
-    assert!(!renamed_xdc.exists());
-    delete_project_file(&alp, &pcf).unwrap();
-    delete_project_file(&alp, &sdc).unwrap();
-
     let mut workspace = Workspace::new();
     let info = workspace.load_project(
         alp.clone(),
@@ -147,6 +143,18 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
             .iter()
             .any(|file| file.path == lucid && file.role == FileRole::Source)
     );
+}
+
+#[test]
+fn create_project_file_rejects_traversal_wrong_extension_and_collisions_atomically() {
+    let (temp, _source, alp) = setup_clean_copy();
+    create_project_file(
+        &alp,
+        "source/new_module.luc",
+        NewFileKind::Lucid,
+        "module new_module {}\n",
+    )
+    .unwrap();
 
     let before = fs::read(&alp).unwrap();
     assert!(create_project_file(&alp, "../escape.luc", NewFileKind::Lucid, "").is_err());
@@ -154,41 +162,134 @@ fn creating_and_registering_files_preserves_roles_and_rejects_collisions() {
     assert!(create_project_file(&alp, "source/new_module.luc", NewFileKind::Lucid, "").is_err());
     assert_eq!(fs::read(&alp).unwrap(), before);
     assert!(!temp.0.join("escape.luc").exists());
+}
 
+#[test]
+fn register_project_file_adds_existing_file_and_rejects_duplicates() {
+    let (_temp, source, alp) = setup_clean_copy();
     fs::write(source.join("source/manual.v"), "module manual; endmodule\n").unwrap();
     register_project_file(&alp, "source/manual.v", NewFileKind::SystemVerilog).unwrap();
     assert!(register_project_file(&alp, "source/manual.v", NewFileKind::SystemVerilog).is_err());
+    assert!(register_project_file(&alp, "source/missing.v", NewFileKind::SystemVerilog).is_err());
+}
+
+#[test]
+fn rename_project_file_updates_disk_and_manifest_and_rejects_invalid_targets() {
+    let (temp, source, alp) = setup_clean_copy();
+    let lucid = create_project_file(
+        &alp,
+        "source/new_module.luc",
+        NewFileKind::Lucid,
+        "module new_module {}\n",
+    )
+    .unwrap();
+    let xdc =
+        create_project_file(&alp, "constraints/board.xdc", NewFileKind::Xdc, "# xdc\n").unwrap();
+    let sv = create_project_file(
+        &alp,
+        "source/core.sv",
+        NewFileKind::SystemVerilog,
+        "module core; endmodule\n",
+    )
+    .unwrap();
 
     let renamed = rename_project_file(&alp, &lucid, "renamed_module").unwrap();
     assert_eq!(renamed, source.join("source/renamed_module.luc"));
     assert!(renamed.is_file() && !lucid.exists());
     assert!(
-        rename_project_file(&alp, &renamed, "new_module.sv").is_err(),
-        "renaming to incompatible extension should fail"
-    );
-    assert!(
-        rename_project_file(&alp, &renamed, "alchitry_top").is_err(),
-        "renaming onto existing file should fail"
-    );
-    let json = project_json(&alp);
-    assert!(
-        json["project"]["sourceFiles"]
+        project_json(&alp)["project"]["sourceFiles"]
             .as_array()
             .unwrap()
             .iter()
             .any(|entry| entry["file"]["path"] == "source/renamed_module.luc")
     );
 
-    delete_project_file(&alp, &renamed).unwrap();
-    assert!(!renamed.exists());
-    let json = project_json(&alp);
+    let renamed_xdc = rename_project_file(&alp, &xdc, "custom_pins").unwrap();
+    assert_eq!(renamed_xdc, source.join("constraints/custom_pins.xdc"));
+    assert!(rename_project_file(&alp, &renamed_xdc, "bad.pcf").is_err());
+
+    // Compatible .sv <-> .v extension swap is allowed.
+    let as_v = rename_project_file(&alp, &sv, "core_legacy.v").unwrap();
+    assert_eq!(as_v, source.join("source/core_legacy.v"));
+    let back_sv = rename_project_file(&alp, &as_v, "core_modern.sv").unwrap();
+    assert_eq!(back_sv, source.join("source/core_modern.sv"));
+
+    // Invalid targets: incompatible ext, existing file, same name, Windows reserved, external file.
+    assert!(rename_project_file(&alp, &renamed, "new_module.sv").is_err());
+    assert!(rename_project_file(&alp, &renamed, "alchitry_top").is_err());
+    assert!(rename_project_file(&alp, &renamed, "renamed_module").is_err());
+    assert!(rename_project_file(&alp, &renamed, "CON").is_err());
+    assert!(rename_project_file(&alp, &renamed, "nul").is_err());
+    assert!(rename_project_file(&alp, &renamed, "COM1").is_err());
+
+    let outside = temp.0.join("outside.luc");
+    fs::write(&outside, "module outside {}\n").unwrap();
+    assert!(rename_project_file(&alp, &outside, "moved").is_err());
+}
+
+#[test]
+fn delete_project_file_removes_file_from_disk_and_manifest() {
+    let (_temp, _source, alp) = setup_clean_copy();
+    let lucid = create_project_file(
+        &alp,
+        "source/to_delete.luc",
+        NewFileKind::Lucid,
+        "module to_delete {}\n",
+    )
+    .unwrap();
+
+    delete_project_file(&alp, &lucid).unwrap();
+    assert!(!lucid.exists());
     assert!(
-        !json["project"]["sourceFiles"]
+        !project_json(&alp)["project"]["sourceFiles"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["file"]["path"] == "source/renamed_module.luc")
+            .any(|entry| entry["file"]["path"] == "source/to_delete.luc")
     );
+}
+
+#[test]
+fn delete_project_file_handles_components_unregistered_and_external_refs() {
+    let (temp, source, alp) = setup_clean_copy();
+    let external = temp.0.join("external_shared.luc");
+    fs::write(&external, "module external_shared {}\n").unwrap();
+
+    let mut json = project_json(&alp);
+    let sources = json["project"]["sourceFiles"].as_array_mut().unwrap();
+    sources.push(json!({
+        "file": { "type": "DiskFile", "path": "../external_shared.luc" }
+    }));
+    fs::write(&alp, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+    // Component removal removes from manifest only.
+    delete_project_file(
+        &alp,
+        "alchitry-component:/Conditioning/reset_conditioner.luc",
+    )
+    .unwrap();
+    assert!(
+        !project_json(&alp)["project"]["sourceFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["file"]["type"] == "Component")
+    );
+
+    // External DiskFile removal removes from manifest without deleting the file outside project_root.
+    delete_project_file(&alp, &external).unwrap();
+    assert!(external.is_file());
+    assert!(
+        !project_json(&alp)["project"]["sourceFiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["file"]["path"] == "../external_shared.luc")
+    );
+
+    // Unregistered file returns NotFound error.
+    let err = delete_project_file(&alp, source.join("source/unregistered.luc")).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]
@@ -375,8 +476,7 @@ fn save_as_rejects_collisions_self_copy_and_missing_disk_references_without_part
 }
 
 #[test]
-fn syncing_ip_core_without_stub_omits_stub_field_and_deleting_core_removes_it_from_project_and_disk()
- {
+fn syncing_ip_core_without_stub_omits_stub_field_and_reports_p0010() {
     let temp = TestDirectory::new();
     let alp = temp.0.join("mig_broken.alp");
     fs::write(
@@ -413,10 +513,196 @@ fn syncing_ip_core_without_stub_omits_stub_field_and_deleting_core_removes_it_fr
             .all(|d| !d.message.contains("DiskFile is missing its path")),
         "unexpected DiskFile diagnostic: {diagnostics:#?}"
     );
+}
 
+#[test]
+fn deleting_ip_core_removes_it_from_project_and_disk() {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("mig_delete.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(
+            &json!({"project": {"board": "Alchitry Au V2 (35T)", "sourceFiles": []}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cores = temp.0.join("cores");
+    let mig = cores.join("mig_7series_0");
+    fs::create_dir_all(&mig).unwrap();
+    fs::write(mig.join("mig_7series_0.xci"), "{}").unwrap();
+    fs::create_dir_all(cores.join("managed_ip_project")).unwrap();
+
+    sync_project_ip_cores(&alp).unwrap();
     delete_project_ip_core(&alp, "mig_7series_0").unwrap();
+
     let project = project_json(&alp)["project"].clone();
     assert!(project["ipCores"].as_array().unwrap().is_empty());
     assert!(!mig.exists());
     assert!(cores.join("managed_ip_project").exists());
+}
+
+#[test]
+fn delete_project_ip_core_rejects_missing_core_and_never_deletes_unsafe_dirs() {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("unsafe_ip.alp");
+    let cores = temp.0.join("cores");
+    for protected in ["managed_ip_project", "ip_user_files", ".Xil"] {
+        fs::create_dir_all(cores.join(protected)).unwrap();
+    }
+    let outside = temp.0.join("keep_me");
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({
+            "project": {
+                "sourceFiles": [],
+                "ipCores": [
+                    { "name": "managed_ip_project", "files": [] },
+                    { "name": "ip_user_files", "files": [] },
+                    { "name": ".Xil", "files": [] },
+                    { "name": "../keep_me", "files": [] }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Missing core fails with NotFound.
+    let err = delete_project_ip_core(&alp, "nonexistent").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+    // Unsafe names remove manifest entry without touching protected/traversal dirs on disk.
+    for name in ["managed_ip_project", "ip_user_files", ".Xil", "../keep_me"] {
+        delete_project_ip_core(&alp, name).unwrap();
+    }
+    assert!(cores.join("managed_ip_project").is_dir());
+    assert!(cores.join("ip_user_files").is_dir());
+    assert!(cores.join(".Xil").is_dir());
+    assert!(outside.is_dir());
+}
+
+#[test]
+fn sync_project_ip_cores_handles_missing_cores_dir_missing_xci_and_fallback_stub() {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("sync_edge.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(
+            &json!({"project": {"sourceFiles": [], "ipCores": [{"name": "stale"}]}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Missing `cores/` directory produces empty scan and clears ipCores.
+    let empty_scan = sync_project_ip_cores(&alp).unwrap();
+    assert!(empty_scan.found.is_empty());
+    assert!(empty_scan.missing_xci.is_empty());
+    assert!(
+        project_json(&alp)["project"]["ipCores"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Add one core missing XCI and one core with a differently-named fallback *_stub.v.
+    let cores = temp.0.join("cores");
+    fs::create_dir_all(cores.join("no_xci_core")).unwrap();
+    fs::write(cores.join("no_xci_core/readme.txt"), "hi").unwrap();
+
+    let fallback = cores.join("my_fifo");
+    fs::create_dir_all(&fallback).unwrap();
+    fs::write(fallback.join("my_fifo.xci"), "{}").unwrap();
+    fs::write(
+        fallback.join("alt_name_stub.v"),
+        "module my_fifo; endmodule\n",
+    )
+    .unwrap();
+
+    let scan = sync_project_ip_cores(&alp).unwrap();
+    assert_eq!(scan.missing_xci, ["no_xci_core"]);
+    assert_eq!(scan.found, ["my_fifo"]);
+    assert!(scan.missing_stub.is_empty());
+    assert_eq!(
+        project_json(&alp)["project"]["ipCores"][0]["stub"]["path"],
+        "cores/my_fifo/alt_name_stub.v"
+    );
+}
+
+#[test]
+fn save_project_as_skips_generated_assets_and_supports_bare_project_data() {
+    let temp = TestDirectory::new();
+    let source = temp.0.join("BareSource");
+    fs::create_dir_all(source.join("source")).unwrap();
+    fs::write(source.join("source/top.luc"), "module top () {}\n").unwrap();
+    for ignored in [".git", "build", "target", "__pycache__"] {
+        fs::create_dir_all(source.join(ignored)).unwrap();
+        fs::write(source.join(ignored).join("junk.bin"), "x").unwrap();
+    }
+    fs::write(source.join("cache.pyc"), "bytecode").unwrap();
+
+    let source_alp = source.join("bare.alp");
+    fs::write(
+        &source_alp,
+        serde_json::to_vec_pretty(&json!({
+            "type": "V1.3",
+            "projectName": "BareSource",
+            "board": "Au",
+            "sourceFiles": [{ "file": { "type": "DiskFile", "path": "source/top.luc" }, "top": true }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dest = temp.0.join("BareCopy");
+    let copied_alp = save_project_as(&source_alp, &dest).unwrap();
+    assert!(dest.join("source/top.luc").is_file());
+    for ignored in [".git", "build", "target", "__pycache__"] {
+        assert!(!dest.join(ignored).exists(), "{ignored} should be skipped");
+    }
+    assert!(!dest.join("cache.pyc").exists());
+    assert_eq!(project_json(&copied_alp)["projectName"], "BareCopy");
+}
+
+#[test]
+fn add_project_components_strips_prefix_and_routes_native_constraints() {
+    let temp = TestDirectory::new();
+    let alp = temp.0.join("comp_routes.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({"project": {"sourceFiles": [], "constraintFiles": []}}))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let paths = [
+        "alchitry-component:/Conditioning/reset_conditioner.luc".to_owned(),
+        "alchitry-component:/Constraints/pins.xdc".to_owned(),
+        "Constraints/pins.pcf".to_owned(),
+        "Constraints/timing.sdc".to_owned(),
+    ];
+    add_project_components(&alp, &paths).unwrap();
+
+    let project = project_json(&alp)["project"].clone();
+    assert_eq!(
+        project["sourceFiles"][0]["file"]["path"],
+        "Conditioning/reset_conditioner.luc"
+    );
+    let constraints: Vec<&str> = project["constraintFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["file"]["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        constraints,
+        [
+            "Constraints/pins.xdc",
+            "Constraints/pins.pcf",
+            "Constraints/timing.sdc"
+        ]
+    );
 }

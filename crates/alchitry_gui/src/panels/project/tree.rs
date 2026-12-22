@@ -156,14 +156,6 @@ fn file_tree_segments(
             .unwrap_or_else(|| relative.display().to_string());
         return (component_folders(parts, category), file_name, false);
     }
-    if let Some(virtual_name) = raw.strip_prefix("alchitry-string:/") {
-        let file_name = Path::new(virtual_name)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(virtual_name)
-            .to_owned();
-        return (Vec::new(), file_name, false);
-    }
     let is_local = file.path.starts_with(project_root);
     let relative = file.path.strip_prefix(project_root).unwrap_or(&file.path);
     let mut parts: Vec<String> = relative

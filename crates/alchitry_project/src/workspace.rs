@@ -1120,4 +1120,88 @@ mod tests {
                 .all(|module| module.file == second_stub_id)
         );
     }
+
+    #[test]
+    fn language_for_path_classifies_all_supported_extensions_and_rejects_unknown() {
+        use std::path::Path;
+
+        use alchitry_constraints::ConstraintFormat;
+
+        use super::language_for_path;
+
+        let cases = [
+            ("a.luc", Language::Lucid),
+            ("a.LUC", Language::Lucid),
+            ("a.sv", Language::SystemVerilog),
+            ("a.v", Language::SystemVerilog),
+            ("a.svh", Language::SystemVerilogHeader),
+            ("a.vh", Language::SystemVerilogHeader),
+            ("a.acf", Language::Acf),
+            ("a.xdc", Language::NativeConstraint(ConstraintFormat::Xdc)),
+            ("a.pcf", Language::NativeConstraint(ConstraintFormat::Pcf)),
+            ("a.sdc", Language::NativeConstraint(ConstraintFormat::Sdc)),
+            ("a.alp", Language::Alp),
+            ("a.xci", Language::Xci),
+            ("a.py", Language::Python),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                language_for_path(Path::new(path)).unwrap(),
+                expected,
+                "{path}"
+            );
+        }
+        assert!(language_for_path(Path::new("a.txt")).is_err());
+        assert!(language_for_path(Path::new("no_extension")).is_err());
+    }
+
+    #[test]
+    fn upsert_role_change_and_set_lint_enabled_invalidate_caches() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "src/top.luc",
+                "module top (input clk) {}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file("pins.acf", "pin clk C11;\n", FileRole::Source)
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+
+        let _ = workspace.symbol_occurrences();
+        assert!(workspace.cached_symbols.is_some());
+        assert!(workspace.constraint_cache.is_some());
+
+        // Same text, different role must invalidate symbol and constraint caches.
+        workspace
+            .upsert_file("pins.acf", "pin clk C11;\n", FileRole::Library)
+            .unwrap();
+        assert!(workspace.cached_symbols.is_none());
+        assert!(workspace.constraint_cache.is_none());
+
+        // Toggling set_lint_enabled invalidates SV analysis snapshot and updates diagnostics.
+        let sv_file = workspace
+            .upsert_file(
+                "rtl/ff.sv",
+                "module ff (input logic clk, input logic d);\n    logic q;\n    always_ff @(posedge clk) q = d;\nendmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_lint_enabled(false);
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == sv_file && d.code == "always-ff-non-blocking"))
+        );
+        workspace.set_lint_enabled(true);
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .any(|d| d.file == sv_file && d.code == "always-ff-non-blocking")
+        );
+    }
 }

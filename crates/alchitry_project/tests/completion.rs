@@ -154,7 +154,7 @@ fn dffs_in_nested_assignment_blocks_are_suggested_with_access_filtering() {
 }
 
 #[test]
-fn connection_values_and_enum_global_members_are_contextual() {
+fn connection_values_and_parameter_defaults_are_contextual() {
     let mut workspace = Workspace::new();
     let file = add_lucid(&mut workspace, "completion.luc", FIXTURE);
 
@@ -186,6 +186,12 @@ fn connection_values_and_enum_global_members_are_contextual() {
         ),
     );
     assert!(has(&parameter_default, "w_child_param"));
+}
+
+#[test]
+fn enum_and_global_namespace_members_are_contextual() {
+    let mut workspace = Workspace::new();
+    let file = add_lucid(&mut workspace, "completion.luc", FIXTURE);
 
     let local_enum = completions_at(
         &mut workspace,
@@ -259,7 +265,7 @@ fn enum_values_are_unqualified_candidates_except_in_width_calls() {
 }
 
 #[test]
-fn connection_names_and_struct_members_are_contextual() {
+fn connection_names_filter_ports_and_parameters() {
     let mut workspace = Workspace::new();
     let file = add_lucid(&mut workspace, "completion.luc", FIXTURE);
 
@@ -279,6 +285,12 @@ fn connection_names_and_struct_members_are_contextual() {
     );
     assert!(has(&param_names, "w_child_param"));
     assert!(!has(&param_names, "w_child_input"));
+}
+
+#[test]
+fn struct_members_complete_in_read_and_write_contexts() {
+    let mut workspace = Workspace::new();
+    let file = add_lucid(&mut workspace, "completion.luc", FIXTURE);
 
     let struct_write = completions_at(
         &mut workspace,
@@ -403,7 +415,6 @@ fn fuzzy_lucid_completions_match_subsequences_and_keep_access_filtering() {
         typo_match.first().map(|(label, _)| label.as_str()),
         Some("counter")
     );
-    assert!(has(&typo_match, "counter"), "{typo_match:?}");
     assert!(!has(&typo_match, "led"));
 
     let inaccessible_output = completions_at(
@@ -433,4 +444,61 @@ fn generic_completions_accept_fuzzy_subsequences() {
             .any(|completion| completion.label == "counter"),
         "{completions:?}"
     );
+}
+
+#[test]
+fn systemverilog_and_header_complete_keywords_ports_and_params_and_ignore_empty_prefix() {
+    let sv = "module top #(parameter BUS_W = 8) (input logic clk_in, output logic out_sig);\n    always_ff @(posedge clk_in) begin end\n    \nendmodule\n";
+    let svh = "always_c\n";
+    let mut workspace = Workspace::new();
+    let sv_file = workspace
+        .upsert_file("top.sv", sv, FileRole::Source)
+        .unwrap();
+    let svh_file = workspace
+        .upsert_file("defs.svh", svh, FileRole::Extern)
+        .unwrap();
+
+    // Keyword completion in .sv and .svh
+    let kw_sv = completions_at(&mut workspace, sv_file, cursor(sv, "always_ff", 7));
+    assert!(contains_kind(&kw_sv, "always_ff", CompletionKind::Keyword));
+    assert!(contains_kind(
+        &kw_sv,
+        "always_comb",
+        CompletionKind::Keyword
+    ));
+
+    let kw_svh = completions_at(&mut workspace, svh_file, TextSize::from(8));
+    assert!(contains_kind(
+        &kw_svh,
+        "always_comb",
+        CompletionKind::Keyword
+    ));
+
+    // Port & parameter completions in .sv
+    let port_comp = completions_at(&mut workspace, sv_file, cursor(sv, "posedge clk_in", 11));
+    assert!(contains_kind(&port_comp, "clk_in", CompletionKind::Port));
+    let param_comp = completions_at(&mut workspace, sv_file, cursor(sv, "BUS_W", 3));
+    assert!(contains_kind(&param_comp, "BUS_W", CompletionKind::Param));
+
+    // Empty prefix (whitespace-only line) returns empty completions.
+    let empty = completions_at(&mut workspace, sv_file, cursor(sv, "    \nendmodule", 4));
+    assert!(empty.is_empty(), "{empty:?}");
+}
+
+#[test]
+fn non_completable_languages_offer_no_keywords() {
+    let mut workspace = Workspace::new();
+    let acf = workspace
+        .upsert_file("pins.acf", "always", FileRole::Source)
+        .unwrap();
+    let alp = workspace
+        .upsert_file("proj.alp", "module", FileRole::Source)
+        .unwrap();
+    let xci = workspace
+        .upsert_file("ip/core.xci", "module", FileRole::IpCore)
+        .unwrap();
+
+    assert!(workspace.completions(acf, TextSize::from(6)).is_empty());
+    assert!(workspace.completions(alp, TextSize::from(6)).is_empty());
+    assert!(workspace.completions(xci, TextSize::from(6)).is_empty());
 }

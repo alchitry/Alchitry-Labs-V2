@@ -454,6 +454,7 @@ dependencies = [
  "lucid_sv",
  "num-bigint 0.5.1",
  "serde",
+ "serde_json",
  "wellen",
 ]
 

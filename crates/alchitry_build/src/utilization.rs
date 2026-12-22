@@ -216,7 +216,36 @@ fn push_first(summary: &mut UtilizationSummary, resource: ResourceUsage) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_icecube_utilization, parse_vivado_utilization};
+    use super::{ResourceUsage, parse_icecube_utilization, parse_number, parse_vivado_utilization};
+
+    #[test]
+    fn resource_usage_percent_returns_none_for_missing_or_nonpositive_available() {
+        let none = ResourceUsage {
+            name: "LUT".to_owned(),
+            used: 10.0,
+            available: None,
+        };
+        let zero = ResourceUsage {
+            name: "LUT".to_owned(),
+            used: 10.0,
+            available: Some(0.0),
+        };
+        let negative = ResourceUsage {
+            name: "LUT".to_owned(),
+            used: 10.0,
+            available: Some(-1.0),
+        };
+        assert_eq!(none.percent(), None);
+        assert_eq!(zero.percent(), None);
+        assert_eq!(negative.percent(), None);
+    }
+
+    #[test]
+    fn parse_number_strips_thousands_commas() {
+        assert_eq!(parse_number("1,234"), Some(1234.0));
+        assert_eq!(parse_number(": 20,800,"), Some(20800.0));
+        assert_eq!(parse_number("N/A"), None);
+    }
 
     #[test]
     fn parses_vivado_utilization_tables_with_optional_columns() {
@@ -267,6 +296,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_vivado_utilization_handles_malformed_rows_and_na_values() {
+        let report = "\
+| Site Type | Used | Available | Util% |
+| Slice LUTs | 1,024 | N/A | N/A |
+| Slice Registers | N/A | 41600 | N/A |
+| short row
+";
+        let summary = parse_vivado_utilization(report);
+        assert_eq!(summary.resources.len(), 1);
+        assert_eq!(summary.resources[0].name, "LUT");
+        assert_eq!(summary.resources[0].used, 1024.0);
+        assert_eq!(summary.resources[0].available, None);
+    }
+
+    #[test]
     fn parses_last_icecube_statistics_and_device_summary() {
         let log = "\
 Final Design Statistics
@@ -303,5 +347,29 @@ PLLs: 0/1 (0%)
         assert_eq!(resource("BRAM").unwrap().used, 1.0);
         assert_eq!(resource("IO").unwrap().used, 9.0);
         assert_eq!(resource("PLL").unwrap().used, 0.0);
+    }
+
+    #[test]
+    fn parses_icecube_separate_ios_gbios_and_handles_missing_sections() {
+        assert!(
+            parse_icecube_utilization("unrelated log\n")
+                .resources
+                .is_empty()
+        );
+
+        let log = "\
+Device Utilization Summary
+IOs: 5/96 (5%)
+GBIOs: 2/8 (25%)
+Unknown: 1/1
+";
+        let summary = parse_icecube_utilization(log);
+        assert_eq!(summary.resources.len(), 2);
+        assert_eq!(summary.resources[0].name, "IO");
+        assert_eq!(summary.resources[0].used, 5.0);
+        assert_eq!(summary.resources[0].available, Some(96.0));
+        assert_eq!(summary.resources[1].name, "GBIO");
+        assert_eq!(summary.resources[1].used, 2.0);
+        assert_eq!(summary.resources[1].available, Some(8.0));
     }
 }

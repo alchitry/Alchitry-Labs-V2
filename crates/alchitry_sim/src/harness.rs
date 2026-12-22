@@ -439,3 +439,235 @@ fn harness_hash(sources: &[PathBuf], harness_sv: &str, simulator: Simulator) -> 
     let digest = hash.finalize();
     crate::digest_hex(&digest[..])
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use alchitry_boards::ConverterVersion;
+    use alchitry_constraints::PortDirection;
+    use alchitry_toolchain::Profile;
+    use lucid_sv::{NameMap, Translation};
+
+    use crate::{
+        BitRef, BoardBinding, IoBinding, PortDecl, Simulator, StagedDesign, test_toolchain,
+    };
+
+    use super::{bit_expr, build_harness, generate_harness_sv, harness_hash};
+
+    fn sample_binding(reset: Option<(String, bool)>, with_io: bool) -> BoardBinding {
+        let mut ports = vec![
+            PortDecl {
+                lucid_name: "clk".to_owned(),
+                sv_name: "clk".to_owned(),
+                direction: PortDirection::Input,
+                bits: 1,
+            },
+            PortDecl {
+                lucid_name: "en".to_owned(),
+                sv_name: "en".to_owned(),
+                direction: PortDirection::Input,
+                bits: 1,
+            },
+            PortDecl {
+                lucid_name: "bus".to_owned(),
+                sv_name: "bus".to_owned(),
+                direction: PortDirection::Input,
+                bits: 8,
+            },
+            PortDecl {
+                lucid_name: "wide".to_owned(),
+                sv_name: "wide".to_owned(),
+                direction: PortDirection::Input,
+                bits: 80,
+            },
+            PortDecl {
+                lucid_name: "led".to_owned(),
+                sv_name: "led".to_owned(),
+                direction: PortDirection::Output,
+                bits: 8,
+            },
+            PortDecl {
+                lucid_name: "single_out".to_owned(),
+                sv_name: "single_out".to_owned(),
+                direction: PortDirection::Output,
+                bits: 1,
+            },
+        ];
+        if let Some((ref rst_name, _)) = reset {
+            ports.insert(
+                1,
+                PortDecl {
+                    lucid_name: rst_name.clone(),
+                    sv_name: rst_name.clone(),
+                    direction: PortDirection::Input,
+                    bits: 1,
+                },
+            );
+        }
+
+        let mut leds: [Option<BitRef>; 8] = Default::default();
+        leds[0] = Some(BitRef {
+            port: "led".to_owned(),
+            bit: 0,
+        });
+        leds[1] = Some(BitRef {
+            port: "single_out".to_owned(),
+            bit: 0,
+        });
+
+        let io = with_io.then(|| {
+            let mut binding = IoBinding {
+                version: ConverterVersion::V2,
+                ..IoBinding::default()
+            };
+            binding.leds[0][0] = Some(BitRef {
+                port: "led".to_owned(),
+                bit: 2,
+            });
+            binding.selects[0] = Some(BitRef {
+                port: "led".to_owned(),
+                bit: 3,
+            });
+            binding.segments[0] = Some(BitRef {
+                port: "led".to_owned(),
+                bit: 4,
+            });
+            binding
+        });
+
+        BoardBinding {
+            board: None,
+            top_module: "top".to_owned(),
+            sv_top_module: "top".to_owned(),
+            ports,
+            clock: "clk".to_owned(),
+            reset,
+            leds,
+            io,
+        }
+    }
+
+    #[test]
+    fn generate_harness_sv_handles_reset_modes_input_widths_and_io_presence() {
+        // Active-low reset initializes to 1'b1; no IO omits io counters.
+        let active_low = sample_binding(Some(("rst_n".to_owned(), true)), false);
+        let (sv, inputs) = generate_harness_sv(&active_low);
+        assert!(sv.contains("logic p_clk = 1'b0;"), "{sv}");
+        assert!(sv.contains("logic p_rst_n = 1'b1;"), "{sv}");
+        assert!(sv.contains("logic p_en = '0;"), "{sv}");
+        assert!(sv.contains("logic [7:0] p_bus = '0;"), "{sv}");
+        assert!(sv.contains("logic [79:0] p_wide = '0;"), "{sv}");
+        // >64-bit input clamps `I` command slice to [63:0], while `B` checks `< 80`.
+        let wide_idx = inputs["wide"];
+        assert!(sv.contains(&format!("{wide_idx}: p_wide[63:0] = hval[63:0];")));
+        assert!(sv.contains(&format!(
+            "{wide_idx}: if (arg2 >= 0 && arg2 < 80) p_wide[arg2] = hval[0];"
+        )));
+        let en_idx = inputs["en"];
+        assert!(sv.contains(&format!("{en_idx}: p_en = hval[0];")));
+        assert!(!sv.contains("cnt_io_led"));
+        assert!(!sv.contains("cnt_io_seg"));
+        assert!(!inputs.contains_key("clk"));
+        assert!(!inputs.contains_key("led"));
+
+        // Active-high reset initializes to '0.
+        let active_high = sample_binding(Some(("rst".to_owned(), false)), false);
+        let (sv_hi, _) = generate_harness_sv(&active_high);
+        assert!(sv_hi.contains("logic p_rst = '0;"), "{sv_hi}");
+
+        // No reset + with IO emits io_led and io_seg counters and snapshot fields.
+        let with_io = sample_binding(None, true);
+        let (sv_io, _) = generate_harness_sv(&with_io);
+        assert!(sv_io.contains("cnt_io_led[0:23]"));
+        assert!(sv_io.contains("cnt_io_seg[0:31]"));
+        assert!(sv_io.contains("x_led, x_io_led, x_io_seg"));
+    }
+
+    #[test]
+    fn bit_expr_formats_scalar_and_vector_ports() {
+        let binding = sample_binding(None, false);
+        assert_eq!(
+            bit_expr(
+                &BitRef {
+                    port: "single_out".to_owned(),
+                    bit: 0
+                },
+                &binding
+            ),
+            "p_single_out"
+        );
+        assert_eq!(
+            bit_expr(
+                &BitRef {
+                    port: "led".to_owned(),
+                    bit: 5
+                },
+                &binding
+            ),
+            "p_led[5]"
+        );
+    }
+
+    #[test]
+    fn build_harness_uses_stamp_cache_and_invalidates_on_change() {
+        let binding = sample_binding(None, false);
+        let (harness_sv, expected_inputs) = generate_harness_sv(&binding);
+
+        let src_dir = std::env::temp_dir().join(format!(
+            "alchitry-harness-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&src_dir);
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("top.sv");
+        fs::write(&src_file, "module top; endmodule\n").unwrap();
+
+        let staged = StagedDesign {
+            source_directory: src_dir.clone(),
+            sources: vec![src_file.clone()],
+            includes: Vec::new(),
+            extra_toplevels: Vec::new(),
+            translation: Translation {
+                files: Vec::new(),
+                diagnostics: Vec::new(),
+                name_map: NameMap::default(),
+            },
+        };
+
+        let hash = harness_hash(&staged.sources, &harness_sv, Simulator::Icarus);
+        let cache_dir = std::env::temp_dir()
+            .join("alchitry-interactive")
+            .join(format!("icarus_{}", &hash[..16]));
+        fs::create_dir_all(&cache_dir).unwrap();
+        let artifact = cache_dir.join("interactive.vvp");
+        let stamp = cache_dir.join(".built");
+        fs::write(&artifact, "cached-vvp").unwrap();
+        fs::write(&stamp, &hash).unwrap();
+
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Sim];
+        // Point root to a bogus dir so compiling would fail if cache missed.
+        tc.installed.root = PathBuf::from("/nonexistent/toolchain/root");
+
+        let hit = build_harness(&staged, &binding, &tc, Simulator::Icarus)
+            .expect("matching .built stamp must hit cache without invoking compiler");
+        assert_eq!(hit.artifact, artifact);
+        assert_eq!(hit.input_ports, expected_inputs);
+        assert!(!hit.has_io);
+
+        // Changing source content alters the hash and invalidates the cache (attempting rebuild).
+        fs::write(&src_file, "module top; wire x; endmodule\n").unwrap();
+        let new_hash = harness_hash(&staged.sources, &harness_sv, Simulator::Icarus);
+        assert_ne!(new_hash, hash);
+        assert!(build_harness(&staged, &binding, &tc, Simulator::Icarus).is_err());
+
+        // Stale stamp content also forces rebuild.
+        fs::write(&src_file, "module top; endmodule\n").unwrap();
+        fs::write(&stamp, "stale-hash").unwrap();
+        assert!(build_harness(&staged, &binding, &tc, Simulator::Icarus).is_err());
+
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(&src_dir);
+    }
+}

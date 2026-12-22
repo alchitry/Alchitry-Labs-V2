@@ -168,3 +168,183 @@ fn report_ip_core_scan(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        process::ExitStatus,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use alchitry_build::BuildError;
+
+    use super::{JobEvent, complete_vivado_ip_job, report_ip_core_scan};
+
+    fn make_status(code: i32) -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code as u32)
+        }
+    }
+
+    fn temp_project_alp(tag: &str) -> (PathBuf, PathBuf) {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-ip-job-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let alp = root.join("demo.alp");
+        fs::write(
+            &alp,
+            r#"{"template":{"name":"demo","board":"Alchitry Au V2","files":[]},"version":"1.3"}"#,
+        )
+        .unwrap();
+        (root, alp)
+    }
+
+    fn drain_output(rx: &async_channel::Receiver<JobEvent>) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let JobEvent::Output(line) = event {
+                lines.push(line);
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn report_ip_core_scan_reports_empty_and_discovered_and_incomplete_cores() {
+        let (root, alp) = temp_project_alp("scan");
+        let (tx, rx) = async_channel::unbounded();
+
+        report_ip_core_scan(&alp, &tx).unwrap();
+        assert_eq!(drain_output(&rx), vec!["No IP cores found."]);
+
+        let good = root.join("cores/clk_wiz");
+        fs::create_dir_all(&good).unwrap();
+        fs::write(good.join("clk_wiz.xci"), "<xci/>").unwrap();
+        let no_xci = root.join("cores/orphan");
+        fs::create_dir_all(&no_xci).unwrap();
+
+        report_ip_core_scan(&alp, &tx).unwrap();
+        let lines = drain_output(&rx);
+        assert!(
+            lines.iter().any(|l| l == "Found IP core clk_wiz."),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("clk_wiz is missing its synthesis stub")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("orphan does not contain an XCI file")),
+            "{lines:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn complete_vivado_ip_job_handles_ok_and_tool_failed_sync_gating() {
+        let (root, alp) = temp_project_alp("complete");
+        let (tx, rx) = async_channel::unbounded();
+
+        let msg = complete_vivado_ip_job(
+            Ok(make_status(0)),
+            &alp,
+            &tx,
+            "All good.",
+            "Vivado IP Catalog",
+            true,
+        )
+        .unwrap();
+        assert_eq!(msg, "All good.");
+        assert_eq!(drain_output(&rx), vec!["No IP cores found."]);
+
+        // Matching tool with sync_on_tool_failure = true scans before returning Err.
+        let err = complete_vivado_ip_job(
+            Err(BuildError::ToolFailed {
+                tool: "Vivado IP Catalog".to_owned(),
+                status: make_status(1),
+            }),
+            &alp,
+            &tx,
+            "All good.",
+            "Vivado IP Catalog",
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("Vivado IP Catalog"), "{err}");
+        assert_eq!(drain_output(&rx), vec!["No IP cores found."]);
+
+        // sync_on_tool_failure = false skips scan.
+        assert!(
+            complete_vivado_ip_job(
+                Err(BuildError::ToolFailed {
+                    tool: "Vivado IP Catalog".to_owned(),
+                    status: make_status(1),
+                }),
+                &alp,
+                &tx,
+                "All good.",
+                "Vivado IP Catalog",
+                false,
+            )
+            .is_err()
+        );
+        assert!(drain_output(&rx).is_empty());
+
+        // Mismatched tool name skips scan even when sync_on_tool_failure = true.
+        assert!(
+            complete_vivado_ip_job(
+                Err(BuildError::ToolFailed {
+                    tool: "Other Tool".to_owned(),
+                    status: make_status(1),
+                }),
+                &alp,
+                &tx,
+                "All good.",
+                "Vivado IP Catalog",
+                true,
+            )
+            .is_err()
+        );
+        assert!(drain_output(&rx).is_empty());
+
+        // When sync_on_tool_failure triggers a scan failure, both errors are combined.
+        let missing_alp = root.join("missing.alp");
+        let combined = complete_vivado_ip_job(
+            Err(BuildError::ToolFailed {
+                tool: "Vivado IP Catalog".to_owned(),
+                status: make_status(1),
+            }),
+            &missing_alp,
+            &tx,
+            "All good.",
+            "Vivado IP Catalog",
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            combined.contains("additionally failed to sync IP cores"),
+            "{combined}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

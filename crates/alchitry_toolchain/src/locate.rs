@@ -387,91 +387,310 @@ pub fn require(toolchain: &Toolchain, profile: Profile) -> Result<(), ToolchainE
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
-
-    use super::{Tool, Toolchain, load_override};
-    use crate::{
-        CxxStatus, InstallKind, Installed, InstalledOpenXc7, Pinned, Profile, Release,
-        ReleaseSource, SmokeReport,
+    use std::{
+        ffi::OsStr,
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
     };
 
-    #[test]
-    fn override_directory_can_be_used_without_store_metadata() {
-        let root = std::env::temp_dir().join(format!("alchitry-override-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let release = Pinned.latest().unwrap();
-        let installed = load_override(&root, &release).unwrap();
-        assert_eq!(installed.kind, InstallKind::Override);
-        assert_eq!(installed.root, PathBuf::from(&root));
-        assert_eq!(
-            installed.smoke.checks.len(),
-            SmokeReport::default().checks.len()
-        );
-        let _ = fs::remove_dir_all(root);
+    use super::{Tool, Toolchain, command_for_executable, load_override, require};
+    use crate::{
+        CxxStatus, InstallKind, Installed, InstalledOpenXc7, Pinned, Platform, Profile, Release,
+        ReleaseSource, SmokeReport, Store, ToolchainError,
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-locate-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
     }
 
-    #[test]
-    fn python_path_uses_standalone_overlay_on_windows() {
-        let spec = crate::platform::platform_spec(crate::Platform::WindowsX64).unwrap();
-        assert!(matches!(
-            spec.python,
-            crate::platform::PythonSource::Standalone { .. }
-        ));
-        assert_eq!(Tool::Python.key(), "python");
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
-    #[test]
-    fn openxc7_tools_resolve_from_independent_store_and_windows_runs_fasm2frames_with_python() {
-        let root = PathBuf::from("toolchain");
-        let openxc7_root = PathBuf::from("tools/openxc7/2026-12-15");
-        let platform = crate::platform::platform_spec(crate::Platform::WindowsX64).unwrap();
-        let toolchain = Toolchain {
+    fn fixture_toolchain(
+        root: PathBuf,
+        platform: Platform,
+        profiles: Vec<Profile>,
+        openxc7: Option<PathBuf>,
+        cxx: CxxStatus,
+    ) -> Toolchain {
+        let spec = crate::platform::platform_spec(platform).unwrap();
+        let openxc7 = openxc7.map(|openxc7_root| InstalledOpenXc7 {
+            version: "2026-12-15".to_owned(),
+            root: openxc7_root,
+            kind: InstallKind::User,
+            platform: platform.key().to_owned(),
+            size_bytes: 0,
+            installed_at: String::new(),
+        });
+        Toolchain {
             installed: Installed {
                 id: "fixture".to_owned(),
-                root: root.clone(),
+                root,
                 kind: InstallKind::User,
                 release: Release {
                     id: "fixture".to_owned(),
-                    date: "2026-12-08".to_owned(),
-                    platform: "windows-x64".to_owned(),
+                    date: "2026-12-21".to_owned(),
+                    platform: platform.key().to_owned(),
                     url: String::new(),
                     sha256: String::new(),
                     size: 0,
                 },
-                profiles: vec![Profile::Artix7],
+                profiles,
                 size_bytes: 0,
                 smoke: SmokeReport::default(),
                 installed_at: String::new(),
             },
-            openxc7: Some(InstalledOpenXc7 {
-                version: "2026-12-15".to_owned(),
-                root: openxc7_root.clone(),
-                kind: InstallKind::User,
-                platform: "windows-x64".to_owned(),
-                size_bytes: 0,
-                installed_at: String::new(),
-            }),
-            cxx: CxxStatus::Missing {
+            openxc7,
+            cxx,
+            platform: spec,
+        }
+    }
+
+    #[test]
+    fn override_directory_can_be_used_without_store_metadata() {
+        let temp = TempDir::new("override");
+        let release = Pinned.latest().unwrap();
+        let installed = load_override(temp.path(), &release).unwrap();
+        assert_eq!(installed.kind, InstallKind::Override);
+        assert_eq!(installed.root, temp.path());
+        assert!(installed.smoke.checks.is_empty());
+    }
+
+    #[test]
+    fn load_override_returns_none_for_missing_path_and_reads_metadata_when_present() {
+        let temp = TempDir::new("override-meta");
+        let release = Pinned.latest().unwrap();
+        assert!(load_override(&temp.path().join("does-not-exist"), &release).is_none());
+
+        let store = Store::at(temp.path(), InstallKind::User);
+        let install_dir = temp.path().join("custom");
+        fs::create_dir_all(&install_dir).unwrap();
+        let record = Installed {
+            id: "oss-custom".to_owned(),
+            root: install_dir.clone(),
+            kind: InstallKind::User,
+            release: release.clone(),
+            profiles: vec![Profile::Ice40],
+            size_bytes: 123,
+            smoke: SmokeReport::default(),
+            installed_at: "1".to_owned(),
+        };
+        store.write_install(&record).unwrap();
+
+        let loaded = load_override(&install_dir, &release).unwrap();
+        assert_eq!(loaded.id, "oss-custom");
+        assert_eq!(loaded.kind, InstallKind::Override);
+        assert_eq!(loaded.profiles, vec![Profile::Ice40]);
+    }
+
+    #[test]
+    fn python_and_verilator_paths_match_platform_layout() {
+        let root = PathBuf::from("toolchain");
+        let windows = fixture_toolchain(
+            root.clone(),
+            Platform::WindowsX64,
+            vec![Profile::Sim],
+            None,
+            CxxStatus::Missing {
                 reason: String::new(),
             },
-            platform,
-        };
+        );
+        let linux = fixture_toolchain(
+            root.clone(),
+            Platform::LinuxX64,
+            vec![Profile::Sim],
+            None,
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
+        );
 
-        assert!(toolchain.has(Profile::Artix7));
+        assert_eq!(windows.path(Tool::Python), root.join("python/python.exe"));
+        assert_eq!(linux.path(Tool::Python), root.join("libexec/python3.11"));
         assert_eq!(
-            toolchain.path(Tool::NextpnrXilinx),
+            windows.path(Tool::Verilator),
+            root.join("bin/verilator_bin.exe")
+        );
+        assert_eq!(
+            linux.path(Tool::Verilator),
+            root.join("libexec/verilator_bin")
+        );
+    }
+
+    #[test]
+    fn openxc7_tools_resolve_paths_from_independent_store() {
+        let root = PathBuf::from("toolchain");
+        let openxc7_root = PathBuf::from("tools/openxc7/2026-12-15");
+        let windows = fixture_toolchain(
+            root.clone(),
+            Platform::WindowsX64,
+            vec![Profile::Artix7],
+            Some(openxc7_root.clone()),
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
+        );
+        let linux = fixture_toolchain(
+            root,
+            Platform::LinuxX64,
+            vec![Profile::Artix7],
+            Some(openxc7_root.clone()),
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
+        );
+
+        assert!(windows.has(Profile::Artix7));
+        assert_eq!(
+            windows.path(Tool::NextpnrXilinx),
             openxc7_root.join("bin/nextpnr-xilinx.exe")
         );
         assert_eq!(
-            toolchain.path(Tool::Fasm2Frames),
+            windows.path(Tool::Fasm2Frames),
             openxc7_root.join("libexec/fasm2frames")
         );
+        assert_eq!(
+            windows.path(Tool::Xc7Frames2Bit),
+            openxc7_root.join("bin/xc7frames2bit.exe")
+        );
+
+        assert_eq!(
+            linux.path(Tool::NextpnrXilinx),
+            openxc7_root.join("bin/nextpnr-xilinx")
+        );
+        assert_eq!(
+            linux.path(Tool::Fasm2Frames),
+            openxc7_root.join("bin/fasm2frames")
+        );
+        assert_eq!(
+            linux.path(Tool::Xc7Frames2Bit),
+            openxc7_root.join("bin/xc7frames2bit")
+        );
+    }
+
+    #[test]
+    fn has_and_require_gate_artix7_on_openxc7_availability() {
+        let without_openxc7 = fixture_toolchain(
+            PathBuf::from("toolchain"),
+            Platform::LinuxX64,
+            vec![Profile::Sim, Profile::Artix7],
+            None,
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
+        );
+        assert!(without_openxc7.has(Profile::Sim));
+        assert!(!without_openxc7.has(Profile::Ice40));
+        assert!(!without_openxc7.has(Profile::Artix7));
+        assert!(require(&without_openxc7, Profile::Sim).is_ok());
+        assert!(matches!(
+            require(&without_openxc7, Profile::Artix7),
+            Err(ToolchainError::MissingProfile(Profile::Artix7))
+        ));
+    }
+
+    #[test]
+    fn windows_fasm2frames_command_invokes_standalone_python() {
+        let root = PathBuf::from("toolchain");
+        let openxc7_root = PathBuf::from("tools/openxc7/2026-12-15");
+        let toolchain = fixture_toolchain(
+            root.clone(),
+            Platform::WindowsX64,
+            vec![Profile::Artix7],
+            Some(openxc7_root.clone()),
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
+        );
+
         let fasm_command = toolchain.command(Tool::Fasm2Frames);
         assert_eq!(fasm_command.get_program(), root.join("python/python.exe"));
         assert_eq!(
             fasm_command.get_args().next(),
             Some(openxc7_root.join("libexec/fasm2frames").as_os_str())
+        );
+        assert!(
+            fasm_command
+                .get_envs()
+                .any(|(k, v)| { k == "PYTHONHOME" && v == Some(root.join("python").as_os_str()) })
+        );
+        assert!(fasm_command.get_envs().any(|(k, v)| {
+            k == "PYTHONPATH"
+                && v == Some(
+                    openxc7_root
+                        .join("lib/python3.12/site-packages")
+                        .as_os_str(),
+                )
+        }));
+    }
+
+    #[test]
+    fn linux_openxc7_command_sets_prjxray_db_dir_and_strips_python_and_ld_env() {
+        let root = PathBuf::from("toolchain");
+        let openxc7_root = PathBuf::from("tools/openxc7/2026-12-15");
+        let toolchain = fixture_toolchain(
+            root,
+            Platform::LinuxX64,
+            vec![Profile::Artix7],
+            Some(openxc7_root.clone()),
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
+        );
+
+        let cmd = toolchain.command(Tool::NextpnrXilinx);
+        assert_eq!(cmd.get_program(), openxc7_root.join("bin/nextpnr-xilinx"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        let expected_db = openxc7_root.join("share/nextpnr/external/prjxray-db/artix7");
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == "PRJXRAY_DB_DIR" && *v == Some(expected_db.as_os_str()))
+        );
+        for cleared in [
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+        ] {
+            assert!(
+                envs.iter().any(|(k, v)| *k == cleared && v.is_none()),
+                "expected {cleared} to be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_env_prepends_bin_lib_and_python_to_path() {
+        let root = PathBuf::from("toolchain");
+        let toolchain = fixture_toolchain(
+            root.clone(),
+            Platform::WindowsX64,
+            vec![Profile::Artix7],
+            None,
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
         );
 
         let env = toolchain.env();
@@ -485,6 +704,20 @@ mod tests {
         assert!(parts.contains(&root.join("bin")));
         assert!(parts.contains(&root.join("lib")));
         assert!(parts.contains(&root.join("python")));
+    }
+
+    #[test]
+    fn windows_nextpnr_ice40_command_overrides_pythonhome_and_clears_pythonpath() {
+        let root = PathBuf::from("toolchain");
+        let toolchain = fixture_toolchain(
+            root.clone(),
+            Platform::WindowsX64,
+            vec![Profile::Ice40],
+            None,
+            CxxStatus::Missing {
+                reason: String::new(),
+            },
+        );
 
         let nextpnr_cmd = toolchain.command(Tool::NextpnrIce40);
         assert!(
@@ -500,10 +733,9 @@ mod tests {
     }
 
     #[test]
-    fn linux_libexec_tools_use_bundled_dynamic_linker_without_ld_library_path() {
-        let root =
-            std::env::temp_dir().join(format!("alchitry-ld-linux-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn command_for_executable_wraps_linux_libexec_binaries_with_bundled_ld_linux() {
+        let temp = TempDir::new("ld-wrap");
+        let root = temp.path();
         let ld = root.join("lib/ld-linux-aarch64.so.1");
         let tool = root.join("libexec/iverilog");
         fs::create_dir_all(ld.parent().unwrap()).unwrap();
@@ -511,57 +743,105 @@ mod tests {
         fs::write(&ld, b"elf").unwrap();
         fs::write(&tool, b"elf").unwrap();
 
-        let wrapped = super::command_for_executable(&root, crate::Platform::LinuxArm64, &tool);
+        let wrapped = command_for_executable(root, Platform::LinuxArm64, &tool);
         assert_eq!(wrapped.get_program(), ld.as_os_str());
         let args: Vec<_> = wrapped.get_args().collect();
         assert_eq!(
             args,
             vec![
-                std::ffi::OsStr::new("--inhibit-cache"),
-                std::ffi::OsStr::new("--inhibit-rpath"),
-                std::ffi::OsStr::new(""),
-                std::ffi::OsStr::new("--library-path"),
+                OsStr::new("--inhibit-cache"),
+                OsStr::new("--inhibit-rpath"),
+                OsStr::new(""),
+                OsStr::new("--library-path"),
                 root.join("lib").as_os_str(),
                 tool.as_os_str(),
             ]
         );
 
         let host_bin = root.join("build/Vcounter_tb");
-        let direct = super::command_for_executable(&root, crate::Platform::LinuxArm64, &host_bin);
+        let direct = command_for_executable(root, Platform::LinuxArm64, &host_bin);
         assert_eq!(direct.get_program(), host_bin.as_os_str());
+    }
 
-        let platform = crate::platform::platform_spec(crate::Platform::LinuxArm64).unwrap();
-        let toolchain = Toolchain {
-            installed: Installed {
-                id: "fixture".to_owned(),
-                root: root.clone(),
-                kind: InstallKind::User,
-                release: Release {
-                    id: "fixture".to_owned(),
-                    date: "2026-12-21".to_owned(),
-                    platform: "linux-arm64".to_owned(),
-                    url: String::new(),
-                    sha256: String::new(),
-                    size: 0,
-                },
-                profiles: vec![Profile::Sim],
-                size_bytes: 0,
-                smoke: SmokeReport::default(),
-                installed_at: String::new(),
-            },
-            openxc7: None,
-            cxx: CxxStatus::Missing {
+    #[test]
+    fn linux_env_omits_ld_library_path_when_bundled_ld_linux_exists() {
+        let temp = TempDir::new("ld-env");
+        let root = temp.path();
+        let ld = root.join("lib/ld-linux-aarch64.so.1");
+        fs::create_dir_all(ld.parent().unwrap()).unwrap();
+        fs::write(&ld, b"elf").unwrap();
+
+        let toolchain = fixture_toolchain(
+            root.to_path_buf(),
+            Platform::LinuxArm64,
+            vec![Profile::Sim],
+            None,
+            CxxStatus::Missing {
                 reason: String::new(),
             },
-            platform,
-        };
+        );
         assert!(
             !toolchain
                 .env()
                 .iter()
                 .any(|(key, _)| key == "LD_LIBRARY_PATH")
         );
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn linux_env_sets_ld_library_path_pythonpath_and_cxx_make_vars() {
+        let temp = TempDir::new("env-full");
+        let root = temp.path();
+        fs::create_dir_all(root.join("python")).unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+
+        let cxx = CxxStatus::Available {
+            cxx: PathBuf::from("/usr/bin/g++"),
+            make: PathBuf::from("/usr/bin/make"),
+            version: "g++ 13".to_owned(),
+        };
+        let toolchain = fixture_toolchain(
+            root.to_path_buf(),
+            Platform::LinuxX64,
+            vec![Profile::Sim],
+            None,
+            cxx.clone(),
+        );
+
+        // Without bin/make shim: MAKE points directly to system make, LD_LIBRARY_PATH is present.
+        let env = toolchain.env();
+        let lookup = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        assert!(lookup("LD_LIBRARY_PATH").is_some());
+        assert_eq!(
+            lookup("PYTHONPATH"),
+            Some(root.join("python").into_os_string())
+        );
+        assert_eq!(
+            lookup("CXX"),
+            Some(PathBuf::from("/usr/bin/g++").into_os_string())
+        );
+        assert_eq!(
+            lookup("MAKE"),
+            Some(PathBuf::from("/usr/bin/make").into_os_string())
+        );
+        assert!(lookup("ALCHITRY_MAKE_REAL").is_none());
+
+        // With bin/make shim: MAKE points to shim and ALCHITRY_MAKE_REAL points to system make.
+        fs::write(root.join("bin/make"), "#!/bin/sh\n").unwrap();
+        let env_with_shim = toolchain.env();
+        let lookup_shim = |name: &str| {
+            env_with_shim
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            lookup_shim("MAKE"),
+            Some(root.join("bin/make").into_os_string())
+        );
+        assert_eq!(
+            lookup_shim("ALCHITRY_MAKE_REAL"),
+            Some(PathBuf::from("/usr/bin/make").into_os_string())
+        );
     }
 }

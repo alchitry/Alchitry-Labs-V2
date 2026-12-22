@@ -594,11 +594,14 @@ impl Drop for TempDir {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{SmokeReport, SmokeResult};
+    use crate::{Platform, platform::platform_spec};
 
     #[test]
-    fn skipped_checks_do_not_fail_a_smoke_report() {
-        let report = SmokeReport {
+    fn smoke_report_passed_and_failure_summary_handle_mixed_results() {
+        let skipped_only = SmokeReport {
             checks: vec![SmokeResult {
                 name: "verilator".to_owned(),
                 passed: false,
@@ -606,18 +609,81 @@ mod tests {
                 output: "no compiler".to_owned(),
             }],
         };
+        assert!(skipped_only.passed());
+        assert_eq!(skipped_only.failure_summary(), "");
+
+        let mixed = SmokeReport {
+            checks: vec![
+                SmokeResult {
+                    name: "ok".to_owned(),
+                    passed: true,
+                    skipped: false,
+                    output: "good".to_owned(),
+                },
+                SmokeResult {
+                    name: "skip".to_owned(),
+                    passed: false,
+                    skipped: true,
+                    output: "skipped".to_owned(),
+                },
+                SmokeResult {
+                    name: "first-fail".to_owned(),
+                    passed: false,
+                    skipped: false,
+                    output: "boom".to_owned(),
+                },
+                SmokeResult {
+                    name: "second-fail".to_owned(),
+                    passed: false,
+                    skipped: false,
+                    output: "bang".to_owned(),
+                },
+            ],
+        };
+        assert!(!mixed.passed());
+        assert_eq!(
+            mixed.failure_summary(),
+            "first-fail: boom; second-fail: bang"
+        );
+    }
+
+    #[test]
+    fn smoke_run_with_empty_profiles_records_skipped_check_and_passes() {
+        let spec = platform_spec(Platform::LinuxX64).unwrap();
+        let report = super::run(Path::new("."), &[], &spec).unwrap();
         assert!(report.passed());
+        assert_eq!(report.checks.len(), 1);
+        assert!(report.checks[0].skipped);
     }
 
     #[cfg(unix)]
     #[test]
-    fn process_output_is_captured() {
-        let result = super::run_check(
+    fn run_check_captures_output_feeds_stdin_and_reports_failures() {
+        let ok = super::run_check(
             "stdout",
             std::process::Command::new("printf").arg("ok"),
             None,
         );
-        assert!(result.passed);
-        assert_eq!(result.output, "ok");
+        assert!(ok.passed);
+        assert_eq!(ok.output, "ok");
+
+        let echoed = super::run_check("stdin", &mut std::process::Command::new("cat"), Some(b"hi"));
+        assert!(echoed.passed);
+        assert_eq!(echoed.output, "hi");
+
+        let mut fail_cmd = std::process::Command::new("sh");
+        fail_cmd.args(["-c", "printf 'bad' >&2; exit 3"]);
+        let failed = super::run_check("nonzero", &mut fail_cmd, None);
+        assert!(!failed.passed);
+        assert!(failed.output.contains("exit status"));
+        assert!(failed.output.contains("bad"));
+
+        let spawn_err = super::run_check(
+            "missing",
+            &mut std::process::Command::new("/definitely/missing/binary"),
+            None,
+        );
+        assert!(!spawn_err.passed);
+        assert!(spawn_err.output.contains("could not start process"));
     }
 }

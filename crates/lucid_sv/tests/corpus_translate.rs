@@ -490,8 +490,14 @@ fn component_library_translates_and_reanalyzes_without_errors() {
     assert_sv_reanalyzes_without_errors(generated, &systemverilog, &library_root);
 }
 
-#[test]
-fn every_example_project_translates_and_reanalyzes_without_errors() {
+struct ExampleProjectFiles {
+    library_root: PathBuf,
+    project_root: PathBuf,
+    lucids: Vec<PathBuf>,
+    systemverilog: Vec<PathBuf>,
+}
+
+fn collect_example_projects() -> Vec<ExampleProjectFiles> {
     let library_root =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library");
     let components = library_root.join("components");
@@ -502,7 +508,6 @@ fn every_example_project_translates_and_reanalyzes_without_errors() {
         .filter_map(|path| path.file_name().map(|name| name.to_os_string()))
         .collect();
     let projects_root = library_root.join("projects/Lucid");
-    let icarus = available_icarus();
     let mut projects: Vec<_> = fs::read_dir(&projects_root)
         .unwrap()
         .map(Result::unwrap)
@@ -511,41 +516,81 @@ fn every_example_project_translates_and_reanalyzes_without_errors() {
         .collect();
     projects.sort();
 
-    for project_root in projects {
-        let source_root = project_root.join("source");
-        let mut project_files = Vec::new();
-        collect_sources(&source_root, &mut project_files);
-        let mut lucids = Vec::new();
-        let mut systemverilog = Vec::new();
-        for path in project_files {
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            if component_names.contains(name) {
-                continue;
+    projects
+        .into_iter()
+        .map(|project_root| {
+            let source_root = project_root.join("source");
+            let mut project_files = Vec::new();
+            collect_sources(&source_root, &mut project_files);
+            let mut lucids = Vec::new();
+            let mut systemverilog = Vec::new();
+            for path in project_files {
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                if component_names.contains(name) {
+                    continue;
+                }
+                match path.extension().and_then(|extension| extension.to_str()) {
+                    Some("luc") => lucids.push(path),
+                    Some("v" | "sv") => systemverilog.push(path),
+                    _ => {}
+                }
             }
-            match path.extension().and_then(|extension| extension.to_str()) {
-                Some("luc") => lucids.push(path),
-                Some("v" | "sv") => systemverilog.push(path),
-                _ => {}
+            for path in &component_files {
+                match path.extension().and_then(|extension| extension.to_str()) {
+                    Some("luc") => lucids.push(path.clone()),
+                    Some("v" | "sv") => systemverilog.push(path.clone()),
+                    _ => {}
+                }
             }
-        }
-        for path in &component_files {
-            match path.extension().and_then(|extension| extension.to_str()) {
-                Some("luc") => lucids.push(path.clone()),
-                Some("v" | "sv") => systemverilog.push(path.clone()),
-                _ => {}
+            lucids.sort();
+            systemverilog.sort();
+            ExampleProjectFiles {
+                library_root: library_root.clone(),
+                project_root,
+                lucids,
+                systemverilog,
             }
-        }
-        lucids.sort();
-        systemverilog.sort();
-        let external_modules = interface_modules(&systemverilog, &library_root);
-        let corpus = project_sources(&lucids, &external_modules, Some("alchitry_top".to_owned()));
-        let generated = generated_sources(&corpus.translation);
-        assert_slang_compiles(&project_root, &generated, &systemverilog, &library_root);
-        let sv = assert_sv_reanalyzes_without_errors(generated, &systemverilog, &library_root);
-        assert_elaborated_parity(&corpus, &sv);
+        })
+        .collect()
+}
 
+#[test]
+fn example_projects_translate_with_elaborated_parity() {
+    for example in collect_example_projects() {
+        let external_modules = interface_modules(&example.systemverilog, &example.library_root);
+        let corpus = project_sources(
+            &example.lucids,
+            &external_modules,
+            Some("alchitry_top".to_owned()),
+        );
+        let generated = generated_sources(&corpus.translation);
+        assert_slang_compiles(
+            &example.project_root,
+            &generated,
+            &example.systemverilog,
+            &example.library_root,
+        );
+        let sv = assert_sv_reanalyzes_without_errors(
+            generated,
+            &example.systemverilog,
+            &example.library_root,
+        );
+        assert_elaborated_parity(&corpus, &sv);
+    }
+}
+
+#[test]
+fn example_projects_translate_for_simulation_and_compile_with_icarus() {
+    let icarus = available_icarus();
+    for example in collect_example_projects() {
+        let external_modules = interface_modules(&example.systemverilog, &example.library_root);
+        let corpus = project_sources(
+            &example.lucids,
+            &external_modules,
+            Some("alchitry_top".to_owned()),
+        );
         let simulation = lucid_sv::translate_with(
             &corpus.db,
             corpus.project,
@@ -561,14 +606,18 @@ fn every_example_project_translates_and_reanalyzes_without_errors() {
             "simulation translator errors: {errors:#?}"
         );
         let generated = generated_sources(&simulation);
-        assert_sv_reanalyzes_without_errors(generated.clone(), &systemverilog, &library_root);
+        assert_sv_reanalyzes_without_errors(
+            generated.clone(),
+            &example.systemverilog,
+            &example.library_root,
+        );
         if let Some(toolchain) = &icarus {
             assert_icarus_compiles(
-                &project_root,
+                &example.project_root,
                 &generated,
-                &systemverilog,
-                &lucids,
-                &library_root,
+                &example.systemverilog,
+                &example.lucids,
+                &example.library_root,
                 toolchain,
             );
         }

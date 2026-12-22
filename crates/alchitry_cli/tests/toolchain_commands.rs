@@ -108,10 +108,52 @@ fn remove_deletes_active_and_last_installs() {
     let removed_last = alchitry(&store, &["remove", "old"]);
     assert!(removed_last.status.success(), "{}", stderr(&removed_last));
     assert!(!store.join("old").exists());
+    let _ = fs::remove_dir_all(store);
+}
 
-    let missing = alchitry(&store, &["use", "old"]);
+#[test]
+fn use_missing_install_exits_with_error() {
+    let store = temp_store("use-missing");
+    let missing = alchitry(&store, &["use", "nonexistent"]);
     assert_eq!(missing.status.code(), Some(2));
     assert!(stderr(&missing).contains("not installed"));
+    let _ = fs::remove_dir_all(store);
+}
+
+#[test]
+fn status_json_on_empty_store_and_ty_status_succeed() {
+    let store = temp_store("empty-status");
+    let status = alchitry(&store, &["status", "--json"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(report["platform"].as_str().is_some_and(|s| !s.is_empty()));
+    let user_installs: Vec<_> = report["installs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|install| install["kind"] == "user")
+        .collect();
+    assert!(user_installs.is_empty());
+
+    let ty = alchitry(&store, &["ty", "status"]);
+    assert!(ty.status.success(), "{}", stderr(&ty));
+    let ty_out = stdout(&ty);
+    assert!(
+        ty_out.contains("ty found at") || ty_out.contains("ty is not installed"),
+        "{ty_out}"
+    );
+    let _ = fs::remove_dir_all(store);
+}
+
+#[test]
+fn remove_missing_arg_or_unknown_id_exits_with_error() {
+    let store = temp_store("remove-errors");
+    let missing_arg = alchitry(&store, &["remove"]);
+    assert_eq!(missing_arg.status.code(), Some(2));
+    assert!(stderr(&missing_arg).contains("usage: alchitry toolchain"));
+
+    let unknown = alchitry(&store, &["remove", "does-not-exist"]);
+    assert_eq!(unknown.status.code(), Some(2));
     let _ = fs::remove_dir_all(store);
 }
 

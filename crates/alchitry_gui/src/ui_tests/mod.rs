@@ -10,6 +10,7 @@ mod project_creation;
 mod project_panel;
 mod register_interface;
 mod scrolling_and_minimap;
+mod serial_terminal;
 mod settings;
 mod shell_chrome;
 mod shortcuts;

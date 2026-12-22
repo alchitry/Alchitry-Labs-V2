@@ -294,7 +294,23 @@ mod tests {
     }
 
     #[test]
-    fn converts_diagnostics_and_hovers() {
+    fn from_lsp_range_rejects_inverted_and_out_of_bounds_positions() {
+        let index = LineIndex::new("hello\nworld");
+        let inverted = lsp_types::Range::new(
+            lsp_types::Position::new(1, 2),
+            lsp_types::Position::new(0, 1),
+        );
+        assert_eq!(from_lsp_range(&index, inverted), None);
+
+        let oob = lsp_types::Range::new(
+            lsp_types::Position::new(5, 0),
+            lsp_types::Position::new(5, 1),
+        );
+        assert_eq!(from_lsp_range(&index, oob), None);
+    }
+
+    #[test]
+    fn converts_diagnostics_with_notes_and_related_information() {
         let text = "module top () {\r\n    sig count\r\n}\r\n";
         let index = LineIndex::new(text);
         let start = TextSize::from(text.find("count").unwrap() as u32);
@@ -340,6 +356,66 @@ mod tests {
         }];
         let with_related = to_lsp_diagnostic_with_related(&index, &diagnostic, related.clone());
         assert_eq!(with_related.related_information, Some(related));
+    }
+
+    #[test]
+    fn converts_diagnostics_across_all_severities_origins_and_empty_notes() {
+        let index = LineIndex::new("sig x");
+        let range = TextRange::new(TextSize::from(0), TextSize::from(3));
+
+        let severities = [
+            (Severity::Error, lsp_types::DiagnosticSeverity::ERROR),
+            (Severity::Warning, lsp_types::DiagnosticSeverity::WARNING),
+            (Severity::Info, lsp_types::DiagnosticSeverity::INFORMATION),
+        ];
+        for (severity, expected) in severities {
+            let diag = Diagnostic {
+                severity,
+                code: "E0001",
+                message: "plain message".to_owned(),
+                file: FileId(0),
+                range,
+                labels: Vec::new(),
+                notes: Vec::new(),
+                origin: Origin::Project,
+            };
+            let converted = to_lsp_diagnostic(&index, &diag);
+            assert_eq!(converted.severity, Some(expected));
+            assert_eq!(converted.message, "plain message");
+        }
+
+        let origins = [
+            (Origin::LucidSyntax, "Lucid syntax"),
+            (Origin::LucidSemantic, "Lucid semantic"),
+            (Origin::SystemVerilog, "SystemVerilog"),
+            (Origin::Constraint, "Constraint"),
+            (Origin::Project, "Alchitry Project"),
+            (Origin::Translator, "Lucid translator"),
+        ];
+        for (origin, expected_source) in origins {
+            let diag = Diagnostic {
+                severity: Severity::Error,
+                code: "X",
+                message: "m".to_owned(),
+                file: FileId(0),
+                range,
+                labels: Vec::new(),
+                notes: Vec::new(),
+                origin,
+            };
+            assert_eq!(
+                to_lsp_diagnostic(&index, &diag).source.as_deref(),
+                Some(expected_source)
+            );
+        }
+    }
+
+    #[test]
+    fn converts_declaration_hover_to_markdown_code_fence() {
+        let text = "module top () {\r\n    sig count\r\n}\r\n";
+        let index = LineIndex::new(text);
+        let start = TextSize::from(text.find("count").unwrap() as u32);
+        let range = TextRange::new(start, start + TextSize::from("count".len() as u32));
 
         let hover = WorkspaceHover {
             range,
@@ -347,75 +423,100 @@ mod tests {
             declaration: Some(HoverDeclaration {
                 line: "sig count".to_owned(),
                 language: Language::Lucid,
-                detail: None,
+                detail: Some("detail with _underscores_ & <tags>".to_owned()),
             }),
         };
         let lsp_hover = to_lsp_hover(&index, &hover);
-        assert_eq!(lsp_hover.range, Some(lsp_diag.range));
+        assert_eq!(
+            lsp_hover.range,
+            Some(lsp_types::Range::new(
+                lsp_types::Position::new(1, 8),
+                lsp_types::Position::new(1, 13),
+            ))
+        );
         assert_eq!(
             lsp_hover.contents,
             lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
                 kind: lsp_types::MarkupKind::Markdown,
-                value: "```lucid\nsig count\n```".to_owned(),
+                value: "```lucid\nsig count\n```\n\ndetail with \\_underscores\\_ & \\<tags\\>"
+                    .to_owned(),
             })
         );
     }
 
     #[test]
-    fn hover_prioritizes_highest_severity_diagnostic_and_formats_markdown() {
-        use alchitry_project::{FileRole, Workspace};
-        use lsp_types::{HoverContents, MarkupKind};
+    fn to_lsp_hover_selects_fence_for_all_languages() {
+        use alchitry_constraints::ConstraintFormat;
 
-        let text = "module top (input clk, output led) {\n    sig err_sig[4]\n    always {\n        err_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
-        let mut workspace = Workspace::new();
-        let file = workspace
-            .upsert_file("top.luc", text, FileRole::Source)
-            .unwrap();
-        let err_offset = TextSize::from(text.rfind("err_sig =").unwrap() as u32 + 2);
-        let hover = workspace
-            .hover(file, err_offset)
-            .expect("diagnostic hover on err_sig");
-        assert!(hover.declaration.is_none());
-        assert!(hover.text.starts_with("error: "), "{}", hover.text);
-        let lsp_hover = to_lsp_hover(&LineIndex::new(text), &hover);
-        match lsp_hover.contents {
-            HoverContents::Markup(markup) => {
-                assert_eq!(markup.kind, MarkupKind::Markdown);
-                assert!(markup.value.starts_with("**Error:** "));
-                assert!(markup.value.contains("err\\_sig"));
-            }
-            other => panic!("expected markdown diagnostic hover, got {other:?}"),
+        let index = LineIndex::new("x");
+        let range = TextRange::new(TextSize::from(0), TextSize::from(1));
+        let cases = [
+            (Language::Lucid, "lucid"),
+            (Language::SystemVerilog, "systemverilog"),
+            (Language::SystemVerilogHeader, "systemverilog"),
+            (Language::Acf, "acf"),
+            (Language::NativeConstraint(ConstraintFormat::Acf), "acf"),
+            (Language::NativeConstraint(ConstraintFormat::Xdc), "xdc"),
+            (Language::NativeConstraint(ConstraintFormat::Pcf), "pcf"),
+            (Language::NativeConstraint(ConstraintFormat::Sdc), "sdc"),
+            (Language::Python, "python"),
+            (Language::Alp, "text"),
+            (Language::Xci, "text"),
+        ];
+        for (language, expected_fence) in cases {
+            let hover = WorkspaceHover {
+                range,
+                text: String::new(),
+                declaration: Some(HoverDeclaration {
+                    line: "item".to_owned(),
+                    language,
+                    detail: None,
+                }),
+            };
+            let lsp_hover = to_lsp_hover(&index, &hover);
+            assert_eq!(
+                lsp_hover.contents,
+                lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                    kind: lsp_types::MarkupKind::Markdown,
+                    value: format!("```{expected_fence}\nitem\n```"),
+                }),
+                "language={language:?}"
+            );
         }
     }
 
     #[test]
-    fn struct_member_hover_formats_without_width_detail() {
-        use alchitry_project::{FileRole, Workspace};
-        use lsp_types::{HoverContents, MarkupKind};
+    fn formats_diagnostic_and_plain_hover_markdown_with_escaping() {
+        use lsp_types::{HoverContents, MarkupContent, MarkupKind};
 
-        let globals = "global Types {\n    struct packet {\n        data[8]\n    }\n}\n";
-        let top = "module top (\n    input in_pkt<Types.packet>,\n    output out_data[8]\n) {\n    always {\n        out_data = in_pkt.data\n    }\n}\n";
-        let mut workspace = Workspace::new();
-        workspace
-            .upsert_file("globals.luc", globals, FileRole::Source)
-            .unwrap();
-        let top_file = workspace
-            .upsert_file("top.luc", top, FileRole::Source)
-            .unwrap();
-        let offset = TextSize::from(top.find("in_pkt.data").unwrap() as u32 + 7);
-        let hover = workspace
-            .hover(top_file, offset)
-            .expect("hover on struct member");
-
-        let lsp_hover = to_lsp_hover(&LineIndex::new(top), &hover);
-        match lsp_hover.contents {
-            HoverContents::Markup(markup) => {
-                assert_eq!(markup.kind, MarkupKind::Markdown);
-                assert!(markup.value.contains("struct Types.packet"));
-                assert!(markup.value.contains("data[8]"));
-                assert!(!markup.value.contains("Width:"));
-            }
-            other => panic!("expected markdown hover, got {other:?}"),
+        let index = LineIndex::new("err_sig");
+        let range = TextRange::new(TextSize::from(0), TextSize::from(7));
+        let cases = [
+            (
+                "error: signal `err_sig` driven twice",
+                "**Error:** signal \\`err\\_sig\\` driven twice",
+            ),
+            (
+                "warning: unused *sig* [0]",
+                "**Warning:** unused \\*sig\\* \\[0\\]",
+            ),
+            ("info: inferred <8> bits", "**Info:** inferred \\<8\\> bits"),
+            ("plain text with a_b\\c", "plain text with a\\_b\\\\c"),
+        ];
+        for (raw, expected) in cases {
+            let hover = WorkspaceHover {
+                range,
+                text: raw.to_owned(),
+                declaration: None,
+            };
+            assert_eq!(
+                to_lsp_hover(&index, &hover).contents,
+                HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: expected.to_owned(),
+                }),
+                "raw={raw:?}"
+            );
         }
     }
 }

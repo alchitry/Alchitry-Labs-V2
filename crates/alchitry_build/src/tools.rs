@@ -313,76 +313,216 @@ fn home_dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        icecube_synpwrap_exe_name, icecube_synpwrap_rel_dir, resolve_icecube_license,
-        resolve_icecube_paths, resolve_vivado_executable, vivado_executable_name,
+    use std::{
+        ffi::OsStr,
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+        time::SystemTime,
     };
-    use crate::BuildError;
+
+    use alchitry_boards::Board;
+
+    use super::{
+        IceCubePaths, icecube_synpwrap_exe_name, icecube_synpwrap_rel_dir,
+        icecube_synthesis_command, resolve_icecube_license, resolve_icecube_paths,
+        resolve_vivado_executable, vivado_command, vivado_executable_name,
+    };
+    use crate::{BuildError, PreparedBuild};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-tools-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed_icecube_root(root: &Path) -> PathBuf {
+        let synpwrap = root
+            .join(icecube_synpwrap_rel_dir())
+            .join(icecube_synpwrap_exe_name());
+        fs::create_dir_all(synpwrap.parent().unwrap()).unwrap();
+        fs::write(&synpwrap, "").unwrap();
+        fs::create_dir_all(root.join("synpbase")).unwrap();
+        synpwrap
+    }
 
     #[test]
-    fn resolves_vivado_from_install_parent_and_reports_missing_explicit_path() {
-        let root =
-            std::env::temp_dir().join(format!("build-vivado-resolve-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let exe_path = root
+    fn resolves_vivado_from_direct_file_parent_dirs_and_newest_version() {
+        let temp = TempDir::new("vivado-resolve");
+        let root = temp.path();
+        let older = root
+            .join("2024.1")
+            .join("Vivado")
+            .join("bin")
+            .join(vivado_executable_name());
+        let newer = root
             .join("2025.2")
             .join("Vivado")
             .join("bin")
             .join(vivado_executable_name());
-        std::fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
-        std::fs::write(&exe_path, "").unwrap();
+        for exe in [&older, &newer] {
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(exe, "").unwrap();
+        }
 
+        // Direct executable file.
+        assert_eq!(resolve_vivado_executable(Some(&older)).unwrap(), older);
+        // Vivado dir, version dir, and parent dir (selects newest version).
         assert_eq!(
             resolve_vivado_executable(Some(&root.join("2025.2").join("Vivado"))).unwrap(),
-            exe_path
+            newer
         );
         assert_eq!(
             resolve_vivado_executable(Some(&root.join("2025.2"))).unwrap(),
-            exe_path
+            newer
         );
-        assert_eq!(resolve_vivado_executable(Some(&root)).unwrap(), exe_path);
+        assert_eq!(resolve_vivado_executable(Some(root)).unwrap(), newer);
 
         let missing = root.join("missing");
         let error = resolve_vivado_executable(Some(&missing)).unwrap_err();
         assert!(matches!(error, BuildError::MissingTool { .. }));
         assert!(error.to_string().contains("Vivado"));
 
-        std::fs::remove_dir_all(root).unwrap();
+        // Empty explicit path behaves like None (does not error with "not found under ``").
+        if let Err(err) = resolve_vivado_executable(Some(Path::new(""))) {
+            assert!(err.to_string().contains("not configured"), "{err}");
+        }
     }
 
     #[test]
-    fn resolves_icecube_layout_and_license_and_reports_missing_explicit_path() {
-        let root =
-            std::env::temp_dir().join(format!("build-icecube-resolve-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let synpwrap = root
-            .join(icecube_synpwrap_rel_dir())
-            .join(icecube_synpwrap_exe_name());
-        std::fs::create_dir_all(synpwrap.parent().unwrap()).unwrap();
-        std::fs::write(&synpwrap, "").unwrap();
-        std::fs::create_dir_all(root.join("synpbase")).unwrap();
-        let license = root.join("license.dat");
-        std::fs::write(&license, "FEATURE").unwrap();
+    fn resolve_icecube_paths_validates_layout_and_reports_missing_path() {
+        let temp = TempDir::new("icecube-paths");
+        let root = temp.path();
+        let synpwrap = seed_icecube_root(root);
 
-        let paths = resolve_icecube_paths(Some(&root)).unwrap();
+        let paths = resolve_icecube_paths(Some(root)).unwrap();
         assert_eq!(paths.synpwrap, synpwrap);
         assert_eq!(paths.synplify_path, root.join("synpbase"));
         assert_eq!(paths.sbt_dir, root.join("sbt_backend"));
-        assert_eq!(
-            resolve_icecube_license(Some(&license)).unwrap(),
-            Some(license.clone())
-        );
+
+        // Passing a nested file walks up parents to find the iCEcube2 root.
+        let walked = resolve_icecube_paths(Some(&synpwrap)).unwrap();
+        assert_eq!(walked, paths);
+
+        // Incomplete tree (missing synpbase) is rejected.
+        let incomplete = TempDir::new("icecube-incomplete");
+        let bad_synpwrap = incomplete
+            .path()
+            .join(icecube_synpwrap_rel_dir())
+            .join(icecube_synpwrap_exe_name());
+        fs::create_dir_all(bad_synpwrap.parent().unwrap()).unwrap();
+        fs::write(&bad_synpwrap, "").unwrap();
+        assert!(matches!(
+            resolve_icecube_paths(Some(incomplete.path())),
+            Err(BuildError::MissingTool { .. })
+        ));
 
         let missing_dir = root.join("missing");
         assert!(matches!(
             resolve_icecube_paths(Some(&missing_dir)),
             Err(BuildError::MissingTool { .. })
         ));
+    }
+
+    #[test]
+    fn resolve_icecube_license_accepts_existing_file_and_reports_missing_file() {
+        let temp = TempDir::new("icecube-lic");
+        let license = temp.path().join("license.dat");
+        fs::write(&license, "FEATURE").unwrap();
+
+        assert_eq!(
+            resolve_icecube_license(Some(&license)).unwrap(),
+            Some(license)
+        );
         assert!(matches!(
-            resolve_icecube_license(Some(&missing_dir.join("missing.dat"))),
+            resolve_icecube_license(Some(&temp.path().join("missing.dat"))),
             Err(BuildError::MissingTool { .. })
         ));
+    }
 
-        std::fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn vivado_and_icecube_synthesis_commands_configure_args_cwd_and_env() {
+        let prepared = PreparedBuild {
+            directory: PathBuf::from("/proj/build"),
+            source_directory: PathBuf::from("/proj/build/source"),
+            constraint_directory: PathBuf::from("/proj/build/constraint"),
+            board: Board::Au,
+            top: "top".to_owned(),
+            sv_top: "top".to_owned(),
+            script: PathBuf::from("/proj/build/project.tcl"),
+            translation: lucid_sv::Translation {
+                files: Vec::new(),
+                name_map: lucid_sv::NameMap::default(),
+                diagnostics: Vec::new(),
+            },
+            started_at: SystemTime::UNIX_EPOCH,
+        };
+
+        let vivado = vivado_command(Path::new("/opt/vivado"), &prepared);
+        assert_eq!(vivado.get_program(), OsStr::new("/opt/vivado"));
+        assert_eq!(vivado.get_current_dir(), Some(Path::new("/proj/build")));
+        let v_args: Vec<_> = vivado.get_args().collect();
+        assert_eq!(
+            v_args,
+            vec![
+                OsStr::new("-nojournal"),
+                OsStr::new("-nolog"),
+                OsStr::new("-mode"),
+                OsStr::new("batch"),
+                OsStr::new("-source"),
+                OsStr::new("/proj/build/project.tcl"),
+            ]
+        );
+
+        let paths = IceCubePaths {
+            root: PathBuf::from("/opt/icecube"),
+            synpwrap: PathBuf::from("/opt/icecube/sbt_backend/bin/linux/opt/synpwrap/synpwrap"),
+            synpwrap_dir: PathBuf::from("/opt/icecube/sbt_backend/bin/linux/opt/synpwrap"),
+            synplify_path: PathBuf::from("/opt/icecube/synpbase"),
+            sbt_dir: PathBuf::from("/opt/icecube/sbt_backend"),
+        };
+        let lic = Path::new("/opt/icecube/license.dat");
+        let synth = icecube_synthesis_command(&paths, Some(lic), &prepared).unwrap();
+        assert_eq!(synth.get_program(), paths.synpwrap.as_os_str());
+        assert_eq!(synth.get_current_dir(), Some(Path::new("/proj/build")));
+        let s_args: Vec<_> = synth.get_args().collect();
+        assert_eq!(
+            s_args,
+            vec![OsStr::new("-prj"), OsStr::new("/proj/build/project.tcl")]
+        );
+        let envs: Vec<_> = synth.get_envs().collect();
+        assert!(envs.contains(&(
+            OsStr::new("SYNPLIFY_PATH"),
+            Some(paths.synplify_path.as_os_str())
+        )));
+        assert!(envs.contains(&(OsStr::new("SBT_DIR"), Some(paths.sbt_dir.as_os_str()))));
+        assert!(envs.contains(&(OsStr::new("LM_LICENSE_FILE"), Some(lic.as_os_str()))));
+        #[cfg(not(windows))]
+        assert!(envs.iter().any(|(k, v)| {
+            *k == "LD_LIBRARY_PATH"
+                && v.is_some_and(|val| {
+                    std::env::split_paths(val).any(|entry| entry == paths.synpwrap_dir)
+                })
+        }));
     }
 }

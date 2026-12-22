@@ -2,14 +2,14 @@ use std::path::PathBuf;
 
 use alchitry_project::{Language, NewFileKind, create_project_file};
 use gpui_kit::{
-    AppContext, Axis, Focusable, Keystroke, TestAppContext, VisualTestContext,
+    AppContext, Axis, Focusable, Keystroke, MouseButton, TestAppContext, VisualTestContext,
     base::Placement,
     component::{
         ActiveTheme,
         dock::{BasePanel, DockPlacement, InsertTarget, Panel, PanelId},
     },
     px,
-    test::{TestQueryExt, TestWindowExt},
+    test::{TestEventExt, TestQueryExt, TestWindowExt},
 };
 
 use crate::{
@@ -17,7 +17,9 @@ use crate::{
     workspace::SplitEditorRight,
 };
 
-use super::support::{has_split_axis, open_project_for_ui_test, project, workspace};
+use super::support::{
+    has_split_axis, open_project_for_ui_test, project, tab_group_panels, workspace,
+};
 
 fn saved_tab_groups(pane: &SavedPane) -> Vec<Vec<PathBuf>> {
     match pane {
@@ -742,4 +744,126 @@ fn dock_tabs_scale_with_theme_font_size(cx: &mut TestAppContext) {
         "expected 36px tab at a 16px theme font, got {:?}",
         tab.size.height
     );
+}
+
+#[gpui_kit::test]
+fn editor_tabs_switch_on_click_and_reorder_by_drag(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let (first_file, second_file, first_panel_id, second_panel_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx);
+            });
+            let files: Vec<_> = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .filter(|document| document.language == Language::Lucid && !document.read_only)
+                .map(|document| document.id)
+                .take(2)
+                .collect();
+            assert_eq!(files.len(), 2);
+            let (first_file, second_file) = (files[0], files[1]);
+            shell.update(cx, |shell, cx| {
+                shell.open_file(first_file, window, cx).unwrap();
+                shell.open_file(second_file, window, cx).unwrap();
+            });
+            window.render_frame(cx);
+
+            let first_panel_id = shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == first_file)
+                .map(|entry| PanelId::from(entry.panel.entity_id()))
+                .unwrap();
+            let second_panel_id = shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == second_file)
+                .map(|entry| PanelId::from(entry.panel.entity_id()))
+                .unwrap();
+            let group_panels = tab_group_panels(
+                shell
+                    .read(cx)
+                    .dock_area
+                    .read(cx)
+                    .layout(DockPlacement::Center)
+                    .unwrap()
+                    .root(),
+                first_panel_id,
+            )
+            .unwrap();
+            assert_eq!(group_panels, vec![first_panel_id, second_panel_id]);
+            assert_eq!(
+                *shell.read(cx).shared.active_file.borrow(),
+                Some(second_file)
+            );
+
+            window.click(format!("editor-tab-{}", first_file.0), cx);
+            (first_file, second_file, first_panel_id, second_panel_id)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(first_file)
+        );
+        window.click(format!("editor-tab-{}", second_file.0), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(second_file)
+        );
+        window.render_frame(cx);
+        let first_bounds = window.find(format!("editor-tab-{}", first_file.0)).bounds();
+        let second_bounds = window
+            .find(format!("editor-tab-{}", second_file.0))
+            .bounds();
+        let from = second_bounds.center();
+        let to = first_bounds.center();
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(
+            gpui_kit::point(from.x - px(10.), from.y),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, _window, cx| {
+        let group_panels = tab_group_panels(
+            shell
+                .read(cx)
+                .dock_area
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .unwrap()
+                .root(),
+            first_panel_id,
+        )
+        .unwrap();
+        assert_eq!(group_panels, vec![second_panel_id, first_panel_id]);
+    })
+    .unwrap();
 }

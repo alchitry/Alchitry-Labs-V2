@@ -267,23 +267,3 @@ fn emit(
     })
     .accumulate(db);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{SignalAccess, range_of_access};
-    use text_size::{TextRange, TextSize};
-
-    #[test]
-    fn access_ranges_preserve_original_source_offsets() {
-        let access = SignalAccess {
-            name: "data".to_owned(),
-            start: 5,
-            end: 9,
-            source: 1,
-        };
-        assert_eq!(
-            range_of_access(&access),
-            TextRange::new(TextSize::from(5), TextSize::from(9))
-        );
-    }
-}

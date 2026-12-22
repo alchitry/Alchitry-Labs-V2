@@ -260,13 +260,16 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     Ok(if summary.success() { 0 } else { 1 })
 }
 
-fn print_summary(summary: &RunSummary) {
+fn format_summary(summary: &RunSummary) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
     let mut by_file = BTreeMap::<PathBuf, Vec<&TestReport>>::new();
     for report in &summary.reports {
         by_file.entry(report.file.clone()).or_default().push(report);
     }
     for (file, file_reports) in &by_file {
-        println!("{}", file.display());
+        let _ = writeln!(out, "{}", file.display());
         for report in file_reports {
             let status = match report.status {
                 TestStatus::Passed => "PASSED",
@@ -275,7 +278,8 @@ fn print_summary(summary: &RunSummary) {
                 TestStatus::Skipped => "SKIPPED",
                 TestStatus::ExpectedFailure => "XFAIL",
             };
-            println!(
+            let _ = writeln!(
+                out,
                 "  {status:<7} {} ({} ms, {} ps)",
                 report.name, report.wall_ms, report.sim_time_ps
             );
@@ -288,28 +292,116 @@ fn print_summary(summary: &RunSummary) {
         .filter(|report| matches!(report.status, TestStatus::Failed | TestStatus::Errored))
         .collect();
     if !failures.is_empty() {
-        println!("\nFailures:");
+        let _ = writeln!(out, "\nFailures:");
         for report in failures {
-            println!("--- {}::{} ---", report.file.display(), report.name);
+            let _ = writeln!(out, "--- {}::{} ---", report.file.display(), report.name);
             if let Some((path, line)) = &report.location {
-                println!("at {}:{line}", path.display());
+                let _ = writeln!(out, "at {}:{line}", path.display());
             }
             if let Some(message) = &report.message {
-                println!("{message}");
+                let _ = writeln!(out, "{message}");
             }
             if let Some(traceback) = &report.traceback {
-                println!("{traceback}");
+                let _ = writeln!(out, "{traceback}");
             } else if !report.output.is_empty() {
-                println!("{}", report.output);
+                let _ = writeln!(out, "{}", report.output);
             }
             if let Some(waveform) = &report.waveform {
-                println!("waveform: {}", waveform.display());
+                let _ = writeln!(out, "waveform: {}", waveform.display());
             }
         }
     }
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n{} passed, {} failed, {} errored, {} skipped",
         summary.passed, summary.failed, summary.errored, summary.skipped
     );
+    out
+}
+
+fn print_summary(summary: &RunSummary) {
+    print!("{}", format_summary(summary));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use alchitry_sim::{RunSummary, TestReport, TestStatus};
+
+    use super::{format_summary, parse_trace};
+    use alchitry_sim::Trace;
+
+    fn report(name: &str, status: TestStatus) -> TestReport {
+        TestReport {
+            name: name.to_owned(),
+            file: PathBuf::from("tests/test_demo.py"),
+            kind: alchitry_sim::TestKind::Python,
+            status,
+            sim_time_ps: 1000,
+            wall_ms: 12,
+            message: None,
+            traceback: None,
+            location: None,
+            waveform: None,
+            output: String::new(),
+            target_module: None,
+            ports: Vec::new(),
+            name_map: None,
+        }
+    }
+
+    #[test]
+    fn parse_trace_handles_case_insensitivity_and_invalid_values() {
+        assert_eq!(parse_trace("FST").unwrap(), Trace::Fst);
+        assert_eq!(parse_trace("vcd").unwrap(), Trace::Vcd);
+        assert_eq!(parse_trace("None").unwrap(), Trace::None);
+        assert!(parse_trace("ghw").is_err());
+    }
+
+    #[test]
+    fn format_summary_renders_all_statuses_and_failure_details() {
+        let mut failed = report("test_fail", TestStatus::Failed);
+        failed.location = Some((PathBuf::from("tests/test_demo.py"), 42));
+        failed.message = Some("assertion boom".to_owned());
+        failed.traceback = Some("Traceback:\n  assert False".to_owned());
+        failed.waveform = Some(PathBuf::from("sim_out/test_fail.fst"));
+
+        let mut errored = report("test_err", TestStatus::Errored);
+        errored.output = "compile failed on line 3".to_owned();
+
+        let summary = RunSummary::from_reports(vec![
+            report("test_ok", TestStatus::Passed),
+            report("test_skip", TestStatus::Skipped),
+            report("test_xfail", TestStatus::ExpectedFailure),
+            failed,
+            errored,
+        ]);
+
+        let text = format_summary(&summary);
+        assert!(text.contains("PASSED  test_ok (12 ms, 1000 ps)"), "{text}");
+        assert!(text.contains("SKIPPED test_skip"), "{text}");
+        assert!(text.contains("XFAIL   test_xfail"), "{text}");
+        assert!(text.contains("FAILED  test_fail"), "{text}");
+        assert!(text.contains("ERROR   test_err"), "{text}");
+        assert!(text.contains("Failures:"), "{text}");
+        assert!(text.contains("at tests/test_demo.py:42"), "{text}");
+        assert!(text.contains("assertion boom"), "{text}");
+        assert!(text.contains("Traceback:\n  assert False"), "{text}");
+        assert!(text.contains("waveform: sim_out/test_fail.fst"), "{text}");
+        assert!(text.contains("compile failed on line 3"), "{text}");
+        assert!(
+            text.contains("2 passed, 1 failed, 1 errored, 1 skipped"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn format_summary_omits_failures_section_when_all_pass() {
+        let summary = RunSummary::from_reports(vec![report("test_ok", TestStatus::Passed)]);
+        let text = format_summary(&summary);
+        assert!(!text.contains("Failures:"), "{text}");
+        assert!(text.contains("1 passed, 0 failed, 0 errored, 0 skipped"));
+    }
 }

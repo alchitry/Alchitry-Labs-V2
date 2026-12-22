@@ -148,11 +148,11 @@ pub fn read_registers(device: &mut dyn SerialDevice, start: u32, end: u32) -> Re
 mod tests {
     use std::collections::HashMap;
 
-    use crate::{Result as InterfaceResult, SerialDevice};
+    use crate::{InterfaceError, Result as InterfaceResult, SerialDevice};
 
     use super::{
         MAX_BURST_COUNT, chunk_range, encode_burst_read_request, encode_read_request,
-        encode_write_request, group_contiguous_ranges, read_register, read_registers,
+        encode_write_request, group_contiguous_ranges, read_register, read_registers, write_all,
         write_register,
     };
 
@@ -160,6 +160,10 @@ mod tests {
         registers: HashMap<u32, i32>,
         rx_queue: Vec<u8>,
         tx_log: Vec<Vec<u8>>,
+        flush_count: usize,
+        max_read_len: Option<usize>,
+        max_write_chunk: Option<usize>,
+        stall_writes: bool,
     }
 
     impl MockRegisterDevice {
@@ -168,6 +172,10 @@ mod tests {
                 registers: registers.into_iter().collect(),
                 rx_queue: Vec::new(),
                 tx_log: Vec::new(),
+                flush_count: 0,
+                max_read_len: None,
+                max_write_chunk: None,
+                stall_writes: false,
             }
         }
     }
@@ -186,6 +194,14 @@ mod tests {
         }
 
         fn write_data(&mut self, data: &[u8]) -> InterfaceResult<usize> {
+            if self.stall_writes {
+                return Ok(0);
+            }
+            if let Some(chunk) = self.max_write_chunk {
+                let n = data.len().min(chunk);
+                self.tx_log.push(data[..n].to_vec());
+                return Ok(n);
+            }
             self.tx_log.push(data.to_vec());
             let cmd = data[0];
             let is_write = (cmd & 0x80) != 0;
@@ -210,7 +226,10 @@ mod tests {
         }
 
         fn read_data_with_timeout(&mut self, data: &mut [u8]) -> InterfaceResult<usize> {
-            let n = data.len().min(self.rx_queue.len());
+            let cap = self
+                .max_read_len
+                .map_or(data.len(), |limit| data.len().min(limit));
+            let n = cap.min(self.rx_queue.len());
             data[..n].copy_from_slice(&self.rx_queue[..n]);
             self.rx_queue.drain(..n);
             Ok(n)
@@ -221,6 +240,7 @@ mod tests {
         }
 
         fn flush_read_buffer(&mut self) -> InterfaceResult<()> {
+            self.flush_count += 1;
             self.rx_queue.clear();
             Ok(())
         }
@@ -228,10 +248,13 @@ mod tests {
 
     #[test]
     fn groups_and_chunks_ranges_safely() {
+        assert!(group_contiguous_ranges(&[]).is_empty());
         assert_eq!(
             group_contiguous_ranges(&[5, 2, 0, 1, 2, 6, u32::MAX]),
             vec![(0, 2), (5, 6), (u32::MAX, u32::MAX)]
         );
+        assert!(chunk_range(10, 5, MAX_BURST_COUNT).is_empty());
+        assert_eq!(chunk_range(4, 4, 1), vec![(4, 1)]);
         assert_eq!(
             chunk_range(0, 129, MAX_BURST_COUNT),
             vec![(0, 64), (64, 64), (128, 2)]
@@ -240,6 +263,12 @@ mod tests {
             chunk_range(u32::MAX - 1, u32::MAX, MAX_BURST_COUNT),
             vec![(u32::MAX - 1, 2)]
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "max_len must be positive")]
+    fn chunk_range_panics_on_zero_max_len() {
+        let _ = chunk_range(0, 1, 0);
     }
 
     #[test]
@@ -264,5 +293,60 @@ mod tests {
             read_registers(&mut device, 0, 3).unwrap(),
             vec![100, -55, 0x1234_5678, 999]
         );
+    }
+
+    #[test]
+    fn read_register_flushes_stale_rx_and_reports_timeout_or_short_read() {
+        let mut device = MockRegisterDevice::new([(0x10, 0xCAFE_BABE_u32 as i32)]);
+        device.rx_queue = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        assert_eq!(
+            read_register(&mut device, 0x10).unwrap(),
+            0xCAFE_BABE_u32 as i32
+        );
+        assert_eq!(device.flush_count, 1);
+
+        device.max_read_len = Some(0);
+        let err = read_register(&mut device, 0x10).unwrap_err();
+        assert!(matches!(err, InterfaceError::Timeout(ref m) if m.contains("timed out")));
+
+        device.max_read_len = Some(2);
+        let err = read_register(&mut device, 0x10).unwrap_err();
+        assert!(matches!(err, InterfaceError::Timeout(ref m) if m.contains("Read 2 bytes")));
+    }
+
+    #[test]
+    fn read_registers_handles_empty_multi_chunk_timeout_and_short_reads() {
+        let regs: Vec<(u32, i32)> = (0..70).map(|i| (i, (i as i32) * 10)).collect();
+        let mut device = MockRegisterDevice::new(regs);
+
+        assert!(read_registers(&mut device, 10, 5).unwrap().is_empty());
+        assert!(device.tx_log.is_empty());
+
+        let values = read_registers(&mut device, 0, 69).unwrap();
+        assert_eq!(values.len(), 70);
+        assert_eq!(values[0], 0);
+        assert_eq!(values[64], 640);
+        assert_eq!(values[69], 690);
+        assert_eq!(device.tx_log.len(), 2);
+
+        device.max_read_len = Some(0);
+        let err = read_registers(&mut device, 0, 1).unwrap_err();
+        assert!(matches!(err, InterfaceError::Timeout(ref m) if m.contains("timed out")));
+
+        device.max_read_len = Some(5);
+        let err = read_registers(&mut device, 0, 1).unwrap_err();
+        assert!(matches!(err, InterfaceError::Timeout(ref m) if m.contains("Read 5 bytes")));
+    }
+
+    #[test]
+    fn write_all_handles_partial_writes_and_stalled_timeout() {
+        let mut device = MockRegisterDevice::new([]);
+        device.max_write_chunk = Some(3);
+        write_all(&mut device, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+        assert_eq!(device.tx_log, vec![vec![1, 2, 3], vec![4, 5, 6], vec![7]]);
+
+        device.stall_writes = true;
+        let err = write_all(&mut device, &[0xAA]).unwrap_err();
+        assert!(matches!(err, InterfaceError::Timeout(ref m) if m.contains("write stalled")));
     }
 }

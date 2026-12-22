@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_constraints::{
-    ConstraintFile, ConstraintFormat, PinConstraint, PortDirection, PortType, TopPort, TopPorts,
-    check_acf, check_coverage, not_checked_diagnostic, unsupported_format_diagnostic,
+    ConstraintFile, ConstraintFormat, PinPull, PortDirection, PortPath, PortType, Selector,
+    TopPort, TopPorts, check_acf, check_coverage, not_checked_diagnostic,
+    unsupported_format_diagnostic,
 };
 use alchitry_diagnostics::{FileId, Origin, Severity};
 use text_size::{TextRange, TextSize};
@@ -56,22 +57,134 @@ fn board_pin_resolution_and_standard_attributes_produce_a_constraint_model() {
 }
 
 #[test]
-fn invalid_and_duplicate_attributes_are_reported_without_missing_standard_cascades() {
+fn boardless_and_portless_check_populates_constraint_set_without_board_metadata() {
+    let source =
+        "pin clk A2 STANDARD(LVCMOS33) PULL(UP) SLEW(FAST) DIFF_TERM(FALSE) FREQUENCY(50MHz)\n";
+    let (constraints, diagnostics) = check_acf(&[file(source, 1)], None, None);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(constraints.pins.len(), 1);
+    let pin = &constraints.pins[0];
+    assert_eq!(pin.port.name, "clk");
+    assert!(pin.port.selectors.is_empty());
+    assert_eq!(pin.resolved_port, None);
+    assert_eq!(pin.pin, "A2");
+    assert_eq!(pin.fpga_pin, None);
+    assert_eq!(pin.bank, None);
+    assert_eq!(pin.attributes.standard.as_ref().unwrap().value, "LVCMOS33");
+    assert_eq!(pin.attributes.pull.as_ref().unwrap().value, PinPull::Up);
+    assert_eq!(pin.attributes.slew.as_ref().unwrap().value, "FAST");
+    assert!(!pin.attributes.diff_term.as_ref().unwrap().value);
+    assert_eq!(
+        pin.attributes.frequency_hz.as_ref().unwrap().value,
+        50_000_000
+    );
+}
+
+#[test]
+fn syntax_error_reports_c0001() {
+    let (_, diagnostics) = check_acf(&[file("pin clk\n", 1)], Some(Board::Au), None);
+    assert!(
+        codes(&diagnostics).contains(&"C0001"),
+        "expected C0001 in {diagnostics:#?}"
+    );
+    assert_eq!(diagnostics[0].severity, Severity::Error);
+}
+
+#[test]
+fn invalid_side_attribute_reports_c0101_without_missing_standard_cascade() {
     let invalid = include_str!("../test_data/err/attributes/invalid_side.acf");
     let (_, diagnostics) = check_acf(&[file(invalid, 1)], Some(Board::Au), None);
     assert_eq!(codes(&diagnostics), vec!["C0101"]);
+}
 
+#[test]
+fn duplicate_nested_attribute_reports_c0102() {
     let duplicate = include_str!("../test_data/err/attributes/duplicate_nested.acf");
     let (_, diagnostics) = check_acf(&[file(duplicate, 1)], Some(Board::Au), None);
     assert_eq!(codes(&diagnostics), vec!["C0102"]);
+}
 
+#[test]
+fn duplicate_local_attribute_on_same_pin_reports_c0102() {
+    let source = "pin clk A2 STANDARD(LVCMOS33) STANDARD(LVCMOS33)\n";
+    let (_, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), None);
+    assert_eq!(codes(&diagnostics), vec!["C0102"]);
+}
+
+#[test]
+fn unknown_attribute_reports_c0101() {
     let unknown = include_str!("../test_data/err/attributes/unknown_attribute.acf");
     let (_, diagnostics) = check_acf(&[file(unknown, 1)], None, None);
     assert_eq!(codes(&diagnostics), vec!["C0101"]);
 }
 
 #[test]
-fn missing_standard_pin_and_ice40_pull_rules_are_checked() {
+fn invalid_attribute_values_report_c0101() {
+    let cases = [
+        ("PINOUT", "pin clk A2 PINOUT(V99) STANDARD(LVCMOS33)\n"),
+        ("PULL", "pin clk A2 STANDARD(LVCMOS33) PULL(SIDEWAYS)\n"),
+        ("STANDARD", "pin clk A2 STANDARD(NOT_A_STD)\n"),
+        ("DRIVE", "pin clk A2 STANDARD(LVCMOS33) DRIVE(high)\n"),
+        ("SLEW", "pin clk A2 STANDARD(LVCMOS33) SLEW(MEDIUM)\n"),
+        (
+            "DIFF_TERM",
+            "pin clk A2 STANDARD(LVCMOS33) DIFF_TERM(MAYBE)\n",
+        ),
+    ];
+    for (label, source) in cases {
+        let (_, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), None);
+        assert_eq!(
+            codes(&diagnostics),
+            vec!["C0101"],
+            "case {label} produced {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn frequency_attribute_parses_valid_units_and_rejects_invalid_values() {
+    let valid_cases = [
+        ("0Hz", 0u64),
+        ("50Hz", 50),
+        ("100hz", 100),
+        ("1kHz", 1_000),
+        ("2.5KHz", 2_500),
+        ("12.5MHz", 12_500_000),
+        ("100 MHz", 100_000_000),
+        ("1.25GHz", 1_250_000_000),
+    ];
+    for (freq, expected_hz) in valid_cases {
+        let source = format!("pin clk A2 STANDARD(LVCMOS33) FREQUENCY({freq})\n");
+        let (constraints, diagnostics) = check_acf(&[file(&source, 1)], Some(Board::Au), None);
+        assert!(
+            diagnostics.is_empty(),
+            "frequency {freq:?} failed: {diagnostics:#?}"
+        );
+        assert_eq!(
+            constraints.pins[0]
+                .attributes
+                .frequency_hz
+                .as_ref()
+                .unwrap()
+                .value,
+            expected_hz,
+            "frequency {freq:?}"
+        );
+    }
+
+    for invalid in ["100", "abcMHz"] {
+        let source = format!("pin clk A2 STANDARD(LVCMOS33) FREQUENCY({invalid})\n");
+        let (_, diagnostics) = check_acf(&[file(&source, 1)], Some(Board::Au), None);
+        assert_eq!(
+            codes(&diagnostics),
+            vec!["C0101"],
+            "invalid frequency {invalid:?} produced {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn missing_standard_attribute_reports_c0203() {
     let (_, diagnostics) = check_acf(
         &[file(
             include_str!("../test_data/err/pins/missing_standard.acf"),
@@ -81,7 +194,10 @@ fn missing_standard_pin_and_ice40_pull_rules_are_checked() {
         None,
     );
     assert_eq!(codes(&diagnostics), vec!["C0203"]);
+}
 
+#[test]
+fn unknown_board_pin_reports_c0202() {
     let (_, diagnostics) = check_acf(
         &[file(
             include_str!("../test_data/err/pins/unknown_pin.acf"),
@@ -91,7 +207,10 @@ fn missing_standard_pin_and_ice40_pull_rules_are_checked() {
         None,
     );
     assert_eq!(codes(&diagnostics), vec!["C0202"]);
+}
 
+#[test]
+fn ice40_rejects_pulldown_with_c0206() {
     let (_, diagnostics) = check_acf(
         &[file("pin clk A2 STANDARD(LVCMOS33) PULL(DOWN)\n", 1)],
         Some(Board::Cu),
@@ -101,7 +220,28 @@ fn missing_standard_pin_and_ice40_pull_rules_are_checked() {
 }
 
 #[test]
-fn converter_combinations_and_io_standard_capabilities_are_validated() {
+fn ice40_rejects_pull_keep_and_accepts_pull_up() {
+    let (_, diagnostics) = check_acf(
+        &[file("pin clk A2 STANDARD(LVCMOS33) PULL(KEEP)\n", 1)],
+        Some(Board::Cu),
+        None,
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0206"]);
+
+    let (constraints, diagnostics) = check_acf(
+        &[file("pin clk A2 STANDARD(LVCMOS33) PULL(UP)\n", 1)],
+        Some(Board::Cu),
+        None,
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(
+        constraints.pins[0].attributes.pull.as_ref().unwrap().value,
+        PinPull::Up
+    );
+}
+
+#[test]
+fn unsupported_converter_side_and_pinout_reports_c0201() {
     let (_, diagnostics) = check_acf(
         &[file(
             include_str!("../test_data/err/converters/unsupported_combo.acf"),
@@ -111,7 +251,10 @@ fn converter_combinations_and_io_standard_capabilities_are_validated() {
         None,
     );
     assert_eq!(codes(&diagnostics), vec!["C0201"]);
+}
 
+#[test]
+fn unsupported_standard_drive_reports_c0207() {
     let top = TopPorts {
         ports: vec![top_port("clk", PortDirection::Input, PortType::Bits(1))],
     };
@@ -124,7 +267,23 @@ fn converter_combinations_and_io_standard_capabilities_are_validated() {
         Some(&top),
     );
     assert_eq!(codes(&diagnostics), vec!["C0207"]);
+}
 
+#[test]
+fn drive_value_outside_standard_allowed_set_reports_c0207() {
+    let (_, diagnostics) = check_acf(
+        &[file("pin clk A2 STANDARD(LVCMOS33) DRIVE(24)\n", 1)],
+        Some(Board::Au),
+        None,
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0207"]);
+}
+
+#[test]
+fn unsupported_standard_slew_reports_c0208() {
+    let top = TopPorts {
+        ports: vec![top_port("clk", PortDirection::Input, PortType::Bits(1))],
+    };
     let (_, diagnostics) = check_acf(
         &[file(
             include_str!("../test_data/err/standards/unsupported_slew.acf"),
@@ -134,7 +293,13 @@ fn converter_combinations_and_io_standard_capabilities_are_validated() {
         Some(&top),
     );
     assert_eq!(codes(&diagnostics), vec!["C0208"]);
+}
 
+#[test]
+fn unsupported_standard_diff_term_reports_c0209() {
+    let top = TopPorts {
+        ports: vec![top_port("clk", PortDirection::Input, PortType::Bits(1))],
+    };
     let (_, diagnostics) = check_acf(
         &[file(
             include_str!("../test_data/err/standards/unsupported_diff_term.acf"),
@@ -147,7 +312,69 @@ fn converter_combinations_and_io_standard_capabilities_are_validated() {
 }
 
 #[test]
-fn port_selection_width_bounds_unknown_and_standard_direction_are_checked() {
+fn static_bank_vcco_mismatch_reports_c0205() {
+    // Bank 14 on Alchitry Au only supports 3.3V, so an HSTL_I_18 output (1.8V) must fail.
+    let top = TopPorts {
+        ports: vec![top_port("sig", PortDirection::Output, PortType::Bits(1))],
+    };
+    let (_, diagnostics) = check_acf(
+        &[file("pin sig A2 STANDARD(HSTL_I_18)\n", 1)],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0205"]);
+}
+
+#[test]
+fn input_any_vcco_standard_does_not_conflict_with_bank_or_constrain_later_pins() {
+    // A2 and A3 are on bank 14 (3.3V only) on Alchitry Au.
+    // HSTL_I_18 has input_any_vcco=true, so an Input on A2 is allowed and does not lock bank 14 to 1.8V.
+    let top = TopPorts {
+        ports: vec![
+            top_port("in_sig", PortDirection::Input, PortType::Bits(1)),
+            top_port("out_sig", PortDirection::Output, PortType::Bits(1)),
+        ],
+    };
+    let source = "pin in_sig A2 STANDARD(HSTL_I_18)\npin out_sig A3 STANDARD(LVCMOS33)\n";
+    let (constraints, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), Some(&top));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(constraints.pins.len(), 2);
+}
+
+#[test]
+fn diff_term_true_accepts_compatible_bank_and_rejects_vcco_conflict_with_c0209() {
+    // On AuV2T35, B72 and B75 are on bank 34 which supports 3.3V, 2.5V, and 1.8V.
+    let top = TopPorts {
+        ports: vec![
+            top_port("rx_p", PortDirection::Input, PortType::Bits(1)),
+            top_port("aux_in", PortDirection::Input, PortType::Bits(1)),
+        ],
+    };
+    let (constraints, diagnostics) = check_acf(
+        &[file("pin rx_p B72 STANDARD(LVDS_25) DIFF_TERM(TRUE)\n", 1)],
+        Some(Board::AuV2T35),
+        Some(&top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert!(
+        constraints.pins[0]
+            .attributes
+            .diff_term
+            .as_ref()
+            .unwrap()
+            .value
+    );
+
+    // An earlier HSTL_I_18 input on bank 34 (1.8V, input_any_vcco=true) bypasses C0205,
+    // while DIFF_TERM(TRUE) on LVDS_25 (2.5V) detects the bank VCCO mismatch and emits C0209.
+    let conflict =
+        "pin aux_in B75 STANDARD(HSTL_I_18)\npin rx_p B72 STANDARD(LVDS_25) DIFF_TERM(TRUE)\n";
+    let (_, diagnostics) = check_acf(&[file(conflict, 1)], Some(Board::AuV2T35), Some(&top));
+    assert_eq!(codes(&diagnostics), vec!["C0209"]);
+}
+
+#[test]
+fn wide_port_selection_reports_c0301() {
     let top = TopPorts {
         ports: vec![top_port(
             "data",
@@ -164,7 +391,17 @@ fn port_selection_width_bounds_unknown_and_standard_direction_are_checked() {
         Some(&top),
     );
     assert_eq!(codes(&diagnostics), vec!["C0301"]);
+}
 
+#[test]
+fn multidimensional_array_and_struct_port_selection_resolves() {
+    let top = TopPorts {
+        ports: vec![top_port(
+            "data",
+            PortDirection::InOut,
+            PortType::Array(4, Box::new(PortType::Bits(8))),
+        )],
+    };
     let (constraints, diagnostics) = check_acf(
         &[file("pin data[2][3] A2 STANDARD(LVCMOS33)\n", 1)],
         Some(Board::Au),
@@ -199,14 +436,90 @@ fn port_selection_width_bounds_unknown_and_standard_direction_are_checked() {
         constraints.pins[0].resolved_port.as_deref(),
         Some("bus.io.switches[1]")
     );
+}
 
+#[test]
+fn out_of_bounds_array_port_index_reports_c0301() {
+    let top = TopPorts {
+        ports: vec![top_port(
+            "data",
+            PortDirection::InOut,
+            PortType::Array(4, Box::new(PortType::Bits(8))),
+        )],
+    };
     let (_, diagnostics) = check_acf(
         &[file("pin data[4][3] A2 STANDARD(LVCMOS33)\n", 1)],
         Some(Board::Au),
         Some(&top),
     );
     assert_eq!(codes(&diagnostics), vec!["C0301"]);
+}
 
+#[test]
+fn port_selection_covers_all_type_error_and_edge_branches() {
+    let top = TopPorts {
+        ports: vec![
+            top_port("clk", PortDirection::Input, PortType::Bits(1)),
+            top_port("bus", PortDirection::Output, PortType::Bits(4)),
+            top_port(
+                "arr",
+                PortDirection::Output,
+                PortType::Array(2, Box::new(PortType::Bits(4))),
+            ),
+            top_port(
+                "pkt",
+                PortDirection::Output,
+                PortType::Struct(vec![("flag".to_owned(), PortType::Bits(1))]),
+            ),
+            top_port("dyn_port", PortDirection::Input, PortType::Unknown),
+        ],
+    };
+
+    // Indexing a 1-bit scalar collapses resolved_port to the bare port name.
+    let (constraints, diagnostics) = check_acf(
+        &[file("pin clk[0] A2 STANDARD(LVCMOS33)\n", 1)],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(constraints.pins[0].resolved_port.as_deref(), Some("clk"));
+
+    // PortType::Unknown is accepted without error and yields resolved_port == None.
+    let (constraints, diagnostics) = check_acf(
+        &[file("pin dyn_port[3] A2 STANDARD(LVCMOS33)\n", 1)],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(constraints.pins[0].resolved_port, None);
+
+    // Every invalid selector branch reports C0301.
+    let invalid_cases = [
+        ("bits out of bounds", "pin bus[4] A2 STANDARD(LVCMOS33)\n"),
+        (
+            "extra selector after bits",
+            "pin bus[0][0] A2 STANDARD(LVCMOS33)\n",
+        ),
+        (
+            "unknown struct member",
+            "pin pkt.missing A2 STANDARD(LVCMOS33)\n",
+        ),
+        ("member on bits", "pin bus.x A2 STANDARD(LVCMOS33)\n"),
+        ("member on array", "pin arr.x A2 STANDARD(LVCMOS33)\n"),
+        ("index on struct", "pin pkt[0] A2 STANDARD(LVCMOS33)\n"),
+    ];
+    for (label, source) in invalid_cases {
+        let (_, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), Some(&top));
+        assert_eq!(
+            codes(&diagnostics),
+            vec!["C0301"],
+            "case {label} produced {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_port_emits_warning_c0304() {
     let unknown_top = TopPorts {
         ports: vec![top_port("flag", PortDirection::Input, PortType::Bits(1))],
     };
@@ -218,9 +531,12 @@ fn port_selection_width_bounds_unknown_and_standard_direction_are_checked() {
         Some(Board::Au),
         Some(&unknown_top),
     );
-    assert_eq!(diagnostics[0].code, "C0304");
+    assert_eq!(codes(&diagnostics), vec!["C0304"]);
     assert_eq!(diagnostics[0].severity, Severity::Warning);
+}
 
+#[test]
+fn unsupported_standard_direction_reports_c0204() {
     let (_, diagnostics) = check_acf(
         &[file("pin flag A2 STANDARD(HSTL_I)\n", 1)],
         Some(Board::Au),
@@ -232,7 +548,7 @@ fn port_selection_width_bounds_unknown_and_standard_direction_are_checked() {
 }
 
 #[test]
-fn duplicate_pin_and_port_and_cross_file_vcco_conflicts_are_found() {
+fn duplicate_physical_pin_reports_c0302() {
     let top = TopPorts {
         ports: vec![
             top_port("clk", PortDirection::Output, PortType::Bits(1)),
@@ -249,6 +565,20 @@ fn duplicate_pin_and_port_and_cross_file_vcco_conflicts_are_found() {
     );
     assert_eq!(codes(&diagnostics), vec!["C0302"]);
 
+    // Duplicate pin detection also applies when board == None (by pin name).
+    let (_, diagnostics) = check_acf(
+        &[file(
+            "pin clk A2 STANDARD(LVCMOS33)\npin reset A2 STANDARD(LVCMOS33)\n",
+            1,
+        )],
+        None,
+        None,
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0302"]);
+}
+
+#[test]
+fn duplicate_port_assignment_reports_c0303() {
     let top = TopPorts {
         ports: vec![top_port("clk", PortDirection::Output, PortType::Bits(1))],
     };
@@ -261,7 +591,10 @@ fn duplicate_pin_and_port_and_cross_file_vcco_conflicts_are_found() {
         Some(&top),
     );
     assert_eq!(codes(&diagnostics), vec!["C0303"]);
+}
 
+#[test]
+fn cross_file_bank_vcco_conflict_checks_library_files_first_and_reports_c0205() {
     let mut library = file("pin clk C11 STANDARD(LVCMOS33)\n", 1);
     library.library = true;
     let application = file("pin reset C12 STANDARD(HSTL_I_18)\n", 2);
@@ -277,7 +610,7 @@ fn duplicate_pin_and_port_and_cross_file_vcco_conflicts_are_found() {
 }
 
 #[test]
-fn native_substitutions_resolve_board_pins_and_top_ports() {
+fn native_block_substitutes_scalar_acf_pin_and_acf_port() {
     let source = include_str!("../test_data/ok/native_substitutions.acf");
     let top = TopPorts {
         ports: vec![top_port("clk", PortDirection::Input, PortType::Bits(1))],
@@ -287,11 +620,10 @@ fn native_substitutions_resolve_board_pins_and_top_ports() {
     assert_eq!(constraints.native.len(), 1);
     assert!(constraints.native[0].text.contains("[T8]"));
     assert!(constraints.native[0].text.contains("[clk]"));
+}
 
-    let source = include_str!("../test_data/err/native/unknown_pin.acf");
-    let (_, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), None);
-    assert_eq!(codes(&diagnostics), vec!["C0401"]);
-
+#[test]
+fn native_block_flattens_multidimensional_acf_port() {
     let multi_top = TopPorts {
         ports: vec![top_port(
             "io_led",
@@ -312,6 +644,98 @@ fn native_substitutions_resolve_board_pins_and_top_ports() {
         constraints.native[0]
             .text
             .contains("PACKAGE_PIN T8 [get_ports {io_led[23]}]"),
+        "{}",
+        constraints.native[0].text
+    );
+}
+
+#[test]
+fn native_block_unknown_acf_pin_reports_c0401() {
+    let source = include_str!("../test_data/err/native/unknown_pin.acf");
+    let (_, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), None);
+    assert_eq!(codes(&diagnostics), vec!["C0401"]);
+}
+
+#[test]
+fn native_substitution_handles_word_boundaries_malformed_calls_and_inherited_attributes() {
+    // Word boundaries and malformed calls must be left verbatim without diagnostics.
+    let verbatim = "native { my_acf_pin(A2) acf_pin2(A2) acf_pin acf_pin() acf_pin(A2 }\n";
+    let (constraints, diagnostics) = check_acf(&[file(verbatim, 1)], Some(Board::Au), None);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert!(constraints.native[0].text.contains("my_acf_pin(A2)"));
+    assert!(constraints.native[0].text.contains("acf_pin2(A2)"));
+    assert!(
+        constraints.native[0]
+            .text
+            .contains("acf_pin acf_pin() acf_pin(A2")
+    );
+
+    // Inherited PINOUT(V1) on AuV2T35 maps A2 -> N6 instead of failing.
+    let inherited = "PINOUT(V1) { native { set_property PACKAGE_PIN acf_pin(A2) } }\n";
+    let (constraints, diagnostics) = check_acf(&[file(inherited, 1)], Some(Board::AuV2T35), None);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert!(
+        constraints.native[0].text.contains("PACKAGE_PIN N6"),
+        "{}",
+        constraints.native[0].text
+    );
+
+    // board == None -> C0401
+    let (_, diagnostics) = check_acf(&[file("native { acf_pin(A2) }\n", 1)], None, None);
+    assert_eq!(codes(&diagnostics), vec!["C0401"]);
+
+    // Invalid PINOUT + SIDE converter combo inside native -> C0401
+    let bad_combo = "PINOUT(PT_ALPHA), SIDE(BOTTOM) { native { acf_pin(A3) } }\n";
+    let (_, diagnostics) = check_acf(&[file(bad_combo, 1)], Some(Board::PtV2T100), None);
+    assert_eq!(codes(&diagnostics), vec!["C0401"]);
+}
+
+#[test]
+fn native_acf_port_reports_errors_and_flattens_structs() {
+    // top == None -> C0401
+    let (_, diagnostics) = check_acf(
+        &[file("native { acf_port(clk) }\n", 1)],
+        Some(Board::Au),
+        None,
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0401"]);
+
+    let top = TopPorts {
+        ports: vec![
+            top_port("wide", PortDirection::Output, PortType::Bits(4)),
+            top_port(
+                "pkt",
+                PortDirection::Output,
+                PortType::Struct(vec![
+                    ("hi".to_owned(), PortType::Bits(2)),
+                    ("lo".to_owned(), PortType::Bits(3)),
+                ]),
+            ),
+        ],
+    };
+
+    for (label, src) in [
+        ("unknown port", "native { acf_port(nope) }\n"),
+        ("wide port", "native { acf_port(wide) }\n"),
+        ("out of bounds", "native { acf_port(wide[4]) }\n"),
+    ] {
+        let (_, diagnostics) = check_acf(&[file(src, 1)], Some(Board::Au), Some(&top));
+        assert_eq!(
+            codes(&diagnostics),
+            vec!["C0401"],
+            "case {label} produced {diagnostics:#?}"
+        );
+    }
+
+    // Struct member bit flattening: `hi` sits above 3-bit `lo`, so `pkt.hi[1]` is bit 4.
+    let (constraints, diagnostics) = check_acf(
+        &[file("native { [get_ports {acf_port(pkt.hi[1])}] }\n", 1)],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert!(
+        constraints.native[0].text.contains("[get_ports {pkt[4]}]"),
         "{}",
         constraints.native[0].text
     );
@@ -346,6 +770,71 @@ fn coverage_reports_missing_partial_and_mig_exempt_ports() {
 }
 
 #[test]
+fn coverage_accepts_fully_constrained_ports_truncates_large_missing_lists_and_skips_huge_or_unknown()
+ {
+    let top = TopPorts {
+        ports: vec![
+            top_port("clk", PortDirection::Input, PortType::Bits(1)),
+            top_port(
+                "arr",
+                PortDirection::Output,
+                PortType::Array(2, Box::new(PortType::Bits(1))),
+            ),
+            top_port(
+                "pkt",
+                PortDirection::Output,
+                PortType::Struct(vec![
+                    ("a".to_owned(), PortType::Bits(1)),
+                    ("b".to_owned(), PortType::Bits(1)),
+                ]),
+            ),
+            top_port("huge", PortDirection::Output, PortType::Bits(4097)),
+            top_port("unknown", PortDirection::Input, PortType::Unknown),
+        ],
+    };
+    let acf = "\
+pin clk A2 STANDARD(LVCMOS33)
+pin arr[0] A3 STANDARD(LVCMOS33)
+pin arr[1] A5 STANDARD(LVCMOS33)
+pin pkt.a A6 STANDARD(LVCMOS33)
+pin pkt.b A8 STANDARD(LVCMOS33)
+";
+    let (constraints, diagnostics) = check_acf(&[file(acf, 1)], Some(Board::Au), Some(&top));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert!(check_coverage(&constraints, &top, false).is_empty());
+
+    // Partial struct coverage warns about missing member.
+    let partial_acf = "pin pkt.a A6 STANDARD(LVCMOS33)\n";
+    let pkt_only = TopPorts {
+        ports: vec![top.ports[2].clone()],
+    };
+    let (constraints, diagnostics) =
+        check_acf(&[file(partial_acf, 1)], Some(Board::Au), Some(&pkt_only));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let cov = check_coverage(&constraints, &pkt_only, false);
+    assert_eq!(codes(&cov), vec!["C0502"]);
+    assert!(cov[0].message.contains("pkt.b"));
+
+    // > 32 missing leaf bits truncates with " (and N more)".
+    let wide_top = TopPorts {
+        ports: vec![top_port("wide", PortDirection::Output, PortType::Bits(40))],
+    };
+    let (constraints, diagnostics) = check_acf(
+        &[file("pin wide[0] A2 STANDARD(LVCMOS33)\n", 1)],
+        Some(Board::Au),
+        Some(&wide_top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let cov = check_coverage(&constraints, &wide_top, false);
+    assert_eq!(codes(&cov), vec!["C0502"]);
+    assert!(
+        cov[0].message.contains(" (and 7 more)"),
+        "unexpected message: {}",
+        cov[0].message
+    );
+}
+
+#[test]
 fn native_format_extension_point_emits_an_info_diagnostic() {
     let diagnostic = not_checked_diagnostic(
         FileId(1),
@@ -358,7 +847,7 @@ fn native_format_extension_point_emits_an_info_diagnostic() {
 }
 
 #[test]
-fn constraint_formats_report_board_family_compatibility_and_errors() {
+fn constraint_format_reports_family_and_pin_constraint_support() {
     assert!(ConstraintFormat::Acf.supports_family(FpgaFamily::Artix7));
     assert!(ConstraintFormat::Acf.supports_family(FpgaFamily::Ice40));
     assert!(ConstraintFormat::Xdc.supports_family(FpgaFamily::Artix7));
@@ -372,7 +861,10 @@ fn constraint_formats_report_board_family_compatibility_and_errors() {
     assert!(ConstraintFormat::Xdc.supports_pin_constraints());
     assert!(ConstraintFormat::Pcf.supports_pin_constraints());
     assert!(!ConstraintFormat::Sdc.supports_pin_constraints());
+}
 
+#[test]
+fn unsupported_format_diagnostic_identifies_vendor_and_board() {
     let xdc_on_cu = unsupported_format_diagnostic(
         FileId(1),
         TextRange::empty(TextSize::from(0)),
@@ -396,9 +888,35 @@ fn constraint_formats_report_board_family_compatibility_and_errors() {
 }
 
 #[test]
-fn constraint_set_type_remains_public_and_format_neutral() {
-    let (_constraints, diagnostics) =
-        check_acf(&[file("pin clk A2 STANDARD(LVCMOS33)\n", 1)], None, None);
-    assert!(diagnostics.is_empty());
-    let _: Vec<PinConstraint> = Vec::new();
+fn model_helpers_expose_extensions_vendors_display_and_overflow_safe_bit_counts() {
+    assert_eq!(ConstraintFormat::Acf.extension(), "acf");
+    assert_eq!(ConstraintFormat::Xdc.extension(), "xdc");
+    assert_eq!(ConstraintFormat::Pcf.extension(), "pcf");
+    assert_eq!(ConstraintFormat::Sdc.extension(), "sdc");
+
+    assert_eq!(ConstraintFormat::Acf.supported_vendor(), None);
+    assert_eq!(ConstraintFormat::Xdc.supported_vendor(), Some("Xilinx"));
+    assert_eq!(ConstraintFormat::Pcf.supported_vendor(), Some("Lattice"));
+    assert_eq!(ConstraintFormat::Sdc.supported_vendor(), Some("Lattice"));
+
+    let path = PortPath {
+        name: "bus".to_owned(),
+        selectors: vec![
+            Selector::Index(1),
+            Selector::Member("data".to_owned()),
+            Selector::Index(3),
+        ],
+    };
+    assert_eq!(path.to_string(), "bus[1].data[3]");
+
+    // Array multiplication overflow returns None.
+    let huge_array = PortType::Array(
+        u32::MAX,
+        Box::new(PortType::Array(
+            u32::MAX,
+            Box::new(PortType::Bits(u32::MAX)),
+        )),
+    );
+    assert_eq!(huge_array.bit_count(), None);
+    assert_eq!(PortType::Unknown.bit_count(), None);
 }

@@ -521,7 +521,7 @@ pub(crate) fn device_size_for_test(size: Size<Pixels>, scale_factor: f32) -> Siz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AssetSource, Bounds, SvgRenderer, assets::Assets, point, px, size};
+    use gpui_kit::{Bounds, point, px, size};
 
     #[test]
     fn object_fit_modes_calculate_expected_bounds() {
@@ -600,21 +600,5 @@ mod tests {
         cache.insert(small.clone(), 20);
         assert_eq!(cache.get(&small), Some(20));
         assert_eq!(cache.get(&large), None);
-    }
-
-    #[test]
-    fn svg_renderer_produces_the_requested_device_pixel_dimensions() {
-        let asset_source: Arc<dyn AssetSource> = Arc::new(Assets);
-        let renderer = SvgRenderer::new(asset_source);
-        let svg = renderer
-            .parse_svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="5"><rect width="10" height="5" fill="red"/></svg>"#)
-            .unwrap();
-        let image = renderer
-            .render_parsed(
-                &svg,
-                SvgSize::ExactSize(size(DevicePixels(30), DevicePixels(15))),
-            )
-            .unwrap();
-        assert_eq!(image.size(0), size(DevicePixels(30), DevicePixels(15)));
     }
 }

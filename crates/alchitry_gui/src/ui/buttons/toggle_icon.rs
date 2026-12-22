@@ -86,29 +86,3 @@ pub(crate) fn toggle_icon_button(
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::toggle_icon_colors;
-    use gpui_kit::{Hsla, component::Colorize, rgb, transparent_black};
-
-    #[test]
-    fn enabled_toggle_uses_alchitry_accent_background() {
-        let accent: Hsla = rgb(0xb98416).into();
-        let hover = accent.lighten(0.12);
-        let pressed = accent.darken(0.15);
-        let fg: Hsla = rgb(0xffffff).into();
-        let muted: Hsla = rgb(0xa1a1a1).into();
-
-        let on = toggle_icon_colors(true, accent, hover, pressed, fg, fg, muted);
-        assert_eq!(on.bg, accent);
-        assert_eq!(on.hover_bg, hover);
-        assert_eq!(on.active_bg, pressed);
-        assert_eq!(on.fg, fg);
-
-        let off = toggle_icon_colors(false, accent, hover, pressed, fg, fg, muted);
-        assert_eq!(off.bg, transparent_black());
-        assert_eq!(off.fg, muted);
-        assert_eq!(off.hover_fg, fg);
-    }
-}

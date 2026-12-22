@@ -1031,9 +1031,26 @@ impl D3xx {
 }
 
 pub fn decode_c_str(bytes: &[u8]) -> &str {
-    let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    CStr::from_bytes_with_nul(&bytes[..=nul_pos.min(bytes.len().saturating_sub(1))])
+    let Some(nul_pos) = bytes.iter().position(|&b| b == 0) else {
+        return std::str::from_utf8(bytes).unwrap_or("");
+    };
+    CStr::from_bytes_with_nul(&bytes[..=nul_pos])
         .ok()
         .and_then(|c| c.to_str().ok())
         .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_c_str;
+
+    #[test]
+    fn decode_c_str_handles_empty_nul_terminated_unterminated_and_invalid_utf8() {
+        assert_eq!(decode_c_str(&[]), "");
+        assert_eq!(decode_c_str(b"\0"), "");
+        assert_eq!(decode_c_str(b"Alchitry Ft\0trailing"), "Alchitry Ft");
+        assert_eq!(decode_c_str(b"unterminated"), "unterminated");
+        assert_eq!(decode_c_str(b"\xFF\xFE\0"), "");
+        assert_eq!(decode_c_str(b"\xFF\xFE"), "");
+    }
 }

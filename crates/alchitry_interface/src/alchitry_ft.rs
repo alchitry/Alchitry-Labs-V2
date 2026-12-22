@@ -98,3 +98,46 @@ impl AlchitryFt {
         self.connection.close()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::usb::ftdi::d3xx::{
+        D3xxDeviceInfo, FT_DEVICE_600, FT_DEVICE_601, FT_DEVICE_602, FT_FLAGS_HISPEED,
+        FT_FLAGS_SUPERSPEED,
+    };
+
+    use super::FtType;
+
+    fn info(dev_type: u32, flags: u32) -> D3xxDeviceInfo {
+        D3xxDeviceInfo {
+            flags,
+            dev_type,
+            id: 0,
+            loc_id: 0,
+            serial_number: String::new(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn ft_type_detects_device_type_and_super_speed_flag() {
+        let ft_hs = FtType::from_device_info(&info(FT_DEVICE_600, FT_FLAGS_HISPEED)).unwrap();
+        assert_eq!(ft_hs, FtType::Ft { super_speed: false });
+        assert!(!ft_hs.super_speed());
+
+        let ft_ss = FtType::from_device_info(&info(FT_DEVICE_600, FT_FLAGS_SUPERSPEED)).unwrap();
+        assert_eq!(ft_ss, FtType::Ft { super_speed: true });
+        assert!(ft_ss.super_speed());
+
+        let ft_plus_hs = FtType::from_device_info(&info(FT_DEVICE_601, 0)).unwrap();
+        assert_eq!(ft_plus_hs, FtType::FtPlus { super_speed: false });
+        assert!(!ft_plus_hs.super_speed());
+
+        let ft_plus_ss =
+            FtType::from_device_info(&info(FT_DEVICE_601, FT_FLAGS_SUPERSPEED)).unwrap();
+        assert_eq!(ft_plus_ss, FtType::FtPlus { super_speed: true });
+        assert!(ft_plus_ss.super_speed());
+
+        assert_eq!(FtType::from_device_info(&info(FT_DEVICE_602, 0)), None);
+    }
+}

@@ -65,24 +65,44 @@ fn globals_struct_sizing_and_struct_literals_parse() {
 }
 
 #[test]
-fn always_if_case_repeat_and_statement_terminators_parse() {
-    let source = "module statements (input a, input b, output o) {\n    always {\n        o = 0;\n        if (a) o = 1; else if (b) { o = 0; } else o = 1;\n        case (a) {\n            0: o = 0;\n            default: o = 1;\n        }\n        repeat(3) { o = 0; }\n        repeat(i, 3) { o = i; }\n        repeat(i, 0, 3) { o = i; }\n        repeat(i, 0, 3, 1) { o = i; }\n    }\n}\n";
+fn if_else_and_case_statements_parse() {
+    let source = "module statements (input a, input b, output o) {\n    always {\n        o = 0;\n        if (a) o = 1; else if (b) { o = 0; } else o = 1;\n        case (a) {\n            0: o = 0;\n            default: o = 1;\n        }\n    }\n}\n";
     valid(source);
     assert_eq!(count(source, K::IF_STAT), 2);
     assert_eq!(count(source, K::ELSE_STAT), 2);
     assert_eq!(count(source, K::CASE_STAT), 1);
     assert_eq!(count(source, K::CASE_ELEM), 2);
+}
+
+#[test]
+fn repeat_statement_arities_parse() {
+    let source = "module repeats (output o) {\n    always {\n        repeat(3) { o = 0; }\n        repeat(i, 3) { o = i; }\n        repeat(i, 0, 3) { o = i; }\n        repeat(i, 0, 3, 1) { o = i; }\n    }\n}\n";
+    valid(source);
     assert_eq!(count(source, K::REPEAT_STAT), 4);
 }
 
 #[test]
-fn selectors_operators_builders_and_real_function_arguments_parse() {
-    let source = "module expressions (input a[8], input b[8], output o[8]) {\n    const INDEX = a[-1]\n    const RANGE = a[1:0]\n    const PLUS = a[1+:2]\n    const MINUS = a[2-:2]\n    const NEGATIVE_RANGE = a[-1:0]\n    const OPS = -a[0] + ~b[0] * !a[1] / b[1] << 1 >>> 1 <<< 1 >> 1 & b[2] ^ a[2] | b[3] < a[3] <= b[4] > a[4] >= b[5] == a[5] != b[6] && a[6] || b[7] ? a[0] : b[0]\n    const CONCAT = c{4b1111, 4b0000}\n    const DUP = 3x{2b11}\n    const ARRAY = {2d2, 2d1, 2d0}\n    const FIXED = $fixed_point(3.14, 8, 4)\n    const STRUCT = <color>(.red(8d1))\n    always { o = CONCAT; }\n}\n";
+fn negative_and_fixed_width_selectors_parse() {
+    let source = "module selectors (input a[8]) {\n    const INDEX = a[-1]\n    const RANGE = a[1:0]\n    const PLUS = a[1+:2]\n    const MINUS = a[2-:2]\n    const NEGATIVE_RANGE = a[-1:0]\n}\n";
     valid(source);
-    assert!(count(source, K::ARRAY_INDEX) >= 15);
+    assert_eq!(count(source, K::ARRAY_INDEX), 1);
     assert_eq!(count(source, K::BIT_SELECTOR_CONST), 2);
     assert_eq!(count(source, K::BIT_SELECTOR_FIX_WIDTH), 2);
+}
+
+#[test]
+fn all_binary_and_prefix_operators_parse() {
+    let source = "module operators (input a[8], input b[8]) {\n    const OPS = -a[0] + ~b[0] * !a[1] / b[1] << 1 >>> 1 <<< 1 >> 1 & b[2] ^ a[2] | b[3] < a[3] <= b[4] > a[4] >= b[5] == a[5] != b[6] && a[6] || b[7] ? a[0] : b[0]\n}\n";
+    valid(source);
     assert_eq!(count(source, K::BIN_EXPR), 18);
+    assert_eq!(count(source, K::PREFIX_EXPR), 3);
+    assert_eq!(count(source, K::TERNARY_EXPR), 1);
+}
+
+#[test]
+fn builders_struct_literals_and_real_function_args_parse() {
+    let source = "module builders (output o[8]) {\n    const CONCAT = c{4b1111, 4b0000}\n    const DUP = 3x{2b11}\n    const ARRAY = {2d2, 2d1, 2d0}\n    const FIXED = $fixed_point(3.14, 8, 4)\n    const STRUCT = <color>(.red(8d1))\n    always { o = CONCAT; }\n}\n";
+    valid(source);
     assert_eq!(count(source, K::CONCAT_EXPR), 1);
     assert_eq!(count(source, K::DUP_EXPR), 1);
     assert_eq!(count(source, K::ARRAY_EXPR), 1);
@@ -103,40 +123,72 @@ fn lexer_and_parser_keep_reference_literals_strings_and_comments() {
 }
 
 #[test]
-fn unsupported_testbench_test_and_function_forms_are_reported() {
-    let testbench = parse("testbench tb {}\n");
-    assert_eq!(testbench.errors().len(), 1);
-    assert!(
-        testbench.errors()[0]
-            .message
-            .contains("testbenches are not supported")
-    );
-
-    for (source, message) in [
-        (
-            "module m () {\n    test run {}\n}\n",
-            "test blocks are not supported",
-        ),
-        (
-            "module m () {\n    fun helper() {}\n}\n",
-            "fun blocks are not supported",
-        ),
-    ] {
-        let parsed = parse(source);
-        assert!(
-            parsed
-                .errors()
-                .iter()
-                .any(|error| error.message.contains(message)),
-            "{}",
-            parsed.debug_tree()
-        );
-    }
-}
-
-#[test]
 fn closing_brace_can_terminate_a_statement() {
     valid("module m (output o) { always { o = 0 } }\n");
     valid("module m () { sig a }\n");
     valid("module m (input a, output o) { always { case (a) { 0: o = 0 } } }\n");
+}
+
+#[test]
+fn case_labels_support_ternary_expressions_and_single_char_assignments() {
+    let source = "module m (input a, input b, output o) {\n    always {\n        case (a) {\n            0: o = 1\n            b ? 1 : 0: o = 0\n            default: o = 0\n        }\n    }\n}\n";
+    let parsed = valid(source);
+    assert_eq!(count(source, K::CASE_ELEM), 3);
+    assert_eq!(count(source, K::ASSIGN_STAT), 3);
+    assert_eq!(count(source, K::TERNARY_EXPR), 1);
+    assert!(
+        parsed
+            .syntax_node()
+            .descendants()
+            .all(|node| node.kind() != K::CASE_JUNK),
+        "{}",
+        parsed.debug_tree()
+    );
+}
+
+#[test]
+fn signed_dff_across_newline_parses_as_dff_dec() {
+    let source = "module m (input clk) {\n    .clk(clk) {\n        signed\n        dff counter[8]\n    }\n}\n";
+    valid(source);
+    assert_eq!(count(source, K::DFF_DEC), 1);
+    assert_eq!(count(source, K::SIG_DEC), 0);
+}
+
+#[test]
+fn duplication_and_reduction_precedence_match_grammar() {
+    let source =
+        "module m (input a[4]) {\n    const DUP_NEG = -2x{1}\n    const RED_CMP = |a == 1\n}\n";
+    let parsed = valid(source);
+    let module = parsed
+        .tree()
+        .items()
+        .find_map(|item| match item {
+            ast::Item::Module(module) => Some(module),
+            ast::Item::Global(_) => None,
+        })
+        .unwrap();
+    let consts: Vec<_> = module
+        .body()
+        .unwrap()
+        .stats()
+        .filter_map(|stat| match stat {
+            ast::Stat::Const(const_dec) => Some(const_dec),
+            _ => None,
+        })
+        .collect();
+
+    let ast::Expr::Prefix(neg) = consts[0].value().unwrap() else {
+        panic!("expected prefix negate on -2x{{1}}");
+    };
+    assert_eq!(neg.op(), Some(ast::PrefixOp::Negate));
+    assert!(matches!(neg.operand(), Some(ast::Expr::Dup(_))));
+
+    let ast::Expr::Bin(eq) = consts[1].value().unwrap() else {
+        panic!("expected equality binary expression on |a == 1");
+    };
+    assert_eq!(eq.op(), Some(ast::BinOp::Equal));
+    let ast::Expr::Prefix(reduce) = eq.lhs().unwrap() else {
+        panic!("expected reduction-or on lhs of ==");
+    };
+    assert_eq!(reduce.op(), Some(ast::PrefixOp::ReduceOr));
 }

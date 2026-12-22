@@ -1,8 +1,17 @@
 use std::path::PathBuf;
 
 use alchitry_diagnostics::FileId;
-use sv_adapter::{SvOccurrence, SvOptions, SvSource, SvSymbolKey, analyze, format};
+use sv_adapter::{SvOccurrence, SvOptions, SvSource, SvSymbolKey, analyze};
 use text_size::{TextRange, TextSize};
+
+const HIERARCHY_FIXTURE: &str = "module child #(parameter int N = 1) (input logic a, output logic y);\n\
+                logic tmp;\n\
+                assign y = tmp + a;\n\
+                endmodule\n\
+                module top;\n\
+                logic i, o;\n\
+                child #(.N(2)) u (.a(i), .y(o));\n\
+                endmodule\n";
 
 fn analyze_text(text: &str) -> Vec<SvOccurrence> {
     let source = SvSource {
@@ -24,24 +33,12 @@ fn occurrences_for<'a>(
 }
 
 #[test]
-fn indexes_module_ports_parameters_and_local_declarations_and_uses() {
-    let text = "module child #(parameter int N = 1) (input logic a, output logic y);\n\
-                logic tmp;\n\
-                assign y = tmp + a;\n\
-                endmodule\n\
-                module top;\n\
-                logic i, o;\n\
-                child #(.N(2)) u (.a(i), .y(o));\n\
-                endmodule\n";
-    let occurrences = analyze_text(text);
+fn indexes_module_and_parameter_occurrences() {
+    let occurrences = analyze_text(HIERARCHY_FIXTURE);
 
     let module = occurrences_for(&occurrences, &SvSymbolKey::Module("child".into()));
     assert!(module.iter().any(|occurrence| occurrence.decl));
     assert!(module.iter().any(|occurrence| !occurrence.decl));
-
-    let port = occurrences_for(&occurrences, &SvSymbolKey::Port("child".into(), "a".into()));
-    assert!(port.iter().any(|occurrence| occurrence.decl));
-    assert!(port.len() >= 3, "{port:#?}");
 
     let parameter = occurrences_for(
         &occurrences,
@@ -49,8 +46,21 @@ fn indexes_module_ports_parameters_and_local_declarations_and_uses() {
     );
     assert!(parameter.iter().any(|occurrence| occurrence.decl));
     assert!(parameter.iter().any(|occurrence| !occurrence.decl));
+}
 
-    let local_start = text.find("tmp").unwrap();
+#[test]
+fn indexes_port_occurrences() {
+    let occurrences = analyze_text(HIERARCHY_FIXTURE);
+
+    let port = occurrences_for(&occurrences, &SvSymbolKey::Port("child".into(), "a".into()));
+    assert!(port.iter().any(|occurrence| occurrence.decl));
+    assert!(port.len() >= 3, "{port:#?}");
+}
+
+#[test]
+fn indexes_local_variable_occurrences() {
+    let occurrences = analyze_text(HIERARCHY_FIXTURE);
+    let local_start = HIERARCHY_FIXTURE.find("tmp").unwrap();
     let local = SvSymbolKey::Local(
         FileId(11),
         TextRange::new(
@@ -84,21 +94,121 @@ fn unresolved_instantiation_names_are_available_for_cross_language_links() {
 }
 
 #[test]
-fn formats_systemverilog_without_exposing_astli_types() {
-    let formatted = format(
-        std::path::Path::new("top.sv"),
-        "module top; logic a; assign a=1; endmodule\n",
-    )
-    .unwrap();
-    assert!(formatted.contains("assign a = 1;"), "{formatted}");
+fn skip_diagnostics_files_excludes_occurrences_from_skipped_file() {
+    let stub = SvSource {
+        file: FileId(1),
+        path: PathBuf::from("workspace/stub.sv"),
+        text: "module stub(input logic a); endmodule\n".to_owned(),
+    };
+    let top = SvSource {
+        file: FileId(2),
+        path: PathBuf::from("workspace/top.sv"),
+        text: "module top; logic sig_a; stub u (.a(sig_a)); endmodule\n".to_owned(),
+    };
+    let options = SvOptions {
+        skip_diagnostics_files: [FileId(1)].into_iter().collect(),
+        ..SvOptions::default()
+    };
+
+    let occurrences = analyze(&[stub, top], &[], &options).occurrences;
+    assert!(
+        occurrences
+            .iter()
+            .all(|occurrence| occurrence.file != FileId(1)),
+        "{occurrences:#?}"
+    );
+    assert!(
+        occurrences_for(&occurrences, &SvSymbolKey::Module("stub".into()))
+            .iter()
+            .any(|occurrence| occurrence.file == FileId(2) && !occurrence.decl)
+    );
 }
 
 #[test]
-fn preserves_escaped_identifier_tokens_while_formatting() {
-    let formatted = format(
-        std::path::Path::new("escaped.sv"),
-        "module m;\nlogic \\a+b ;\nendmodule\n",
-    )
-    .unwrap();
-    assert!(formatted.contains("logic \\a+b ;"), "{formatted}");
+fn unresolved_parameter_formal_and_implicit_named_port_connections_are_indexed() {
+    let text = "module top;\n\
+                logic data;\n\
+                lucid_child #(.WIDTH(8)) u (.data);\n\
+                endmodule\n";
+    let occurrences = analyze_text(text);
+
+    assert!(
+        occurrences_for(
+            &occurrences,
+            &SvSymbolKey::Param("lucid_child".into(), "WIDTH".into())
+        )
+        .iter()
+        .any(|occurrence| !occurrence.decl),
+        "{occurrences:#?}"
+    );
+    assert!(
+        occurrences_for(
+            &occurrences,
+            &SvSymbolKey::Port("lucid_child".into(), "data".into())
+        )
+        .iter()
+        .any(|occurrence| !occurrence.decl),
+        "{occurrences:#?}"
+    );
+}
+
+#[test]
+fn indexes_occurrences_across_multiple_files() {
+    let child = SvSource {
+        file: FileId(20),
+        path: PathBuf::from("workspace/child.sv"),
+        text: "module child #(parameter int P = 1) (input logic d); endmodule\n".to_owned(),
+    };
+    let top = SvSource {
+        file: FileId(21),
+        path: PathBuf::from("workspace/top.sv"),
+        text: "module top; logic x; child #(.P(4)) u (.d(x)); endmodule\n".to_owned(),
+    };
+
+    let occurrences = analyze(&[child, top], &[], &SvOptions::default()).occurrences;
+    let module_occ = occurrences_for(&occurrences, &SvSymbolKey::Module("child".into()));
+    assert!(
+        module_occ
+            .iter()
+            .any(|occurrence| occurrence.file == FileId(20) && occurrence.decl)
+    );
+    assert!(
+        module_occ
+            .iter()
+            .any(|occurrence| occurrence.file == FileId(21) && !occurrence.decl)
+    );
+
+    let port_occ = occurrences_for(&occurrences, &SvSymbolKey::Port("child".into(), "d".into()));
+    assert!(
+        port_occ
+            .iter()
+            .any(|occurrence| occurrence.file == FileId(20) && occurrence.decl)
+    );
+    assert!(
+        port_occ
+            .iter()
+            .any(|occurrence| occurrence.file == FileId(21) && !occurrence.decl)
+    );
+}
+
+#[test]
+fn macro_expanded_identifiers_are_filtered_out_of_occurrences() {
+    let text = "`define SIG_NAME my_sig\n\
+                module top;\n\
+                logic `SIG_NAME;\n\
+                logic out;\n\
+                assign out = `SIG_NAME;\n\
+                endmodule\n";
+    let occurrences = analyze_text(text);
+
+    for occurrence in &occurrences {
+        let start = usize::from(occurrence.range.start());
+        let end = usize::from(occurrence.range.end());
+        assert_ne!(&text[start..end], "`SIG_NAME", "{occurrences:#?}");
+    }
+    assert!(
+        occurrences_for(&occurrences, &SvSymbolKey::Module("top".into()))
+            .iter()
+            .any(|occurrence| occurrence.decl)
+    );
 }

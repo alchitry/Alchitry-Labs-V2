@@ -808,11 +808,12 @@ fn paint_cursor_value_pill(
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphLinkState, RealtimeGraphData};
+    use super::{GraphLinkState, RealtimeGraphData, format_time_seconds};
 
     #[test]
     fn data_binary_search_finds_nearest_sample() {
         let mut data = RealtimeGraphData::default();
+        assert_eq!(data.nearest_index(0.0), None);
         data.push(1.0, 10);
         data.push(2.0, 20);
         data.push(5.0, 50);
@@ -845,5 +846,39 @@ mod tests {
         link.follow_latest();
         assert!(link.following_end);
         assert!((link.x_offset - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_by_preserves_anchor_dragging_suppresses_autoscroll_and_remove_clamps() {
+        let mut link = GraphLinkState::default();
+        link.update_data_range(0, 0.0, 20.0, 200.0);
+        link.update_data_range(1, 0.0, 30.0, 200.0);
+        assert!((link.x_offset - 28.0).abs() < 1e-6);
+
+        // While dragging, incoming data does not auto-scroll even if following_end is true.
+        link.dragging = true;
+        link.update_data_range(1, 0.0, 40.0, 200.0);
+        assert!((link.x_offset - 28.0).abs() < 1e-6);
+        link.dragging = false;
+
+        // zoom_by keeps the graph coordinate under center_x stationary.
+        let anchor_px = 100.0;
+        let before_graph_x = link.to_graph_x(anchor_px);
+        link.zoom_by(2.0, anchor_px);
+        assert!((link.x_scale - 200.0).abs() < 1e-6);
+        assert!((link.to_graph_x(anchor_px) - before_graph_x).abs() < 1e-6);
+
+        // Removing the wider data range clamps x_offset back into the remaining series' bounds.
+        link.remove_data_range(1);
+        assert!(link.x_offset <= 19.0 + 1e-6);
+    }
+
+    #[test]
+    fn format_time_seconds_scales_units_across_magnitudes() {
+        assert_eq!(format_time_seconds(0.0), "0s");
+        assert_eq!(format_time_seconds(0.25), "250ms");
+        assert_eq!(format_time_seconds(3.456), "3.46s");
+        assert_eq!(format_time_seconds(42.34), "42.3s");
+        assert_eq!(format_time_seconds(125.6), "126s");
     }
 }

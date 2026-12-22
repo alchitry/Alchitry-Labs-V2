@@ -203,3 +203,99 @@ pub fn diagnostics_have_errors(diagnostics: &[alchitry_diagnostics::Diagnostic])
         .iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
 }
+
+#[cfg(test)]
+mod tests {
+    use alchitry_diagnostics::{Diagnostic, FileId, Origin, Severity};
+    use alchitry_toolchain::ProcessError;
+
+    use super::{BuildError, diagnostics_have_errors};
+
+    fn make_diagnostic(severity: Severity, message: &str) -> Diagnostic {
+        Diagnostic {
+            severity,
+            code: "T0000",
+            message: message.to_owned(),
+            file: FileId(0),
+            range: Default::default(),
+            labels: Vec::new(),
+            notes: Vec::new(),
+            origin: Origin::Project,
+        }
+    }
+
+    #[test]
+    fn diagnostics_have_errors_distinguishes_errors_from_warnings() {
+        assert!(!diagnostics_have_errors(&[]));
+        let warning = make_diagnostic(Severity::Warning, "warn");
+        assert!(!diagnostics_have_errors(std::slice::from_ref(&warning)));
+        let error = make_diagnostic(Severity::Error, "err");
+        assert!(diagnostics_have_errors(&[warning, error]));
+    }
+
+    #[test]
+    fn from_process_error_maps_cancelled_and_io() {
+        assert!(matches!(
+            BuildError::from(ProcessError::Cancelled),
+            BuildError::Cancelled
+        ));
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(matches!(
+            BuildError::from(ProcessError::Io(io)),
+            BuildError::Io(err) if err.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn build_error_display_formats_all_variants() {
+        let diag = make_diagnostic(Severity::Error, "boom");
+        assert!(
+            BuildError::Diagnostics(vec![diag.clone()])
+                .to_string()
+                .contains("1 error(s)")
+        );
+        assert!(
+            BuildError::Translation(vec![diag])
+                .to_string()
+                .contains("translation has 1 error(s)")
+        );
+        assert!(BuildError::MissingBoard.to_string().contains("board"));
+        assert!(BuildError::MissingTop.to_string().contains("top module"));
+        assert!(
+            BuildError::InvalidTop("foo".to_owned())
+                .to_string()
+                .contains("`foo`")
+        );
+        assert_eq!(
+            BuildError::Unsupported(vec!["a".to_owned(), "b".to_owned()]).to_string(),
+            "unsupported: a; b"
+        );
+        assert_eq!(
+            BuildError::MissingTool {
+                tool: "Vivado".to_owned(),
+                detail: "not found".to_owned(),
+            }
+            .to_string(),
+            "not found"
+        );
+        assert!(BuildError::Cancelled.to_string().contains("cancelled"));
+        assert!(
+            BuildError::Io(std::io::Error::other("disk full"))
+                .to_string()
+                .contains("disk full")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            let status = std::process::ExitStatus::from_raw(256);
+            assert!(
+                BuildError::ToolFailed {
+                    tool: "Yosys".to_owned(),
+                    status,
+                }
+                .to_string()
+                .contains("Yosys exited with")
+            );
+        }
+    }
+}

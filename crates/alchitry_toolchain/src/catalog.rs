@@ -218,4 +218,66 @@ mod tests {
             Err(ToolchainError::Unsupported(_))
         ));
     }
+
+    #[test]
+    fn release_from_github_rejects_malformed_json() {
+        assert!(matches!(
+            release_from_github("{not valid json", Platform::LinuxX64),
+            Err(ToolchainError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn release_from_github_rejects_bad_digest_formats() {
+        for digest in [
+            "md5:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sha256:tooshort",
+            &format!("sha256:{}", "z".repeat(64)),
+        ] {
+            let json = format!(
+                r#"{{
+                    "tag_name": "2027-01-15",
+                    "assets": [{{
+                        "name": "oss-cad-suite-linux-x64-20270115.tgz",
+                        "size": 10,
+                        "browser_download_url": "https://example.com/linux-x64.tgz",
+                        "digest": "{digest}"
+                    }}]
+                }}"#
+            );
+            assert!(matches!(
+                release_from_github(&json, Platform::LinuxX64),
+                Err(ToolchainError::InvalidArchive(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn release_from_github_ignores_non_tgz_assets() {
+        let json = format!(
+            r#"{{
+                "tag_name": "2027-01-15",
+                "assets": [
+                    {{
+                        "name": "oss-cad-suite-linux-x64-20270115.exe",
+                        "size": 10,
+                        "browser_download_url": "https://example.com/wrong.exe",
+                        "digest": "sha256:{}"
+                    }},
+                    {{
+                        "name": "oss-cad-suite-linux-x64-20270115.tgz",
+                        "size": 42,
+                        "browser_download_url": "https://example.com/right.tgz",
+                        "digest": "sha256:{}"
+                    }}
+                ]
+            }}"#,
+            "1".repeat(64),
+            "2".repeat(64),
+        );
+        let release = release_from_github(&json, Platform::LinuxX64).unwrap();
+        assert_eq!(release.url, "https://example.com/right.tgz");
+        assert_eq!(release.sha256, "2".repeat(64));
+        assert_eq!(release.size, 42);
+    }
 }

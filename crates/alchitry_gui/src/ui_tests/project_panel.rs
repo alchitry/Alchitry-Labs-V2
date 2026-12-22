@@ -1,9 +1,67 @@
 use std::path::PathBuf;
 
+use alchitry_diagnostics::FileId;
 use alchitry_project::{NewFileKind, create_project_file};
-use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
+use gpui_kit::{
+    AppContext, Entity, TestAppContext, WindowHandle, base::Root, px, test::TestWindowExt,
+};
 
-use super::support::{open_project_for_ui_test, project, workspace};
+use crate::workspace::WorkspaceShell;
+
+use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+
+fn open_project_with_helper_file(
+    cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    PathBuf,
+    PathBuf,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    FileId,
+    FileId,
+) {
+    let (directory, project_path) = project();
+    let helper_path = create_project_file(
+        &project_path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let (top_id, helper_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (top_id, helper_id) = shell.read(cx).shared.documents.borrow().iter().fold(
+                (None, None),
+                |(top, helper), doc| {
+                    if doc.path.ends_with("alchitry_top.luc") {
+                        (Some(doc.id), helper)
+                    } else if doc.path == helper_path {
+                        (top, Some(doc.id))
+                    } else {
+                        (top, helper)
+                    }
+                },
+            );
+            (top_id.unwrap(), helper_id.unwrap())
+        })
+        .unwrap();
+    (
+        directory,
+        project_path,
+        helper_path,
+        window_handle,
+        shell,
+        top_id,
+        helper_id,
+    )
+}
 
 #[gpui_kit::test]
 fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
@@ -191,24 +249,14 @@ fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let extra_luc = create_project_file(
-        &project_path,
-        "source/helper.luc",
-        NewFileKind::Lucid,
-        "module helper () {\n}\n",
-    )
-    .unwrap();
-    let (window_handle, shell) = workspace(cx);
-    let (top_id, helper_id, expanded_height) = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path.clone(), window, cx);
-            });
-            window.render_frame(cx);
-            window.render_frame(cx);
+fn project_tree_components_start_collapsed_and_folder_animates_collapse_expand(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, _project_path, _helper_path, window_handle, shell, _top_id, helper_id) =
+        open_project_with_helper_file(cx);
 
+    let expanded_height = cx
+        .update_window(window_handle.into(), |_, window, cx| {
             assert!(window.try_find("project-folder-root").is_some());
             assert!(window.try_find("project-folder-group:Sources").is_some());
             assert!(
@@ -270,20 +318,6 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
                 );
             }
 
-            let (top_id, helper_id) = shell.read(cx).shared.documents.borrow().iter().fold(
-                (None, None),
-                |(top, helper), doc| {
-                    if doc.path.ends_with("alchitry_top.luc") {
-                        (Some(doc.id), helper)
-                    } else if doc.path == extra_luc {
-                        (top, Some(doc.id))
-                    } else {
-                        (top, helper)
-                    }
-                },
-            );
-            let (top_id, helper_id) = (top_id.unwrap(), helper_id.unwrap());
-
             assert!(
                 window
                     .try_find(format!("project-file-{}", helper_id.0))
@@ -309,7 +343,7 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
                     .is_some(),
                 "children should remain mounted during collapse"
             );
-            (top_id, helper_id, expanded_height)
+            expanded_height
         })
         .unwrap();
 
@@ -338,6 +372,7 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
         );
     })
     .unwrap();
+
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
@@ -360,17 +395,20 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
         );
     })
     .unwrap();
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(1));
-    cx.run_until_parked();
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.simulate_next_frame(cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_tree_reduced_motion_collapses_folders_immediately(cx: &mut TestAppContext) {
+    let (_directory, _project_path, _helper_path, window_handle, _shell, _top_id, helper_id) =
+        open_project_with_helper_file(cx);
 
     cx.update(|cx| cx.set_reduce_motion(true));
     cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(
+            window
+                .try_find(format!("project-file-{}", helper_id.0))
+                .is_some()
+        );
         window.click("project-folder-group:Sources", cx);
         window.render_frame(cx);
         assert!(
@@ -381,8 +419,13 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
         );
     })
     .unwrap();
+}
 
-    // Dirty both top and helper, then rename helper while preserving dirty edits.
+#[gpui_kit::test]
+fn rename_project_file_validates_extension_and_preserves_dirty_buffers(cx: &mut TestAppContext) {
+    let (directory, _project_path, helper_path, window_handle, shell, top_id, helper_id) =
+        open_project_with_helper_file(cx);
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.open_file(helper_id, window, cx);
@@ -409,7 +452,7 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
         });
         window.render_frame(cx);
         assert!(shell.read(cx).rename_error.is_some());
-        assert!(extra_luc.exists());
+        assert!(helper_path.exists());
 
         // Valid rename succeeds, moves disk file, and preserves dirty buffers in both files.
         shell.update(cx, |shell, cx| {
@@ -421,7 +464,7 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
         window.render_frame(cx);
         assert!(shell.read(cx).rename_target_file.is_none());
         let renamed_path = directory.0.join("project/source/helper_renamed.luc");
-        assert!(renamed_path.is_file() && !extra_luc.exists());
+        assert!(renamed_path.is_file() && !helper_path.exists());
 
         let docs = shell.read(cx).shared.documents.borrow();
         let top_doc = docs
@@ -435,17 +478,26 @@ fn project_tree_folders_collapse_rename_and_delete_preserve_dirty_buffers(cx: &m
         assert_eq!(renamed_doc.text, "module helper_renamed () {\n}\n");
     })
     .unwrap();
+}
 
-    // Deleting the renamed file removes it from disk and .alp while keeping dirty top edits.
+#[gpui_kit::test]
+fn delete_project_file_removes_file_and_preserves_other_dirty_buffers(cx: &mut TestAppContext) {
+    let (_directory, project_path, helper_path, window_handle, shell, top_id, _helper_id) =
+        open_project_with_helper_file(cx);
+
     cx.update_window(window_handle.into(), |_, window, cx| {
-        let renamed_path = directory.0.join("project/source/helper_renamed.luc");
         shell.update(cx, |shell, cx| {
-            shell.delete_project_file_path(project_path, renamed_path.clone(), window, cx);
+            shell
+                .shared
+                .documents
+                .borrow_mut()
+                .update_text(top_id, "// keep dirty top\n".to_owned());
+            shell.delete_project_file_path(project_path, helper_path.clone(), window, cx);
         });
         window.render_frame(cx);
-        assert!(!renamed_path.exists());
+        assert!(!helper_path.exists());
         let docs = shell.read(cx).shared.documents.borrow();
-        assert!(docs.iter().all(|d| d.path != renamed_path));
+        assert!(docs.iter().all(|d| d.path != helper_path));
         let top_doc = docs
             .iter()
             .find(|d| d.path.ends_with("alchitry_top.luc"))
@@ -508,38 +560,15 @@ fn project_tree_nested_expansion_keeps_parent_stationary_and_uses_full_width(
 
 #[gpui_kit::test]
 fn delete_project_file_uses_alchitry_confirmation_dialog(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let helper_path = directory.0.join("project/source/helper.luc");
-    create_project_file(
-        &project_path,
-        "source/helper.luc",
-        NewFileKind::Lucid,
-        "module helper () {\n}\n",
-    )
-    .unwrap();
+    let (_directory, _project_path, helper_path, window_handle, shell, _top_id, helper_id) =
+        open_project_with_helper_file(cx);
 
-    let (window_handle, shell) = workspace(cx);
-    let helper_id = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path.clone(), window, cx);
-            });
-            window.render_frame(cx);
-            let helper_id = shell
-                .read(cx)
-                .shared
-                .documents
-                .borrow()
-                .iter()
-                .find(|doc| doc.path == helper_path)
-                .unwrap()
-                .id;
-            shell.update(cx, |shell, cx| {
-                shell.request_delete_file(helper_id, window, cx);
-            });
-            helper_id
-        })
-        .unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.request_delete_file(helper_id, window, cx);
+        });
+    })
+    .unwrap();
     cx.run_until_parked();
 
     // Cancelling leaves the file intact on disk and in the project.

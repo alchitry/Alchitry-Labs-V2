@@ -729,18 +729,36 @@ fn sort_completion_items(items: &[Value]) -> Vec<PythonCompletion> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        io::Cursor,
+        path::{Path, PathBuf},
+        sync::mpsc,
+    };
 
-    use alchitry_diagnostics::{FileId, Severity};
-    use alchitry_project::{PythonChecker, PythonSource};
+    use alchitry_diagnostics::{FileId, Origin, Severity};
+    use alchitry_project::{CompletionKind, FileRole, PythonChecker, PythonSource};
+    use serde_json::{Value, json};
     use text_size::{TextRange, TextSize};
+    use url::Url;
 
     use super::{
-        TyChecker, convert_completion, convert_diagnostic, lsp_range_to_text_range,
-        offset_to_position, path_uri, position_to_offset, sort_completion_items,
+        TyChecker, convert_completion, convert_diagnostic, is_missing_cocotb_import,
+        lsp_range_to_text_range, offset_to_position, path_uri, position_to_offset, read_messages,
+        sort_completion_items, workspace_root,
     };
-    use alchitry_project::FileRole;
-    use serde_json::json;
+
+    fn python_source(id: u32, path: &str, text: &str) -> PythonSource {
+        PythonSource {
+            id: FileId(id),
+            path: PathBuf::from(path),
+            text: text.to_owned(),
+            role: FileRole::Test,
+        }
+    }
+
+    fn framed(body: &str, sep: &str, header_name: &str) -> String {
+        format!("{header_name}: {}{sep}{sep}{body}", body.len())
+    }
 
     #[test]
     fn converts_utf16_positions_to_byte_ranges() {
@@ -757,7 +775,47 @@ mod tests {
     }
 
     #[test]
-    fn converts_completion_items_and_utf16_cursor_positions() {
+    fn position_and_range_conversions_clamp_out_of_bounds_and_surrogates() {
+        let text = "a\n😀b";
+        // Surrogate pair: 😀 takes 2 UTF-16 code units; character=1 lands before it, character=2 after it.
+        assert_eq!(
+            position_to_offset(&json!({"line": 1, "character": 1}), text),
+            2
+        );
+        assert_eq!(
+            position_to_offset(&json!({"line": 1, "character": 2}), text),
+            "a\n😀".len()
+        );
+        // Past end of line and past last line clamp cleanly.
+        assert_eq!(
+            position_to_offset(&json!({"line": 0, "character": 99}), text),
+            1
+        );
+        assert_eq!(
+            position_to_offset(&json!({"line": 10, "character": 0}), text),
+            text.len()
+        );
+        // Inverted range clamps end to start.
+        assert_eq!(
+            lsp_range_to_text_range(
+                &json!({"start": {"line": 1, "character": 3}, "end": {"line": 0, "character": 0}}),
+                text
+            ),
+            TextRange::empty(TextSize::from(text.len() as u32))
+        );
+        // Mid-char byte offset and past-EOF offset clamp cleanly in offset_to_position.
+        assert_eq!(
+            offset_to_position(text, TextSize::from(4)), // inside 4-byte 😀 at bytes 2..6
+            json!({"line": 1, "character": 0})
+        );
+        assert_eq!(
+            offset_to_position(text, TextSize::from(999)),
+            json!({"line": 1, "character": 3})
+        );
+    }
+
+    #[test]
+    fn convert_completion_maps_fields_and_text_edit() {
         let item = convert_completion(&json!({
             "label": "target",
             "kind": 3,
@@ -766,31 +824,99 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(item.label, "target");
-        assert_eq!(item.kind, alchitry_project::CompletionKind::Global);
+        assert_eq!(item.kind, CompletionKind::Global);
         assert_eq!(item.detail.as_deref(), Some("Decorator"));
         assert_eq!(item.insert_text.as_deref(), Some("target"));
+    }
 
+    #[test]
+    fn convert_completion_drops_items_with_additional_text_edits() {
         assert!(
             convert_completion(&json!({
                 "label": "collections",
-                "additionalTextEdits": [{"newText": "import collections\\n"}]
+                "additionalTextEdits": [{"newText": "import collections\n"}]
             }))
             .is_none()
         );
+        // Empty additionalTextEdits array is allowed.
+        assert!(
+            convert_completion(&json!({
+                "label": "ok",
+                "additionalTextEdits": []
+            }))
+            .is_some()
+        );
+        // Missing label returns None.
+        assert!(convert_completion(&json!({"kind": 3})).is_none());
+    }
 
+    #[test]
+    fn convert_completion_prefers_insert_text_and_maps_kind_buckets() {
+        let with_both = convert_completion(&json!({
+            "label": "fn_name",
+            "insertText": "from_insert",
+            "textEdit": {"newText": "from_edit"}
+        }))
+        .unwrap();
+        assert_eq!(with_both.insert_text.as_deref(), Some("from_insert"));
+
+        let cases = [
+            (Some(2), CompletionKind::Global),
+            (Some(23), CompletionKind::Global),
+            (Some(5), CompletionKind::Signal),
+            (Some(18), CompletionKind::Signal),
+            (Some(7), CompletionKind::Struct),
+            (Some(25), CompletionKind::Struct),
+            (Some(9), CompletionKind::Module),
+            (Some(19), CompletionKind::Module),
+            (Some(11), CompletionKind::Constant),
+            (Some(21), CompletionKind::Constant),
+            (Some(13), CompletionKind::Enum),
+            (Some(14), CompletionKind::Keyword),
+            (Some(24), CompletionKind::Keyword),
+            (Some(20), CompletionKind::EnumMember),
+            (Some(99), CompletionKind::Signal),
+            (None, CompletionKind::Signal),
+        ];
+        for (kind_num, expected) in cases {
+            let item = match kind_num {
+                Some(k) => json!({"label": "x", "kind": k}),
+                None => json!({"label": "x"}),
+            };
+            assert_eq!(
+                convert_completion(&item).unwrap().kind,
+                expected,
+                "kind={kind_num:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sort_completion_items_orders_by_sort_text_then_original_index() {
         let sorted = sort_completion_items(&[
             json!({"label": "later", "sortText": "2"}),
-            json!({"label": "first", "sortText": "1"}),
-            json!({"label": "original-order"}),
+            json!({"label": "first_a", "sortText": "1"}),
+            json!({"label": "original-first"}),
+            json!({"label": "first_b", "sortText": "1"}),
+            json!({"label": "original-second"}),
         ]);
         assert_eq!(
             sorted
                 .iter()
                 .map(|completion| completion.label.as_str())
                 .collect::<Vec<_>>(),
-            ["first", "later", "original-order"]
+            [
+                "first_a",
+                "first_b",
+                "later",
+                "original-first",
+                "original-second"
+            ]
         );
+    }
 
+    #[test]
+    fn offset_to_position_converts_utf16_surrogate_pairs() {
         let text = "π\n😀target";
         assert_eq!(
             offset_to_position(text, TextSize::from("π\n😀".len() as u32)),
@@ -800,13 +926,8 @@ mod tests {
 
     #[test]
     fn converts_ty_severity_and_diagnostic_code() {
-        let source = PythonSource {
-            id: FileId(3),
-            path: PathBuf::from("test.py"),
-            text: "x = 1".to_owned(),
-            role: FileRole::Test,
-        };
-        let diagnostic = convert_diagnostic(
+        let source = python_source(3, "test.py", "x = 1");
+        let warning = convert_diagnostic(
             &source,
             &json!({
                 "severity": 2,
@@ -814,13 +935,111 @@ mod tests {
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
             }),
         );
-        assert_eq!(diagnostic.file, FileId(3));
-        assert_eq!(diagnostic.severity, Severity::Warning);
-        assert_eq!(diagnostic.code, "PYTY");
+        assert_eq!(warning.file, FileId(3));
+        assert_eq!(warning.severity, Severity::Warning);
+        assert_eq!(warning.code, "PYTY");
+        assert_eq!(warning.origin, Origin::Project);
         assert_eq!(
-            diagnostic.range,
+            warning.range,
             TextRange::new(TextSize::from(0), TextSize::from(1))
         );
+
+        let info = convert_diagnostic(&source, &json!({"severity": 3, "message": "info"}));
+        assert_eq!(info.severity, Severity::Info);
+
+        let hint = convert_diagnostic(&source, &json!({"severity": 4, "message": "hint"}));
+        assert_eq!(hint.severity, Severity::Info);
+
+        let defaults = convert_diagnostic(&source, &json!({}));
+        assert_eq!(defaults.severity, Severity::Error);
+        assert_eq!(defaults.message, "ty reported a Python diagnostic");
+        assert_eq!(defaults.range, TextRange::empty(TextSize::from(0)));
+    }
+
+    #[test]
+    fn read_messages_parses_framed_streams_and_reports_protocol_errors() {
+        // Back-to-back messages with CRLF, LF, and mixed-case Content-Length headers.
+        let m1 = r#"{"id":1,"result":true}"#;
+        let m2 = r#"{"id":2,"result":"ok"}"#;
+        let stream = format!(
+            "{}{}",
+            framed(m1, "\r\n", "Content-Length"),
+            framed(m2, "\n", "content-length")
+        );
+        let (tx, rx) = mpsc::channel();
+        read_messages(Cursor::new(stream.as_bytes()), tx);
+        let items: Vec<Result<Value, String>> = rx.iter().collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].as_ref().unwrap(),
+            &json!({"id": 1, "result": true})
+        );
+        assert_eq!(
+            items[1].as_ref().unwrap(),
+            &json!({"id": 2, "result": "ok"})
+        );
+
+        // Clean EOF produces no messages or errors.
+        let (tx, rx) = mpsc::channel();
+        read_messages(Cursor::new(b""), tx);
+        assert_eq!(rx.iter().count(), 0);
+
+        // Missing Content-Length reports an error.
+        let (tx, rx) = mpsc::channel();
+        read_messages(Cursor::new(b"X-Other: 1\r\n\r\n{}"), tx);
+        let err = rx.recv().unwrap().unwrap_err();
+        assert!(err.contains("Content-Length"), "unexpected error: {err}");
+
+        // Truncated body reports an IO error.
+        let (tx, rx) = mpsc::channel();
+        read_messages(Cursor::new(b"Content-Length: 50\r\n\r\n{\"a\":1}"), tx);
+        assert!(rx.recv().unwrap().is_err());
+
+        // Invalid JSON body reports a parse error.
+        let (tx, rx) = mpsc::channel();
+        read_messages(Cursor::new(b"Content-Length: 5\r\n\r\n{bad!"), tx);
+        assert!(rx.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn workspace_root_resolves_test_dir_parent_or_file_parent() {
+        assert_eq!(workspace_root(&[]), None);
+
+        let in_tests = [python_source(1, "/proj/tests/tb_top.py", "")];
+        assert_eq!(workspace_root(&in_tests), Some(PathBuf::from("/proj")));
+
+        let elsewhere = [python_source(2, "/proj/scripts/tb_top.py", "")];
+        assert_eq!(
+            workspace_root(&elsewhere),
+            Some(PathBuf::from("/proj/scripts"))
+        );
+    }
+
+    #[test]
+    fn detects_missing_cocotb_import_diagnostics() {
+        assert!(is_missing_cocotb_import(&json!({
+            "code": "unresolved-import",
+            "message": "Cannot resolve imported module `cocotb`"
+        })));
+        assert!(is_missing_cocotb_import(&json!({
+            "code": "import-error",
+            "message": "Missing COCOTB package"
+        })));
+        assert!(!is_missing_cocotb_import(&json!({
+            "code": "unresolved-import",
+            "message": "Cannot resolve imported module `alchitry`"
+        })));
+        assert!(!is_missing_cocotb_import(&json!({
+            "code": "invalid-assignment",
+            "message": "cocotb expected int"
+        })));
+    }
+
+    #[test]
+    fn ty_checker_empty_files_returns_empty_and_remains_cacheable() {
+        let mut checker = TyChecker::new();
+        assert!(checker.check(&[]).is_empty());
+        assert!(checker.cache_results());
     }
 
     #[test]
@@ -947,7 +1166,14 @@ mod tests {
 
     #[test]
     fn builds_file_uri_for_absolute_and_relative_paths() {
-        assert!(path_uri(&std::env::current_dir().unwrap().join("test.py")).is_some());
-        assert!(path_uri(PathBuf::from("test.py").as_path()).is_some());
+        let cwd = std::env::current_dir().unwrap();
+        let abs = cwd.join("test.py");
+        let abs_uri = path_uri(&abs).expect("absolute path should produce URI");
+        let rel_uri = path_uri(Path::new("test.py")).expect("relative path should produce URI");
+
+        assert!(abs_uri.starts_with("file://"));
+        assert!(abs_uri.ends_with("/test.py"));
+        assert_eq!(rel_uri, abs_uri);
+        assert_eq!(Url::parse(&abs_uri).unwrap().to_file_path().unwrap(), abs);
     }
 }

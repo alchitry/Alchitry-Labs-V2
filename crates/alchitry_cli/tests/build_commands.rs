@@ -71,6 +71,43 @@ fn translate_command_writes_systemverilog_and_name_map() {
 }
 
 #[test]
+fn translate_command_defaults_to_build_source_dir() {
+    let directory = test_directory();
+    let project = write_project(&directory.0, "module top () {}\n");
+
+    let result = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args(["translate", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let default_dir = directory.0.join("build").join("source");
+    assert!(default_dir.join("top.sv").is_file());
+    assert!(default_dir.join("name_map.json").is_file());
+}
+
+#[test]
+fn translate_command_exits_1_on_project_check_errors() {
+    let directory = test_directory();
+    let project = write_project(
+        &directory.0,
+        "module top (output result) {\n    always {\n        result = missing\n    }\n}\n",
+    );
+
+    let result = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args(["translate", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!directory.0.join("build").exists());
+}
+
+#[test]
 fn build_command_refuses_semantic_errors_before_creating_build_files() {
     let directory = test_directory();
     let project = write_project(

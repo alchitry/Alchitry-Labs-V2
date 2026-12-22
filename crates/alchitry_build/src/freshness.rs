@@ -135,8 +135,7 @@ pub fn is_bitstream_stale(info: &ProjectInfo, build_dir: impl AsRef<Path>) -> bo
 }
 
 fn is_virtual_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    text.starts_with("alchitry-component:") || text.starts_with("alchitry-string:")
+    path.to_string_lossy().starts_with("alchitry-component:")
 }
 
 fn is_input_newer_or_missing(path: &Path, reference_time: SystemTime) -> bool {
@@ -222,10 +221,14 @@ mod tests {
     };
 
     use alchitry_boards::Board;
+    use alchitry_diagnostics::FileId;
     use alchitry_library::ComponentLibrary;
-    use alchitry_project::Workspace;
+    use alchitry_project::{FileRole, IpCoreInfo, Language, ProjectFileInfo, Workspace};
 
-    use super::{BitstreamStatus, bitstream_status, is_bitstream_stale, write_build_meta};
+    use super::{
+        BitstreamStatus, bitstream_status, build_meta_path, is_bitstream_stale, is_ip_core_stale,
+        write_build_meta,
+    };
     use crate::board_bin_path;
 
     struct TestDir(PathBuf);
@@ -316,26 +319,52 @@ mod tests {
     }
 
     #[test]
-    fn modified_source_constraint_or_project_file_marks_bitstream_stale() {
+    fn missing_board_or_directory_at_bin_path_reports_missing() {
+        let dir = TestDir::new();
+        let (mut info, build_dir) = setup_project(&dir.0);
+
+        let bin_as_dir = board_bin_path(&build_dir, Board::Au);
+        fs::create_dir_all(&bin_as_dir).unwrap();
+        assert_eq!(
+            bitstream_status(&info, &build_dir),
+            BitstreamStatus::Missing
+        );
+
+        info.board = None;
+        assert_eq!(
+            bitstream_status(&info, &build_dir),
+            BitstreamStatus::Missing
+        );
+    }
+
+    #[test]
+    fn modified_source_file_marks_bitstream_stale() {
         let dir = TestDir::new();
         let (info, build_dir) = setup_project(&dir.0);
         write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
 
         set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_200));
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
-        set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_050));
-        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+    }
+
+    #[test]
+    fn modified_constraint_file_marks_bitstream_stale() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
 
         set_mtime(
             &dir.0.join("constraint/alchitry.acf"),
             time_at(1_700_000_200),
         );
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
-        set_mtime(
-            &dir.0.join("constraint/alchitry.acf"),
-            time_at(1_700_000_050),
-        );
-        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+    }
+
+    #[test]
+    fn modified_project_manifest_marks_bitstream_stale() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
 
         set_mtime(&dir.0.join("project.alp"), time_at(1_700_000_200));
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
@@ -352,6 +381,34 @@ mod tests {
     }
 
     #[test]
+    fn primitive_library_and_virtual_paths_are_skipped_by_freshness_check() {
+        let dir = TestDir::new();
+        let (mut info, build_dir) = setup_project(&dir.0);
+        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+
+        info.files.push(ProjectFileInfo {
+            id: FileId(100),
+            path: dir.0.join("missing_primitive.v"),
+            language: Language::SystemVerilog,
+            role: FileRole::Primitive,
+        });
+        info.files.push(ProjectFileInfo {
+            id: FileId(101),
+            path: dir.0.join("missing_library.luc"),
+            language: Language::Lucid,
+            role: FileRole::Library,
+        });
+        info.files.push(ProjectFileInfo {
+            id: FileId(102),
+            path: PathBuf::from("alchitry-component:reset_conditioner.luc"),
+            language: Language::Lucid,
+            role: FileRole::Source,
+        });
+
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+    }
+
+    #[test]
     fn deleted_source_file_marks_bitstream_stale() {
         let dir = TestDir::new();
         let (info, build_dir) = setup_project(&dir.0);
@@ -362,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_made_during_build_are_detected_via_build_meta() {
+    fn in_flight_source_edit_after_build_start_marks_bitstream_stale() {
         let dir = TestDir::new();
         let (info, build_dir) = setup_project(&dir.0);
         let bin = write_bin(&build_dir, Board::Au, time_at(1_700_000_200));
@@ -370,13 +427,39 @@ mod tests {
 
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
 
-        // Source modified after build started (100) even though bin was written at 200.
         set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_150));
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+    }
 
-        // If the bin is replaced manually later, stale meta no longer matches and falls back to bin mtime.
+    #[test]
+    fn mismatched_build_meta_falls_back_to_bin_mtime() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        let bin = write_bin(&build_dir, Board::Au, time_at(1_700_000_200));
+        write_build_meta(&build_dir, Board::Au, &bin, time_at(1_700_000_100));
+        set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_150));
+
         fs::write(&bin, b"replaced bitstream").unwrap();
         set_mtime(&bin, time_at(1_700_000_300));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+    }
+
+    #[test]
+    fn malformed_build_meta_and_clock_skew_fall_back_safely() {
+        let dir = TestDir::new();
+        let (info, build_dir) = setup_project(&dir.0);
+        let bin = write_bin(&build_dir, Board::Au, time_at(1_700_000_200));
+
+        // Malformed JSON is ignored and falls back to bin mtime.
+        fs::write(build_meta_path(&build_dir, Board::Au), "{broken json").unwrap();
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
+        set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_250));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+
+        // Clock skew: started_at > bin_mtime clamps reference time to bin_mtime.
+        write_build_meta(&build_dir, Board::Au, &bin, time_at(1_700_000_500));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+        set_mtime(&dir.0.join("source/top.luc"), time_at(1_700_000_150));
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
     }
 
@@ -423,5 +506,82 @@ mod tests {
 
         set_mtime(&prj, time_at(1_700_000_200));
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Stale);
+    }
+
+    #[test]
+    fn is_ip_core_stale_tracks_xci_siblings_and_files_while_ignoring_scratch_and_abs_refs() {
+        let dir = TestDir::new();
+        let root = &dir.0;
+        let core_dir = root.join("cores/clk_wiz_0");
+        let nested_dir = core_dir.join("hdl");
+        let extra_file = root.join("extra.v");
+        let abs_ref = root.join("outside.prj");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(core_dir.join(".Xil")).unwrap();
+        fs::create_dir_all(core_dir.join("managed_ip_project")).unwrap();
+        fs::create_dir_all(core_dir.join("ip_user_files")).unwrap();
+
+        let xci = core_dir.join("clk_wiz_0.xci");
+        let nested = nested_dir.join("clk.v");
+        fs::write(&abs_ref, "outside").unwrap();
+        fs::write(
+            &xci,
+            format!(
+                r#"{{"parameters":{{"XML_INPUT_FILE":[{{"value":"{}"}}]}}}}"#,
+                abs_ref.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        fs::write(&nested, "module clk; endmodule\n").unwrap();
+        fs::write(&extra_file, "module extra; endmodule\n").unwrap();
+
+        let base_time = time_at(1_700_000_000);
+        let ref_time = time_at(1_700_000_100);
+        let newer_time = time_at(1_700_000_200);
+        for file in [&xci, &nested, &extra_file] {
+            set_mtime(file, base_time);
+        }
+        // Absolute reference and Vivado scratch directories are ignored even when newer.
+        set_mtime(&abs_ref, newer_time);
+        for ignored in [
+            core_dir.join(".Xil/tmp.txt"),
+            core_dir.join("managed_ip_project/tmp.txt"),
+            core_dir.join("ip_user_files/tmp.txt"),
+        ] {
+            fs::write(&ignored, "ignored").unwrap();
+            set_mtime(&ignored, newer_time);
+        }
+
+        let core = IpCoreInfo {
+            name: "clk_wiz_0".to_owned(),
+            stub: None,
+            xci: Some(xci.clone()),
+            xci_file: None,
+            files: vec![
+                extra_file.clone(),
+                PathBuf::from("alchitry-component:virtual.v"),
+            ],
+            vlnv: None,
+            part: None,
+            sim_sources: Vec::new(),
+            generated: true,
+        };
+        assert!(!is_ip_core_stale(&core, ref_time));
+
+        // Modifying a nested sibling marks stale.
+        set_mtime(&nested, newer_time);
+        assert!(is_ip_core_stale(&core, ref_time));
+        set_mtime(&nested, base_time);
+        assert!(!is_ip_core_stale(&core, ref_time));
+
+        // Modifying the .xci itself marks stale.
+        set_mtime(&xci, newer_time);
+        assert!(is_ip_core_stale(&core, ref_time));
+        set_mtime(&xci, base_time);
+        assert!(!is_ip_core_stale(&core, ref_time));
+
+        // Modifying a file in core.files marks stale.
+        set_mtime(&extra_file, newer_time);
+        assert!(is_ip_core_stale(&core, ref_time));
     }
 }

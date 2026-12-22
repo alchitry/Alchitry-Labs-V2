@@ -456,7 +456,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 let quotient = format!("(({numerator}) / ({denominator}))");
                 if signed {
                     format!(
-                        "((((({numerator}) % ({denominator}) != 0) && ((({numerator}) < 0) == (({denominator}) < 0))) ? ({quotient} + 1) : {quotient})"
+                        "(((({numerator}) % ({denominator}) != 0) && ((({numerator}) < 0) == (({denominator}) < 0))) ? ({quotient} + 1) : {quotient})"
                     )
                 } else {
                     format!(

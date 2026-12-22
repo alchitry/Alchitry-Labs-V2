@@ -199,14 +199,13 @@ fn detect_boards(
     Ok(detected)
 }
 
-fn resolve_target_board(
+fn resolve_detected_board(
     explicit: Option<Board>,
-    backend: Option<UsbBackend>,
-) -> Result<Board, Box<dyn Error>> {
+    detected: &std::collections::HashMap<Option<Board>, usize>,
+) -> Result<Board, IoError> {
     if let Some(board) = explicit {
         return Ok(board);
     }
-    let detected = detect_boards(backend)?;
     let attached: Vec<Board> = ALL_BOARDS
         .into_iter()
         .filter(|board| detected.get(&Some(*board)).is_some_and(|&count| count > 0))
@@ -216,8 +215,7 @@ fn resolve_target_board(
         [] => Err(IoError::new(
             ErrorKind::NotFound,
             "no Alchitry boards detected; connect a board or specify --board",
-        )
-        .into()),
+        )),
         _ => {
             let names = attached
                 .iter()
@@ -227,10 +225,20 @@ fn resolve_target_board(
             Err(IoError::new(
                 ErrorKind::InvalidInput,
                 format!("multiple board types detected ({names}); specify --board"),
-            )
-            .into())
+            ))
         }
     }
+}
+
+fn resolve_target_board(
+    explicit: Option<Board>,
+    backend: Option<UsbBackend>,
+) -> Result<Board, Box<dyn Error>> {
+    if let Some(board) = explicit {
+        return Ok(board);
+    }
+    let detected = detect_boards(backend)?;
+    Ok(resolve_detected_board(None, &detected)?)
 }
 
 pub(crate) fn run_boards(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
@@ -261,16 +269,14 @@ pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let parsed = parse_load_args(args)?;
     let (board, bin_path) = if has_extension(&parsed.target, "alp") {
         let mut workspace = Workspace::new();
-        let info = load_project_workspace(&mut workspace, &parsed.target, &ComponentLibrary::default())?;
-        let board = parsed
-            .board
-            .or(info.board)
-            .ok_or_else(|| {
-                IoError::new(
-                    ErrorKind::InvalidInput,
-                    "project has no board selected; pass --board",
-                )
-            })?;
+        let info =
+            load_project_workspace(&mut workspace, &parsed.target, &ComponentLibrary::default())?;
+        let board = parsed.board.or(info.board).ok_or_else(|| {
+            IoError::new(
+                ErrorKind::InvalidInput,
+                "project has no board selected; pass --board",
+            )
+        })?;
         let build_dir = info
             .path
             .parent()
@@ -299,15 +305,14 @@ pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
 
     set_log_listener(Some(Arc::new(StdoutLogger)));
     let loaded = match parsed.backend {
-        Some(backend) => load_file_with_backend(board, parsed.index, &bin_path, parsed.flash, backend)?,
+        Some(backend) => {
+            load_file_with_backend(board, parsed.index, &bin_path, parsed.flash, backend)?
+        }
         None => load_file(board, parsed.index, &bin_path, parsed.flash)?,
     };
     set_log_listener(None);
     if !loaded {
-        eprintln!(
-            "No {board} found at index {}.",
-            parsed.index
-        );
+        eprintln!("No {board} found at index {}.", parsed.index);
         return Ok(1);
     }
     Ok(0)
@@ -327,4 +332,60 @@ pub(crate) fn run_erase(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         return Ok(1);
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, ffi::OsString};
+
+    use alchitry_boards::Board;
+    use alchitry_interface::UsbBackend;
+
+    use super::{parse_backend, parse_erase_args, parse_load_args, resolve_detected_board};
+
+    fn os_args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn load_parser_rejects_conflicting_modes_duplicate_targets_and_bad_values() {
+        assert!(parse_load_args(&os_args(&["a.bin", "--flash", "--ram"])).is_err());
+        assert!(parse_load_args(&os_args(&["a.bin", "--ram", "--flash"])).is_err());
+        assert!(parse_load_args(&os_args(&["a.bin", "b.bin"])).is_err());
+        assert!(parse_load_args(&os_args(&["a.bin", "--index", "abc"])).is_err());
+        assert!(parse_load_args(&os_args(&["a.bin", "--index", "-1"])).is_err());
+        assert!(parse_load_args(&os_args(&["a.bin", "--backend", "ftdi"])).is_err());
+        assert!(parse_erase_args(&os_args(&["--index", "bad"])).is_err());
+
+        // Case-insensitive backend parsing.
+        assert_eq!(parse_backend("D2XX").unwrap(), UsbBackend::D2xx);
+        assert_eq!(parse_backend("LibUsb").unwrap(), UsbBackend::LibUsb);
+        assert!(parse_backend("invalid").is_err());
+    }
+
+    #[test]
+    fn resolve_detected_board_handles_explicit_empty_single_and_ambiguous_sets() {
+        let empty = HashMap::new();
+        assert_eq!(
+            resolve_detected_board(Some(Board::Au), &empty).unwrap(),
+            Board::Au
+        );
+        let none_err = resolve_detected_board(None, &empty).unwrap_err();
+        assert!(none_err.to_string().contains("no Alchitry boards detected"));
+
+        let mut single = HashMap::new();
+        single.insert(Some(Board::CuV2), 2);
+        single.insert(None, 1);
+        assert_eq!(resolve_detected_board(None, &single).unwrap(), Board::CuV2);
+
+        let mut multi = HashMap::new();
+        multi.insert(Some(Board::Au), 1);
+        multi.insert(Some(Board::Cu), 1);
+        let multi_err = resolve_detected_board(None, &multi).unwrap_err();
+        assert!(
+            multi_err
+                .to_string()
+                .contains("multiple board types detected")
+        );
+    }
 }

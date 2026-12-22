@@ -221,3 +221,81 @@ impl SettingsStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::{LineWrapTarget, SettingsStore, ToolSettings};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-settings-store-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn load_from_malformed_json_falls_back_to_defaults() {
+        let root = temp_root("malformed");
+        let path = root.join("gui_settings.json");
+        fs::write(&path, "{ not valid json").unwrap();
+
+        let store = SettingsStore::load_from(path);
+        assert_eq!(store.settings(), &ToolSettings::default());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn in_memory_store_updates_state_without_writing_disk() {
+        let mut store = SettingsStore::in_memory(ToolSettings::default());
+        store.set_line_wrap(LineWrapTarget::Editor, true).unwrap();
+        assert!(store.line_wrap(LineWrapTarget::Editor));
+
+        let proj = PathBuf::from("/tmp/ws/proj/proj.alp");
+        store.set_last_project(Some(proj.clone()));
+        assert_eq!(store.settings().last_project, Some(proj));
+        assert_eq!(store.settings().workspace, Some(PathBuf::from("/tmp/ws")));
+    }
+
+    #[test]
+    fn validate_for_save_rejects_missing_icecube_paths_unless_open_source_enabled() {
+        let root = temp_root("icecube-val");
+        let missing_dir = root.join("no-icecube");
+        let missing_lic = root.join("no-license.dat");
+
+        let bad_dir = ToolSettings {
+            icecube_path: Some(missing_dir.clone()),
+            cu_open_source_build: false,
+            ..Default::default()
+        };
+        assert!(bad_dir.validate_for_save().is_err());
+
+        let bad_lic = ToolSettings {
+            icecube_license: Some(missing_lic.clone()),
+            cu_open_source_build: false,
+            ..Default::default()
+        };
+        assert!(bad_lic.validate_for_save().is_err());
+
+        let open_source = ToolSettings {
+            icecube_path: Some(missing_dir),
+            icecube_license: Some(missing_lic),
+            cu_open_source_build: true,
+            ..Default::default()
+        };
+        assert!(open_source.validate_for_save().is_ok());
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

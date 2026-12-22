@@ -9,3 +9,6 @@ lucid_sv = { path = "../lucid_sv" }
 num-bigint.workspace = true
 serde.workspace = true
 wellen = "0.25.7"
+
+[dev-dependencies]
+serde_json.workspace = true

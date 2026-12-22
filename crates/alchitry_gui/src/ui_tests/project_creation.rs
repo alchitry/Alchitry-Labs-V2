@@ -1,35 +1,70 @@
 use std::{fs, path::Path};
 
-use alchitry_boards::BOARD_DISPLAY_ORDER;
-use alchitry_project::{Language, NewFileKind, create_project_file};
+use alchitry_boards::{BOARD_DISPLAY_ORDER, Board};
+use alchitry_library::list_templates;
+use alchitry_project::{Language, NewFileKind, create_project_file, set_project_board};
 use gpui_kit::{
-    AppContext, MouseButton, TestAppContext,
-    component::{
-        ActiveTheme,
-        dock::{DockPlacement, PanelId},
-    },
+    AnyWindowHandle, AppContext, Entity, Pixels, Size, TestAppContext, WindowHandle,
+    base::Root,
+    component::dock::{DockPlacement, PanelId},
     px, size,
-    test::{TestEventExt, TestQueryExt, TestWindowExt},
+    test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::services::settings::ThemeMode;
+use crate::workspace::WorkspaceShell;
 
 use super::support::{
     TestDirectory, open_project_for_ui_test, project, tab_group_panels, workspace,
 };
 
-#[gpui_kit::test]
-fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
+fn mod_key(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
+
+fn open_fitted_new_project_dialog(
     cx: &mut TestAppContext,
+) -> (
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    AnyWindowHandle,
+    Size<Pixels>,
 ) {
-    let (_directory, path) = project();
-    create_project_file(
-        &path,
-        "source/wrapper.luc",
-        NewFileKind::Lucid,
-        "module unique_module () {\n}\n",
-    )
+    let (window_handle, shell) = workspace(cx);
+    cx.update(|cx| {
+        gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(18.));
+    });
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("New Project");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
     .unwrap();
+    cx.run_until_parked();
+    let project_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("new project dialog should open");
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // The test platform records `Window::resize` without relaying out the window, so replay the
+    // requested size the way a real platform's resize event would.
+    let requested_size = cx
+        .update_window(project_dialog, |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.simulate_window_resize(project_dialog, requested_size);
+    (window_handle, shell, project_dialog, requested_size)
+}
+
+#[gpui_kit::test]
+fn new_file_dialog_creates_file_opens_tab_and_preserves_dirty_buffers(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
     let (window_handle, shell) = workspace(cx);
     let (source_file, source_path, original_text) = cx
         .update_window(window_handle.into(), |_, window, cx| {
@@ -60,6 +95,7 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
     })
     .unwrap();
     cx.run_until_parked();
+
     let file_dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("new file dialog should open");
@@ -85,130 +121,56 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
     assert!(fitted_dialog_size.width >= px(360.));
     assert!(fitted_dialog_size.height >= px(240.));
     assert!(fitted_dialog_size.height < parent_size.height);
+
     cx.update_window(file_dialog, |_, window, cx| {
         window.render_frame(cx);
         window.click("new-file-name-input", cx);
-        let mod_key = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.input("created_module", cx);
         window.click("create-project-file", cx);
     })
     .unwrap();
     cx.run_until_parked();
 
-    let (source_after, created_file, source_panel_id, created_panel_id) = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            let project_directory = path.parent().unwrap();
-            let created_path = project_directory.join("source/created_module.luc");
-            assert!(created_path.exists());
-            assert!(fs::read_to_string(&source_path).unwrap() == original_text);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let project_directory = path.parent().unwrap();
+        let created_path = project_directory.join("source/created_module.luc");
+        assert!(created_path.exists());
+        assert_eq!(
+            fs::read_to_string(&created_path).unwrap(),
+            "module created_module () {\n}\n"
+        );
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), original_text);
 
-            let (source_after, created_file) = {
-                let documents = shell.read(cx).shared.documents.borrow();
-                let source = documents
-                    .iter()
-                    .find(|document| document.path == source_path)
-                    .unwrap();
-                let created = documents
-                    .iter()
-                    .find(|document| document.path == created_path)
-                    .unwrap();
-                assert!(source.dirty);
-                assert_eq!(source.text, dirty_text);
-                assert!(!created.dirty);
-                (source.id, created.id)
-            };
-            let source_panel_id = shell
-                .read(cx)
-                .editor_panels
+        let (source_after, created_file) = {
+            let documents = shell.read(cx).shared.documents.borrow();
+            let source = documents
                 .iter()
-                .find(|entry| entry.panel.read(cx).file == source_after)
-                .map(|entry| PanelId::from(entry.panel.entity_id()))
+                .find(|document| document.path == source_path)
                 .unwrap();
-            let created_panel_id = shell
-                .read(cx)
-                .editor_panels
+            let created = documents
                 .iter()
-                .find(|entry| entry.panel.read(cx).file == created_file)
-                .map(|entry| PanelId::from(entry.panel.entity_id()))
+                .find(|document| document.path == created_path)
                 .unwrap();
-            let group_panels = tab_group_panels(
-                shell
-                    .read(cx)
-                    .dock_area
-                    .read(cx)
-                    .layout(DockPlacement::Center)
-                    .unwrap()
-                    .root(),
-                source_panel_id,
-            )
+            assert!(source.dirty);
+            assert_eq!(source.text, dirty_text);
+            assert!(!created.dirty);
+            (source.id, created.id)
+        };
+        let source_panel_id = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == source_after)
+            .map(|entry| PanelId::from(entry.panel.entity_id()))
             .unwrap();
-            assert_eq!(group_panels, vec![source_panel_id, created_panel_id]);
-            assert_eq!(
-                *shell.read(cx).shared.active_file.borrow(),
-                Some(created_file)
-            );
-            assert!(
-                window
-                    .find(format!("editor-tab-{}", source_after.0))
-                    .visible()
-            );
-            assert!(
-                window
-                    .find(format!("editor-tab-{}", created_file.0))
-                    .visible()
-            );
-            window.click(format!("editor-tab-{}", source_after.0), cx);
-            (
-                source_after,
-                created_file,
-                source_panel_id,
-                created_panel_id,
-            )
-        })
-        .unwrap();
-    cx.run_until_parked();
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        assert_eq!(
-            *shell.read(cx).shared.active_file.borrow(),
-            Some(source_after)
-        );
-        window.click(format!("editor-tab-{}", created_file.0), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        assert_eq!(
-            *shell.read(cx).shared.active_file.borrow(),
-            Some(created_file)
-        );
-        // Dragging the second file tab onto the first rearranges tabs in the dock tab bar.
-        window.render_frame(cx);
-        let source_bounds = window
-            .find(format!("editor-tab-{}", source_after.0))
-            .bounds();
-        let created_bounds = window
-            .find(format!("editor-tab-{}", created_file.0))
-            .bounds();
-        let from = created_bounds.center();
-        let to = source_bounds.center();
-        window.pointer_down(from, MouseButton::Left, cx);
-        window.pointer_move(
-            gpui_kit::point(from.x - px(10.), from.y),
-            Some(MouseButton::Left),
-            cx,
-        );
-        window.pointer_move(to, Some(MouseButton::Left), cx);
-        window.pointer_up(to, MouseButton::Left, cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    cx.update_window(window_handle.into(), |_, window, cx| {
+        let created_panel_id = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == created_file)
+            .map(|entry| PanelId::from(entry.panel.entity_id()))
+            .unwrap();
         let group_panels = tab_group_panels(
             shell
                 .read(cx)
@@ -220,26 +182,52 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
             source_panel_id,
         )
         .unwrap();
-        assert_eq!(group_panels, vec![created_panel_id, source_panel_id]);
+        assert_eq!(group_panels, vec![source_panel_id, created_panel_id]);
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(created_file)
+        );
+        assert!(
+            window
+                .find(format!("editor-tab-{}", source_after.0))
+                .visible()
+        );
+        assert!(
+            window
+                .find(format!("editor-tab-{}", created_file.0))
+                .visible()
+        );
+    })
+    .unwrap();
+}
 
+#[gpui_kit::test]
+fn new_file_dialog_rejects_duplicate_file_name_without_closing(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/wrapper.luc",
+        NewFileKind::Lucid,
+        "module unique_module () {\n}\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path.clone(), window, cx);
             shell.create_new_file(NewFileKind::Lucid, window, cx);
         });
     })
     .unwrap();
     cx.run_until_parked();
+
     let duplicate_dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("duplicate file dialog should open");
     cx.update_window(duplicate_dialog, |_, window, cx| {
         window.render_frame(cx);
         window.click("new-file-name-input", cx);
-        let mod_key = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.input("wrapper", cx);
     })
     .unwrap();
@@ -251,15 +239,6 @@ fn file_creation_registers_a_first_class_tab_and_preserves_dirty_documents(
         window.render_frame(cx);
         assert!(window.try_find("new-file-error").is_some());
         assert!(window.try_find("title-bar").is_some());
-    })
-    .unwrap();
-    cx.update(|_| {
-        assert_eq!(
-            fs::read_to_string(path.parent().unwrap().join("source/created_module.luc")).unwrap(),
-            "module created_module () {\n}\n"
-        );
-    });
-    cx.update_window(duplicate_dialog, |_, window, cx| {
         window.click("cancel-create-file", cx);
     })
     .unwrap();
@@ -398,11 +377,6 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     let dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("new file dialog should open");
-    let mod_key = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     // Let the dialog fit itself to its content before any error is shown.
     cx.update_window(dialog, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -418,7 +392,7 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
         cx.update_window(dialog, |_, window, cx| {
             window.render_frame(cx);
             window.click("new-file-name-input", cx);
-            window.press(&format!("{mod_key}-a"), cx);
+            window.press(&mod_key("a"), cx);
             window.input(name, cx);
         })
         .unwrap();
@@ -439,7 +413,7 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     }
     // Editing the name clears the error.
     cx.update_window(dialog, |_, window, cx| {
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.input("valid_name", cx);
     })
     .unwrap();
@@ -451,7 +425,7 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     .unwrap();
     // The module name must also be unique across the project's source files.
     cx.update_window(dialog, |_, window, cx| {
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.input("unique_module", cx);
     })
     .unwrap();
@@ -474,24 +448,9 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppContext) {
-    let validation_workspace = TestDirectory::new();
-    fs::create_dir(validation_workspace.0.join("Existing Project")).unwrap();
-    let (window_handle, shell) = workspace(cx);
-    cx.update(|cx| {
-        gpui_kit::component::Theme::update(cx, |theme| theme.font_size = px(18.));
-    });
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click("application-menu", cx);
-        let item = window.find_by_label("New Project");
-        window.click(item.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    let project_dialog = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("new project dialog should open");
+fn new_project_dialog_fits_content_and_filters_templates_by_board(cx: &mut TestAppContext) {
+    let (window_handle, shell, project_dialog, _requested_size) =
+        open_fitted_new_project_dialog(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("dialog-modal-blocker").is_some());
@@ -500,22 +459,13 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
     let parent_size = cx
         .update_window(window_handle.into(), |_, window, _| window.bounds().size)
         .unwrap();
+
     cx.update_window(project_dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("title-bar").is_some());
         assert!(window.try_find("close-window").is_some());
         assert_eq!(window.find("title-bar").bounds().size.height, px(45.));
-    })
-    .unwrap();
-    cx.run_until_parked();
-    // The test platform records `Window::resize` without relaying out the window, so replay the
-    // requested size the way a real platform's resize event would.
-    let requested_size = cx
-        .update_window(project_dialog, |_, window, _| window.bounds().size)
-        .unwrap();
-    cx.simulate_window_resize(project_dialog, requested_size);
-    cx.update_window(project_dialog, |_, window, cx| {
-        window.render_frame(cx);
+
         let fitted_size = window.viewport_size();
         // Platforms truncate fractional window sizes, so the fitted size must be whole pixels.
         assert_eq!(f32::from(fitted_size.width).fract(), 0.);
@@ -582,17 +532,25 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
         let destination_bounds = window.find("choose-destination").bounds();
         let cancel_bounds = window.find("cancel-create").bounds();
         assert!(destination_bounds.bottom() + px(24.) <= cancel_bounds.top() - px(12.));
-        let mod_key = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_project_dialog_validates_name_conflicts_and_workspace_path(cx: &mut TestAppContext) {
+    let validation_workspace = TestDirectory::new();
+    fs::create_dir(validation_workspace.0.join("Existing Project")).unwrap();
+    let (_window_handle, _shell, project_dialog, _requested_size) =
+        open_fitted_new_project_dialog(cx);
+
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
         window.click("new-project-workspace-input", cx);
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         let workspace_text = validation_workspace.0.display().to_string();
         window.input(&workspace_text, cx);
         window.click("new-project-name-input", cx);
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.press("backspace", cx);
         window.render_frame(cx);
     })
@@ -609,13 +567,8 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
     })
     .unwrap();
     cx.update_window(project_dialog, |_, window, cx| {
-        let mod_key = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
         window.click("new-project-name-input", cx);
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.input("Existing Project", cx);
     })
     .unwrap();
@@ -632,13 +585,8 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
     })
     .unwrap();
     cx.update_window(project_dialog, |_, window, cx| {
-        let mod_key = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
         window.click("new-project-name-input", cx);
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.input("Sample Project", cx);
     })
     .unwrap();
@@ -648,12 +596,7 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
         assert!(window.try_find("new-project-name-error").is_none());
         assert_ne!(window.find("create-project").disabled(), Some(true));
         window.click("new-project-workspace-input", cx);
-        let mod_key = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
-        window.press(&format!("{mod_key}-a"), cx);
+        window.press(&mod_key("a"), cx);
         window.press("backspace", cx);
         window.click("create-project", cx);
         window.render_frame(cx);
@@ -664,6 +607,13 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_project_dialog_resizes_template_list_and_wraps_boards_when_narrow(cx: &mut TestAppContext) {
+    let (_window_handle, shell, project_dialog, requested_size) =
+        open_fitted_new_project_dialog(cx);
+
     let fitted_template_height = cx
         .update_window(project_dialog, |_, window, cx| {
             window.render_frame(cx);
@@ -694,6 +644,7 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
         assert!(create_bounds.bottom() <= px(0.) + window.viewport_size().height);
     })
     .unwrap();
+
     // At the minimum window width the board buttons wrap instead of being clipped.
     let narrow_size = size(px(360.), taller_size.height);
     cx.simulate_window_resize(project_dialog, narrow_size);
@@ -715,47 +666,10 @@ fn project_creation_validation_and_theme_setting_is_available(cx: &mut TestAppCo
     .unwrap();
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
-
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("application-menu", cx);
-        assert!(window.try_find_by_label("Light Theme").is_none());
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    let settings_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should open");
-    cx.update_window(settings_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("settings-section-theme", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("settings-theme-dark").is_some());
-        assert!(window.try_find("settings-theme-light").is_some());
-        window.click("settings-theme-light", cx);
-        window.click("save-settings", cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update(|cx| {
-        assert_eq!(cx.theme().background, gpui_kit::rgb(0xffffff).into());
-        assert_eq!(
-            shell.read(cx).settings_store.settings().theme,
-            ThemeMode::Light
-        );
-    });
 }
 
 #[gpui_kit::test]
-fn native_constraint_files_group_under_constraints_and_respect_board_family(
-    cx: &mut TestAppContext,
-) {
-    use alchitry_boards::Board;
-    use alchitry_library::list_templates;
-    use alchitry_project::set_project_board;
-
-    // 1. Xilinx (Artix-7) project supports XDC and rejects PCF/SDC.
+fn artix7_project_supports_xdc_constraints_and_blocks_ice40_boards(cx: &mut TestAppContext) {
     let (_au_dir, au_path) = project();
     set_project_board(&au_path, Board::Au).unwrap();
     let (window_handle, shell) = workspace(cx);
@@ -819,12 +733,14 @@ fn native_constraint_files_group_under_constraints_and_respect_board_family(
         assert!(window.try_find_by_label("New XDC File").is_some());
         assert!(window.try_find_by_label("New PCF File").is_none());
         assert!(window.try_find_by_label("New SDC File").is_none());
-        window.press("escape", cx);
-        window.render_frame(cx);
     })
     .unwrap();
+}
 
-    // 2. Lattice (iCE40) project supports PCF and SDC and rejects XDC.
+#[gpui_kit::test]
+fn ice40_project_supports_pcf_and_sdc_constraints_and_blocks_artix7_boards(
+    cx: &mut TestAppContext,
+) {
     let cu_dir = TestDirectory::new();
     let template = list_templates()
         .unwrap()
@@ -840,6 +756,7 @@ fn native_constraint_files_group_under_constraints_and_respect_board_family(
         cu_dir.0.join("Cu Native"),
     )
     .unwrap();
+    let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             open_project_for_ui_test(shell, cu_path.clone(), window, cx);

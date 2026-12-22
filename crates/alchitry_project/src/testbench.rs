@@ -587,9 +587,8 @@ mod tests {
         assert_eq!(modules[0].ports[2].direction, PortDirection::Output);
     }
 
-    #[test]
-    fn template_targets_module_and_includes_signal_boilerplate() {
-        let module = ModuleDeclaration {
+    fn sample_lucid_module() -> ModuleDeclaration {
+        ModuleDeclaration {
             name: "sample".to_owned(),
             language: Language::Lucid,
             params: vec![
@@ -628,18 +627,27 @@ mod tests {
                     dims: vec!["[3:0]".to_owned()],
                 },
             ],
-        };
-        let template = python_testbench_template(&module);
+        }
+    }
+
+    #[test]
+    fn python_template_targets_lucid_module_and_includes_signal_boilerplate() {
+        let template = python_testbench_template(&sample_lucid_module());
 
         assert!(template.contains("@alchitry.target(\"sample\", WIDTH=8, REQUIRED=1)"));
+        assert!(template.contains("io = alchitry.lucid(dut)"));
         assert!(template.contains("alchitry.clock(io.clk, \"100MHz\")"));
         assert!(template.contains("await alchitry.reset(io.rst_n, cycles=2, active_low=True"));
         assert!(template.contains("io.in_.value = 0"));
         assert!(template.contains("TODO: choose a suitable value for required parameter REQUIRED"));
         assert!(template.contains("non-decimal default `MODE_A`"));
         assert!(template.contains("# assert int(io.out.value) == 0"));
+    }
 
-        let sv_template = system_verilog_testbench_template(&module);
+    #[test]
+    fn sv_template_targets_lucid_module_and_includes_signal_boilerplate() {
+        let sv_template = system_verilog_testbench_template(&sample_lucid_module());
+
         assert!(sv_template.contains("`timescale 1ns/1ps"));
         assert!(sv_template.contains("module sample_tb;"));
         assert!(sv_template.contains("localparam WIDTH = 8;"));
@@ -652,12 +660,122 @@ mod tests {
         assert!(sv_template.contains("always #5 clk = ~clk;"));
         assert!(sv_template.contains("rst_n = 1;"));
         assert!(sv_template.contains("$finish;"));
+    }
 
+    #[test]
+    fn python_template_targets_sv_module_with_dut_and_keyword_getattr() {
         let sv_module = ModuleDeclaration {
             language: Language::SystemVerilog,
-            ..module
+            ..sample_lucid_module()
         };
-        assert!(python_testbench_template(&sv_module).contains("alchitry.clock(dut.clk"));
-        assert!(python_testbench_template(&sv_module).contains("getattr(dut, \"in\").value = 0"));
+        let template = python_testbench_template(&sv_module);
+        assert!(!template.contains("alchitry.lucid(dut)"));
+        assert!(template.contains("alchitry.clock(dut.clk, \"100MHz\")"));
+        assert!(template.contains("getattr(dut, \"in\").value = 0"));
+    }
+
+    #[test]
+    fn parses_inout_multidim_lucid_ports_and_skips_globals() {
+        let modules = module_declarations(
+            Language::Lucid,
+            Path::new("bus.luc"),
+            "global Shared { const X = 1 }\nmodule bus (inout sda[2][4], input en) {}\n",
+        );
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].name, "bus");
+        assert_eq!(
+            modules[0].ports[0],
+            ModulePort {
+                name: "sda".to_owned(),
+                direction: PortDirection::InOut,
+                dims: vec!["[1:0]".to_owned(), "[3:0]".to_owned()],
+            }
+        );
+
+        let sv_tb = system_verilog_testbench_template(&modules[0]);
+        assert!(sv_tb.contains("wire [1:0][3:0] sda;"), "{sv_tb}");
+        let py_tb = python_testbench_template(&modules[0]);
+        assert!(!py_tb.contains("io.sda.value = 0"), "{py_tb}");
+    }
+
+    #[test]
+    fn templates_handle_combinational_modules_and_active_high_reset() {
+        let comb = ModuleDeclaration {
+            name: "adder".to_owned(),
+            language: Language::Lucid,
+            params: Vec::new(),
+            ports: vec![
+                ModulePort {
+                    name: "a".to_owned(),
+                    direction: PortDirection::Input,
+                    dims: vec!["[3:0]".to_owned()],
+                },
+                ModulePort {
+                    name: "y".to_owned(),
+                    direction: PortDirection::Output,
+                    dims: vec!["[3:0]".to_owned()],
+                },
+            ],
+        };
+        let py_comb = python_testbench_template(&comb);
+        assert!(py_comb.contains("await Timer(10, unit=\"ns\")"));
+        assert!(!py_comb.contains("await ClockCycles"));
+        assert!(!py_comb.contains("alchitry.clock"));
+        let sv_comb = system_verilog_testbench_template(&comb);
+        assert!(!sv_comb.contains("always #5"));
+        assert!(sv_comb.contains("#10;"));
+
+        let active_high = ModuleDeclaration {
+            name: "reg_cell".to_owned(),
+            language: Language::Lucid,
+            params: Vec::new(),
+            ports: vec![
+                ModulePort {
+                    name: "rst".to_owned(),
+                    direction: PortDirection::Input,
+                    dims: Vec::new(),
+                },
+                ModulePort {
+                    name: "q".to_owned(),
+                    direction: PortDirection::Output,
+                    dims: Vec::new(),
+                },
+            ],
+        };
+        let py_rst = python_testbench_template(&active_high);
+        assert!(
+            py_rst.contains("await alchitry.reset(io.rst, cycles=2, active_low=False, clock=None)")
+        );
+        let sv_rst = system_verilog_testbench_template(&active_high);
+        assert!(sv_rst.contains("logic rst = 1;"));
+        assert!(sv_rst.contains("#20;"));
+        assert!(sv_rst.contains("rst = 0;"));
+    }
+
+    #[test]
+    fn sv_bits_decimal_formats_empty_wide_and_negative_values() {
+        use super::sv_bits_decimal;
+
+        assert_eq!(sv_bits_decimal(&[], false).as_deref(), Some("0"));
+
+        // 2^80 (81 bits, LSB-first: 80 zeros followed by 1) exceeds u64.
+        let mut wide_pos = vec![false; 81];
+        wide_pos[80] = true;
+        assert_eq!(
+            sv_bits_decimal(&wide_pos, false).as_deref(),
+            Some("1208925819614629174706176")
+        );
+
+        // -2^80 in 81-bit two's complement (MSB = 1, rest 0).
+        assert_eq!(
+            sv_bits_decimal(&wide_pos, true).as_deref(),
+            Some("-1208925819614629174706176")
+        );
+
+        // -5 in 4-bit two's complement: 1011 -> LSB-first [true, true, false, true].
+        assert_eq!(
+            sv_bits_decimal(&[true, true, false, true], true).as_deref(),
+            Some("-5")
+        );
     }
 }

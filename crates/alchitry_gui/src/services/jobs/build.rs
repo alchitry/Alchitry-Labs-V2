@@ -8,8 +8,7 @@ use crate::services::project::load_saved_workspace_with_library;
 use super::{JobEvent, finish_job};
 
 pub(crate) const BUILD_COMPLETED_SUCCESSFULLY: &str = "Build Completed Successfully";
-pub(crate) const BUILD_COMPLETED_TIMING_FAILED: &str =
-    "Build Completed but failed to meet timing";
+pub(crate) const BUILD_COMPLETED_TIMING_FAILED: &str = "Build Completed but failed to meet timing";
 pub(crate) const BUILD_FAILED: &str = "Build Failed";
 
 pub(crate) fn build_completed_status(timing: Option<&TimingSummary>) -> &'static str {

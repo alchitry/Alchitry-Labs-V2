@@ -22,6 +22,7 @@ pub struct Input {
     pub width: u32,
     pub signed: bool,
     pub value: BigInt,
+    pub eval_known: bool,
 }
 
 impl Input {
@@ -31,6 +32,14 @@ impl Input {
             width,
             signed,
             value: BigInt::from(value),
+            eval_known: false,
+        }
+    }
+
+    pub fn known(name: &str, width: u32, signed: bool, value: i64) -> Self {
+        Self {
+            eval_known: true,
+            ..Self::new(name, width, signed, value)
         }
     }
 }
@@ -123,9 +132,14 @@ pub fn check_expression_cases(cases: &[ExpressionCase]) -> Vec<ExpressionResult>
         let mut scope = Scope::default();
         for input in &case.inputs {
             let bits = BitList::from_bigint(&input.value, input.width, input.signed);
+            let constness = if input.eval_known {
+                Constness::Known
+            } else {
+                Constness::Dynamic
+            };
             scope.add_port(
                 input.name.clone(),
-                ExprInfo::new(Value::Bits(bits), Constness::Dynamic),
+                ExprInfo::new(Value::Bits(bits), constness),
             );
         }
         let mut diagnostics: Vec<EvalDiagnostic> = Vec::new();
@@ -163,6 +177,11 @@ pub fn check_expression_cases(cases: &[ExpressionCase]) -> Vec<ExpressionResult>
         let translated_expression = &translated_module.text[expression_start..expression_end];
         let wrapper = format!("parity_{index:03}");
         wrappers.push_str(&format!("module {wrapper};\n"));
+        if let Some(fn_start) = translated_module.text.find("    function automatic ")
+            && let Some(fn_end) = translated_module.text.rfind("endmodule")
+        {
+            wrappers.push_str(&translated_module.text[fn_start..fn_end]);
+        }
         for input in &case.inputs {
             let input_bits = BitList::from_bigint(&input.value, input.width, input.signed);
             let binary = input_bits

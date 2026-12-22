@@ -334,3 +334,103 @@ impl Drop for JobLogListenerGuard {
         set_log_listener(None);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alchitry_interface::{LoadStage, LogListener};
+
+    use super::{JobEvent, LoadEvent, LoadJobListener};
+
+    fn drain_load_events(rx: &async_channel::Receiver<JobEvent>) -> Vec<LoadEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let JobEvent::Load(load_event) = event {
+                events.push(load_event);
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn load_job_progress_bar_clamps_total_and_current_is_idempotent_and_finishes_on_drop() {
+        let (tx, rx) = async_channel::unbounded();
+        let listener = LoadJobListener { events: tx };
+
+        // total == 0 is clamped to 1, and Drop calls finish().
+        {
+            let mut bar = listener.start_progress("Erase", 0);
+            bar.step_to(99);
+            // step_to above total clamps current to total (1).
+        }
+        let events = drain_load_events(&rx);
+        assert!(matches!(
+            events.first(),
+            Some(LoadEvent::Progress {
+                current: 0,
+                total: 1
+            })
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(LoadEvent::Progress {
+                current: 1,
+                total: 1
+            })
+        ));
+
+        // Explicit finish() is idempotent and does not emit again on Drop.
+        {
+            let mut bar = listener.start_progress("Program", 10);
+            let _ = drain_load_events(&rx);
+            bar.finish();
+            bar.finish();
+        }
+        let events = drain_load_events(&rx);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            LoadEvent::Progress {
+                current: 10,
+                total: 10
+            }
+        ));
+    }
+
+    #[test]
+    fn load_job_listener_skips_blank_messages_prefixes_errors_and_forwards_events() {
+        let (tx, rx) = async_channel::unbounded();
+        let listener = LoadJobListener { events: tx };
+
+        listener.on_message("   \n\t ");
+        listener.on_message("Erasing sectors");
+        listener.on_error("verify mismatch");
+        listener.on_success("Done");
+        listener.on_stage(LoadStage::ReadingFlashId);
+        listener.on_flash_id(0xef4018);
+        listener.on_warning("slow USB transfer");
+
+        let events = drain_load_events(&rx);
+        assert_eq!(events.len(), 6);
+        assert!(matches!(
+            &events[0],
+            LoadEvent::LogLine(line) if line == "Erasing sectors"
+        ));
+        assert!(matches!(
+            &events[1],
+            LoadEvent::LogLine(line) if line == "ERROR: verify mismatch"
+        ));
+        assert!(matches!(
+            &events[2],
+            LoadEvent::LogLine(line) if line == "Done"
+        ));
+        assert!(matches!(
+            &events[3],
+            LoadEvent::Stage(LoadStage::ReadingFlashId)
+        ));
+        assert!(matches!(&events[4], LoadEvent::FlashId(0xef4018)));
+        assert!(matches!(
+            &events[5],
+            LoadEvent::Warning(msg) if msg == "slow USB transfer"
+        ));
+    }
+}

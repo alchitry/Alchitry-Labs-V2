@@ -319,6 +319,10 @@ pub fn load_waveform(
     path: &Path,
     options: &WaveformLoadOptions<'_>,
 ) -> Result<LoadedWaveform, String> {
+    // wellen::simple::read panics if opening the file fails, so check up front.
+    if let Err(error) = std::fs::File::open(path) {
+        return Err(format!("failed to read waveform: {error}"));
+    }
     let mut wave =
         wellen::simple::read(path).map_err(|error| format!("failed to read waveform: {error}"))?;
 
@@ -1282,48 +1286,43 @@ fn format_hex(bits: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
     use super::*;
-    use std::fs;
 
-    #[test]
-    fn formats_time_units_cleanly() {
-        assert_eq!(format_time_ps(0), "0 ns");
-        assert_eq!(format_time_ps(500), "500 ps");
-        assert_eq!(format_time_ps(10_000), "10 ns");
-        assert_eq!(format_time_ps(12_500), "12.5 ns");
-        assert_eq!(format_time_ps(1_250_000), "1.25 µs");
-        assert_eq!(format_time_ps(2_000_000_000), "2 ms");
+    struct TempVcd {
+        dir: PathBuf,
+        path: PathBuf,
     }
 
-    #[test]
-    fn formats_values_across_radices_and_four_state() {
-        let val = SignalValueKind::Bits("11111011".to_owned());
-        assert_eq!(val.format(ValueRadix::Hex, false), "0xFB");
-        assert_eq!(val.format(ValueRadix::UnsignedDec, false), "251");
-        assert_eq!(val.format(ValueRadix::SignedDec, true), "-5");
-        assert_eq!(val.format(ValueRadix::Binary, false), "0b11111011");
+    impl TempVcd {
+        fn write(file_name: &str, contents: impl AsRef<[u8]>) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("alchitry-wave-test-{}-{id}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(file_name);
+            fs::write(&path, contents).unwrap();
+            Self { dir, path }
+        }
 
-        let ascii = SignalValueKind::Bits("0100100001101001".to_owned());
-        assert_eq!(ascii.format(ValueRadix::Ascii, false), "\"Hi\"");
-
-        let unknown = SignalValueKind::Bits("0101xxxx".to_owned());
-        assert!(unknown.has_x());
-        assert_eq!(unknown.format(ValueRadix::Hex, false), "0x5X");
-
-        let high_z = SignalValueKind::Bits("zzzzzzzz".to_owned());
-        assert!(high_z.is_all_z());
-        assert_eq!(high_z.format(ValueRadix::Hex, false), "0xZZ");
+        fn path(&self) -> &Path {
+            &self.path
+        }
     }
 
-    #[test]
-    fn loads_vcd_maps_lucid_names_slices_arrays_and_detects_clock() {
-        let dir = std::env::temp_dir().join(format!("alchitry-wave-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let vcd_path = dir.join("sample.vcd");
-        fs::write(
-            &vcd_path,
-            r#"$timescale 1ns $end
+    impl Drop for TempVcd {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const COUNTER_VCD: &str = r#"$timescale 1ns $end
 $scope module TOP $end
 $scope module counter $end
 $var wire 1 ! clk $end
@@ -1359,36 +1358,10 @@ b0011 %
 1!
 #30
 0!
-"#,
-        )
-        .unwrap();
+"#;
 
-        let name_map = NameMap {
-            modules: vec![lucid_sv::ModuleName {
-                lucid_module: "counter".to_owned(),
-                lucid_file: "counter.luc".to_owned(),
-                sv_module: "counter".to_owned(),
-                sv_file: "counter.sv".to_owned(),
-                signals: vec![
-                    SignalName {
-                        lucid_name: "ctr.q".to_owned(),
-                        sv_name: "D_ctr_q".to_owned(),
-                        kind: "DffQ".to_owned(),
-                        start: 0,
-                        end: 5,
-                    },
-                    SignalName {
-                        lucid_name: "ctr.d".to_owned(),
-                        sv_name: "D_ctr_d".to_owned(),
-                        kind: "DffD".to_owned(),
-                        start: 6,
-                        end: 11,
-                    },
-                ],
-            }],
-        };
-
-        let ports = vec![
+    fn counter_ports() -> Vec<PortShape> {
+        vec![
             PortShape {
                 lucid_name: "clk".to_owned(),
                 sv_name: "clk".to_owned(),
@@ -1417,32 +1390,708 @@ b0011 %
                     elem: Box::new(Layout::Bits),
                 },
             },
-        ];
+        ]
+    }
 
+    fn counter_name_map() -> NameMap {
+        NameMap {
+            modules: vec![lucid_sv::ModuleName {
+                lucid_module: "counter".to_owned(),
+                lucid_file: "counter.luc".to_owned(),
+                sv_module: "counter".to_owned(),
+                sv_file: "counter.sv".to_owned(),
+                signals: vec![
+                    SignalName {
+                        lucid_name: "ctr.q".to_owned(),
+                        sv_name: "D_ctr_q".to_owned(),
+                        kind: "DffQ".to_owned(),
+                        start: 0,
+                        end: 5,
+                    },
+                    SignalName {
+                        lucid_name: "ctr.d".to_owned(),
+                        sv_name: "D_ctr_d".to_owned(),
+                        kind: "DffD".to_owned(),
+                        start: 6,
+                        end: 11,
+                    },
+                ],
+            }],
+        }
+    }
+
+    fn make_signal(
+        name: &str,
+        bits: u32,
+        signed: bool,
+        is_clock: bool,
+        transitions: Vec<Transition>,
+    ) -> WaveSignal {
+        WaveSignal {
+            id: format!("sig/{name}"),
+            name: name.to_owned(),
+            full_path: format!("top.{name}"),
+            bits,
+            signed,
+            role: if is_clock {
+                SignalRole::Clock
+            } else {
+                SignalRole::Internal
+            },
+            is_clock,
+            is_static: transitions.len() <= 1,
+            default_radix: default_radix_for(bits, signed),
+            transitions,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn formats_time_units_cleanly() {
+        assert_eq!(format_time_ps(0), "0 ns");
+        assert_eq!(format_time_ps(500), "500 ps");
+        assert_eq!(format_time_ps(999), "999 ps");
+        assert_eq!(format_time_ps(1_000), "1 ns");
+        assert_eq!(format_time_ps(10_000), "10 ns");
+        assert_eq!(format_time_ps(12_500), "12.5 ns");
+        assert_eq!(format_time_ps(999_999), "999.999 ns");
+        assert_eq!(format_time_ps(1_000_000), "1 µs");
+        assert_eq!(format_time_ps(1_250_000), "1.25 µs");
+        assert_eq!(format_time_ps(1_000_000_000), "1 ms");
+        assert_eq!(format_time_ps(1_500_000_000), "1.5 ms");
+        assert_eq!(format_time_ps(2_000_000_000), "2 ms");
+        assert_eq!(format_time_ps(1_000_000_000_000), "1 s");
+        assert_eq!(format_time_ps(2_500_000_000_000), "2.5 s");
+    }
+
+    #[test]
+    fn convert_to_ps_handles_all_timescale_units_factors_none_and_saturation() {
+        assert_eq!(convert_to_ps(42, None), 42);
+        let ts = |factor, unit| Some(wellen::Timescale { factor, unit });
+        assert_eq!(convert_to_ps(5, ts(1, TimescaleUnit::PicoSeconds)), 5);
+        assert_eq!(convert_to_ps(5, ts(10, TimescaleUnit::PicoSeconds)), 50);
+        assert_eq!(convert_to_ps(3, ts(1, TimescaleUnit::NanoSeconds)), 3_000);
+        assert_eq!(convert_to_ps(3, ts(10, TimescaleUnit::NanoSeconds)), 30_000);
+        assert_eq!(
+            convert_to_ps(2, ts(1, TimescaleUnit::MicroSeconds)),
+            2_000_000
+        );
+        assert_eq!(
+            convert_to_ps(2, ts(1, TimescaleUnit::MilliSeconds)),
+            2_000_000_000
+        );
+        assert_eq!(
+            convert_to_ps(2, ts(1, TimescaleUnit::Seconds)),
+            2_000_000_000_000
+        );
+        assert_eq!(convert_to_ps(2_500, ts(1, TimescaleUnit::FemtoSeconds)), 2);
+        assert_eq!(
+            convert_to_ps(3_000_000, ts(1, TimescaleUnit::AttoSeconds)),
+            3
+        );
+        assert_eq!(
+            convert_to_ps(4_000_000_000, ts(1, TimescaleUnit::ZeptoSeconds)),
+            4
+        );
+        assert_eq!(convert_to_ps(77, ts(10, TimescaleUnit::Unknown)), 77);
+        // Zero factor clamps to 1; huge values saturate instead of overflowing.
+        assert_eq!(convert_to_ps(5, ts(0, TimescaleUnit::NanoSeconds)), 5_000);
+        assert_eq!(
+            convert_to_ps(u64::MAX, ts(10, TimescaleUnit::Seconds)),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn formats_two_state_bits_across_hex_dec_signed_and_binary() {
+        let val = SignalValueKind::Bits("11111011".to_owned());
+        assert_eq!(val.format(ValueRadix::Hex, false), "0xFB");
+        assert_eq!(val.format(ValueRadix::UnsignedDec, false), "251");
+        assert_eq!(val.format(ValueRadix::SignedDec, true), "-5");
+        assert_eq!(val.format(ValueRadix::Binary, false), "0b11111011");
+        assert_eq!(val.format(ValueRadix::Analog, false), "251");
+        assert_eq!(val.format(ValueRadix::Analog, true), "-5");
+
+        // >64-bit hex value (72 bits = 18 nibbles).
+        let wide = SignalValueKind::Bits(format!("1010{}", "0".repeat(64) + "1101"));
+        assert_eq!(wide.format(ValueRadix::Hex, false), "0xA0000000000000000D");
+    }
+
+    #[test]
+    fn formats_ascii_bit_strings() {
+        let ascii = SignalValueKind::Bits("0100100001101001".to_owned());
+        assert_eq!(ascii.format(ValueRadix::Ascii, false), "\"Hi\"");
+
+        // Non-printable bytes become `.`, and spaces stay visible.
+        let non_printable = SignalValueKind::Bits("000000000010000001111111".to_owned());
+        assert_eq!(non_printable.format(ValueRadix::Ascii, false), "\". .\"");
+
+        // <8-bit values or four-state values fall back to hex.
+        let narrow = SignalValueKind::Bits("0101".to_owned());
+        assert_eq!(narrow.format(ValueRadix::Ascii, false), "0x5");
+        let unknown = SignalValueKind::Bits("01001000xxxxxxxx".to_owned());
+        assert_eq!(unknown.format(ValueRadix::Ascii, false), "0x48XX");
+    }
+
+    #[test]
+    fn detects_and_formats_four_state_x_and_z_values() {
+        let unknown = SignalValueKind::Bits("0101xxxx".to_owned());
+        assert!(unknown.has_x());
+        assert!(!unknown.has_z());
+        assert!(!unknown.is_all_z());
+        assert!(!unknown.is_two_state());
+        assert_eq!(unknown.format(ValueRadix::Hex, false), "0x5X");
+        assert_eq!(unknown.format(ValueRadix::UnsignedDec, false), "0x5X");
+        assert_eq!(unknown.format(ValueRadix::SignedDec, true), "0x5X");
+        assert_eq!(unknown.format(ValueRadix::Analog, false), "0x5X");
+
+        let high_z = SignalValueKind::Bits("zzzzzzzz".to_owned());
+        assert!(!high_z.has_x());
+        assert!(high_z.has_z());
+        assert!(high_z.is_all_z());
+        assert!(!high_z.is_two_state());
+        assert_eq!(high_z.format(ValueRadix::Hex, false), "0xZZ");
+
+        // Partial-Z nibble formats as lowercase `z`; mixed `xz` nibble formats as `X`.
+        let partial_and_mixed = SignalValueKind::Bits("01z0xz01".to_owned());
+        assert!(partial_and_mixed.has_x());
+        assert!(partial_and_mixed.has_z());
+        assert!(!partial_and_mixed.is_all_z());
+        assert_eq!(partial_and_mixed.format(ValueRadix::Hex, false), "0xzX");
+    }
+
+    #[test]
+    fn bit_state_and_signal_value_kind_helpers_cover_all_variants() {
+        assert_eq!(BitState::from_char('0'), BitState::Zero);
+        assert_eq!(BitState::from_char('l'), BitState::Zero);
+        assert_eq!(BitState::from_char('L'), BitState::Zero);
+        assert_eq!(BitState::from_char('1'), BitState::One);
+        assert_eq!(BitState::from_char('h'), BitState::One);
+        assert_eq!(BitState::from_char('H'), BitState::One);
+        assert_eq!(BitState::from_char('z'), BitState::Z);
+        assert_eq!(BitState::from_char('Z'), BitState::Z);
+        assert_eq!(BitState::from_char('x'), BitState::X);
+        assert_eq!(BitState::from_char('?'), BitState::X);
+
+        let bit_zero = SignalValueKind::Bit(BitState::Zero);
+        let bit_one = SignalValueKind::Bit(BitState::One);
+        let bit_x = SignalValueKind::Bit(BitState::X);
+        let bit_z = SignalValueKind::Bit(BitState::Z);
+        assert!(bit_zero.is_two_state());
+        assert!(bit_one.is_two_state());
+        assert!(bit_x.has_x());
+        assert!(!bit_x.is_two_state());
+        assert!(bit_z.has_z());
+        assert!(bit_z.is_all_z());
+        assert_eq!(bit_zero.to_f64(false), Some(0.0));
+        assert_eq!(bit_one.to_f64(false), Some(1.0));
+        assert_eq!(bit_x.to_f64(false), None);
+        assert_eq!(bit_z.to_f64(false), None);
+        assert_eq!(bit_one.format(ValueRadix::Hex, false), "1");
+
+        let real = SignalValueKind::Real(3.125);
+        assert!(real.is_two_state());
+        assert!(!real.has_x());
+        assert!(!real.has_z());
+        assert_eq!(real.to_f64(false), Some(3.125));
+        assert_eq!(real.format(ValueRadix::Hex, false), "3.1250");
+
+        let text = SignalValueKind::Text("IDLE".to_owned());
+        assert!(!text.is_two_state());
+        assert_eq!(text.to_f64(false), None);
+        assert_eq!(text.format(ValueRadix::Hex, false), "IDLE");
+
+        let empty = SignalValueKind::Bits(String::new());
+        assert!(!empty.is_all_z());
+        assert_eq!(empty.to_f64(false), None);
+        assert_eq!(empty.format(ValueRadix::Hex, false), "");
+
+        // >64-bit unsigned and signed conversion to f64.
+        let big_unsigned = SignalValueKind::Bits(format!("1{}", "0".repeat(64)));
+        assert_eq!(big_unsigned.to_f64(false), Some(2f64.powi(64)));
+        let big_signed = SignalValueKind::Bits("1".repeat(70));
+        assert_eq!(big_signed.to_f64(true), Some(-1.0));
+    }
+
+    #[test]
+    fn wave_signal_queries_value_at_edges_and_numeric_range() {
+        let empty = make_signal("empty", 1, false, false, Vec::new());
+        assert_eq!(empty.value_at(0), None);
+        assert_eq!(empty.prev_edge(10), None);
+        assert_eq!(empty.next_edge(0), None);
+        assert_eq!(empty.numeric_range(), None);
+
+        let sig = make_signal(
+            "bus",
+            8,
+            true,
+            false,
+            vec![
+                Transition {
+                    time_ps: 10,
+                    value: SignalValueKind::Bits("11111100".to_owned()), // -4
+                },
+                Transition {
+                    time_ps: 20,
+                    value: SignalValueKind::Bits("xxxxxxxx".to_owned()),
+                },
+                Transition {
+                    time_ps: 30,
+                    value: SignalValueKind::Bits("00000111".to_owned()), // 7
+                },
+            ],
+        );
+        assert_eq!(sig.value_at(9), None);
+        assert_eq!(sig.value_at(10), Some(&sig.transitions[0].value));
+        assert_eq!(sig.value_at(15), Some(&sig.transitions[0].value));
+        assert_eq!(sig.value_at(20), Some(&sig.transitions[1].value));
+        assert_eq!(sig.value_at(100), Some(&sig.transitions[2].value));
+
+        assert_eq!(sig.prev_edge(10), None);
+        assert_eq!(sig.prev_edge(11), Some(10));
+        assert_eq!(sig.prev_edge(20), Some(10));
+        assert_eq!(sig.prev_edge(31), Some(30));
+
+        assert_eq!(sig.next_edge(0), Some(10));
+        assert_eq!(sig.next_edge(10), Some(20));
+        assert_eq!(sig.next_edge(25), Some(30));
+        assert_eq!(sig.next_edge(30), None);
+
+        assert_eq!(sig.numeric_range(), Some((-4.0, 7.0)));
+
+        let unsigned_sig = make_signal("u", 8, false, false, sig.transitions.clone());
+        assert_eq!(unsigned_sig.numeric_range(), Some((7.0, 252.0)));
+
+        let bit_sig = make_signal(
+            "b",
+            1,
+            false,
+            false,
+            vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Bit(BitState::Z),
+                },
+                Transition {
+                    time_ps: 5,
+                    value: SignalValueKind::Bit(BitState::One),
+                },
+                Transition {
+                    time_ps: 10,
+                    value: SignalValueKind::Bit(BitState::Zero),
+                },
+            ],
+        );
+        assert_eq!(bit_sig.numeric_range(), Some((0.0, 1.0)));
+
+        let real_sig = make_signal(
+            "r",
+            64,
+            false,
+            false,
+            vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Real(f64::NAN),
+                },
+                Transition {
+                    time_ps: 5,
+                    value: SignalValueKind::Real(-2.5),
+                },
+                Transition {
+                    time_ps: 10,
+                    value: SignalValueKind::Real(f64::INFINITY),
+                },
+                Transition {
+                    time_ps: 15,
+                    value: SignalValueKind::Real(4.25),
+                },
+            ],
+        );
+        assert_eq!(real_sig.numeric_range(), Some((-2.5, 4.25)));
+
+        let all_x = make_signal(
+            "x",
+            4,
+            false,
+            false,
+            vec![Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("xxxx".to_owned()),
+            }],
+        );
+        assert_eq!(all_x.numeric_range(), None);
+    }
+
+    #[test]
+    fn layout_struct_and_array_expansion_and_bit_slicing_cover_edge_cases() {
+        assert_eq!(normalize_bit_width("101", 3), "101");
+        assert_eq!(normalize_bit_width("101", 5), "00101");
+        assert_eq!(normalize_bit_width("110101", 4), "0101");
+
+        // Struct with 1-bit flag (lsb 0), zero-width field (skipped), 4-bit signed field (lsb 1),
+        // and nested 2x2-bit array (lsb 5). Total = 9 bits.
+        let parent_transitions = vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("100111101".to_owned()),
+            },
+            // Only the flag changes (bit 0: 1 -> 0); upper bits stay identical to test dedup.
+            Transition {
+                time_ps: 10,
+                value: SignalValueKind::Bits("100111100".to_owned()),
+            },
+        ];
+        let layout = Layout::Struct {
+            members: vec![
+                ("flag".to_owned(), 0, 1, false, Layout::Bits),
+                ("empty".to_owned(), 1, 0, false, Layout::Bits),
+                ("delta".to_owned(), 1, 4, true, Layout::Bits),
+                (
+                    "pair".to_owned(),
+                    5,
+                    4,
+                    false,
+                    Layout::Array {
+                        len: 2,
+                        stride: 2,
+                        elem: Box::new(Layout::Bits),
+                    },
+                ),
+            ],
+        };
+
+        let children = expand_layout_children(
+            "ports/pkt",
+            "top.pkt",
+            "pkt",
+            &layout,
+            0,
+            9,
+            false,
+            SignalRole::Output,
+            &parent_transitions,
+        );
+        assert_eq!(children.len(), 3);
+        assert_eq!(children[0].name, "flag");
+        assert_eq!(children[0].transitions.len(), 2);
+        assert_eq!(
+            children[0].transitions[0].value,
+            SignalValueKind::Bit(BitState::One)
+        );
+        assert_eq!(
+            children[0].transitions[1].value,
+            SignalValueKind::Bit(BitState::Zero)
+        );
+
+        // `delta` didn't change at t=10, so slice_transitions deduplicates it to 1 transition.
+        assert_eq!(children[1].name, "delta");
+        assert!(children[1].signed);
+        assert_eq!(children[1].default_radix, ValueRadix::SignedDec);
+        assert_eq!(children[1].transitions.len(), 1);
+        assert_eq!(
+            children[1].transitions[0].value,
+            SignalValueKind::Bits("1110".to_owned())
+        );
+
+        assert_eq!(children[2].name, "pair");
+        assert_eq!(children[2].children.len(), 2);
+        assert_eq!(
+            children[2].children[0].transitions[0].value,
+            SignalValueKind::Bits("01".to_owned())
+        );
+        assert_eq!(
+            children[2].children[1].transitions[0].value,
+            SignalValueKind::Bits("10".to_owned())
+        );
+
+        // Array edge cases: len == 0, stride == 0, len > 32 -> no children.
+        for degenerate in [
+            Layout::Array {
+                len: 0,
+                stride: 4,
+                elem: Box::new(Layout::Bits),
+            },
+            Layout::Array {
+                len: 2,
+                stride: 0,
+                elem: Box::new(Layout::Bits),
+            },
+            Layout::Array {
+                len: MAX_EXPANDED_ARRAY_ELEMS + 1,
+                stride: 1,
+                elem: Box::new(Layout::Bits),
+            },
+        ] {
+            assert!(
+                expand_layout_children(
+                    "p",
+                    "top.p",
+                    "p",
+                    &degenerate,
+                    0,
+                    64,
+                    false,
+                    SignalRole::Output,
+                    &parent_transitions,
+                )
+                .is_empty()
+            );
+        }
+
+        // Array with stride == 1 produces Bit values, and signed propagates to Bits elements.
+        let bit_array = Layout::Array {
+            len: 2,
+            stride: 1,
+            elem: Box::new(Layout::Bits),
+        };
+        let bit_children = expand_layout_children(
+            "p",
+            "top.p",
+            "p",
+            &bit_array,
+            0,
+            2,
+            true,
+            SignalRole::Input,
+            &[Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("10".to_owned()),
+            }],
+        );
+        assert_eq!(bit_children.len(), 2);
+        assert!(bit_children[0].signed);
+        assert_eq!(
+            bit_children[0].transitions[0].value,
+            SignalValueKind::Bit(BitState::Zero)
+        );
+        assert_eq!(
+            bit_children[1].transitions[0].value,
+            SignalValueKind::Bit(BitState::One)
+        );
+
+        // Out-of-bounds slice returns empty.
+        assert!(slice_transitions(&parent_transitions, 9, 8, 2).is_empty());
+        assert!(slice_transitions(&parent_transitions, 9, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn loaded_waveform_from_groups_clamps_duration_prunes_empty_and_finds_nested_clock() {
+        let clock_transitions = vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bit(BitState::Zero),
+            },
+            Transition {
+                time_ps: 5,
+                value: SignalValueKind::Bit(BitState::One),
+            },
+            Transition {
+                time_ps: 10,
+                value: SignalValueKind::Bit(BitState::Zero),
+            },
+            Transition {
+                time_ps: 15,
+                value: SignalValueKind::Bit(BitState::One),
+            },
+        ];
+        let nested_clk = make_signal("clk", 1, false, true, clock_transitions);
+        let groups = vec![
+            WaveGroup {
+                id: "empty".to_owned(),
+                label: "Empty".to_owned(),
+                default_expanded: false,
+                signals: Vec::new(),
+                subgroups: Vec::new(),
+            },
+            WaveGroup {
+                id: "parent".to_owned(),
+                label: "Parent".to_owned(),
+                default_expanded: true,
+                signals: Vec::new(),
+                subgroups: vec![WaveGroup {
+                    id: "parent/child".to_owned(),
+                    label: "Child".to_owned(),
+                    default_expanded: false,
+                    signals: vec![nested_clk],
+                    subgroups: Vec::new(),
+                }],
+            },
+        ];
+        let wave = LoadedWaveform::from_groups(0, groups);
+        assert_eq!(wave.duration_ps, 1);
+        assert_eq!(wave.groups.len(), 1);
+        assert_eq!(wave.groups[0].id, "parent");
+        assert_eq!(wave.clock_period_ps, Some(10));
+        assert_eq!(wave.clock_rising_edges_ps, vec![5, 15]);
+
+        let no_clock = LoadedWaveform::from_groups(
+            100,
+            vec![WaveGroup {
+                id: "g".to_owned(),
+                label: "G".to_owned(),
+                default_expanded: true,
+                signals: vec![make_signal("data", 8, false, false, Vec::new())],
+                subgroups: Vec::new(),
+            }],
+        );
+        assert_eq!(no_clock.clock_period_ps, None);
+        assert!(no_clock.clock_rising_edges_ps.is_empty());
+    }
+
+    #[test]
+    fn clock_detection_and_rising_edge_helpers_handle_periodic_non_periodic_and_x_transitions() {
+        let periodic: Vec<Transition> = (0..8)
+            .map(|i| Transition {
+                time_ps: i * 5,
+                value: SignalValueKind::Bit(if i % 2 == 0 {
+                    BitState::Zero
+                } else {
+                    BitState::One
+                }),
+            })
+            .collect();
+        // Periodic signal with non-clock name is still detected as a clock.
+        assert!(is_clock_signal("osc_out", &periodic));
+        // Too few edges -> not a clock.
+        assert!(!is_clock_signal("clk", &periodic[..3]));
+        // Multi-bit transitions -> not a clock.
+        let multibit: Vec<Transition> = (0..8)
+            .map(|i| Transition {
+                time_ps: i * 5,
+                value: SignalValueKind::Bits(format!("{:02b}", i % 2)),
+            })
+            .collect();
+        assert!(!is_clock_signal("clk", &multibit));
+
+        // Non-periodic toggles on non-clock-named signal are rejected.
+        let aperiodic = [0, 2, 10, 11, 50, 55, 120, 130]
+            .into_iter()
+            .enumerate()
+            .map(|(i, time_ps)| Transition {
+                time_ps,
+                value: SignalValueKind::Bit(if i % 2 == 0 {
+                    BitState::Zero
+                } else {
+                    BitState::One
+                }),
+            })
+            .collect::<Vec<_>>();
+        assert!(!is_clock_signal("data_valid", &aperiodic));
+
+        // extract_rising_edges ignores X -> 1 and counts only 0 -> 1.
+        let with_x = vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bit(BitState::X),
+            },
+            Transition {
+                time_ps: 5,
+                value: SignalValueKind::Bit(BitState::One),
+            },
+            Transition {
+                time_ps: 10,
+                value: SignalValueKind::Bit(BitState::Zero),
+            },
+            Transition {
+                time_ps: 15,
+                value: SignalValueKind::Bit(BitState::One),
+            },
+            Transition {
+                time_ps: 20,
+                value: SignalValueKind::Bit(BitState::Zero),
+            },
+            Transition {
+                time_ps: 25,
+                value: SignalValueKind::Bit(BitState::One),
+            },
+            Transition {
+                time_ps: 30,
+                value: SignalValueKind::Bit(BitState::Zero),
+            },
+            Transition {
+                time_ps: 55,
+                value: SignalValueKind::Bit(BitState::One),
+            },
+            Transition {
+                time_ps: 60,
+                value: SignalValueKind::Bit(BitState::Zero),
+            },
+            Transition {
+                time_ps: 65,
+                value: SignalValueKind::Bit(BitState::One),
+            },
+        ];
+        assert_eq!(extract_rising_edges(&with_x), vec![15, 25, 55, 65]);
+        // Periods between rising edges: [10, 30, 10] -> median is 10.
+        assert_eq!(detect_clock_period_ps(&with_x), Some(10));
+        // Fewer than 2 rising edges -> None.
+        assert_eq!(detect_clock_period_ps(&with_x[..4]), None);
+    }
+
+    #[test]
+    fn loads_vcd_and_unwraps_top_scope() {
+        let vcd = TempVcd::write("sample.vcd", COUNTER_VCD);
+        let ports = counter_ports();
         let loaded = load_waveform(
-            &vcd_path,
+            vcd.path(),
             &WaveformLoadOptions {
                 style: ScopeStyle::Dut,
                 target_module: Some("counter"),
                 ports: &ports,
-                name_map: Some(&name_map),
+                name_map: None,
                 sim_time_ps_hint: 30_000,
             },
         )
         .unwrap();
 
         assert_eq!(loaded.duration_ps, 30_000);
-        assert_eq!(loaded.clock_period_ps, Some(10_000));
-        assert_eq!(loaded.clock_rising_edges_ps, vec![5_000, 15_000, 25_000]);
-
         let ports_group = &loaded.groups[0];
         assert_eq!(ports_group.label, "Ports");
         assert!(ports_group.default_expanded);
         assert_eq!(ports_group.signals.len(), 3);
-        assert!(ports_group.signals[0].is_clock);
-        assert_eq!(ports_group.signals[0].role, SignalRole::Clock);
+        assert_eq!(ports_group.signals[0].full_path, "counter.clk");
+    }
 
-        let grid = &ports_group.signals[2];
+    #[test]
+    fn detects_clock_period_and_rising_edges_from_vcd() {
+        let vcd = TempVcd::write("clock.vcd", COUNTER_VCD);
+        let ports = counter_ports();
+        let loaded = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("counter"),
+                ports: &ports,
+                name_map: None,
+                sim_time_ps_hint: 30_000,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(loaded.clock_period_ps, Some(10_000));
+        assert_eq!(loaded.clock_rising_edges_ps, vec![5_000, 15_000, 25_000]);
+        assert!(loaded.groups[0].signals[0].is_clock);
+        assert_eq!(loaded.groups[0].signals[0].role, SignalRole::Clock);
+    }
+
+    #[test]
+    fn expands_array_port_layout_and_slices_element_transitions() {
+        let vcd = TempVcd::write("array.vcd", COUNTER_VCD);
+        let ports = counter_ports();
+        let loaded = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("counter"),
+                ports: &ports,
+                name_map: None,
+                sim_time_ps_hint: 30_000,
+            },
+        )
+        .unwrap();
+
+        let grid = &loaded.groups[0].signals[2];
         assert_eq!(grid.children.len(), 2);
         assert_eq!(grid.children[0].name, "grid[0]");
         assert_eq!(grid.children[1].name, "grid[1]");
@@ -1460,6 +2109,24 @@ b0011 %
                 .format(ValueRadix::Hex, false),
             "0x01"
         );
+    }
+
+    #[test]
+    fn maps_internal_signal_names_and_pairs_dff_d_under_q() {
+        let vcd = TempVcd::write("dff.vcd", COUNTER_VCD);
+        let ports = counter_ports();
+        let name_map = counter_name_map();
+        let loaded = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("counter"),
+                ports: &ports,
+                name_map: Some(&name_map),
+                sim_time_ps_hint: 30_000,
+            },
+        )
+        .unwrap();
 
         let internal = &loaded.groups[1];
         assert_eq!(internal.label, "Internal (DFF / Sig)");
@@ -1468,19 +2135,12 @@ b0011 %
         assert_eq!(internal.signals[0].name, "ctr.q");
         assert_eq!(internal.signals[0].children.len(), 1);
         assert_eq!(internal.signals[0].children[0].name, "ctr.d");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unwraps_verilator_sv_dump_wrapper_for_sv_benches() {
-        let dir =
-            std::env::temp_dir().join(format!("alchitry-sv-wave-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let vcd_path = dir.join("sv_tb.vcd");
-        fs::write(
-            &vcd_path,
+        let vcd = TempVcd::write(
+            "sv_tb.vcd",
             r#"$timescale 1ns $end
 $scope module TOP $end
 $scope module alchitry_sv_dump $end
@@ -1505,11 +2165,10 @@ b0000 #
 1"
 b0001 #
 "#,
-        )
-        .unwrap();
+        );
 
         let loaded = load_waveform(
-            &vcd_path,
+            vcd.path(),
             &WaveformLoadOptions {
                 style: ScopeStyle::Testbench,
                 target_module: Some("counter_tb"),
@@ -1524,6 +2183,230 @@ b0001 #
         assert_eq!(loaded.groups[0].signals.len(), 2);
         assert_eq!(loaded.groups[1].label, "dut");
         assert_eq!(loaded.groups[1].signals.len(), 1);
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_waveform_reports_errors_for_missing_corrupt_and_empty_scope_files() {
+        let missing = PathBuf::from("/tmp/alchitry-nonexistent-waveform-does-not-exist.vcd");
+        assert!(load_waveform(&missing, &WaveformLoadOptions::default()).is_err());
+
+        let corrupt = TempVcd::write("corrupt.vcd", b"not a valid vcd or fst binary\x00\xff");
+        assert!(load_waveform(corrupt.path(), &WaveformLoadOptions::default()).is_err());
+
+        let no_scopes = TempVcd::write("empty.vcd", "$timescale 1ns $end\n$enddefinitions $end\n");
+        let err = load_waveform(no_scopes.path(), &WaveformLoadOptions::default()).unwrap_err();
+        assert!(err.contains("no signal scopes"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn load_waveform_collapses_deltas_filters_duplicates_and_decodes_real_and_string_vars() {
+        let vcd = TempVcd::write(
+            "types.vcd",
+            r#"$timescale 1ns $end
+$scope module dut $end
+$var wire 4 ! val $end
+$var real 64 " temp $end
+$var string 1 # state $end
+$var wire 1 $ __Vcellinp__clk $end
+$var wire 1 % _MP_width $end
+$upscope $end
+$enddefinitions $end
+#0
+b0001 !
+b0010 !
+r1.5 "
+sIDLE #
+0$
+0%
+#10
+b0010 !
+r2.25 "
+sRUN #
+#20
+b0011 !
+"#,
+        );
+
+        let loaded = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("dut"),
+                ports: &[],
+                name_map: None,
+                sim_time_ps_hint: 0,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(loaded.groups[0].label, "Signals (dut)");
+        let signals = &loaded.groups[0].signals;
+        // Internal simulator vars `__V...` and `_MP_...` must be filtered out.
+        assert_eq!(signals.len(), 3);
+
+        let val = &signals[0];
+        assert_eq!(val.name, "val");
+        // Delta at #0 collapses to b0010, consecutive duplicate at #10 is filtered, leaving #0 and #20.
+        assert_eq!(val.transitions.len(), 2);
+        assert_eq!(val.transitions[0].time_ps, 0);
+        assert_eq!(
+            val.transitions[0].value,
+            SignalValueKind::Bits("0010".to_owned())
+        );
+        assert_eq!(val.transitions[1].time_ps, 20_000);
+        assert_eq!(
+            val.transitions[1].value,
+            SignalValueKind::Bits("0011".to_owned())
+        );
+
+        let temp = &signals[1];
+        assert_eq!(temp.transitions[0].value, SignalValueKind::Real(1.5));
+        assert_eq!(temp.transitions[1].value, SignalValueKind::Real(2.25));
+
+        let state = &signals[2];
+        assert_eq!(
+            state.transitions[0].value,
+            SignalValueKind::Text("IDLE".to_owned())
+        );
+        assert_eq!(
+            state.transitions[1].value,
+            SignalValueKind::Text("RUN".to_owned())
+        );
+    }
+
+    #[test]
+    fn root_scope_selection_skips_glbl_and_unit_and_respects_target_module() {
+        let vcd = TempVcd::write(
+            "multi_top.vcd",
+            r#"$timescale 1ns $end
+$scope module glbl $end
+$var wire 1 ! GSR $end
+$upscope $end
+$scope module $unit $end
+$var wire 1 " helper $end
+$upscope $end
+$scope module alpha $end
+$var wire 1 # a $end
+$upscope $end
+$scope module beta $end
+$var wire 1 $ b $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0"
+1#
+0$
+"#,
+        );
+
+        // Without target_module, `glbl` and `$unit` are skipped in favor of `alpha`.
+        let default_root = load_waveform(vcd.path(), &WaveformLoadOptions::default()).unwrap();
+        assert_eq!(default_root.groups[0].label, "Signals (alpha)");
+
+        // Explicit target_module selects `beta`.
+        let targeted = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                target_module: Some("beta"),
+                ..WaveformLoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(targeted.groups[0].label, "Signals (beta)");
+    }
+
+    #[test]
+    fn dut_submodules_testbench_auto_expand_and_unpaired_dff_d_visibility() {
+        let vcd = TempVcd::write(
+            "hierarchy.vcd",
+            r#"$timescale 1ns $end
+$scope module tb $end
+$scope module dut $end
+$var wire 4 ! D_orphan_d $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+b0101 !
+"#,
+        );
+        let name_map = NameMap {
+            modules: vec![lucid_sv::ModuleName {
+                lucid_module: "dut".to_owned(),
+                lucid_file: "dut.luc".to_owned(),
+                sv_module: "dut".to_owned(),
+                sv_file: "dut.sv".to_owned(),
+                signals: vec![SignalName {
+                    lucid_name: "orphan.d".to_owned(),
+                    sv_name: "D_orphan_d".to_owned(),
+                    kind: "DffD".to_owned(),
+                    start: 0,
+                    end: 8,
+                }],
+            }],
+        };
+
+        // Testbench with empty top auto-expands its first child DUT group, and unpaired `.d` remains visible.
+        let tb_wave = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Testbench,
+                target_module: Some("tb"),
+                ports: &[],
+                name_map: Some(&name_map),
+                sim_time_ps_hint: 10_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(tb_wave.groups.len(), 1);
+        assert_eq!(tb_wave.groups[0].label, "dut");
+        assert!(tb_wave.groups[0].default_expanded);
+        assert_eq!(tb_wave.groups[0].signals.len(), 1);
+        assert_eq!(tb_wave.groups[0].signals[0].name, "orphan.d");
+
+        // ScopeStyle::Dut with empty ports places child scopes inside a collapsed `Submodules` group.
+        let dut_wave = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("tb"),
+                ports: &[],
+                name_map: Some(&name_map),
+                sim_time_ps_hint: 10_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(dut_wave.groups.len(), 1);
+        assert_eq!(dut_wave.groups[0].label, "Submodules");
+        assert!(!dut_wave.groups[0].default_expanded);
+        assert_eq!(dut_wave.groups[0].subgroups[0].label, "dut");
+    }
+
+    #[test]
+    fn port_shape_and_layout_round_trip_through_json() {
+        let shape = PortShape {
+            lucid_name: "frame".to_owned(),
+            sv_name: "M_frame".to_owned(),
+            direction: "output".to_owned(),
+            signed: false,
+            bits: 24,
+            layout: Layout::Array {
+                len: 2,
+                stride: 12,
+                elem: Box::new(Layout::Struct {
+                    members: vec![
+                        ("valid".to_owned(), 0, 1, false, Layout::Bits),
+                        ("sample".to_owned(), 1, 11, true, Layout::Bits),
+                    ],
+                }),
+            },
+        };
+        let json = serde_json::to_string(&shape).unwrap();
+        assert!(json.contains("\"kind\":\"array\""));
+        assert!(json.contains("\"kind\":\"struct\""));
+        assert!(json.contains("\"kind\":\"bits\""));
+        let decoded: PortShape = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, shape);
     }
 }

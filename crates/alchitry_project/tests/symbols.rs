@@ -49,7 +49,7 @@ fn local_signal_supports_definition_references_and_rename() {
 }
 
 #[test]
-fn completion_and_hover_share_lucid_symbols_keywords_and_ranges() {
+fn lucid_completions_include_local_symbols_and_keywords() {
     let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
     let mut workspace = Workspace::new();
     let file = add_lucid(&mut workspace, "top.luc", text);
@@ -68,6 +68,13 @@ fn completion_and_hover_share_lucid_symbols_keywords_and_ranges() {
             && completion.detail.as_deref() == Some("Keyword")
             && completion.insert_text.is_none()
     }));
+}
+
+#[test]
+fn lucid_hover_reports_local_symbol_declaration_and_range() {
+    let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
+    let mut workspace = Workspace::new();
+    let file = add_lucid(&mut workspace, "top.luc", text);
 
     let hover = workspace
         .hover(file, at(text, "ready =") + TextSize::from(1))
@@ -80,17 +87,12 @@ fn completion_and_hover_share_lucid_symbols_keywords_and_ranges() {
 }
 
 #[test]
-fn enum_values_support_definition_and_hover_and_acf_pins_are_not_definitions() {
+fn global_and_local_enum_variants_resolve_to_declarations() {
     let globals = "global States {\n    enum Mode { IDLE, ACTIVE }\n}\n";
     let top = "module top (input clk, output led) {\n    enum Local { OFF, ON }\n    sig mode[2]\n    always {\n        mode = States.Mode.ACTIVE\n        led = Local.ON\n    }\n}\n";
-    let acf = "pin clk C11;\npin led D12;\n";
     let mut workspace = Workspace::new();
     let globals_file = add_lucid(&mut workspace, "globals.luc", globals);
     let top_file = add_lucid(&mut workspace, "top.luc", top);
-    let acf_file = workspace
-        .upsert_file("pins.acf", acf, FileRole::Source)
-        .unwrap();
-    workspace.set_top(Some("top".to_owned()));
 
     let global_enum_decl = workspace
         .definition(top_file, at(top, "Mode.ACTIVE"))
@@ -116,18 +118,31 @@ fn enum_values_support_definition_and_hover_and_acf_pins_are_not_definitions() {
             ..usize::from(local_variant_decl.range.end())],
         "ON"
     );
+}
 
-    let port_def = workspace
-        .definition(acf_file, at(acf, "clk"))
-        .expect("ACF port name jumps to declaration");
-    assert_eq!(port_def.file, top_file);
-    assert!(
-        workspace.definition(acf_file, at(acf, "C11")).is_none(),
-        "ACF pin name must not be ctrl+clickable"
+#[test]
+fn global_and_local_enum_variants_provide_hover() {
+    let globals = "global States {\n    enum Mode { IDLE, ACTIVE }\n}\n";
+    let top = "module top (input clk, output led) {\n    enum Local { OFF, ON }\n    sig mode[2]\n    always {\n        mode = States.Mode.ACTIVE\n        led = Local.ON\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    add_lucid(&mut workspace, "globals.luc", globals);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+
+    let global_hover = workspace
+        .hover(top_file, at(top, "ACTIVE") + TextSize::from(1))
+        .expect("hover on global enum variant");
+    assert_eq!(global_hover.text, "enum variant ACTIVE");
+    assert_eq!(
+        global_hover.declaration.unwrap().line,
+        "enum Mode { IDLE, ACTIVE }"
     );
-    assert!(
-        workspace.definition(acf_file, at(acf, "D12")).is_none(),
-        "ACF pin name must not be ctrl+clickable"
+
+    let local_hover = workspace
+        .hover(top_file, at(top, "Local.ON") + TextSize::from(6))
+        .expect("hover on local enum variant");
+    assert_eq!(
+        local_hover.declaration.unwrap().line,
+        "enum Local { OFF, ON }"
     );
 }
 
@@ -468,7 +483,7 @@ fn shared_assign_block_connection_is_renamed_only_for_one_module_type() {
 }
 
 #[test]
-fn rejects_language_keywords_and_formats_both_file_types() {
+fn rename_rejects_lucid_and_systemverilog_keywords() {
     let lucid = "module top () {\nsig value=1+2\n}\n";
     let sv = "module child; logic a; assign a=1; endmodule\n";
     let mut workspace = Workspace::new();
@@ -487,6 +502,18 @@ fn rejects_language_keywords_and_formats_both_file_types() {
             .rename(sv_file, at(sv, "child"), "module")
             .is_err()
     );
+}
+
+#[test]
+fn format_formats_lucid_and_systemverilog_files() {
+    let lucid = "module top () {\nsig value=1+2\n}\n";
+    let sv = "module child; logic a; assign a=1; endmodule\n";
+    let mut workspace = Workspace::new();
+    let lucid_file = add_lucid(&mut workspace, "top.luc", lucid);
+    let sv_file = workspace
+        .upsert_file("child.sv", sv, FileRole::Source)
+        .unwrap();
+
     assert!(
         workspace
             .format(lucid_file)
@@ -535,14 +562,10 @@ fn hover_includes_directions_for_non_ansi_systemverilog_ports() {
 }
 
 #[test]
-fn hover_describes_lucid_and_systemverilog_builtin_functions() {
+fn hover_describes_lucid_builtin_functions() {
     let lucid = "module top () {\n    const WIDTH = $clog2(16)\n    sig resized[8]\n    always {\n        resized = $resize(WIDTH, 8)\n    }\n}\n";
-    let sv = "// $display\nmodule child;\n    localparam WIDTH = $clog2(16);\n    initial $display(\"width=$clog2\", WIDTH);\n    initial $mystery(WIDTH);\nendmodule\n";
     let mut workspace = Workspace::new();
     let lucid_file = add_lucid(&mut workspace, "top.luc", lucid);
-    let sv_file = workspace
-        .upsert_file("child.sv", sv, FileRole::Source)
-        .unwrap();
 
     for (needle, signature, description, arguments) in [
         (
@@ -575,42 +598,6 @@ fn hover_describes_lucid_and_systemverilog_builtin_functions() {
         );
     }
 
-    for (needle, signature) in [
-        ("$clog2", "$clog2(expr)"),
-        ("$display", "$display(format, args...)"),
-    ] {
-        let offset = if needle == "$display" {
-            at(sv, "initial $display") + TextSize::from(10)
-        } else {
-            at(sv, needle) + TextSize::from(2)
-        };
-        let hover = workspace
-            .hover(sv_file, offset)
-            .unwrap_or_else(|| panic!("expected a SystemVerilog hover for {needle}"));
-        let declaration = hover.declaration.expect("SystemVerilog function signature");
-        assert_eq!(declaration.line, signature);
-        assert_eq!(declaration.language, Language::SystemVerilog);
-        assert!(declaration.detail.unwrap().contains("Arguments:"));
-    }
-
-    assert!(
-        workspace
-            .hover(sv_file, at(sv, "width=$clog2") + TextSize::from(8))
-            .is_none(),
-        "function-like text in a string must not produce a hover"
-    );
-    assert!(
-        workspace
-            .hover(sv_file, at(sv, "// $display") + TextSize::from(3))
-            .is_none(),
-        "function-like text in a comment must not produce a hover"
-    );
-    assert!(
-        workspace
-            .hover(sv_file, at(sv, "$mystery") + TextSize::from(2))
-            .is_none_or(|hover| !hover.text.starts_with("function "))
-    );
-
     assert!(
         workspace
             .hover(lucid_file, at(lucid, "module top") + TextSize::from(1))
@@ -619,80 +606,143 @@ fn hover_describes_lucid_and_systemverilog_builtin_functions() {
 }
 
 #[test]
-fn hover_skips_declaration_sites_and_formats_clean_declarations() {
-    let child = "module child #(\n    DIV = 4 : DIV > 1 // divider\n)(\n    input clk, // clock\n    output out[2]\n) {\n    always { out = {clk, clk} }\n}\n";
-    let top = "module top (\n    input clk, // 100MHz\n    output led[8]\n) {\n    const LIMIT = 16 // max\n    sig ready[8] = 8b0 // ready signal\n    dff counter[24] (\n        .clk(clk),\n        #INIT(0)\n    ) // counter\n    child u (.clk(clk))\n    always {\n        ready = LIMIT\n        counter.d = counter.q + ready + u.out\n        led = counter.q[7:0]\n    }\n}\n";
-    let sv = "module sv_child (\n    input logic [7:0] data, // bus\n    output logic valid\n);\n    logic [3:0] tmp = 0; // local\n    assign valid = |data;\nendmodule\n";
-
+fn hover_describes_systemverilog_builtin_functions() {
+    let sv = "module child;\n    localparam WIDTH = $clog2(16);\n    initial $display(\"w=%0d\", WIDTH);\nendmodule\n";
     let mut workspace = Workspace::new();
-    let child_file = add_lucid(&mut workspace, "child.luc", child);
-    let top_file = add_lucid(&mut workspace, "top.luc", top);
     let sv_file = workspace
-        .upsert_file("sv_child.sv", sv, FileRole::Source)
+        .upsert_file("child.sv", sv, FileRole::Source)
         .unwrap();
 
-    // Declaration sites without diagnostics must not produce hover tooltips.
-    assert!(
-        workspace
-            .hover(top_file, at(top, "ready[8]") + TextSize::from(1))
-            .is_none(),
-        "signal declaration site should not show hover tooltip"
-    );
-    assert!(
-        workspace
-            .hover(top_file, at(top, "counter[24]") + TextSize::from(1))
-            .is_none(),
-        "dff declaration site should not show hover tooltip"
-    );
-    assert!(
-        workspace
-            .hover(top_file, at(top, "clk, // 100MHz") + TextSize::from(1))
-            .is_none(),
-        "port declaration site should not show hover tooltip"
-    );
-    assert!(
-        workspace
-            .hover(top_file, at(top, "LIMIT = 16") + TextSize::from(1))
-            .is_none(),
-        "const declaration site should not show hover tooltip"
-    );
-    assert!(
-        workspace
-            .hover(child_file, at(child, "DIV = 4") + TextSize::from(1))
-            .is_none(),
-        "param declaration site should not show hover tooltip"
-    );
+    for (needle, signature) in [
+        ("$clog2", "$clog2(expr)"),
+        ("$display", "$display(format, args...)"),
+    ] {
+        let hover = workspace
+            .hover(sv_file, at(sv, needle) + TextSize::from(2))
+            .unwrap_or_else(|| panic!("expected a SystemVerilog hover for {needle}"));
+        let declaration = hover.declaration.expect("SystemVerilog function signature");
+        assert_eq!(declaration.line, signature);
+        assert_eq!(declaration.language, Language::SystemVerilog);
+        assert!(declaration.detail.unwrap().contains("Arguments:"));
+    }
+}
 
-    // Usage sites must show cleaned-up declarations without comments or extra connections.
+#[test]
+fn hover_ignores_sv_dollar_tokens_in_strings_comments_and_unknown_calls() {
+    let sv = "// $display\n/* $bits */\nmodule child;\n    localparam WIDTH = 4;\n    initial $display(\"escaped \\\"$clog2\\\"\", WIDTH);\n    initial $mystery(WIDTH);\nendmodule\n";
+    let mut workspace = Workspace::new();
+    let sv_file = workspace
+        .upsert_file("child.sv", sv, FileRole::Source)
+        .unwrap();
+
+    assert!(
+        workspace
+            .hover(sv_file, at(sv, "$clog2") + TextSize::from(2))
+            .is_none(),
+        "function-like text in a string with escaped quotes must not produce a hover"
+    );
+    assert!(
+        workspace
+            .hover(sv_file, at(sv, "// $display") + TextSize::from(3))
+            .is_none(),
+        "function-like text in a line comment must not produce a hover"
+    );
+    assert!(
+        workspace
+            .hover(sv_file, at(sv, "/* $bits") + TextSize::from(4))
+            .is_none(),
+        "function-like text in a block comment must not produce a hover"
+    );
+    assert!(
+        workspace
+            .hover(sv_file, at(sv, "$mystery") + TextSize::from(2))
+            .is_none_or(|hover| !hover.text.starts_with("function "))
+    );
+}
+
+const HOVER_CHILD: &str = "module child #(\n    DIV = 4 : DIV > 1 // divider\n)(\n    input clk, // clock\n    output out[2]\n) {\n    always { out = {clk, clk} }\n}\n";
+const HOVER_TOP: &str = "module top (\n    input clk, // 100MHz\n    output led[8]\n) {\n    const LIMIT = 16 // max\n    sig ready[8] = 8b0 // ready signal\n    dff counter[24] (\n        .clk(clk),\n        #INIT(0)\n    ) // counter\n    child u (.clk(clk))\n    always {\n        ready = LIMIT\n        counter.d = counter.q + ready + u.out\n        led = counter.q[7:0]\n    }\n}\n";
+
+#[test]
+fn hover_skips_declaration_sites() {
+    let mut workspace = Workspace::new();
+    let child_file = add_lucid(&mut workspace, "child.luc", HOVER_CHILD);
+    let top_file = add_lucid(&mut workspace, "top.luc", HOVER_TOP);
+
+    assert!(
+        workspace
+            .hover(top_file, at(HOVER_TOP, "ready[8]") + TextSize::from(1))
+            .is_none()
+    );
+    assert!(
+        workspace
+            .hover(top_file, at(HOVER_TOP, "counter[24]") + TextSize::from(1))
+            .is_none()
+    );
+    assert!(
+        workspace
+            .hover(
+                top_file,
+                at(HOVER_TOP, "clk, // 100MHz") + TextSize::from(1)
+            )
+            .is_none()
+    );
+    assert!(
+        workspace
+            .hover(top_file, at(HOVER_TOP, "LIMIT = 16") + TextSize::from(1))
+            .is_none()
+    );
+    assert!(
+        workspace
+            .hover(child_file, at(HOVER_CHILD, "DIV = 4") + TextSize::from(1))
+            .is_none()
+    );
+}
+
+#[test]
+fn hover_formats_clean_lucid_declarations_at_usage_sites() {
+    let mut workspace = Workspace::new();
+    add_lucid(&mut workspace, "child.luc", HOVER_CHILD);
+    let top_file = add_lucid(&mut workspace, "top.luc", HOVER_TOP);
+
     let sig_hover = workspace
-        .hover(top_file, at(top, "ready = LIMIT") + TextSize::from(1))
+        .hover(top_file, at(HOVER_TOP, "ready = LIMIT") + TextSize::from(1))
         .expect("hover at signal usage");
     assert_eq!(sig_hover.declaration.unwrap().line, "sig ready[8]");
 
     let dff_hover = workspace
-        .hover(top_file, at(top, "counter.d =") + TextSize::from(1))
+        .hover(top_file, at(HOVER_TOP, "counter.d =") + TextSize::from(1))
         .expect("hover at dff usage");
     assert_eq!(dff_hover.declaration.unwrap().line, "dff counter[24]");
 
     let port_hover = workspace
-        .hover(top_file, at(top, ".clk(clk))") + TextSize::from(6))
+        .hover(top_file, at(HOVER_TOP, ".clk(clk))") + TextSize::from(6))
         .expect("hover at port usage");
     assert_eq!(port_hover.declaration.unwrap().line, "input clk");
 
     let led_hover = workspace
-        .hover(top_file, at(top, "led = counter") + TextSize::from(1))
+        .hover(top_file, at(HOVER_TOP, "led = counter") + TextSize::from(1))
         .expect("hover at output port usage");
     assert_eq!(led_hover.declaration.unwrap().line, "output led[8]");
 
     let const_hover = workspace
-        .hover(top_file, at(top, "LIMIT\n") + TextSize::from(1))
+        .hover(top_file, at(HOVER_TOP, "LIMIT\n") + TextSize::from(1))
         .expect("hover at const usage");
     assert_eq!(const_hover.declaration.unwrap().line, "const LIMIT = 16");
 
     let inst_hover = workspace
-        .hover(top_file, at(top, "u.out") + TextSize::from(0))
+        .hover(top_file, at(HOVER_TOP, "u.out"))
         .expect("hover at instance usage");
     assert_eq!(inst_hover.declaration.unwrap().line, "child u");
+}
+
+#[test]
+fn hover_formats_clean_systemverilog_declarations_at_usage_sites() {
+    let sv = "module sv_child (\n    input logic [7:0] data, // bus\n    output logic valid\n);\n    logic [3:0] tmp = 0; // local\n    assign valid = |data;\nendmodule\n";
+    let mut workspace = Workspace::new();
+    let sv_file = workspace
+        .upsert_file("sv_child.sv", sv, FileRole::Source)
+        .unwrap();
 
     let sv_port_hover = workspace
         .hover(sv_file, at(sv, "|data") + TextSize::from(2))
@@ -723,49 +773,51 @@ fn hover_shows_parameter_constraints() {
     );
 }
 
+const STRUCT_GLOBALS: &str = "global Types {\n    const DATA_W = 8\n    struct inner {\n        flag,\n        code[4]\n    }\n    struct packet {\n        valid,\n        data[DATA_W],\n        sub<inner>\n    }\n}\n";
+const STRUCT_TOP: &str = "module top (\n    input clk,\n    input in_pkt<Types.packet>,\n    output out_valid,\n    output out_data[8],\n    output out_flag\n) {\n    struct local_item {\n        signed delta[6],\n        ready\n    }\n    sig item<local_item>\n    dff reg_pkt<Types.packet> (.clk(clk))\n    always {\n        item = <local_item>(.delta(6b0), .ready(1))\n        reg_pkt.d = in_pkt\n        out_valid = reg_pkt.q.valid & item.ready\n        out_data = in_pkt.data\n        out_flag = in_pkt.sub.flag\n        if (item.delta == 0) {\n            out_valid = 0\n        }\n    }\n}\n";
+
 #[test]
-fn struct_member_hover_and_definition_cover_local_and_global_structs() {
-    let globals = "global Types {\n    const DATA_W = 8\n    struct inner {\n        flag,\n        code[4]\n    }\n    struct packet {\n        valid,\n        data[DATA_W],\n        sub<inner>\n    }\n}\n";
-    let top = "module top (\n    input clk,\n    input in_pkt<Types.packet>,\n    output out_valid,\n    output out_data[8],\n    output out_flag\n) {\n    struct local_item {\n        signed delta[6],\n        ready\n    }\n    sig item<local_item>\n    dff reg_pkt<Types.packet> (.clk(clk))\n    always {\n        item = <local_item>(.delta(6b0), .ready(1))\n        reg_pkt.d = in_pkt\n        out_valid = reg_pkt.q.valid & item.ready\n        out_data = in_pkt.data\n        out_flag = in_pkt.sub.flag\n        if (item.delta == 0) {\n            out_valid = 0\n        }\n    }\n}\n";
-
+fn struct_member_hover_covers_local_and_global_structs() {
     let mut workspace = Workspace::new();
-    let globals_file = add_lucid(&mut workspace, "globals.luc", globals);
-    let top_file = add_lucid(&mut workspace, "top.luc", top);
+    let globals_file = add_lucid(&mut workspace, "globals.luc", STRUCT_GLOBALS);
+    let top_file = add_lucid(&mut workspace, "top.luc", STRUCT_TOP);
 
-    // Declaration sites must not show hover.
     assert!(
         workspace
             .hover(
                 globals_file,
-                at(globals, "data[DATA_W]") + TextSize::from(1)
+                at(STRUCT_GLOBALS, "data[DATA_W]") + TextSize::from(1)
             )
             .is_none()
     );
     assert!(
         workspace
-            .hover(top_file, at(top, "ready\n") + TextSize::from(1))
+            .hover(top_file, at(STRUCT_TOP, "ready\n") + TextSize::from(1))
             .is_none()
     );
 
-    // Usage site on global struct 1-bit member via dff.q.valid
     let valid_hover = workspace
-        .hover(top_file, at(top, "reg_pkt.q.valid") + TextSize::from(10))
+        .hover(
+            top_file,
+            at(STRUCT_TOP, "reg_pkt.q.valid") + TextSize::from(10),
+        )
         .expect("hover on reg_pkt.q.valid");
     let valid_decl = valid_hover.declaration.as_ref().unwrap();
     assert_eq!(valid_decl.line, "struct Types.packet {\n    valid\n}");
     assert_eq!(valid_decl.detail, None);
 
-    // Usage site on global struct evaluated-width member via port
     let data_hover = workspace
-        .hover(top_file, at(top, "in_pkt.data") + TextSize::from(7))
+        .hover(top_file, at(STRUCT_TOP, "in_pkt.data") + TextSize::from(7))
         .expect("hover on in_pkt.data");
     let data_decl = data_hover.declaration.as_ref().unwrap();
     assert_eq!(data_decl.line, "struct Types.packet {\n    data[DATA_W]\n}");
     assert_eq!(data_decl.detail, None);
 
-    // Nested struct member
     let flag_hover = workspace
-        .hover(top_file, at(top, "in_pkt.sub.flag") + TextSize::from(11))
+        .hover(
+            top_file,
+            at(STRUCT_TOP, "in_pkt.sub.flag") + TextSize::from(11),
+        )
         .expect("hover on nested member");
     assert_eq!(
         flag_hover.declaration.as_ref().unwrap().line,
@@ -773,26 +825,161 @@ fn struct_member_hover_and_definition_cover_local_and_global_structs() {
     );
     assert_eq!(flag_hover.declaration.as_ref().unwrap().detail, None);
 
-    // Local struct signed member via struct constant `.delta(...)` and signal `.delta`
     let delta_const_hover = workspace
-        .hover(top_file, at(top, ".delta(6b0)") + TextSize::from(2))
+        .hover(top_file, at(STRUCT_TOP, ".delta(6b0)") + TextSize::from(2))
         .expect("hover on struct literal member");
     assert_eq!(
         delta_const_hover.declaration.as_ref().unwrap().line,
         "struct local_item {\n    signed delta[6]\n}"
     );
     assert_eq!(delta_const_hover.declaration.as_ref().unwrap().detail, None);
+}
 
-    // Go-to-definition from struct member opens struct declaration in globals.luc / top.luc.
+#[test]
+fn struct_member_definition_resolves_local_and_global_structs() {
+    let mut workspace = Workspace::new();
+    let globals_file = add_lucid(&mut workspace, "globals.luc", STRUCT_GLOBALS);
+    let top_file = add_lucid(&mut workspace, "top.luc", STRUCT_TOP);
+
     let data_def = workspace
-        .definition(top_file, at(top, "in_pkt.data") + TextSize::from(7))
+        .definition(top_file, at(STRUCT_TOP, "in_pkt.data") + TextSize::from(7))
         .expect("definition for struct member");
     assert_eq!(data_def.file, globals_file);
-    assert_eq!(data_def.range.start(), at(globals, "data[DATA_W]"));
+    assert_eq!(data_def.range.start(), at(STRUCT_GLOBALS, "data[DATA_W]"));
 
     let ready_def = workspace
-        .definition(top_file, at(top, "item.ready") + TextSize::from(5))
+        .definition(top_file, at(STRUCT_TOP, "item.ready") + TextSize::from(5))
         .expect("definition for local struct member");
     assert_eq!(ready_def.file, top_file);
-    assert_eq!(ready_def.range.start(), at(top, "ready\n"));
+    assert_eq!(ready_def.range.start(), at(STRUCT_TOP, "ready\n"));
+}
+
+#[test]
+fn acf_native_port_references_resolve_and_ignore_prefixed_calls() {
+    let top = "module top (input clk, output led[2]) {\n    always { led = 0 }\n}\n";
+    let acf = "pin clk C11;\nnative {\n    set_property IOSTANDARD LVCMOS33 [get_ports acf_port(led[0])]\n    # my_acf_port(clk) must be ignored\n}\n";
+    let mut workspace = Workspace::new();
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+    let acf_file = workspace
+        .upsert_file("pins.acf", acf, FileRole::Source)
+        .unwrap();
+    workspace.set_top(Some("top".to_owned()));
+
+    let led_in_native = at(acf, "acf_port(led[0])") + TextSize::from("acf_port(".len() as u32);
+    let def = workspace
+        .definition(acf_file, led_in_native)
+        .expect("acf_port(led[0]) should resolve to top port");
+    assert_eq!(def.file, top_file);
+    assert!(def.decl);
+
+    let refs = workspace.references(acf_file, led_in_native);
+    assert!(refs.iter().any(|r| r.file == acf_file));
+    assert!(refs.iter().any(|r| r.file == top_file && r.decl));
+
+    let edits = workspace.rename(acf_file, led_in_native, "leds").unwrap();
+    assert!(edits.iter().any(|(f, _, _)| *f == acf_file));
+    assert!(edits.iter().any(|(f, _, _)| *f == top_file));
+
+    let ignored = at(acf, "my_acf_port(clk)") + TextSize::from("my_acf_port(".len() as u32);
+    assert!(workspace.definition(acf_file, ignored).is_none());
+}
+
+#[test]
+fn diagnostic_hover_prioritizes_error_over_warning_and_matches_zero_width_diagnostics() {
+    use alchitry_boards::Board;
+
+    // Duplicate driver triggers an error on `err_sig`, which also has unused/other checks;
+    // hover must report `error: ...`.
+    let text = "module top (input clk, output led) {\n    sig err_sig[4]\n    always {\n        err_sig = 4b0\n        led = clk\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let file = add_lucid(&mut workspace, "top.luc", text);
+    let offset = TextSize::from(text.rfind("err_sig =").unwrap() as u32 + 2);
+    let hover = workspace.hover(file, offset).expect("diagnostic hover");
+    assert!(hover.declaration.is_none());
+    assert!(hover.text.starts_with("error: "), "{}", hover.text);
+
+    // Native constraint file emits a zero-width C0999 Info diagnostic at offset 0.
+    workspace.set_board(Some(Board::Au));
+    let xdc = workspace
+        .upsert_file(
+            "pins.xdc",
+            "set_property PACKAGE_PIN N14 [get_ports clk]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let info_hover = workspace
+        .hover(xdc, TextSize::from(0))
+        .expect("zero-width diagnostic hover at offset 0");
+    assert!(info_hover.declaration.is_none());
+    assert!(info_hover.text.starts_with("info: "), "{}", info_hover.text);
+}
+
+#[test]
+fn clean_lucid_declaration_formats_modules_enums_structs_repeats_signed_and_arrays() {
+    let child = "module child #(W = 4) (signed input din[W], output dout) {\n    always { dout = din[0] }\n}\n";
+    let top = "module top (input clk, output out[4]) {\n\
+        struct pkt { a[2], b[2] }\n\
+        enum State { S0, S1 }\n\
+        signed sig s_val[4]\n\
+        sig p<pkt>\n\
+        child u[2] (.din(4b0))\n\
+        always {\n\
+            s_val = 0\n\
+            p = <pkt>(.a(2b0), .b(2b0))\n\
+            out = s_val + p.a + State.S1 + u.dout[0]\n\
+            repeat (idx, 4) {\n\
+                out[idx] = s_val[idx]\n\
+            }\n\
+        }\n\
+    }\n";
+    let mut workspace = Workspace::new();
+    add_lucid(&mut workspace, "child.luc", child);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+
+    let mod_hover = workspace
+        .hover(top_file, at(top, "child u[2]") + TextSize::from(1))
+        .expect("module hover");
+    assert_eq!(
+        mod_hover.declaration.unwrap().line,
+        "module child #(W = 4) (signed input din[W], output dout)"
+    );
+
+    let struct_hover = workspace
+        .hover(top_file, at(top, "sig p<pkt>") + TextSize::from(6))
+        .expect("struct hover");
+    assert_eq!(
+        struct_hover.declaration.unwrap().line,
+        "struct pkt { a[2], b[2] }"
+    );
+
+    let enum_hover = workspace
+        .hover(top_file, at(top, "State.S1") + TextSize::from(1))
+        .expect("enum hover");
+    assert_eq!(
+        enum_hover.declaration.unwrap().line,
+        "enum State { S0, S1 }"
+    );
+
+    let signed_hover = workspace
+        .hover(top_file, at(top, "s_val = 0") + TextSize::from(1))
+        .expect("signed sig hover");
+    assert_eq!(
+        signed_hover.declaration.unwrap().line,
+        "signed sig s_val[4]"
+    );
+
+    let struct_sig_hover = workspace
+        .hover(top_file, at(top, "p = <pkt>"))
+        .expect("struct-typed sig hover");
+    assert_eq!(struct_sig_hover.declaration.unwrap().line, "sig p<pkt>");
+
+    let array_inst_hover = workspace
+        .hover(top_file, at(top, "u.dout"))
+        .expect("arrayed inst hover");
+    assert_eq!(array_inst_hover.declaration.unwrap().line, "child u[2]");
+
+    let repeat_hover = workspace
+        .hover(top_file, at(top, "out[idx]") + TextSize::from(4))
+        .expect("repeat var hover");
+    assert_eq!(repeat_hover.declaration.unwrap().line, "repeat (idx, 4)");
 }

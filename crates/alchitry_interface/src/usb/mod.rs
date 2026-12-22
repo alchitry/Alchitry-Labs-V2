@@ -63,14 +63,12 @@ pub fn preferred_backend() -> UsbBackend {
 }
 
 pub fn match_d2xx_description(desc: &str, serial_descriptor: bool) -> Option<Board> {
-    if desc.len() < 2 {
+    let (product, channel) = desc.rsplit_once(' ')?;
+    let mut chars = channel.chars();
+    let last_char = chars.next()?;
+    if chars.next().is_some() || !last_char.is_ascii() {
         return None;
     }
-    let last_char = desc.chars().last()?;
-    if !last_char.is_ascii() {
-        return None;
-    }
-    let product = &desc[..desc.len() - 2];
 
     for board in ALL_BOARDS {
         let usb_descriptor = if serial_descriptor {
@@ -272,5 +270,41 @@ impl UsbUtil {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alchitry_boards::Board;
+
+    use super::match_d2xx_description;
+
+    #[test]
+    fn match_d2xx_description_handles_utf8_and_separator_edge_cases() {
+        // Multi-byte UTF-8 before ASCII channel letter must not panic on char boundary slicing.
+        assert_eq!(match_d2xx_description("éA", false), None);
+        assert_eq!(match_d2xx_description("Alchitry Au é", false), None);
+        assert_eq!(match_d2xx_description("Alchitry Au\u{00A0}A", false), None);
+
+        // Missing space separator before channel letter must be rejected.
+        assert_eq!(match_d2xx_description("Alchitry AuXA", false), None);
+        assert_eq!(match_d2xx_description("Alchitry Au-A", false), None);
+        assert_eq!(match_d2xx_description("Alchitry Au AB", false), None);
+        assert_eq!(match_d2xx_description("Alchitry Au ", false), None);
+        assert_eq!(match_d2xx_description(" A", false), None);
+
+        // Valid descriptions match expected board and channel.
+        assert_eq!(
+            match_d2xx_description("Alchitry Au A", false),
+            Some(Board::Au)
+        );
+        assert_eq!(
+            match_d2xx_description("Alchitry Au B", true),
+            Some(Board::Au)
+        );
+        assert_eq!(
+            match_d2xx_description("Alchitry Au V2 A", false),
+            Some(Board::AuV2T35)
+        );
     }
 }

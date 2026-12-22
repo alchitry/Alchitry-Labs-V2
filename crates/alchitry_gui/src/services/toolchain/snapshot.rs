@@ -175,8 +175,6 @@ pub(super) fn openxc7_snapshot(
 }
 
 pub(super) fn ty_snapshot(stores: &Stores) -> PackageSnapshot {
-    let supported = Platform::host().is_ok();
-    let pinned_version = ty_version().ok();
     let located = if stores.use_host_env {
         locate_ty_in(&stores.ty_user)
     } else {
@@ -188,6 +186,15 @@ pub(super) fn ty_snapshot(stores: &Stores) -> PackageSnapshot {
                 source: TySource::Managed,
             })
     };
+    ty_snapshot_with_located(stores, located)
+}
+
+fn ty_snapshot_with_located(
+    stores: &Stores,
+    located: Option<alchitry_toolchain::TyBinary>,
+) -> PackageSnapshot {
+    let supported = Platform::host().is_ok();
+    let pinned_version = ty_version().ok();
     let external_override = located
         .as_ref()
         .is_some_and(|binary| binary.source != TySource::Managed);
@@ -277,4 +284,149 @@ pub(super) fn version_is_older(version: &str, pinned: &str) -> bool {
             .collect::<Vec<_>>()
     };
     parts(version) < parts(pinned)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use alchitry_toolchain::{
+        InstallKind, Installed, OpenXc7Store, Platform, Profile, Release, SmokeReport, Store,
+        TyBinary, TySource, TyStore,
+    };
+
+    use super::{oss_cad_snapshot, ty_snapshot_with_located, version_is_older};
+    use crate::services::toolchain::{DownloadSource, Stores};
+
+    fn isolated_stores(tag: &str) -> (PathBuf, Stores) {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-toolchain-snap-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let stores = Stores {
+            oss_cad_user: Store::at(root.join("oss-cad"), InstallKind::User),
+            oss_cad_dev: Store::at(root.join("oss-cad-dev"), InstallKind::Dev),
+            openxc7_user: OpenXc7Store::at(root.join("openxc7"), InstallKind::User),
+            openxc7_dev: OpenXc7Store::at(root.join("openxc7-dev"), InstallKind::Dev),
+            ty_user: TyStore::at(root.join("ty")),
+            use_host_env: false,
+        };
+        (root, stores)
+    }
+
+    fn seed_oss_cad_with_profiles(store: &Store, id: &str, date: &str, profiles: Vec<Profile>) {
+        let root = store.root().join(id);
+        fs::create_dir_all(&root).unwrap();
+        let installed = Installed {
+            id: id.to_owned(),
+            root: root.clone(),
+            kind: store.kind(),
+            release: Release {
+                id: id.to_owned(),
+                date: date.to_owned(),
+                platform: Platform::host().unwrap().key().to_owned(),
+                url: String::new(),
+                sha256: String::new(),
+                size: 0,
+            },
+            profiles,
+            size_bytes: 1024,
+            smoke: SmokeReport::default(),
+            installed_at: "0".to_owned(),
+        };
+        fs::write(
+            root.join("toolchain.json"),
+            serde_json::to_vec(&installed).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn version_is_older_compares_numeric_segments_and_lengths() {
+        assert!(version_is_older("1.2.0", "1.10.0"));
+        assert!(!version_is_older("1.10.0", "1.2.0"));
+        assert!(version_is_older("1.2", "1.2.1"));
+        assert!(!version_is_older("1.2.1", "1.2"));
+        assert!(!version_is_older("1.2.0", "1.2.0"));
+    }
+
+    #[test]
+    fn oss_cad_snapshot_handles_env_override_and_missing_profile_detail() {
+        let (root, stores) = isolated_stores("override-detail");
+        seed_oss_cad_with_profiles(
+            &stores.oss_cad_user,
+            "sim-only",
+            "2026-01-01",
+            vec![Profile::Sim],
+        );
+        let override_install = Installed {
+            id: "env".to_owned(),
+            root: root.join("override"),
+            kind: InstallKind::Override,
+            release: Release {
+                id: "env".to_owned(),
+                date: "override-2026".to_owned(),
+                platform: Platform::host().unwrap().key().to_owned(),
+                url: String::new(),
+                sha256: String::new(),
+                size: 0,
+            },
+            profiles: vec![Profile::Sim, Profile::Ice40],
+            size_bytes: 0,
+            smoke: SmokeReport::default(),
+            installed_at: "0".to_owned(),
+        };
+
+        let snapshot = oss_cad_snapshot(&stores, Some(&override_install), None);
+        assert_eq!(snapshot.active_source, Some(DownloadSource::Env));
+        assert_eq!(snapshot.active_version.as_deref(), Some("override-2026"));
+        assert_eq!(snapshot.update_available, None);
+        assert_eq!(snapshot.downloads.len(), 1);
+        assert!(!snapshot.downloads[0].can_activate);
+        assert_eq!(snapshot.downloads[0].detail.as_deref(), Some("sim"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ty_snapshot_distinguishes_env_and_path_external_overrides() {
+        let (root, stores) = isolated_stores("ty-sources");
+        let managed_dir = stores.ty_user.root().join("0.1.0");
+        fs::create_dir_all(&managed_dir).unwrap();
+        let bin = if cfg!(windows) { "ty.exe" } else { "ty" };
+        fs::write(managed_dir.join(bin), b"ty").unwrap();
+
+        let env_snap = ty_snapshot_with_located(
+            &stores,
+            Some(TyBinary {
+                path: root.join("nonexistent-env-ty"),
+                source: TySource::Env,
+            }),
+        );
+        assert_eq!(env_snap.active_source, Some(DownloadSource::Env));
+        assert_eq!(env_snap.active_version.as_deref(), Some("custom"));
+        assert_eq!(env_snap.update_available, None);
+        assert!(!env_snap.downloads[0].can_activate);
+
+        let user_snap = ty_snapshot_with_located(
+            &stores,
+            Some(TyBinary {
+                path: root.join("nonexistent-path-ty"),
+                source: TySource::User,
+            }),
+        );
+        assert_eq!(user_snap.active_source, Some(DownloadSource::Path));
+        assert_eq!(user_snap.active_version.as_deref(), Some("system"));
+        assert_eq!(user_snap.update_available, None);
+        assert!(!user_snap.downloads[0].can_activate);
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

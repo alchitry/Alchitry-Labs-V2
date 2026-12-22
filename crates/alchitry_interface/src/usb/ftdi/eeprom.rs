@@ -151,3 +151,88 @@ pub fn generate_eeprom_for_board(
         .unwrap_or_else(|| board.name());
     generate_eeprom(prod, Some(prod), serial, vendor, manufacturer)
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    use super::{generate_eeprom, generate_random_serial};
+
+    fn decode_first_page(encoded: &str) -> [u8; 256] {
+        let decoded = STANDARD.decode(encoded).unwrap();
+        assert_eq!(decoded.len(), 2048);
+        decoded[..256].try_into().unwrap()
+    }
+
+    fn read_utf16_desc(img: &[u8; 256], offset: usize, len: usize) -> String {
+        assert_eq!(img[offset], 0x03);
+        assert_eq!(img[offset + 1] as usize, len);
+        let char_count = (len - 2) / 2;
+        (0..char_count)
+            .map(|i| {
+                assert_eq!(img[offset + 2 + i * 2], 0x00);
+                img[offset + 3 + i * 2] as char
+            })
+            .collect()
+    }
+
+    #[test]
+    fn eeprom_encodes_string_descriptors_terminator_and_default_description() {
+        let encoded = generate_eeprom("MyBoard", None, Some("SER123"), "Vend", "MfgCo");
+        let img = decode_first_page(&encoded);
+
+        let mfg_len = img[14] as usize;
+        let mfg_off = img[15] as usize;
+        let desc_len = img[16] as usize;
+        let desc_off = img[17] as usize;
+        let serial_len = img[18] as usize;
+        let serial_off = img[19] as usize;
+
+        assert_eq!(mfg_off, 0x9A);
+        assert_eq!(read_utf16_desc(&img, mfg_off, mfg_len), "MfgCo");
+        assert_eq!(read_utf16_desc(&img, desc_off, desc_len), "MyBoard");
+        assert_eq!(read_utf16_desc(&img, serial_off, serial_len), "SER123");
+
+        // Terminator right after serial descriptor.
+        let end_off = serial_off + serial_len;
+        assert_eq!(&img[end_off..end_off + 2], &[0x03, 0x02]);
+    }
+
+    #[test]
+    fn eeprom_auto_generates_serial_and_handles_odd_and_even_user_area_padding() {
+        // Odd total length before padding: 4 (header) + 3 ("Ven") + 1 + 2 ("Bd") + 1 = 11 -> padded to 12.
+        let odd_img = decode_first_page(&generate_eeprom("Bd", Some("Desc"), None, "Ven", "Mfg"));
+        let serial_len = odd_img[18] as usize;
+        let serial_off = odd_img[19] as usize;
+        let auto_serial = read_utf16_desc(&odd_img, serial_off, serial_len);
+        assert_eq!(auto_serial.len(), 6);
+        assert!(auto_serial.chars().all(|c| c.is_ascii_alphanumeric()));
+
+        // Verify swapped 16-bit words for odd user area: [0x03,0x00, 0x4A,0x58, 'V','e','n',0,'B','d',0,0]
+        assert_eq!(
+            &odd_img[0x1A..0x1A + 12],
+            &[
+                0x00, 0x03, 0x58, 0x4A, b'e', b'V', 0, b'n', b'd', b'B', 0, 0
+            ]
+        );
+
+        // Even total length: 4 + 4 ("Vend") + 1 + 2 ("Bd") + 1 = 12 (no extra padding byte).
+        let even_img = decode_first_page(&generate_eeprom(
+            "Bd",
+            Some("Desc"),
+            Some("S1"),
+            "Vend",
+            "Mfg",
+        ));
+        assert_eq!(
+            &even_img[0x1A..0x1A + 12],
+            &[
+                0x00, 0x03, 0x58, 0x4A, b'e', b'V', b'd', b'n', b'B', 0, 0, b'd'
+            ]
+        );
+
+        assert_eq!(generate_random_serial(0), "");
+        assert_eq!(generate_random_serial(12).len(), 12);
+    }
+}

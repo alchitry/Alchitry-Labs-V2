@@ -94,3 +94,59 @@ pub fn run_project_tests(
         on_event,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use alchitry_project::{FileRole, Workspace};
+    use alchitry_toolchain::Profile;
+
+    use crate::{SimOptions, SimulationEvent, run_project_tests, test_toolchain};
+
+    #[test]
+    fn run_project_tests_handles_empty_suites_and_filters_out_unmatched_sv_benches() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "top.luc",
+                "module top (input a, output b) {\n    always {\n        b = a\n    }\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+
+        let out =
+            std::env::temp_dir().join(format!("alchitry-sim-run-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Sim];
+        let options = SimOptions {
+            out_dir: out.join("sim"),
+            filter: Some("only_matching_pattern".to_owned()),
+            ..SimOptions::default()
+        };
+
+        let mut saw_summary = false;
+        let summary = run_project_tests(
+            &mut workspace,
+            &out,
+            &[],
+            &[PathBuf::from("tests/unrelated_tb.sv")],
+            &tc,
+            &options,
+            &mut |event| {
+                if matches!(event, SimulationEvent::Summary(_)) {
+                    saw_summary = true;
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(saw_summary);
+        assert!(summary.reports.is_empty());
+        assert!(summary.success());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+}

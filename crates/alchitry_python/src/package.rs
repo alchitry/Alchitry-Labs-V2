@@ -118,14 +118,113 @@ pub fn python_package_dir() -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EMBEDDED_PYTHON_FILES, ensure_embedded_python_dir};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    use super::{EMBEDDED_PYTHON_FILES, ensure_embedded_python_dir, python_package_dir};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-pkg-test-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            // SAFETY: serialized by ENV_LOCK across all tests touching ALCHITRY_PYTHON_PATH.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by ENV_LOCK across all tests touching ALCHITRY_PYTHON_PATH.
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
 
     #[test]
     fn embedded_python_package_extracts_all_files() {
         let dir = ensure_embedded_python_dir().unwrap();
         for (rel_path, embedded) in EMBEDDED_PYTHON_FILES {
-            let actual = std::fs::read_to_string(dir.join(rel_path)).unwrap();
+            let actual = fs::read_to_string(dir.join(rel_path)).unwrap();
             assert_eq!(actual, *embedded, "mismatch for {rel_path}");
+        }
+    }
+
+    #[test]
+    fn ensure_embedded_python_dir_is_idempotent() {
+        let first = ensure_embedded_python_dir().unwrap();
+        let second = ensure_embedded_python_dir().unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn python_package_dir_honors_valid_env_override() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = TempDir::new("valid");
+        fs::create_dir_all(temp.0.join("alchitry")).unwrap();
+        fs::write(temp.0.join("alchitry/__init__.py"), "# override\n").unwrap();
+
+        let _env = EnvVarGuard::set("ALCHITRY_PYTHON_PATH", Some(temp.0.as_os_str()));
+        let resolved = python_package_dir().unwrap();
+        assert_eq!(resolved, temp.0);
+    }
+
+    #[test]
+    fn python_package_dir_falls_back_when_env_is_invalid_or_unset() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let embedded = ensure_embedded_python_dir().unwrap();
+
+        {
+            let _env = EnvVarGuard::set("ALCHITRY_PYTHON_PATH", None);
+            assert_eq!(python_package_dir().unwrap(), embedded);
+        }
+
+        let empty_dir = TempDir::new("empty");
+        {
+            let _env = EnvVarGuard::set("ALCHITRY_PYTHON_PATH", Some(empty_dir.0.as_os_str()));
+            assert_eq!(python_package_dir().unwrap(), embedded);
         }
     }
 }

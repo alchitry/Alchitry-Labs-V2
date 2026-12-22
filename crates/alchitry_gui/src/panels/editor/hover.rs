@@ -135,3 +135,56 @@ impl EditorTabPanel {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use lsp_types::{
+        Hover, HoverContents, LanguageString, MarkedString, MarkupContent, MarkupKind,
+    };
+
+    use super::SymbolHover;
+
+    fn hover_with(contents: HoverContents) -> SymbolHover {
+        SymbolHover {
+            symbol_range: 0..3,
+            hover: Hover {
+                contents,
+                range: None,
+            },
+        }
+    }
+
+    #[test]
+    fn symbol_hover_markdown_formats_all_lsp_hover_contents_variants() {
+        let scalar_str = hover_with(HoverContents::Scalar(MarkedString::String(
+            "plain doc".to_owned(),
+        )));
+        assert_eq!(scalar_str.markdown(), "plain doc");
+
+        let scalar_lang = hover_with(HoverContents::Scalar(MarkedString::LanguageString(
+            LanguageString {
+                language: "lucid".to_owned(),
+                value: "sig a[8]".to_owned(),
+            },
+        )));
+        assert_eq!(scalar_lang.markdown(), "```lucid\nsig a[8]\n```");
+
+        let array = hover_with(HoverContents::Array(vec![
+            MarkedString::LanguageString(LanguageString {
+                language: "lucid".to_owned(),
+                value: "input clk".to_owned(),
+            }),
+            MarkedString::String("100 MHz system clock".to_owned()),
+        ]));
+        assert_eq!(
+            array.markdown(),
+            "```lucid\ninput clk\n```\n\n100 MHz system clock"
+        );
+
+        let markup = hover_with(HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: "**bold**".to_owned(),
+        }));
+        assert_eq!(markup.markdown(), "**bold**");
+    }
+}

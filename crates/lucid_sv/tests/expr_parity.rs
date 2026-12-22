@@ -13,11 +13,21 @@ fn cases() -> Vec<ExpressionCase> {
         "a * 2",
         "a / b",
         "s + 1",
+        "s + t",
+        "s - t",
+        "s * t",
+        "s / t",
+        "s + a",
+        "s - a",
+        "s * a",
+        "s & a",
         "a << 1",
         "a << b",
         "a >> 1",
         "s >>> 1",
+        "s >>> 2",
         "s <<< 1",
+        "s <<< 2",
         "a & b",
         "a ^ b",
         "a | b",
@@ -63,6 +73,10 @@ fn cases() -> Vec<ExpressionCase> {
         "2x{a}",
         "a[2]",
         "a[3:1]",
+        "a[-1]",
+        "a[-1-:2]",
+        "$reverse(a)",
+        "$flatten($build(a, 2))",
         "$signed(a)",
         "$unsigned(s)",
         "$resize(a, 7)",
@@ -101,6 +115,31 @@ fn cases() -> Vec<ExpressionCase> {
 #[test]
 fn translated_expressions_match_lucid_values_and_systemverilog_context_widths() {
     let cases = cases();
+    let results = check_expression_cases(&cases);
+    assert_eq!(results.len(), cases.len());
+    for (case, result) in cases.iter().zip(&results) {
+        assert_expression_result(case, result);
+    }
+}
+
+#[test]
+fn dynamic_bit_and_part_selections_match_lucid_values_and_widths() {
+    let values = [(0b1011, 0), (0b1011, 1), (0b1101, 2)];
+    let expressions = ["a[b]", "a[b+:2]"];
+    let cases: Vec<_> = values
+        .iter()
+        .enumerate()
+        .flat_map(|(variant, &(a, b))| {
+            expressions
+                .iter()
+                .enumerate()
+                .map(move |(index, expression)| ExpressionCase {
+                    name: format!("dyn_sel_{variant:02}_{index:02}"),
+                    expression: (*expression).to_owned(),
+                    inputs: vec![Input::new("a", 4, false, a), Input::known("b", 2, false, b)],
+                })
+        })
+        .collect();
     let results = check_expression_cases(&cases);
     assert_eq!(results.len(), cases.len());
     for (case, result) in cases.iter().zip(&results) {

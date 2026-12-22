@@ -567,3 +567,134 @@ fn errored(bench: &Path, name: &str, message: String, output: String) -> TestRep
         name_map: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::Simulator;
+
+    use super::{detect_sv_bench_top, find_failure_line, parse_sim_time_ps, verilator_safe_dir};
+
+    #[test]
+    fn parse_sim_time_ps_handles_icarus_and_verilator_units_and_missing() {
+        assert_eq!(parse_sim_time_ps(Simulator::Icarus, "no finish here"), 0);
+        assert_eq!(
+            parse_sim_time_ps(Simulator::Icarus, "tb.sv:5: $finish called at 250 (1ps)"),
+            250
+        );
+        assert_eq!(
+            parse_sim_time_ps(Simulator::Icarus, "tb.sv:5: $finish called at 10 (1ns)"),
+            10_000
+        );
+        assert_eq!(
+            parse_sim_time_ps(Simulator::Icarus, "tb.sv:5: $finish called at 3 (1us)"),
+            3_000_000
+        );
+        assert_eq!(
+            parse_sim_time_ps(Simulator::Icarus, "tb.sv:5: $finish called at 2 (1ms)"),
+            2_000_000_000
+        );
+        assert_eq!(
+            parse_sim_time_ps(Simulator::Icarus, "tb.sv:5: $finish called at 1 (1s)"),
+            1_000_000_000_000
+        );
+
+        assert_eq!(parse_sim_time_ps(Simulator::Verilator, "no finish here"), 0);
+        assert_eq!(
+            parse_sim_time_ps(
+                Simulator::Verilator,
+                "- Verilator: $finish at 42ps; walltime 0.001 s"
+            ),
+            42
+        );
+        assert_eq!(
+            parse_sim_time_ps(
+                Simulator::Verilator,
+                "- Verilator: $finish at 10ns; walltime 0.001 s"
+            ),
+            10_000
+        );
+        assert_eq!(
+            parse_sim_time_ps(
+                Simulator::Verilator,
+                "- Verilator: $finish at 5us; walltime 0.001 s"
+            ),
+            5_000_000
+        );
+        assert_eq!(
+            parse_sim_time_ps(
+                Simulator::Verilator,
+                "- Verilator: $finish at 2ms; walltime 0.001 s"
+            ),
+            2_000_000_000
+        );
+        assert_eq!(
+            parse_sim_time_ps(
+                Simulator::Verilator,
+                "- Verilator: $finish at 1s; walltime 0.001 s"
+            ),
+            1_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn find_failure_line_detects_all_simulator_error_prefixes() {
+        assert_eq!(find_failure_line("hello\n$finish called at 10 (1ns)"), None);
+        assert_eq!(
+            find_failure_line("info\n  ERROR: bad value\nmore"),
+            Some("ERROR: bad value".to_owned())
+        );
+        assert_eq!(
+            find_failure_line("FATAL: stopped"),
+            Some("FATAL: stopped".to_owned())
+        );
+        assert_eq!(
+            find_failure_line("%Error: tb.sv:4: failed"),
+            Some("%Error: tb.sv:4: failed".to_owned())
+        );
+        assert_eq!(
+            find_failure_line("%Fatal: tb.sv:4: abort"),
+            Some("%Fatal: tb.sv:4: abort".to_owned())
+        );
+        assert_eq!(
+            find_failure_line("tb.sv:5: Assertion failed in tb"),
+            Some("tb.sv:5: Assertion failed in tb".to_owned())
+        );
+    }
+
+    #[test]
+    fn detect_sv_bench_top_prioritizes_filename_stem_and_handles_syntax_errors() {
+        let multi = "module preferred_tb; endmodule\nmodule other_tb; endmodule\n";
+        assert_eq!(
+            detect_sv_bench_top(Path::new("preferred_tb.sv"), multi).as_deref(),
+            Ok("preferred_tb")
+        );
+        assert_eq!(
+            detect_sv_bench_top(Path::new("unrelated.sv"), multi).as_deref(),
+            Ok("other_tb")
+        );
+
+        // Syntax error falls back to line scanner so compiler reports the real error.
+        let broken = "module broken_tb;\n  assign = ???;\nendmodule\n";
+        assert_eq!(
+            detect_sv_bench_top(Path::new("broken_tb.sv"), broken).as_deref(),
+            Ok("broken_tb")
+        );
+
+        let no_module = "// just comments\n";
+        assert!(detect_sv_bench_top(Path::new("empty.sv"), no_module).is_err());
+    }
+
+    #[test]
+    fn verilator_safe_dir_relocates_paths_with_spaces() {
+        let hash = "0123456789abcdef0123456789abcdef";
+        let clean = Path::new("/tmp/no_spaces/verilator");
+        assert_eq!(verilator_safe_dir(clean, hash), clean);
+
+        let spaced = Path::new("/tmp/path with spaces/verilator");
+        let relocated = verilator_safe_dir(spaced, hash);
+        assert!(!relocated.to_string_lossy().contains(' '));
+        assert!(relocated.to_string_lossy().contains("0123456789abcdef"));
+    }
+}

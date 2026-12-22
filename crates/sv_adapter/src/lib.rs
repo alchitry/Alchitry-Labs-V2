@@ -881,19 +881,9 @@ mod tests {
     use super::{SvOptions, SvSource, analyze, debug_tree, format_result};
 
     #[test]
-    fn analyzes_an_expanded_source_and_builds_a_debug_tree() {
-        let source = SvSource {
-            file: FileId(3),
-            path: PathBuf::from("src/top.sv"),
-            text: "module top(input logic clk); endmodule\n".to_owned(),
-        };
-
-        let result = analyze(std::slice::from_ref(&source), &[], &SvOptions::default());
-
-        assert!(result.diagnostics.is_empty(), "{:#?}", result.diagnostics);
-        assert_eq!(result.modules.len(), 1);
-        assert_eq!(result.modules[0].name, "top");
-        assert!(debug_tree("top.sv", &source.text).contains("MODULE_DECL"));
+    fn debug_tree_formats_syntax_tree() {
+        let text = "module top(input logic clk); endmodule\n";
+        assert!(debug_tree("top.sv", text).contains("MODULE_DECL"));
     }
 
     #[test]

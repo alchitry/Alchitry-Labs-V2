@@ -316,4 +316,13 @@ mod tests {
             "packet.header"
         );
     }
+
+    #[test]
+    fn sv_signal_name_escapes_reserved_keywords_and_preserves_plain_names() {
+        assert_eq!(crate::sv_signal_name("wire"), "L_wire");
+        assert_eq!(crate::sv_signal_name("logic"), "L_logic");
+        assert_eq!(crate::sv_signal_name("reg"), "L_reg");
+        assert_eq!(crate::sv_signal_name("data_bus"), "data_bus");
+        assert_eq!(signal_name(&[]), "L_missing");
+    }
 }

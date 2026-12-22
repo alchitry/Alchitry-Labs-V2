@@ -424,21 +424,33 @@ fn run_conveyor(
 }
 
 fn find_conveyor_binary(explicit: Option<&Path>) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(find_conveyor_binary_with(
+        explicit,
+        env::var_os("CONVEYOR_BIN").as_deref(),
+        dirs::home_dir().as_deref(),
+    ))
+}
+
+fn find_conveyor_binary_with(
+    explicit: Option<&Path>,
+    env_bin: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> PathBuf {
     if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
+        return path.to_path_buf();
     }
-    if let Some(path) = env::var_os("CONVEYOR_BIN")
+    if let Some(path) = env_bin
         && !path.is_empty()
     {
-        return Ok(PathBuf::from(path));
+        return PathBuf::from(path);
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         let npm_global = home.join(".npm-global").join("bin").join("conveyor");
         if npm_global.is_file() {
-            return Ok(npm_global);
+            return npm_global;
         }
     }
-    Ok(PathBuf::from("conveyor"))
+    PathBuf::from("conveyor")
 }
 
 fn read_secret_property(path: &Path, key: &str) -> Result<Option<String>, Box<dyn Error>> {
@@ -770,7 +782,39 @@ impl Progress for TerminalProgress {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::BTreeMap,
+        ffi::OsStr,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "alchitry-xtask-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn parses_secret_properties_ignoring_comments() {
@@ -783,6 +827,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_properties_with_equals_and_ignores_empty_values() {
+        let props = "token = abc=def==\nempty =   \nblank=\n";
+        assert_eq!(
+            parse_properties_value(props, "token").as_deref(),
+            Some("abc=def==")
+        );
+        assert_eq!(parse_properties_value(props, "empty"), None);
+        assert_eq!(parse_properties_value(props, "blank"), None);
+    }
+
+    #[test]
+    fn read_secret_property_handles_missing_and_existing_files() {
+        let temp = TempDir::new("secret-prop");
+        let missing = temp.path().join("secrets.properties");
+        assert_eq!(read_secret_property(&missing, "key").unwrap(), None);
+
+        fs::write(&missing, "conveyorRootKey = pass=word\nempty =\n").unwrap();
+        assert_eq!(
+            read_secret_property(&missing, "conveyorRootKey")
+                .unwrap()
+                .as_deref(),
+            Some("pass=word")
+        );
+        assert_eq!(read_secret_property(&missing, "empty").unwrap(), None);
+    }
+
+    #[test]
+    fn parse_profiles_parses_deduplicates_and_rejects_invalid() {
+        assert_eq!(parse_profiles("sim").unwrap(), vec![Profile::Sim]);
+        assert_eq!(
+            parse_profiles("sim,ice40,artix7,sim,,ice40,").unwrap(),
+            vec![Profile::Sim, Profile::Ice40, Profile::Artix7]
+        );
+        assert!(parse_profiles("").is_err());
+        assert!(parse_profiles(",,,").is_err());
+        assert!(parse_profiles("sim,unknown").is_err());
+    }
+
+    #[test]
     fn updates_pkgbuild_version_and_sha256() {
         let input = "pkgname=alchitry-labs-bin\npkgver=2.0.64\npkgrel=3\nsha256sums=(\"old\")\n";
         let updated = update_pkgbuild_contents(input, "2.1.0", "deadbeef").unwrap();
@@ -790,6 +873,20 @@ mod tests {
             updated,
             "pkgname=alchitry-labs-bin\npkgver=2.1.0\npkgrel=1\nsha256sums=(\"deadbeef\")\n"
         );
+    }
+
+    #[test]
+    fn update_pkgbuild_preserves_missing_trailing_newline() {
+        let input = "pkgver=1.0.0\npkgrel=2\nsha256sums=(\"old\")";
+        let updated = update_pkgbuild_contents(input, "1.1.0", "cafe").unwrap();
+        assert_eq!(updated, "pkgver=1.1.0\npkgrel=1\nsha256sums=(\"cafe\")");
+    }
+
+    #[test]
+    fn update_pkgbuild_rejects_missing_required_fields() {
+        assert!(update_pkgbuild_contents("pkgrel=1\nsha256sums=(\"x\")\n", "1.0", "a").is_err());
+        assert!(update_pkgbuild_contents("pkgver=1.0\nsha256sums=(\"x\")\n", "1.0", "a").is_err());
+        assert!(update_pkgbuild_contents("pkgver=1.0\npkgrel=1\n", "1.0", "a").is_err());
     }
 
     #[test]
@@ -821,9 +918,25 @@ mod tests {
     }
 
     #[test]
-    fn channel_urls_and_configs_match_main_branch() {
+    fn parse_stage_args_uses_defaults_and_rejects_bad_flags() {
+        let root = Path::new("/repo");
+        let parsed = parse_stage_args(&[], root).unwrap();
+        assert_eq!(parsed.platform, host_platform_key().unwrap());
+        assert_eq!(parsed.target, None);
+        assert_eq!(parsed.output_dir, root.join("dist").join("stage"));
+
+        assert!(parse_stage_args(&["--platform".to_owned()], root).is_err());
+        assert!(parse_stage_args(&["--target".to_owned()], root).is_err());
+        assert!(parse_stage_args(&["--output".to_owned()], root).is_err());
+        assert!(parse_stage_args(&["--bogus".to_owned()], root).is_err());
+    }
+
+    #[test]
+    fn channel_urls_configs_and_aur_packages_match_main_branch() {
         assert_eq!(Channel::Stable.config_file(), "stable.conf");
         assert_eq!(Channel::Beta.config_file(), "beta.conf");
+        assert_eq!(Channel::Stable.aur_package(), "alchitry-labs-bin");
+        assert_eq!(Channel::Beta.aur_package(), "alchitry-labs-beta-bin");
         assert_eq!(
             Channel::Stable.linux_tarball_url("2.1.0"),
             "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/2.1.0/alchitry-labs-2.1.0-linux-amd64.tar.gz"
@@ -831,6 +944,99 @@ mod tests {
         assert_eq!(
             Channel::Beta.linux_tarball_url("2.1.0"),
             "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/2.1.0/alchitry-labs-beta-2.1.0-linux-amd64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn write_tar_gz_round_trips_nested_files() {
+        let temp = TempDir::new("targz");
+        let src = temp.path().join("pkg-1.0");
+        fs::create_dir_all(src.join("nested/sub")).unwrap();
+        fs::write(src.join("top.txt"), b"hello").unwrap();
+        fs::write(src.join("nested/sub/deep.bin"), [0u8, 1, 2, 255]).unwrap();
+
+        let archive_path = temp.path().join("pkg-1.0.tar.gz");
+        write_tar_gz(&src, &archive_path).unwrap();
+
+        let file = fs::File::open(&archive_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let mut files = BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.header().entry_type().is_file() {
+                let path = entry.path().unwrap().to_string_lossy().replace('\\', "/");
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                files.insert(path, data);
+            }
+        }
+        assert_eq!(
+            files,
+            BTreeMap::from([
+                ("pkg-1.0/nested/sub/deep.bin".to_owned(), vec![0, 1, 2, 255]),
+                ("pkg-1.0/top.txt".to_owned(), b"hello".to_vec()),
+            ])
+        );
+    }
+
+    #[test]
+    fn write_zip_round_trips_nested_files() {
+        let temp = TempDir::new("zip");
+        let src = temp.path().join("pkg-1.0");
+        fs::create_dir_all(src.join("nested/sub")).unwrap();
+        fs::write(src.join("top.txt"), b"hello").unwrap();
+        fs::write(src.join("nested/sub/deep.bin"), [0u8, 1, 2, 255]).unwrap();
+
+        let archive_path = temp.path().join("pkg-1.0.zip");
+        write_zip(&src, &archive_path).unwrap();
+
+        let file = fs::File::open(&archive_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut files = BTreeMap::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            files.insert(entry.name().unwrap().into_owned(), data);
+        }
+        assert_eq!(
+            files,
+            BTreeMap::from([
+                ("pkg-1.0/nested/sub/deep.bin".to_owned(), vec![0, 1, 2, 255]),
+                ("pkg-1.0/top.txt".to_owned(), b"hello".to_vec()),
+            ])
+        );
+    }
+
+    #[test]
+    fn find_conveyor_binary_respects_precedence() {
+        let temp = TempDir::new("conveyor-bin");
+        let npm_bin = temp.path().join(".npm-global/bin/conveyor");
+        fs::create_dir_all(npm_bin.parent().unwrap()).unwrap();
+        fs::write(&npm_bin, b"shim").unwrap();
+
+        let explicit = Path::new("/explicit/conveyor");
+        let env_bin = OsStr::new("/env/conveyor");
+
+        assert_eq!(
+            find_conveyor_binary_with(Some(explicit), Some(env_bin), Some(temp.path())),
+            explicit
+        );
+        assert_eq!(
+            find_conveyor_binary_with(None, Some(env_bin), Some(temp.path())),
+            PathBuf::from("/env/conveyor")
+        );
+        assert_eq!(
+            find_conveyor_binary_with(None, Some(OsStr::new("")), Some(temp.path())),
+            npm_bin
+        );
+        assert_eq!(
+            find_conveyor_binary_with(None, None, Some(temp.path())),
+            npm_bin
+        );
+        assert_eq!(
+            find_conveyor_binary_with(None, None, None),
+            PathBuf::from("conveyor")
         );
     }
 }

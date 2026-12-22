@@ -580,4 +580,102 @@ mod tests {
         assert_eq!(format_flash_id(0x00BF_2642), "SST26VF032B (0xBF2642)");
         assert_eq!(format_flash_id(0x0012_3456), "0x123456");
     }
+
+    #[test]
+    fn stage_lists_match_ram_erase_and_ice40_flash_targets() {
+        let ram = LoadUiState::new_starting(Some(Board::AuV2T35), LoadTarget::Ram);
+        let ram_kinds: Vec<LoadStageKind> = ram.stages.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            ram_kinds,
+            vec![
+                LoadStageKind::DetectingBoard,
+                LoadStageKind::CheckingIdcode,
+                LoadStageKind::LoadingRam,
+                LoadStageKind::ResettingFpga,
+            ]
+        );
+
+        let erase_au = LoadUiState::new_starting(Some(Board::Au), LoadTarget::Erase);
+        let erase_au_kinds: Vec<LoadStageKind> = erase_au.stages.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            erase_au_kinds,
+            vec![
+                LoadStageKind::DetectingBoard,
+                LoadStageKind::LoadingBridge,
+                LoadStageKind::ErasingFlash,
+                LoadStageKind::ResettingFpga,
+            ]
+        );
+
+        let erase_v2 = LoadUiState::new_starting(Some(Board::AuV2T35), LoadTarget::Erase);
+        assert!(
+            erase_v2
+                .stages
+                .iter()
+                .any(|s| s.kind == LoadStageKind::ReadingFlashId)
+        );
+
+        let ice40_flash = LoadUiState::new_starting(Some(Board::Cu), LoadTarget::Flash);
+        let ice40_kinds: Vec<LoadStageKind> = ice40_flash.stages.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            ice40_kinds,
+            vec![
+                LoadStageKind::DetectingBoard,
+                LoadStageKind::ReadingFlashId,
+                LoadStageKind::ErasingFlash,
+                LoadStageKind::ProgrammingFlash,
+                LoadStageKind::ResettingFpga,
+            ]
+        );
+    }
+
+    #[test]
+    fn is_preflight_failure_classifies_all_failure_kinds() {
+        for (kind, expected) in [
+            (LoadFailureKind::NoBoard, true),
+            (LoadFailureKind::MissingBitstream, true),
+            (LoadFailureKind::UnsupportedRam, true),
+            (LoadFailureKind::NoBoardSelected, true),
+            (LoadFailureKind::Hardware, false),
+            (LoadFailureKind::Other, false),
+        ] {
+            let mut state = LoadUiState::new_starting(Some(Board::AuV2T35), LoadTarget::Flash);
+            state.apply_event(LoadEvent::Failed {
+                kind,
+                title: "err".to_owned(),
+                summary: "err".to_owned(),
+                detail: None,
+            });
+            assert_eq!(state.is_preflight_failure(), expected, "kind={kind:?}");
+        }
+    }
+
+    #[test]
+    fn cancelled_warning_and_log_line_events_update_state_and_cap_log_history() {
+        let mut state = LoadUiState::new_starting(Some(Board::AuV2T35), LoadTarget::Flash);
+        state.apply_event(LoadEvent::Warning("slow clock".to_owned()));
+        assert_eq!(state.warnings, vec!["slow clock"]);
+        assert_eq!(state.log_lines, vec!["WARNING: slow clock"]);
+
+        for i in 0..210 {
+            state.apply_event(LoadEvent::LogLine(format!("line {i}")));
+        }
+        assert_eq!(state.log_lines.len(), 200);
+        assert_eq!(state.log_lines.first().map(String::as_str), Some("line 10"));
+        assert_eq!(state.log_lines.last().map(String::as_str), Some("line 209"));
+
+        // Succeeded with warnings keeps the popover open.
+        state.apply_event(LoadEvent::Succeeded {
+            message: "ok".to_owned(),
+        });
+        assert!(state.popover_open);
+
+        // Cancelled resets active stage to pending and closes popover.
+        let mut cancelling = LoadUiState::new_starting(Some(Board::AuV2T35), LoadTarget::Flash);
+        cancelling.apply_event(LoadEvent::Cancelled);
+        assert_eq!(cancelling.outcome, LoadOutcome::Cancelled);
+        assert!(!cancelling.popover_open);
+        assert_eq!(cancelling.stages[0].status, StageStatus::Pending);
+        assert_eq!(cancelling.pill_label(), "Load cancelled");
+    }
 }

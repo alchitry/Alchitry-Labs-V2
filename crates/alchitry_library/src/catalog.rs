@@ -257,4 +257,19 @@ mod tests {
         assert!(!uses.contains("block_fake"));
         assert!(!uses.contains("string_fake"));
     }
+
+    #[test]
+    fn verilog_use_scan_handles_escaped_quotes_and_dollar_identifiers() {
+        let text = r#"
+            module $top_mod;
+                initial $display("escaped \" quote fake_mod fake_inst()");
+                $helper_mod helper_inst();
+            endmodule
+        "#;
+        let (declarations, uses) = verilog_names_and_uses(text);
+
+        assert_eq!(declarations, ["$top_mod"]);
+        assert!(uses.contains("$helper_mod"));
+        assert!(!uses.contains("fake_mod"));
+    }
 }

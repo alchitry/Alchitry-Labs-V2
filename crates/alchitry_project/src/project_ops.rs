@@ -1380,30 +1380,14 @@ fn remove_registered_reference(
                     break;
                 }
             } else if let Some((kind, virtual_path)) = virtual_reference_path(reference) {
-                let matches = match kind {
-                    "Component" => {
-                        target_string
-                            .strip_prefix("alchitry-component:/")
-                            .is_some_and(|rest| rest == virtual_path)
-                            || target_string == virtual_path
-                            || target_string
-                                .replace('\\', "/")
-                                .ends_with(&format!("/{virtual_path}"))
-                    }
-                    "StringFile" => {
-                        target_string
-                            .strip_prefix("alchitry-string:/")
-                            .is_some_and(|rest| {
-                                rest == virtual_path
-                                    || Path::new(rest)
-                                        .file_stem()
-                                        .and_then(|s| s.to_str())
-                                        .is_some_and(|stem| stem == virtual_path)
-                            })
-                            || target_string == virtual_path
-                    }
-                    _ => false,
-                };
+                let matches = kind == "Component"
+                    && (target_string
+                        .strip_prefix("alchitry-component:/")
+                        .is_some_and(|rest| rest == virtual_path)
+                        || target_string == virtual_path
+                        || target_string
+                            .replace('\\', "/")
+                            .ends_with(&format!("/{virtual_path}")));
                 if matches {
                     removed_index = Some(index);
                     disk_path_to_delete = None;

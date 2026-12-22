@@ -1,28 +1,39 @@
 use std::fs;
 
 use alchitry_build::{ResourceUsage, TimingSummary, UtilizationSummary};
+use alchitry_sim::{TestKind, TestReport, TestStatus};
 use gpui_kit::{
-    AppContext, Focusable, TestAppContext,
-    component::dock::PanelId,
+    AppContext, Entity, Focusable, TestAppContext, WindowHandle,
+    base::Root,
+    component::{dock::PanelId, input::EditorState},
     px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::{services::project::ProjectSession, workspace::BuildState};
+use crate::{
+    panels::simulation::SimulationRunState,
+    services::{jobs::SimulationJobConfig, project::ProjectSession},
+    workspace::{BuildState, WorkspaceShell},
+};
 
-use super::support::{open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 
-#[gpui_kit::test]
-fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppContext) {
+fn mod_key(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
+
+fn setup_output_panel_with_lines(
+    cx: &mut TestAppContext,
+) -> (
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    Entity<EditorState>,
+) {
     let (window_handle, shell) = workspace(cx);
-    let mod_key = |key: &str| -> String {
-        if cfg!(target_os = "macos") {
-            format!("cmd-{key}")
-        } else {
-            format!("ctrl-{key}")
-        }
-    };
-
     let output_editor = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
@@ -47,6 +58,39 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
             shell.read(cx).output_panel.read(cx).editor.clone()
         })
         .unwrap();
+    (window_handle, shell, output_editor)
+}
+
+const DIAGNOSTICS_FIXTURE_SOURCE: &str = "module alchitry_top (input clk, output led[8]) {\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        led = 8b0\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+
+fn setup_project_with_diagnostics(
+    cx: &mut TestAppContext,
+) -> (TestDirectory, WindowHandle<Root>, Entity<WorkspaceShell>) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(&top_path, DIAGNOSTICS_FIXTURE_SOURCE).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(1200.)));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(summary_id, window, cx);
+            });
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (directory, window_handle, shell)
+}
+
+#[gpui_kit::test]
+fn output_panel_is_readonly_and_supports_wheel_scroll_and_clipboard_copy(cx: &mut TestAppContext) {
+    let (window_handle, _shell, output_editor) = setup_output_panel_with_lines(cx);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         let output_snapshot = window.find_by_label("Build Log");
@@ -72,7 +116,7 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
         });
         window.render_frame(cx);
 
-        // Scrolling via mouse wheel moves viewport down and back up.
+        // Scrolling via mouse wheel moves viewport down.
         assert_eq!(output_editor.read(cx).scroll_y_f64(), 0.0);
         window.scroll(
             "output-region",
@@ -99,12 +143,35 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
             Some("line 05: needle match".to_owned())
         );
 
-        // Status or job output updates preserve non-empty selection and scrolled-up viewport.
+        // Select All + Copy copies the full output text.
+        window.press(&mod_key("a"), cx);
+        window.press(&mod_key("c"), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(output_editor.read(cx).value().to_string())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn output_panel_preserves_selection_and_scroll_on_append_and_tails_at_bottom(
+    cx: &mut TestAppContext,
+) {
+    let (window_handle, shell, output_editor) = setup_output_panel_with_lines(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let before = output_editor.read(cx).value().to_string();
+        let needle_start = before.find("line 05: needle match").unwrap();
+        let needle_end = needle_start + "line 05: needle match".len();
         output_editor.update(cx, |state, cx| {
+            state.set_selected_range(needle_start..needle_end, cx);
             state.set_scroll_y_f64(-200.0, cx);
         });
         window.render_frame(cx);
         let pinned_scroll = output_editor.read(cx).scroll_y_f64();
+
+        // Status or job output updates preserve non-empty selection and scrolled-up viewport.
         shell.update(cx, |shell, cx| {
             *shell.shared.status.borrow_mut() = "Analyzing top.luc".to_owned();
             shell
@@ -121,12 +188,41 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
         );
         assert!((output_editor.read(cx).scroll_y_f64() - pinned_scroll).abs() < 2.0);
 
-        // Search opens in find-only mode, highlights matches, advances, and closes on Escape.
+        // When scrolled to the bottom without a selection, appended job output tails the bottom.
+        output_editor.update(cx, |state, cx| {
+            state.set_selected_range(0..0, cx);
+            state.set_scroll_y_f64(-10_000.0, cx);
+        });
+        window.render_frame(cx);
+        let bottom_before = output_editor.read(cx).scroll_y_f64();
+        shell.update(cx, |shell, cx| {
+            let mut output = shell.shared.job_output.borrow_mut();
+            for extra in 81..90 {
+                output.push(format!("line {extra:02}: trailing line"));
+            }
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        let bottom_after = output_editor.read(cx).scroll_y_f64();
+        assert!(
+            bottom_after < bottom_before,
+            "expected appended output to tail bottom ({bottom_after} < {bottom_before})"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn output_panel_search_finds_navigates_and_disables_replace_mode(cx: &mut TestAppContext) {
+    let (window_handle, shell, output_editor) = setup_output_panel_with_lines(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         output_editor.update(cx, |state, cx| {
             state.set_selected_range(0..0, cx);
             state.set_scroll_y_f64(0.0, cx);
         });
         let search_bar = shell.read(cx).output_panel.read(cx).search_bar.clone();
+        let focus_handle = output_editor.focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
         window.press(&mod_key("f"), cx);
@@ -162,35 +258,6 @@ fn output_panel_supports_scrolling_selection_copy_and_search(cx: &mut TestAppCon
 
         window.press("escape", cx);
         assert!(!search_bar.read(cx).is_open());
-
-        // Select All + Copy copies the full output text.
-        window.press(&mod_key("a"), cx);
-        window.press(&mod_key("c"), cx);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some(output_editor.read(cx).value().to_string())
-        );
-
-        // When scrolled to the bottom without a selection, appended job output tails the bottom.
-        output_editor.update(cx, |state, cx| {
-            state.set_selected_range(0..0, cx);
-            state.set_scroll_y_f64(-10_000.0, cx);
-        });
-        window.render_frame(cx);
-        let bottom_before = output_editor.read(cx).scroll_y_f64();
-        shell.update(cx, |shell, cx| {
-            let mut output = shell.shared.job_output.borrow_mut();
-            for extra in 81..90 {
-                output.push(format!("line {extra:02}: trailing line"));
-            }
-            shell.output_panel.update(cx, |_, cx| cx.notify());
-        });
-        window.render_frame(cx);
-        let bottom_after = output_editor.read(cx).scroll_y_f64();
-        assert!(
-            bottom_after < bottom_before,
-            "expected appended output to tail bottom ({bottom_after} < {bottom_before})"
-        );
     })
     .unwrap();
 }
@@ -316,18 +383,11 @@ fn output_panel_fits_above_status_bar_and_tails_when_job_finishes(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        led = 8b0\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
-    fs::write(&top_path, top_text).unwrap();
-    let (window_handle, shell) = workspace(cx);
-    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(1200.)));
-    cx.run_until_parked();
+fn build_log_clears_between_jobs_and_excludes_analysis_problems(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell) = setup_project_with_diagnostics(cx);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
-            open_project_for_ui_test(shell, project_path, window, cx);
             *shell.shared.job_output.borrow_mut() = vec!["old build line".to_owned()];
             shell.output_panel.update(cx, |_, cx| cx.notify());
         });
@@ -338,7 +398,6 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
         });
         window.render_frame(cx);
 
-        // The lower tab is renamed and contains only job output.
         assert!(window.find_by_label("Build Log").visible());
         let log = shell.read(cx).output_panel.read(cx).editor.clone();
         assert_eq!(log.read(cx).value().as_ref(), "old build line");
@@ -361,7 +420,23 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
         window.render_frame(cx);
         assert_eq!(log.read(cx).value().as_ref(), "ERROR: new build failed");
 
-        // The project summary lists live analysis problems, errors first.
+        let problems = shell.read(cx).summary_panel.read(cx).problems();
+        assert!(!problems.is_empty());
+        for problem in &problems {
+            assert!(
+                !log.read(cx).value().contains(&problem.message),
+                "analysis problems must not appear in the build log"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_lists_sorted_problems_and_navigates_on_click(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell) = setup_project_with_diagnostics(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         let summary = shell.read(cx).summary_panel.clone();
         let problems = summary.read(cx).problems();
         assert!(
@@ -382,20 +457,7 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
             "expected project-relative location, got {}",
             problems[0].location
         );
-        for problem in &problems {
-            assert!(
-                !log.read(cx).value().contains(&problem.message),
-                "analysis problems must not appear in the build log"
-            );
-        }
 
-        let summary_id = PanelId::from(summary.entity_id());
-        shell.update(cx, |shell, cx| {
-            shell.output_dock_area.update(cx, |area, cx| {
-                area.select_panel(summary_id, window, cx);
-            });
-        });
-        window.render_frame(cx);
         let count = window.find("summary-problem-count");
         assert!(count.visible());
         assert!(
@@ -405,6 +467,41 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
             "unexpected problem count label: {:?}",
             count.label()
         );
+
+        // Clicking a problem opens its file with the caret at the problem.
+        let problem_row = window.find(("summary-problem", 0usize));
+        assert!(
+            problem_row.visible(),
+            "first problem row is outside the viewport: {:?}",
+            problem_row.bounds()
+        );
+        window.click(("summary-problem", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let summary = shell.read(cx).summary_panel.clone();
+        let first = summary.read(cx).problems()[0].clone();
+        let panel = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == first.file)
+            .map(|entry| entry.panel.clone())
+            .expect("problem file should be open");
+        let cursor = panel.read(cx).editor.read(cx).cursor();
+        assert_eq!(cursor, first.offset);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_displays_build_status_timing_and_utilization_bars(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell) = setup_project_with_diagnostics(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         assert!(
             window
                 .find("summary-build-status")
@@ -485,32 +582,148 @@ fn summary_lists_live_problems_and_build_log_shows_only_last_job(cx: &mut TestAp
             (fill_fraction - 164.0 / 170.0).abs() <= 0.01,
             "utilization fill should match 164/170 (96.5%), got {fill_fraction:.3}"
         );
+    })
+    .unwrap();
+}
 
-        // Clicking a problem opens its file with the caret at the problem.
-        let problem_index = 0usize;
-        let problem_row = window.find(("summary-problem", problem_index));
-        assert!(
-            problem_row.visible(),
-            "first problem row is outside the viewport: {:?}",
-            problem_row.bounds()
+#[gpui_kit::test]
+fn project_summary_displays_failed_and_cancelled_build_states(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell) = setup_project_with_diagnostics(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Failed(
+                "Synthesis exited with code 1".to_owned(),
+            ));
+            shell.summary_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("summary-build-status").label(),
+            Some("Build status: Failed: Synthesis exited with code 1")
         );
-        window.click(("summary-problem", problem_index), cx);
+        assert!(window.try_find("summary-timing").is_none());
+
+        shell.update(cx, |shell, cx| {
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Cancelled);
+            shell.summary_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("summary-build-status").label(),
+            Some("Build status: Cancelled")
+        );
+        assert!(window.try_find("summary-timing").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_shows_timing_fallback_and_clamps_high_utilization_bars(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell) = setup_project_with_diagnostics(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                timing: None,
+                utilization: Some(UtilizationSummary {
+                    resources: vec![
+                        ResourceUsage {
+                            name: "LUT".to_owned(),
+                            used: 85.0,
+                            available: Some(100.0),
+                        },
+                        ResourceUsage {
+                            name: "BRAM".to_owned(),
+                            used: 120.0,
+                            available: Some(100.0),
+                        },
+                    ],
+                }),
+            });
+            shell.summary_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find("summary-timing").label(),
+            Some("Timing report not found")
+        );
+        assert_eq!(
+            window.find("summary-utilization-0").label(),
+            Some("LUT 85 / 100 (85.0%)")
+        );
+        assert_eq!(
+            window.find("summary-utilization-1").label(),
+            Some("BRAM 120 / 100 (120.0%)")
+        );
+
+        let warn_bar = window.find("summary-utilization-bar-0").bounds();
+        let warn_fill = window.find("summary-utilization-fill-0").bounds();
+        let warn_fraction = warn_fill.size.width / warn_bar.size.width;
+        assert!(
+            (warn_fraction - 0.85).abs() <= 0.01,
+            "expected 85% warning utilization bar fill, got {warn_fraction:.3}"
+        );
+
+        let danger_bar = window.find("summary-utilization-bar-1").bounds();
+        let danger_fill = window.find("summary-utilization-fill-1").bounds();
+        let danger_fraction = danger_fill.size.width / danger_bar.size.width;
+        assert!(
+            (danger_fraction - 1.0).abs() <= 0.01,
+            "expected >=100% danger utilization bar fill to clamp at 100%, got {danger_fraction:.3}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_simulation_status_click_opens_simulation_panel(cx: &mut TestAppContext) {
+    let (directory, window_handle, shell) = setup_project_with_diagnostics(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(shell.read(cx).simulation_panels.is_empty());
+        assert!(window.try_find("summary-simulation-status").is_none());
+
+        shell.update(cx, |shell, cx| {
+            let mut sim = shell.shared.simulation.borrow_mut();
+            sim.begin_run(SimulationJobConfig::all());
+            sim.push_report(TestReport {
+                file: directory.0.join("project/testbench/test_demo.py"),
+                name: "demo_passes".to_owned(),
+                kind: TestKind::Python,
+                status: TestStatus::Passed,
+                message: None,
+                traceback: None,
+                location: None,
+                sim_time_ps: 10_000,
+                wall_ms: 5,
+                waveform: None,
+                output: String::new(),
+                target_module: None,
+                ports: Vec::new(),
+                name_map: None,
+            });
+            sim.run_state = SimulationRunState::Finished {
+                summary: "1 passed".to_owned(),
+                success: true,
+            };
+            drop(sim);
+            shell.summary_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+
+        let sim_status = window.find("summary-simulation-status");
+        assert_eq!(sim_status.label(), Some("Simulation · 1 passed"));
+        window.click("summary-simulation-status", cx);
     })
     .unwrap();
     cx.run_until_parked();
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        let summary = shell.read(cx).summary_panel.clone();
-        let first = summary.read(cx).problems()[0].clone();
-        let panel = shell
-            .read(cx)
-            .editor_panels
-            .iter()
-            .find(|entry| entry.panel.read(cx).file == first.file)
-            .map(|entry| entry.panel.clone())
-            .expect("problem file should be open");
-        let cursor = panel.read(cx).editor.read(cx).cursor();
-        assert_eq!(cursor, first.offset);
+        assert_eq!(shell.read(cx).simulation_panels.len(), 1);
+        assert!(window.try_find("simulation-panel").is_some());
     })
     .unwrap();
 }
@@ -587,23 +800,8 @@ fn project_summary_loads_previous_build_reports(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn project_summary_severity_label_column_scales_with_font_size(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        led = 8b0\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
-    fs::write(&top_path, top_text).unwrap();
-    let (window_handle, shell) = workspace(cx);
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            open_project_for_ui_test(shell, project_path, window, cx);
-        });
-        let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
-        shell.update(cx, |shell, cx| {
-            shell.output_dock_area.update(cx, |area, cx| {
-                area.select_panel(summary_id, window, cx);
-            });
-        });
-        window.render_frame(cx);
-
+    let (_directory, window_handle, _shell) = setup_project_with_diagnostics(cx);
+    cx.update_window(window_handle.into(), |_, window, _cx| {
         // The app theme sets the rem size, so the severity label column has to scale:
         // "Warning" must stay on a single line.
         let rem = window.rem_size();

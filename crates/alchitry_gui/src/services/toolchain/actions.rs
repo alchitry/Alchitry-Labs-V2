@@ -359,3 +359,94 @@ impl Progress for EventProgress {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use alchitry_toolchain::{
+        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+        SmokeReport, Store, TyStore,
+    };
+
+    use super::activate_package;
+    use crate::services::toolchain::{PackageId, Stores};
+
+    fn isolated_stores(tag: &str) -> (PathBuf, Stores) {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-toolchain-act-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let stores = Stores {
+            oss_cad_user: Store::at(root.join("oss-cad"), InstallKind::User),
+            oss_cad_dev: Store::at(root.join("oss-cad-dev"), InstallKind::Dev),
+            openxc7_user: OpenXc7Store::at(root.join("openxc7"), InstallKind::User),
+            openxc7_dev: OpenXc7Store::at(root.join("openxc7-dev"), InstallKind::Dev),
+            ty_user: TyStore::at(root.join("ty")),
+            use_host_env: false,
+        };
+        (root, stores)
+    }
+
+    #[test]
+    fn activate_package_clears_user_active_when_selecting_dev_install() {
+        let (root, stores) = isolated_stores("dev-activate");
+        let oss_dir = stores.oss_cad_user.root().join("user-oss");
+        fs::create_dir_all(&oss_dir).unwrap();
+        let installed_oss = Installed {
+            id: "user-oss".to_owned(),
+            root: oss_dir.clone(),
+            kind: InstallKind::User,
+            release: Release {
+                id: "user-oss".to_owned(),
+                date: "2026-01-01".to_owned(),
+                platform: Platform::host().unwrap().key().to_owned(),
+                url: String::new(),
+                sha256: String::new(),
+                size: 0,
+            },
+            profiles: vec![Profile::Sim, Profile::Ice40],
+            size_bytes: 1024,
+            smoke: SmokeReport::default(),
+            installed_at: "0".to_owned(),
+        };
+        fs::write(
+            oss_dir.join("toolchain.json"),
+            serde_json::to_vec(&installed_oss).unwrap(),
+        )
+        .unwrap();
+        stores.oss_cad_user.set_active("user-oss").unwrap();
+        assert!(stores.oss_cad_user.active().is_some());
+
+        activate_package(&stores, PackageId::OssCad, "dev-oss").unwrap();
+        assert!(stores.oss_cad_user.active().is_none());
+
+        let ox_dir = stores.openxc7_user.root().join("2026-01-01");
+        fs::create_dir_all(&ox_dir).unwrap();
+        stores
+            .openxc7_user
+            .write_install(&InstalledOpenXc7 {
+                version: "2026-01-01".to_owned(),
+                root: ox_dir,
+                kind: InstallKind::User,
+                platform: Platform::host().unwrap().key().to_owned(),
+                size_bytes: 1024,
+                installed_at: "0".to_owned(),
+            })
+            .unwrap();
+        stores.openxc7_user.set_active("2026-01-01").unwrap();
+        assert!(stores.openxc7_user.active().is_some());
+
+        activate_package(&stores, PackageId::OpenXc7, "dev-ox").unwrap();
+        assert!(stores.openxc7_user.active().is_none());
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

@@ -18,13 +18,24 @@ fn check(source: &str) -> Vec<alchitry_diagnostics::Diagnostic> {
 }
 
 #[test]
-fn driver_analysis_reports_latches_read_before_write_and_multiple_drivers() {
+fn multiple_drivers_across_always_blocks_reports_l0512() {
     let output = check(
-        "module driver_checks (input select, output result) {\n    sig temporary\n    sig multiple\n    always {\n        if (select) {\n            temporary = 1\n        }\n        result = temporary\n        multiple = 1\n    }\n    always {\n        multiple = 0\n    }\n}\n",
+        "module driver_checks (output result) {\n    sig multiple\n    always {\n        multiple = 1\n    }\n    always {\n        multiple = 0\n        result = multiple\n    }\n}\n",
     );
+    let multi: Vec<_> = output.iter().filter(|d| d.code == "L0512").collect();
+    assert_eq!(multi.len(), 1, "{output:#?}");
+    assert_eq!(multi[0].labels.len(), 1);
     assert!(
-        output.iter().any(|diagnostic| diagnostic.code == "L0512"),
-        "{output:#?}"
+        multi[0].labels[0]
+            .message
+            .contains("previously driven here")
+    );
+}
+
+#[test]
+fn conditional_write_reports_latch_and_read_before_write() {
+    let output = check(
+        "module driver_checks (input select, output result) {\n    sig temporary\n    always {\n        if (select) {\n            temporary = 1\n        }\n        result = temporary\n    }\n}\n",
     );
     assert!(
         output.iter().any(|diagnostic| diagnostic.code == "L0513"),
@@ -37,12 +48,19 @@ fn driver_analysis_reports_latches_read_before_write_and_multiple_drivers() {
 }
 
 #[test]
-fn usage_checks_report_unread_inputs_unused_constants_and_undriven_outputs() {
+fn unused_input_and_undriven_output_usage_diagnostics() {
     let output = check(
-        "module usage (input unusedInput, output driven, output neverDriven) {\n    const UNUSED_CONST = 1\n    sig readNoDriver\n    sig neverRead\n    always {\n        driven = readNoDriver\n    }\n}\n",
+        "module usage (input unusedInput, output driven, output neverDriven) {\n    always {\n        driven = 1\n    }\n}\n",
     );
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0501"));
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0502"));
+}
+
+#[test]
+fn internal_signal_and_const_usage_diagnostics() {
+    let output = check(
+        "module usage (output driven) {\n    const UNUSED_CONST = 1\n    sig readNoDriver\n    sig neverRead\n    always {\n        driven = readNoDriver\n    }\n}\n",
+    );
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0506"));
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0507"));
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0508"));
@@ -108,4 +126,137 @@ fn dff_and_instance_ports_are_included_in_usage_analysis() {
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0411"));
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0510"));
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0511"));
+}
+
+#[test]
+fn inout_port_usage_reports_l0503_l0504_and_l0505() {
+    let module_inout = check("module top (inout pin) {}\n");
+    assert!(
+        module_inout.iter().any(|d| d.code == "L0504"),
+        "{module_inout:#?}"
+    );
+    assert!(
+        module_inout.iter().any(|d| d.code == "L0505"),
+        "{module_inout:#?}"
+    );
+
+    let instance_inout = check("module child (inout pin) {}\nmodule top () {\n    child u ()\n}\n");
+    assert!(
+        instance_inout.iter().any(|d| d.code == "L0503"),
+        "{instance_inout:#?}"
+    );
+    assert!(
+        instance_inout.iter().any(|d| d.code == "L0504"),
+        "{instance_inout:#?}"
+    );
+    assert!(
+        instance_inout.iter().any(|d| d.code == "L0505"),
+        "{instance_inout:#?}"
+    );
+}
+
+#[test]
+fn undriven_dff_d_reports_l0509() {
+    let output = check(
+        "module top (input clk, output o) {\n    dff reg (.clk(clk))\n    always {\n        o = reg.q\n    }\n}\n",
+    );
+    assert!(output.iter().any(|d| d.code == "L0509"), "{output:#?}");
+}
+
+#[test]
+fn instance_output_and_always_write_conflict_reports_l0512_with_label() {
+    let conflict = check(
+        "module child (output o) { always { o = 1; } }\nmodule top (output out) {\n    sig val\n    child c (.o(val))\n    always {\n        val = 0\n        out = val\n    }\n}\n",
+    );
+    let multi: Vec<_> = conflict.iter().filter(|d| d.code == "L0512").collect();
+    assert_eq!(multi.len(), 1, "{conflict:#?}");
+    assert_eq!(multi[0].labels.len(), 1);
+    assert!(
+        multi[0].labels[0]
+            .message
+            .contains("previously driven here")
+    );
+
+    // Module-level `sig` initializer provides a default value without conflicting with an always write.
+    let init_then_always = check(
+        "module top (output out) {\n    sig val = 1\n    always {\n        val = 0\n        out = val\n    }\n}\n",
+    );
+    assert!(
+        !init_then_always.iter().any(|d| d.code == "L0512"),
+        "{init_then_always:#?}"
+    );
+}
+
+#[test]
+fn extern_files_are_skipped_by_driver_analysis() {
+    let db = AnalysisDatabase::default();
+    let extern_file = SourceFile::new(
+        &db,
+        FileId(0),
+        PathBuf::from("ext.luc"),
+        "module ext (input unused_in, output undriven_out) {}\n".to_owned(),
+    );
+    let output = project_diagnostics(
+        &db,
+        Project::new(&db, Vec::new(), vec![extern_file], Vec::new(), None),
+    );
+    assert!(
+        output.iter().all(|d| !d.code.starts_with("L05")),
+        "{output:#?}"
+    );
+}
+
+#[test]
+fn case_with_and_without_default_tracks_latch_coverage() {
+    let without_default = check(
+        "module top (input sel[2], output o) {\n    always {\n        case (sel) {\n            0: o = 0\n            1: o = 1\n        }\n    }\n}\n",
+    );
+    assert!(
+        without_default.iter().any(|d| d.code == "L0513"),
+        "{without_default:#?}"
+    );
+
+    let with_default = check(
+        "module top (input sel[2], output o) {\n    always {\n        case (sel) {\n            0: o = 0\n            default: o = 1\n        }\n    }\n}\n",
+    );
+    assert!(
+        !with_default.iter().any(|d| d.code == "L0513"),
+        "{with_default:#?}"
+    );
+}
+
+#[test]
+fn if_else_if_else_chain_tracks_full_and_missing_coverage() {
+    let full = check(
+        "module top (input a, input b, output o) {\n    always {\n        if (a) {\n            o = 1\n        } else if (b) {\n            o = 0\n        } else {\n            o = 1\n        }\n    }\n}\n",
+    );
+    assert!(!full.iter().any(|d| d.code == "L0513"), "{full:#?}");
+
+    let missing_else = check(
+        "module top (input a, input b, output o) {\n    always {\n        if (a) {\n            o = 1\n        } else if (b) {\n            o = 0\n        }\n    }\n}\n",
+    );
+    assert!(
+        missing_else.iter().any(|d| d.code == "L0513"),
+        "{missing_else:#?}"
+    );
+}
+
+#[test]
+fn fixed_width_selectors_track_partial_full_and_dynamic_driver_coverage() {
+    let full = check(
+        "module top (output o[8]) {\n    always {\n        o[0+:4] = 4d1\n        o[7-:4] = 4d2\n    }\n}\n",
+    );
+    assert!(
+        full.iter().all(|d| d.code != "L0513" && d.code != "L0515"),
+        "{full:#?}"
+    );
+
+    let partial =
+        check("module top (output o[8]) {\n    always {\n        o[0+:4] = 4d1\n    }\n}\n");
+    assert!(partial.iter().any(|d| d.code == "L0515"), "{partial:#?}");
+
+    let dynamic = check(
+        "module top (input idx[2], output o[8]) {\n    always {\n        o[idx+:4] = 4d1\n    }\n}\n",
+    );
+    assert!(dynamic.iter().any(|d| d.code == "L0513"), "{dynamic:#?}");
 }

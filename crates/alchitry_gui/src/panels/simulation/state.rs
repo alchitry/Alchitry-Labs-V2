@@ -837,4 +837,274 @@ def helper():
             ]
         );
     }
+
+    fn make_signal(
+        id: &str,
+        name: &str,
+        full_path: &str,
+        is_clock: bool,
+        is_static: bool,
+        children: Vec<WaveSignal>,
+    ) -> WaveSignal {
+        WaveSignal {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            full_path: full_path.to_owned(),
+            bits: 8,
+            signed: false,
+            role: alchitry_waveform::SignalRole::Internal,
+            is_clock,
+            is_static,
+            default_radix: ValueRadix::Hex,
+            transitions: Vec::new(),
+            children,
+        }
+    }
+
+    fn sample_waveform() -> LoadedWaveform {
+        let clk = make_signal("clk", "clk", "top.clk", true, true, Vec::new());
+        let static_rst = make_signal("rst", "rst", "top.rst", false, true, Vec::new());
+        let child_sig = make_signal("bus_0", "bus[0]", "top.bus[0]", false, false, Vec::new());
+        let bus = make_signal("bus", "bus", "top.bus", false, false, vec![child_sig]);
+        let internal_sig = make_signal("cnt", "counter", "top.counter", false, false, Vec::new());
+        let sub_sig = make_signal(
+            "sub_rx",
+            "rx_data",
+            "top.uart.rx_data",
+            false,
+            false,
+            Vec::new(),
+        );
+
+        LoadedWaveform {
+            duration_ps: 100_000,
+            clock_period_ps: Some(10_000),
+            clock_rising_edges_ps: Vec::new(),
+            groups: vec![
+                WaveGroup {
+                    id: "ports".to_owned(),
+                    label: "Ports".to_owned(),
+                    default_expanded: true,
+                    signals: vec![clk, static_rst, bus],
+                    subgroups: Vec::new(),
+                },
+                WaveGroup {
+                    id: "internal".to_owned(),
+                    label: "Internal".to_owned(),
+                    default_expanded: false,
+                    signals: vec![internal_sig],
+                    subgroups: Vec::new(),
+                },
+                WaveGroup {
+                    id: "submodules".to_owned(),
+                    label: "Submodules".to_owned(),
+                    default_expanded: false,
+                    signals: Vec::new(),
+                    subgroups: vec![WaveGroup {
+                        id: "submodules.uart".to_owned(),
+                        label: "uart".to_owned(),
+                        default_expanded: false,
+                        signals: vec![sub_sig],
+                        subgroups: Vec::new(),
+                    }],
+                },
+            ],
+        }
+    }
+
+    fn make_report(file: &str, name: &str, status: TestStatus) -> TestReport {
+        TestReport {
+            file: PathBuf::from(file),
+            name: name.to_owned(),
+            kind: alchitry_sim::TestKind::Python,
+            status,
+            message: None,
+            traceback: None,
+            location: None,
+            sim_time_ps: 0,
+            wall_ms: 1,
+            waveform: None,
+            output: String::new(),
+            target_module: None,
+            ports: Vec::new(),
+            name_map: None,
+        }
+    }
+
+    #[test]
+    fn flatten_visible_rows_respects_scope_hide_static_filter_and_depth() {
+        let wave = sample_waveform();
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform(&wave, None);
+
+        // Ports scope only shows Ports group; hide_static drops non-clock static signals but keeps static clocks.
+        vp.hide_static = true;
+        let rows = flatten_visible_rows(&wave, &vp);
+        let ids: Vec<(&str, usize)> = rows
+            .iter()
+            .map(|row| match row {
+                VisibleRow::GroupHeader { id, depth, .. } => (id.as_str(), *depth),
+                VisibleRow::Signal { signal, depth, .. } => (signal.id.as_str(), *depth),
+            })
+            .collect();
+        assert_eq!(ids, vec![("ports", 0), ("clk", 1), ("bus", 1)]);
+
+        // WithInternal adds internal group; All adds submodules and nested subgroups.
+        vp.hide_static = false;
+        vp.set_scope_filter(SignalScopeFilter::WithInternal, Some(&wave));
+        let with_int = flatten_visible_rows(&wave, &vp);
+        assert!(
+            with_int
+                .iter()
+                .any(|r| matches!(r, VisibleRow::Signal { signal, .. } if signal.id == "cnt"))
+        );
+        assert!(
+            !with_int
+                .iter()
+                .any(|r| matches!(r, VisibleRow::GroupHeader { id, .. } if id == "submodules"))
+        );
+
+        vp.set_scope_filter(SignalScopeFilter::All, Some(&wave));
+        let all_rows = flatten_visible_rows(&wave, &vp);
+        assert!(all_rows.iter().any(
+            |r| matches!(r, VisibleRow::Signal { signal, depth: 2, .. } if signal.id == "sub_rx")
+        ));
+
+        // Case-insensitive signal_filter ignores scope, auto-expands matching ancestors, and prunes non-matching groups.
+        vp.set_scope_filter(SignalScopeFilter::Ports, Some(&wave));
+        vp.signal_filter = "RX_DATA".to_owned();
+        let filtered = flatten_visible_rows(&wave, &vp);
+        let filtered_ids: Vec<(&str, usize)> = filtered
+            .iter()
+            .map(|row| match row {
+                VisibleRow::GroupHeader { id, depth, .. } => (id.as_str(), *depth),
+                VisibleRow::Signal { signal, depth, .. } => (signal.id.as_str(), *depth),
+            })
+            .collect();
+        assert_eq!(
+            filtered_ids,
+            vec![("submodules", 0), ("submodules.uart", 1), ("sub_rx", 2)]
+        );
+
+        // Filtering for a child signal auto-expands its parent signal row.
+        vp.signal_filter = "bus[0]".to_owned();
+        let child_filtered = flatten_visible_rows(&wave, &vp);
+        let child_ids: Vec<(&str, usize)> = child_filtered
+            .iter()
+            .map(|row| match row {
+                VisibleRow::GroupHeader { id, depth, .. } => (id.as_str(), *depth),
+                VisibleRow::Signal { signal, depth, .. } => (signal.id.as_str(), *depth),
+            })
+            .collect();
+        assert_eq!(child_ids, vec![("ports", 0), ("bus", 1), ("bus_0", 2)]);
+    }
+
+    #[test]
+    fn simulation_model_tracks_runs_auto_selection_counts_and_file_status_precedence() {
+        let mut model = SimulationModel::default();
+        model.begin_run(SimulationJobConfig::all());
+        assert_eq!(model.run_id, 1);
+        assert!(matches!(
+            model.run_state,
+            SimulationRunState::Running { .. }
+        ));
+
+        // First test auto-selects; first failing test overrides passing selection; subsequent failure keeps first failure.
+        let (idx0, changed0) = model.push_report(make_report("a.py", "t1", TestStatus::Passed));
+        assert_eq!((idx0, changed0), (0, true));
+        assert_eq!(model.selected_test, Some(0));
+
+        let (idx1, changed1) = model.push_report(make_report("a.py", "t2", TestStatus::Failed));
+        assert_eq!((idx1, changed1), (1, true));
+        assert_eq!(model.selected_test, Some(1));
+
+        let (idx2, changed2) = model.push_report(make_report("a.py", "t3", TestStatus::Errored));
+        assert_eq!((idx2, changed2), (2, false));
+        assert_eq!(model.selected_test, Some(1));
+
+        model.push_report(make_report("b.py", "t4", TestStatus::Skipped));
+        model.push_report(make_report("b.py", "t5", TestStatus::ExpectedFailure));
+
+        assert_eq!(model.counts(), (2, 1, 1, 1));
+        assert_eq!(
+            model.file_status(Path::new("a.py")),
+            Some(TestStatus::Errored)
+        );
+        assert_eq!(
+            model.file_status(Path::new("b.py")),
+            Some(TestStatus::Passed)
+        );
+        assert_eq!(model.file_status(Path::new("missing.py")), None);
+    }
+
+    #[test]
+    fn waveform_viewport_coords_pan_jump_radix_and_delta_edge_cases() {
+        let mut vp = WaveformViewport {
+            duration_ps: 100_000,
+            view_start_ps: 10_000.0,
+            view_end_ps: 30_000.0,
+            ..Default::default()
+        };
+        assert_eq!(vp.time_to_x(20_000.0, 0.0), 0.0);
+        assert_eq!(vp.x_to_time_ps(50.0, 0.0), 0);
+        assert!((vp.time_to_x(20_000.0, 200.0) - 100.0).abs() < 1e-3);
+        assert_eq!(vp.x_to_time_ps(100.0, 200.0), 20_000);
+
+        // Pan right (drag left => negative dx_px moves viewport forward).
+        vp.pan_by_pixels(-100.0, 200.0);
+        assert!((vp.view_start_ps - 20_000.0).abs() < 1e-3);
+        assert!((vp.view_end_ps - 40_000.0).abs() < 1e-3);
+
+        // jump_to_time recenters when outside visible span and clamps to duration_ps.
+        vp.jump_to_time(200_000);
+        assert_eq!(vp.cursor_ps, Some(100_000));
+        assert!(vp.view_start_ps <= 100_000.0 && 100_000.0 <= vp.view_end_ps);
+
+        // Radix precedence: per-signal override > global > signal default.
+        let sig = make_signal("s", "s", "top.s", false, false, Vec::new());
+        assert_eq!(vp.effective_radix(&sig), ValueRadix::Hex);
+        vp.global_radix = Some(ValueRadix::UnsignedDec);
+        assert_eq!(vp.effective_radix(&sig), ValueRadix::UnsignedDec);
+        vp.radix_overrides
+            .insert("s".to_owned(), ValueRadix::Binary);
+        assert_eq!(vp.effective_radix(&sig), ValueRadix::Binary);
+
+        // delta_label with fractional cycles and without clock period.
+        vp.cursor_ps = Some(15_000);
+        vp.ref_cursor_ps = Some(30_000);
+        assert_eq!(
+            vp.delta_label(Some(10_000)).as_deref(),
+            Some("Δt 15 ns (1.5 cyc)")
+        );
+        assert_eq!(vp.delta_label(None).as_deref(), Some("Δt 15 ns"));
+        vp.ref_cursor_ps = None;
+        assert_eq!(vp.delta_label(Some(10_000)), None);
+    }
+
+    #[test]
+    fn parse_console_lines_and_scale_to_ps_handle_output_fallback_and_units() {
+        assert_eq!(scale_to_ps(2000.0, "fs"), Some(2));
+        assert_eq!(scale_to_ps(1.5, "us"), Some(1_500_000));
+        assert_eq!(scale_to_ps(1.0, "ms"), Some(1_000_000_000));
+        assert_eq!(scale_to_ps(-1.0, "ns"), None);
+        assert_eq!(scale_to_ps(f64::NAN, "ns"), None);
+        assert_eq!(scale_to_ps(1.0, "bogus"), None);
+
+        let mut report = make_report("t.py", "fail_case", TestStatus::Failed);
+        report.message = Some("AssertionError: mismatch".to_owned());
+        report.traceback = Some(r#"  File "t.py", line 9, in fail_case"#.to_owned());
+        report.sim_time_ps = 42_000;
+        let lines = parse_console_lines(&report);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].severity, ConsoleSeverity::Error);
+        assert_eq!(lines[0].timestamp_ps, Some(42_000));
+        assert_eq!(lines[1].location, Some((PathBuf::from("t.py"), 9)));
+
+        report.output = "10ns INFO starting\n20ns WARNING check\n30ns PASSED ok".to_owned();
+        let out_lines = parse_console_lines(&report);
+        assert_eq!(out_lines.len(), 3);
+        assert_eq!(out_lines[0].severity, ConsoleSeverity::Info);
+        assert_eq!(out_lines[1].severity, ConsoleSeverity::Warning);
+        assert_eq!(out_lines[2].severity, ConsoleSeverity::Pass);
+    }
 }

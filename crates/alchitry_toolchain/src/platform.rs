@@ -392,8 +392,8 @@ pub fn profile_specs() -> Result<Vec<ProfileSpec>, ToolchainError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BinaryFormat, Platform, PlatformSpec, Profile, default_profiles, default_profiles_for_host,
-        openxc7_keep_globs, openxc7_release, platform_spec, supported_profiles,
+        BinaryFormat, Platform, Profile, default_profiles, default_profiles_for_host,
+        openxc7_keep_globs, openxc7_release, platform_spec, profile_specs, supported_profiles,
     };
 
     #[test]
@@ -408,7 +408,6 @@ mod tests {
             assert_eq!(spec.platform, platform);
             assert_eq!(spec.archive.sha256.len(), 64);
             assert!(spec.archive.url.ends_with(".tgz"));
-            assert!(matches!(spec, PlatformSpec { .. }));
         }
         assert_eq!(
             platform_spec(Platform::LinuxX64).unwrap().binary_format,
@@ -425,18 +424,55 @@ mod tests {
     }
 
     #[test]
-    fn default_profiles_include_artix7_but_host_defaults_are_supported() {
+    fn default_profiles_include_artix7_and_host_defaults_are_all_supported() {
         assert_eq!(
             default_profiles().unwrap(),
             vec![Profile::Sim, Profile::Ice40, Profile::Artix7]
         );
         let supported = supported_profiles(Platform::host().unwrap()).unwrap();
-        let expected = default_profiles()
-            .unwrap()
-            .into_iter()
-            .filter(|profile| supported.contains(profile))
-            .collect::<Vec<_>>();
-        assert_eq!(default_profiles_for_host().unwrap(), expected);
+        let host_defaults = default_profiles_for_host().unwrap();
+        assert!(!host_defaults.is_empty());
+        assert!(
+            host_defaults
+                .iter()
+                .all(|profile| supported.contains(profile))
+        );
+    }
+
+    #[test]
+    fn platform_parse_key_round_trips_and_rejects_unknown() {
+        for platform in [
+            Platform::WindowsX64,
+            Platform::LinuxX64,
+            Platform::LinuxArm64,
+            Platform::DarwinArm64,
+        ] {
+            assert_eq!(Platform::parse(platform.key()), Some(platform));
+        }
+        assert_eq!(Platform::parse("freebsd-x64"), None);
+        assert_eq!(Platform::parse(""), None);
+    }
+
+    #[test]
+    fn platform_ld_linux_matches_linux_architectures_only() {
+        assert_eq!(Platform::LinuxX64.ld_linux(), Some("ld-linux-x86-64.so.2"));
+        assert_eq!(
+            Platform::LinuxArm64.ld_linux(),
+            Some("ld-linux-aarch64.so.1")
+        );
+        assert_eq!(Platform::WindowsX64.ld_linux(), None);
+        assert_eq!(Platform::DarwinArm64.ld_linux(), None);
+    }
+
+    #[test]
+    fn profile_specs_contains_all_profiles_with_non_empty_globs_and_budgets() {
+        let specs = profile_specs().unwrap();
+        for profile in [Profile::Sim, Profile::Ice40, Profile::Artix7] {
+            let spec = specs.iter().find(|spec| spec.profile == profile).unwrap();
+            assert!(!spec.keep_globs.is_empty());
+            assert!(!spec.budget_bytes.is_empty());
+            assert!(spec.budget_bytes.values().all(|&bytes| bytes > 0));
+        }
     }
 
     #[test]

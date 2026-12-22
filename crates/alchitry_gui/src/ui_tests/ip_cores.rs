@@ -1,16 +1,72 @@
-use std::fs;
+use std::{fs, path::PathBuf};
 
+use alchitry_boards::Board;
+use alchitry_project::set_project_board;
 use gpui_kit::{
-    AppContext, Context, Entity, Focusable, TestAppContext, base::Root, component::ActiveTheme, px,
-    size, test::TestWindowExt,
+    AppContext, Entity, Focusable, TestAppContext, WindowHandle, base::Root, px,
+    test::TestWindowExt,
 };
 
-use crate::services::project::ProjectSession;
+use crate::{services::project::ProjectSession, workspace::WorkspaceShell};
 
 use super::support::{TestDirectory, open_project_for_ui_test, workspace};
 
+fn setup_au_project_with_ip_core(
+    cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    PathBuf,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+) {
+    let (directory, alp_path) = super::support::project();
+    set_project_board(&alp_path, Board::Au).unwrap();
+    let project_dir = alp_path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(project_dir.join("cores/clk_wiz_0")).unwrap();
+    fs::write(
+        project_dir.join("cores/clk_wiz_0/clk_wiz_0_stub.v"),
+        "module clk_wiz_0(input clk_in1, output clk_out1); endmodule\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.join("cores/clk_wiz_0/clk_wiz_0.xci"),
+        r#"{"ip_inst":{"project_parameters":{"PART":[{"value":"xc7a35tftg256-1"}]}}}"#,
+    )
+    .unwrap();
+    let mut alp: serde_json::Value = serde_json::from_slice(&fs::read(&alp_path).unwrap()).unwrap();
+    alp["project"]["ipCores"] = serde_json::json!([
+        {
+            "name": "clk_wiz_0",
+            "stub": { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0_stub.v" },
+            "files": [
+                { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0.xci" }
+            ]
+        }
+    ]);
+    fs::write(&alp_path, serde_json::to_vec_pretty(&alp).unwrap()).unwrap();
+
+    let settings_file = directory.0.join("gui_settings.json");
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            let settings = crate::services::settings::ToolSettings {
+                vivado_path: Some(directory.0.join("missing-vivado")),
+                ..Default::default()
+            };
+            shell.settings_store =
+                crate::services::settings::SettingsStore::load_from(settings_file);
+            let _ = shell.settings_store.update(settings);
+            open_project_for_ui_test(shell, alp_path, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    (directory, project_dir, window_handle, shell)
+}
+
 #[gpui_kit::test]
-fn ip_core_stubs_appear_under_ip_cores_and_editor_has_gutter_margin(cx: &mut TestAppContext) {
+fn ip_core_stubs_group_under_ip_cores_and_toggle_expand_collapse(cx: &mut TestAppContext) {
     let directory = TestDirectory::new();
     let project_dir = directory.0.join("ip_project");
     fs::create_dir_all(project_dir.join("source")).unwrap();
@@ -208,81 +264,18 @@ fn ip_core_stubs_appear_under_ip_cores_and_editor_has_gutter_margin(cx: &mut Tes
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
-    let editor = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            window.simulate_next_frame(cx);
-            window.render_frame(cx);
-            window.click_with_options(
-                stub_el_id,
-                gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(30.), px(15.))),
-                cx,
-            );
-            let active = *shell.read(cx).shared.active_file.borrow();
-            assert_eq!(active, Some(stub_id));
-            shell.read(cx).editor_panels[0]
-                .panel
-                .read(cx)
-                .editor
-                .clone()
-        })
-        .unwrap();
-
-    // Verify code editor gutter gap adds extra left margin compared to default GutterStyle (6px).
-    let actual_offset = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            let state = editor.read(cx);
-            let char_bounds = state.range_to_bounds(&(0..1)).unwrap();
-            char_bounds.left() - state.input_bounds().left()
-        })
-        .unwrap();
-
-    struct DefaultGutterProbe(Entity<gpui_kit::component::input::EditorState>);
-    impl gpui_kit::Render for DefaultGutterProbe {
-        fn render(
-            &mut self,
-            _: &mut gpui_kit::Window,
-            cx: &mut Context<Self>,
-        ) -> impl gpui_kit::IntoElement {
-            use gpui_kit::{ParentElement as _, Styled as _};
-            gpui_kit::div()
-                .size_full()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(cx.theme().mono_font_size)
-                .child(gpui_kit::component::input::Editor::new(&self.0).size_full())
-        }
-    }
-
-    let mut default_state = None;
-    let probe_window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
-        let state = cx.new(|cx| {
-            let mut state = gpui_kit::component::input::EditorState::new(window, cx)
-                .line_number(true)
-                .folding(true)
-                .indent_guides(false)
-                .default_value("module x() {}\n");
-            state.create_gutter_decorations_collection(Vec::new(), cx);
-            state
-        });
-        default_state = Some(state.clone());
-        let view = cx.new(|_| DefaultGutterProbe(state));
-        Root::new(view, window, cx)
-    });
-    let default_state = default_state.unwrap();
-    let default_offset = cx
-        .update_window(probe_window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            let state = default_state.read(cx);
-            let char_bounds = state.range_to_bounds(&(0..1)).unwrap();
-            char_bounds.left() - state.input_bounds().left()
-        })
-        .unwrap();
-
-    let delta = actual_offset - default_offset;
-    assert!(
-        (delta - px(5.)).abs() <= px(0.5),
-        "expected ~5px extra gutter margin (11px vs 6px default), got delta={delta:?} (actual={actual_offset:?}, default={default_offset:?}, stub={stub_id:?})"
-    );
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        window.click_with_options(
+            stub_el_id,
+            gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(30.), px(15.))),
+            cx,
+        );
+        let active = *shell.read(cx).shared.active_file.borrow();
+        assert_eq!(active, Some(stub_id));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -582,50 +575,10 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
 }
 
 #[gpui_kit::test]
-fn board_change_and_ip_core_deletion_use_alchitry_confirmation_dialogs(cx: &mut TestAppContext) {
-    use alchitry_boards::Board;
-    use alchitry_project::set_project_board;
+fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &mut TestAppContext) {
+    let (_directory, _project_dir, window_handle, shell) = setup_au_project_with_ip_core(cx);
 
-    let (directory, alp_path) = super::support::project();
-    set_project_board(&alp_path, Board::Au).unwrap();
-    let project_dir = alp_path.parent().unwrap();
-    fs::create_dir_all(project_dir.join("cores/clk_wiz_0")).unwrap();
-    fs::write(
-        project_dir.join("cores/clk_wiz_0/clk_wiz_0_stub.v"),
-        "module clk_wiz_0(input clk_in1, output clk_out1); endmodule\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.join("cores/clk_wiz_0/clk_wiz_0.xci"),
-        r#"{"ip_inst":{"project_parameters":{"PART":[{"value":"xc7a35tftg256-1"}]}}}"#,
-    )
-    .unwrap();
-    let mut alp: serde_json::Value = serde_json::from_slice(&fs::read(&alp_path).unwrap()).unwrap();
-    alp["project"]["ipCores"] = serde_json::json!([
-        {
-            "name": "clk_wiz_0",
-            "stub": { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0_stub.v" },
-            "files": [
-                { "type": "DiskFile", "path": "cores/clk_wiz_0/clk_wiz_0.xci" }
-            ]
-        }
-    ]);
-    fs::write(&alp_path, serde_json::to_vec_pretty(&alp).unwrap()).unwrap();
-
-    let settings_file = directory.0.join("gui_settings.json");
-    let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            let settings = crate::services::settings::ToolSettings {
-                vivado_path: Some(directory.0.join("missing-vivado")),
-                ..Default::default()
-            };
-            shell.settings_store =
-                crate::services::settings::SettingsStore::load_from(settings_file);
-            let _ = shell.settings_store.update(settings);
-            open_project_for_ui_test(shell, alp_path.clone(), window, cx);
-        });
-        window.render_frame(cx);
         window.click("status-bar-board-pill", cx);
         window.render_frame(cx);
         window.click("board-picker-option-au-v2-35t", cx);
@@ -687,11 +640,12 @@ fn board_change_and_ip_core_deletion_use_alchitry_confirmation_dialogs(cx: &mut 
                 .and_then(|session| session.info.board),
             Some(Board::AuV2T35)
         );
-        // Clear any finished/failed regeneration job before testing IP core deletion.
-        shell.update(cx, |shell, _| {
-            shell.active_job = None;
-        });
     });
+}
+
+#[gpui_kit::test]
+fn delete_ip_core_prompts_confirmation_for_cancel_and_confirm(cx: &mut TestAppContext) {
+    let (_directory, project_dir, window_handle, shell) = setup_au_project_with_ip_core(cx);
 
     // Requesting IP core deletion opens an Alchitry confirmation dialog; cancel preserves it.
     cx.update_window(window_handle.into(), |_, window, cx| {

@@ -5,7 +5,9 @@ use super::{
         AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block, highlighter_factory,
         lucid_tokens, pcf_tokens, sdc_tokens, xdc_tokens,
     },
-    lsp::{completion_item_with_edit, fuzzy_completion_highlights, is_completion_trigger},
+    lsp::{
+        completion_item_with_edit, format_hover, fuzzy_completion_highlights, is_completion_trigger,
+    },
 };
 use gpui_kit::{
     HighlightStyle,
@@ -109,7 +111,7 @@ fn lucid_and_acf_token_ranges_cover_unicode_text_without_byte_drift() {
 }
 
 #[test]
-fn systemverilog_and_python_lexers_classify_language_tokens() {
+fn systemverilog_lexer_classifies_tokens() {
     let sv_text = "`timescale 1ns/1ps\nmodule Top; logic ready; initial begin assert (value == 4'd15) else $error(\"bad\"); $finish; end endmodule";
     let system_verilog = generic_tokens(sv_text, false);
     assert_ranges_cover_text(sv_text, system_verilog.clone());
@@ -130,7 +132,10 @@ fn systemverilog_and_python_lexers_classify_language_tokens() {
     assert_eq!(sv_kind("\"bad\""), Some("string"));
     assert_eq!(sv_kind("$finish"), Some("function"));
     assert_eq!(sv_kind("ready"), None);
+}
 
+#[test]
+fn python_lexer_classifies_tokens() {
     let py_text = "def test_value(): return 42 # test";
     let python = generic_tokens(py_text, true);
     assert!(python.iter().any(|(_, kind)| *kind == "keyword"));
@@ -421,21 +426,8 @@ fn matching_bracket_pair_handles_angle_brackets_on_struct_types_and_ignores_comp
 }
 
 #[test]
-fn highlight_code_block_colors_lucid_declaration() {
-    let styles = highlight_code_block("lucid", "sig count[8]");
-    assert!(styles.iter().any(|(_, style)| style.color.is_some()));
-}
-
-#[test]
-fn native_constraint_highlighters_classify_xdc_pcf_and_sdc_tokens() {
-    let factory = highlighter_factory();
-    for language in ["xdc", "pcf", "sdc"] {
-        assert!(
-            factory(language).is_some(),
-            "highlighter factory should support {language}"
-        );
-    }
-
+fn xdc_tokens_classify_constraints_and_properties() {
+    assert!(highlighter_factory()("xdc").is_some());
     let xdc = concat!(
         "# Clock & pin constraints 😀\n",
         "set_property -dict { PACKAGE_PIN N14 IOSTANDARD LVCMOS33 } [get_ports {clk}]\n",
@@ -466,6 +458,13 @@ fn native_constraint_highlighters_classify_xdc_pcf_and_sdc_tokens() {
     assert_eq!(xdc_kind("$clk_port"), Some("namespace"));
     assert_eq!(xdc_kind("clk}"), None);
 
+    let styles = highlight_code_block("xdc", "set_property PACKAGE_PIN N14 [get_ports clk]");
+    assert!(styles.iter().any(|(_, style)| style.color.is_some()));
+}
+
+#[test]
+fn pcf_tokens_classify_io_and_frequency_directives() {
+    assert!(highlighter_factory()("pcf").is_some());
     let pcf = concat!(
         "# Lattice PCF 😀\n",
         "set_io --warn-no-port -pullup yes -io_std SB_LVCMOS led[0] J11\n",
@@ -494,6 +493,13 @@ fn native_constraint_highlighters_classify_xdc_pcf_and_sdc_tokens() {
     assert_eq!(pcf_kind("set_location"), Some("keyword"));
     assert_eq!(pcf_kind("1 2"), Some("number"));
 
+    let styles = highlight_code_block("pcf", "set_io clk P7");
+    assert!(styles.iter().any(|(_, style)| style.color.is_some()));
+}
+
+#[test]
+fn sdc_tokens_classify_timing_constraints() {
+    assert!(highlighter_factory()("sdc").is_some());
     let sdc = concat!(
         "# Timing constraints 😀\n",
         "create_clock -name clk -period 10.0 [get_ports {clk}]\n",
@@ -518,17 +524,93 @@ fn native_constraint_highlighters_classify_xdc_pcf_and_sdc_tokens() {
     assert_eq!(sdc_kind("all_registers"), Some("function"));
     assert_eq!(sdc_kind("-0.5"), Some("real"));
 
-    for (lang, sample) in [
-        ("xdc", "set_property PACKAGE_PIN N14 [get_ports clk]"),
-        ("pcf", "set_io clk P7"),
-        ("sdc", "create_clock -period 10 [get_ports clk]"),
-    ] {
-        let styles = highlight_code_block(lang, sample);
-        assert!(
-            styles.iter().any(|(_, style)| style.color.is_some()),
-            "expected colored tokens for {lang}"
-        );
+    let styles = highlight_code_block("sdc", "create_clock -period 10 [get_ports clk]");
+    assert!(styles.iter().any(|(_, style)| style.color.is_some()));
+}
+
+#[test]
+fn hover_formats_signal_declaration_as_lucid_markdown() {
+    use alchitry_project::{FileRole, Workspace};
+    use lsp_types::{HoverContents, MarkupKind};
+    use text_size::TextSize;
+
+    let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig my_sig[8]\n    always {\n        my_sig = 0\n        led = my_sig\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let top_id = workspace
+        .upsert_file("alchitry_top.luc", top_text, FileRole::Source)
+        .unwrap();
+    let hover_offset = top_text.find("my_sig =").unwrap() + 1;
+    let workspace_hover = workspace
+        .hover(top_id, TextSize::from(hover_offset as u32))
+        .expect("hover on signal");
+    let lsp_hover = format_hover(top_text, workspace_hover);
+    match lsp_hover.contents {
+        HoverContents::Markup(markup) => {
+            assert_eq!(markup.kind, MarkupKind::Markdown);
+            assert_eq!(markup.value, "```lucid\nsig my_sig[8]\n```");
+        }
+        other => panic!("expected markdown hover, got {other:?}"),
     }
+    assert!(
+        highlight_code_block("lucid", "sig my_sig[8]")
+            .iter()
+            .any(|(_, style)| style.color.is_some())
+    );
+}
+
+#[test]
+fn definition_resolves_enum_variant_in_same_file() {
+    use alchitry_project::{FileRole, Workspace};
+    use text_size::TextSize;
+
+    let top_text = "module alchitry_top (input clk, output led[8]) {\n    enum State { IDLE, RUN }\n    sig my_sig[8]\n    always {\n        my_sig = State.RUN\n        led = my_sig\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let top_id = workspace
+        .upsert_file("alchitry_top.luc", top_text, FileRole::Source)
+        .unwrap();
+    let enum_offset = top_text.find("RUN\n").unwrap() + 1;
+    let enum_def = workspace
+        .definition(top_id, TextSize::from(enum_offset as u32))
+        .expect("enum variant definition");
+    assert_eq!(enum_def.file, top_id);
+    assert_eq!(
+        &top_text
+            [u32::from(enum_def.range.start()) as usize..u32::from(enum_def.range.end()) as usize],
+        "RUN"
+    );
+}
+
+#[test]
+fn definition_resolves_acf_port_but_ignores_physical_pin_names() {
+    use alchitry_boards::Board;
+    use alchitry_project::{FileRole, Workspace};
+    use text_size::TextSize;
+
+    let top_text = "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8h00\n    }\n}\n";
+    let acf_text = "pin clk C11;\n";
+    let mut workspace = Workspace::new();
+    workspace.set_board(Some(Board::AuV2T35));
+    workspace.set_top(Some("alchitry_top".to_owned()));
+    let top_id = workspace
+        .upsert_file("source/alchitry_top.luc", top_text, FileRole::Source)
+        .unwrap();
+    let acf_id = workspace
+        .upsert_file("constraint/pins.acf", acf_text, FileRole::Source)
+        .unwrap();
+
+    let acf_port_offset = acf_text.find("clk").unwrap() + 1;
+    let acf_port_def = workspace
+        .definition(acf_id, TextSize::from(acf_port_offset as u32))
+        .expect("ACF port should resolve to top module port");
+    assert_eq!(acf_port_def.file, top_id);
+
+    let acf_pin_offset = acf_text.find("C11").unwrap() + 1;
+    assert!(
+        workspace
+            .definition(acf_id, TextSize::from(acf_pin_offset as u32))
+            .is_none(),
+        "ACF pin name must not be ctrl+clickable"
+    );
 }
 
 #[test]

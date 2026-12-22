@@ -257,14 +257,26 @@ fn pcf_value(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use alchitry_boards::Board;
     use alchitry_diagnostics::FileId;
     use text_size::{TextRange, TextSize};
 
-    use super::{to_pcf, to_sdc, to_xdc};
+    use super::{
+        append_native, default_board_bitstream_xdc, pcf_value, tcl_value, to_pcf, to_sdc, to_xdc,
+        to_xdc_with_bitstream_xdc,
+    };
     use crate::{
         ConstraintSet, Located, NativeBlock, PinAttributes, PinConstraint, PinPull, PortDirection,
         PortPath, PortType, Selector, TopPort, TopPorts,
     };
+
+    fn loc<T>(value: T) -> Located<T> {
+        Located {
+            value,
+            file: FileId(1),
+            range: TextRange::empty(TextSize::from(0)),
+        }
+    }
 
     fn set() -> ConstraintSet {
         ConstraintSet {
@@ -278,27 +290,11 @@ mod tests {
                 fpga_pin: Some("M1".to_owned()),
                 bank: Some(3),
                 attributes: PinAttributes {
-                    standard: Some(Located {
-                        value: "LVCMOS33".to_owned(),
-                        file: FileId(1),
-                        range: TextRange::empty(TextSize::from(0)),
-                    }),
-                    pull: Some(Located {
-                        value: PinPull::Up,
-                        file: FileId(1),
-                        range: TextRange::empty(TextSize::from(0)),
-                    }),
-                    drive: Some(Located {
-                        value: 8,
-                        file: FileId(1),
-                        range: TextRange::empty(TextSize::from(0)),
-                    }),
+                    standard: Some(loc("LVCMOS33".to_owned())),
+                    pull: Some(loc(PinPull::Up)),
+                    drive: Some(loc(8)),
                     slew: None,
-                    frequency_hz: Some(Located {
-                        value: 100_000_000,
-                        file: FileId(1),
-                        range: TextRange::empty(TextSize::from(0)),
-                    }),
+                    frequency_hz: Some(loc(100_000_000)),
                     diff_term: None,
                 },
                 file: FileId(1),
@@ -370,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn xdc_pcf_and_sdc_flatten_multidimensional_and_struct_ports() {
+    fn exports_flatten_multidimensional_array_ports() {
         let mut constraints = set();
         constraints.pins[0].resolved_port = Some("data[2][0]".to_owned());
         constraints.native.clear();
@@ -405,7 +401,10 @@ mod tests {
             sdc.contains("create_clock -name {clk_data} -period 10.000 [get_ports {data[16]}]"),
             "{sdc}"
         );
+    }
 
+    #[test]
+    fn exports_flatten_packed_struct_ports_msb_first() {
         // Packed structs lay out earlier members in more significant bits, matching lucid_sv.
         let struct_top = TopPorts {
             ports: vec![TopPort {
@@ -442,7 +441,10 @@ mod tests {
             to_xdc(&struct_constraints, &struct_top, 2)
                 .contains("set_property PACKAGE_PIN {M1} [get_ports {items[8]}]")
         );
+    }
 
+    #[test]
+    fn exports_preserve_scalar_name_for_single_bit_struct_ports() {
         // Single-bit ports keep their scalar name even when accessed through a selector.
         let scalar_top = TopPorts {
             ports: vec![TopPort {
@@ -453,6 +455,8 @@ mod tests {
                 range: TextRange::empty(TextSize::from(0)),
             }],
         };
+        let mut struct_constraints = set();
+        struct_constraints.native.clear();
         struct_constraints.pins[0].port = PortPath {
             name: "flag".to_owned(),
             selectors: vec![Selector::Member("bit".to_owned())],
@@ -463,5 +467,184 @@ mod tests {
             to_xdc(&struct_constraints, &scalar_top, 2)
                 .contains("set_property PACKAGE_PIN {M1} [get_ports {flag}]")
         );
+    }
+
+    #[test]
+    fn multiple_clocks_emit_asynchronous_clock_groups_in_xdc_and_sdc() {
+        let make_clk = |name: &str, pin: &str, freq: u64| PinConstraint {
+            port: PortPath {
+                name: name.to_owned(),
+                selectors: Vec::new(),
+            },
+            resolved_port: Some(name.to_owned()),
+            pin: pin.to_owned(),
+            fpga_pin: Some(pin.to_owned()),
+            bank: Some(14),
+            attributes: PinAttributes {
+                frequency_hz: Some(loc(freq)),
+                ..PinAttributes::default()
+            },
+            file: FileId(1),
+            range: TextRange::empty(TextSize::from(0)),
+        };
+        let constraints = ConstraintSet {
+            pins: vec![
+                make_clk("clk_a", "N14", 100_000_000),
+                make_clk("clk_b", "T8", 50_000_000),
+            ],
+            native: Vec::new(),
+        };
+        let expected = "set_clock_groups -asynchronous -group [get_clocks {clk_clk_a}] -group [get_clocks {clk_clk_b}]";
+
+        let xdc = to_xdc_with_bitstream_xdc(&constraints, &TopPorts::default(), "");
+        assert!(xdc.contains(expected), "{xdc}");
+
+        let sdc = to_sdc(&constraints, &TopPorts::default());
+        assert!(sdc.contains(expected), "{sdc}");
+    }
+
+    #[test]
+    fn xdc_emits_pulldown_keeper_slew_and_diff_term_properties() {
+        let pin =
+            |name: &str, pull: Option<PinPull>, slew: Option<&str>, diff_term: Option<bool>| {
+                PinConstraint {
+                    port: PortPath {
+                        name: name.to_owned(),
+                        selectors: Vec::new(),
+                    },
+                    resolved_port: Some(name.to_owned()),
+                    pin: "A2".to_owned(),
+                    fpga_pin: Some("T8".to_owned()),
+                    bank: Some(14),
+                    attributes: PinAttributes {
+                        pull: pull.map(loc),
+                        slew: slew.map(|value| loc(value.to_owned())),
+                        diff_term: diff_term.map(loc),
+                        ..PinAttributes::default()
+                    },
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                }
+            };
+        let constraints = ConstraintSet {
+            pins: vec![
+                pin("p_down", Some(PinPull::Down), Some("FAST"), Some(true)),
+                pin("p_keep", Some(PinPull::Keep), Some("SLOW"), Some(false)),
+            ],
+            native: Vec::new(),
+        };
+        let xdc = to_xdc_with_bitstream_xdc(&constraints, &TopPorts::default(), "");
+        assert!(
+            xdc.contains("set_property PULLDOWN TRUE [get_ports {p_down}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property SLEW {FAST} [get_ports {p_down}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property DIFF_TERM TRUE [get_ports {p_down}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property KEEPER TRUE [get_ports {p_keep}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property SLEW {SLOW} [get_ports {p_keep}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("set_property DIFF_TERM FALSE [get_ports {p_keep}]"),
+            "{xdc}"
+        );
+    }
+
+    #[test]
+    fn xdc_bitstream_snippet_normalizes_line_endings_and_omits_whitespace_only() {
+        let empty = ConstraintSet::default();
+        let top = TopPorts::default();
+
+        assert_eq!(to_xdc_with_bitstream_xdc(&empty, &top, "   \r\n\t  "), "");
+        assert_eq!(
+            to_xdc_with_bitstream_xdc(&empty, &top, "line1\r\nline2"),
+            "line1\nline2\n"
+        );
+        assert!(
+            default_board_bitstream_xdc(Board::Au)
+                .contains("set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 2 [current_design]")
+        );
+        assert!(
+            default_board_bitstream_xdc(Board::AuV2T35)
+                .contains("set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 4 [current_design]")
+        );
+    }
+
+    #[test]
+    fn escaping_missing_pins_and_native_newline_insertion_work_as_expected() {
+        assert_eq!(tcl_value(r"a\b}c"), r"{a\\b\}c}");
+        assert_eq!(pcf_value("data[0]"), "data[0]");
+        assert_eq!(pcf_value(r#"pin "1"\a"#), r#""pin \"1\"\\a""#);
+
+        // Pin without resolved_port / top entry is skipped everywhere;
+        // pin with resolved_port but fpga_pin == None is skipped in PCF and omits PACKAGE_PIN in XDC.
+        let constraints = ConstraintSet {
+            pins: vec![
+                PinConstraint {
+                    port: PortPath {
+                        name: "ghost".to_owned(),
+                        selectors: Vec::new(),
+                    },
+                    resolved_port: None,
+                    pin: "A2".to_owned(),
+                    fpga_pin: Some("T8".to_owned()),
+                    bank: None,
+                    attributes: PinAttributes {
+                        standard: Some(loc("LVCMOS33".to_owned())),
+                        ..PinAttributes::default()
+                    },
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                PinConstraint {
+                    port: PortPath {
+                        name: "unmapped".to_owned(),
+                        selectors: Vec::new(),
+                    },
+                    resolved_port: Some("unmapped".to_owned()),
+                    pin: "A3".to_owned(),
+                    fpga_pin: None,
+                    bank: None,
+                    attributes: PinAttributes {
+                        standard: Some(loc("LVCMOS33".to_owned())),
+                        ..PinAttributes::default()
+                    },
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+            ],
+            native: Vec::new(),
+        };
+        let top = TopPorts::default();
+        assert_eq!(to_pcf(&constraints, &top), "");
+        let xdc = to_xdc_with_bitstream_xdc(&constraints, &top, "");
+        assert!(!xdc.contains("ghost"), "{xdc}");
+        assert!(!xdc.contains("PACKAGE_PIN"), "{xdc}");
+        assert!(
+            xdc.contains("set_property IOSTANDARD {LVCMOS33} [get_ports {unmapped}]"),
+            "{xdc}"
+        );
+
+        let mut output = String::from("existing_line");
+        let native_set = ConstraintSet {
+            pins: Vec::new(),
+            native: vec![NativeBlock {
+                text: "native_cmd".to_owned(),
+                file: FileId(1),
+                range: TextRange::empty(TextSize::from(0)),
+            }],
+        };
+        append_native(&mut output, &native_set);
+        assert_eq!(output, "existing_line\nnative_cmd\n");
     }
 }

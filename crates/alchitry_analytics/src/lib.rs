@@ -290,8 +290,99 @@ pub fn add_breadcrumb(category: &str, message: impl Into<String>) {
 }
 
 #[cfg(test)]
+pub(crate) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
-    use super::{aptabase_app_version, is_debug_channel};
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    use serde_json::Value;
+
+    use super::{
+        ENV_APTABASE_HOST, ENV_APTABASE_KEY, ENV_RELEASE_CHANNEL, ENV_SENTRY_DSN, GLOBAL_TEST_LOCK,
+        Props, TelemetryConfig, aptabase_app_version, flush, init, is_analytics_enabled,
+        is_configured, is_crash_reporting_enabled, is_debug_channel, new_session,
+        runtime_or_compile_env, set_analytics_enabled, set_crash_reporting_enabled, track,
+    };
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var(key).ok();
+            // SAFETY: callers hold GLOBAL_TEST_LOCK so no concurrent env access happens in tests.
+            unsafe {
+                match value {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold GLOBAL_TEST_LOCK so no concurrent env access happens in tests.
+            unsafe {
+                match &self.previous {
+                    Some(val) => std::env::set_var(self.key, val),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn spawn_aptabase_collector(
+        expected: usize,
+    ) -> (
+        std::net::SocketAddr,
+        mpsc::Receiver<Value>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            for _ in 0..expected {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trimmed.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let json: Value = serde_json::from_slice(&body).unwrap();
+                tx.send(json).unwrap();
+            }
+        });
+        (addr, rx, handle)
+    }
 
     #[test]
     fn release_channel_controls_debug_flag() {
@@ -299,6 +390,8 @@ mod tests {
         assert!(!is_debug_channel(Some("beta"), false));
         assert!(!is_debug_channel(Some("RELEASE"), true));
         assert!(!is_debug_channel(Some("production"), false));
+        assert!(!is_debug_channel(Some("prod"), true));
+        assert!(!is_debug_channel(Some("  PROD  "), true));
         assert!(is_debug_channel(Some("dev"), false));
         assert!(is_debug_channel(Some("debug"), false));
         assert!(is_debug_channel(Some("local"), false));
@@ -316,12 +409,170 @@ mod tests {
             aptabase_app_version("2.1.0-beta", Some("beta")),
             "2.1.0-beta"
         );
+        assert_eq!(
+            aptabase_app_version("2.1.0-BETA", Some("beta")),
+            "2.1.0-BETA"
+        );
         assert_eq!(aptabase_app_version("2.1.0", Some("dev")), "2.1.0-dev");
         assert_eq!(aptabase_app_version("2.1.0", Some("debug")), "2.1.0-debug");
         assert_eq!(aptabase_app_version("2.1.0-dev", Some("dev")), "2.1.0-dev");
         assert_eq!(aptabase_app_version("2.1.0", Some("stable")), "2.1.0");
         assert_eq!(aptabase_app_version("2.1.0", Some("release")), "2.1.0");
         assert_eq!(aptabase_app_version("2.1.0", Some("production")), "2.1.0");
+        assert_eq!(aptabase_app_version("2.1.0", Some("prod")), "2.1.0");
+        assert_eq!(aptabase_app_version("2.1.0", Some("  PROD  ")), "2.1.0");
+        assert_eq!(aptabase_app_version("2.1.0", Some("   ")), "2.1.0");
         assert_eq!(aptabase_app_version("2.1.0", None), "2.1.0");
+    }
+
+    #[test]
+    fn runtime_or_compile_env_prefers_non_blank_runtime_then_compile_time() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        const TEST_VAR: &str = "ALCHITRY_ANALYTICS_TEST_RUNTIME_ENV";
+
+        let _unset = EnvVarGuard::set(TEST_VAR, None);
+        assert_eq!(
+            runtime_or_compile_env(TEST_VAR, Some("  compiled  ")),
+            Some("compiled".to_owned())
+        );
+        assert_eq!(runtime_or_compile_env(TEST_VAR, Some("   ")), None);
+        assert_eq!(runtime_or_compile_env(TEST_VAR, None), None);
+
+        let _blank = EnvVarGuard::set(TEST_VAR, Some("   "));
+        assert_eq!(
+            runtime_or_compile_env(TEST_VAR, Some("compiled")),
+            Some("compiled".to_owned())
+        );
+
+        let _runtime = EnvVarGuard::set(TEST_VAR, Some("runtime-val"));
+        assert_eq!(
+            runtime_or_compile_env(TEST_VAR, Some("compiled")),
+            Some("runtime-val".to_owned())
+        );
+    }
+
+    #[test]
+    fn telemetry_config_builder_and_from_env_populate_fields() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let _k = EnvVarGuard::set(ENV_APTABASE_KEY, Some("A-DEV-111111"));
+        let _h = EnvVarGuard::set(ENV_APTABASE_HOST, Some("http://localhost:9999"));
+        let _d = EnvVarGuard::set(ENV_SENTRY_DSN, Some("http://pub@localhost:9999/1"));
+        let _c = EnvVarGuard::set(ENV_RELEASE_CHANNEL, Some("beta"));
+
+        let cfg = TelemetryConfig::from_env("alchitry-cli", "2.1.0")
+            .with_analytics_enabled(true)
+            .with_crash_reporting_enabled(true);
+
+        assert_eq!(cfg.app_name, "alchitry-cli");
+        assert_eq!(cfg.app_version, "2.1.0");
+        assert_eq!(cfg.environment.as_deref(), Some("beta"));
+        assert_eq!(cfg.aptabase_key.as_deref(), Some("A-DEV-111111"));
+        assert_eq!(cfg.aptabase_host.as_deref(), Some("http://localhost:9999"));
+        assert_eq!(
+            cfg.sentry_dsn.as_deref(),
+            Some("http://pub@localhost:9999/1")
+        );
+        assert!(cfg.analytics_enabled);
+        assert!(cfg.crash_reporting_enabled);
+        assert!(!cfg.is_debug);
+    }
+
+    #[test]
+    fn init_lifecycle_tracks_flushes_rotates_session_and_resets_on_drop() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let (addr, rx, server) = spawn_aptabase_collector(2);
+
+        let guard = init(TelemetryConfig {
+            app_name: "alchitry-test".to_owned(),
+            app_version: "2.1.0".to_owned(),
+            environment: Some("dev".to_owned()),
+            aptabase_key: Some("A-DEV-123456".to_owned()),
+            aptabase_host: Some(format!("http://{addr}")),
+            sentry_dsn: None,
+            analytics_enabled: false,
+            crash_reporting_enabled: false,
+            is_debug: true,
+        });
+
+        assert!(is_configured());
+        assert!(!is_analytics_enabled());
+        assert!(!is_crash_reporting_enabled());
+
+        // Disabled -> dropped.
+        track("ignored");
+        flush();
+
+        set_analytics_enabled(true);
+        set_crash_reporting_enabled(true);
+        assert!(is_analytics_enabled());
+        assert!(is_crash_reporting_enabled());
+
+        track("first_global");
+        flush();
+
+        new_session();
+        track("second_global");
+        drop(guard);
+        server.join().unwrap();
+
+        assert!(!is_configured());
+        assert!(!is_analytics_enabled());
+
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(first[0]["eventName"], "first_global");
+        assert_eq!(first[0]["systemProps"]["appVersion"], "2.1.0-dev");
+        assert_eq!(second[0]["eventName"], "second_global");
+        assert_ne!(
+            first[0]["sessionId"].as_str(),
+            second[0]["sessionId"].as_str()
+        );
+    }
+
+    #[test]
+    fn init_with_blank_aptabase_key_stays_unconfigured_and_reinit_replaces_previous() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let blank_guard = init(TelemetryConfig {
+            app_name: "alchitry-test".to_owned(),
+            app_version: "2.1.0".to_owned(),
+            environment: Some("stable".to_owned()),
+            aptabase_key: Some("   ".to_owned()),
+            aptabase_host: None,
+            sentry_dsn: None,
+            analytics_enabled: true,
+            crash_reporting_enabled: false,
+            is_debug: false,
+        });
+        assert!(!is_configured());
+        assert!(!is_analytics_enabled());
+        track("noop");
+        flush();
+
+        // Re-initializing while a previous guard is still alive replaces the global client cleanly.
+        let (addr, rx, server) = spawn_aptabase_collector(1);
+        let active_guard = init(TelemetryConfig {
+            app_name: "alchitry-test".to_owned(),
+            app_version: "2.1.0".to_owned(),
+            environment: Some("stable".to_owned()),
+            aptabase_key: Some("A-DEV-999999".to_owned()),
+            aptabase_host: Some(format!("http://{addr}")),
+            sentry_dsn: None,
+            analytics_enabled: true,
+            crash_reporting_enabled: false,
+            is_debug: false,
+        });
+        assert!(is_configured());
+        assert!(is_analytics_enabled());
+        super::track_event("reinit_event", Props::new().with("ok", true));
+        flush();
+
+        drop(active_guard);
+        drop(blank_guard);
+        server.join().unwrap();
+
+        let batch = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(batch[0]["eventName"], "reinit_event");
+        assert_eq!(batch[0]["props"]["ok"], true);
+        assert!(!is_configured());
     }
 }

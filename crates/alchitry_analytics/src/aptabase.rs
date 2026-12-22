@@ -247,7 +247,10 @@ impl SessionState {
     }
 
     fn current_id(&mut self) -> String {
-        let now = Instant::now();
+        self.current_id_at(Instant::now())
+    }
+
+    fn current_id_at(&mut self, now: Instant) -> String {
         if now.duration_since(self.last_touched) > SESSION_TIMEOUT {
             self.id = generate_session_id();
         }
@@ -540,15 +543,85 @@ fn detect_os_version() -> String {
 mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
+        net::{SocketAddr, TcpListener},
         sync::mpsc,
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use serde_json::Value;
 
-    use super::{AptabaseClient, AptabaseConfig, Props, generate_session_id, host_for_app_key};
+    use super::{
+        AptabaseClient, AptabaseConfig, MAX_BATCH_SIZE, Props, QUEUE_CAPACITY, SESSION_TIMEOUT,
+        SessionState, generate_session_id, host_for_app_key,
+    };
+
+    struct RecordedRequest {
+        request_line: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                let key = name.trim().to_ascii_lowercase();
+                let val = value.trim().to_owned();
+                if key == "content-length" {
+                    content_length = val.parse().unwrap_or(0);
+                }
+                headers.push((key, val));
+            }
+        }
+
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        RecordedRequest {
+            request_line,
+            headers,
+            body: String::from_utf8(body).unwrap(),
+        }
+    }
+
+    const HTTP_200_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn spawn_mock_server(
+        expected_requests: usize,
+        response: &'static [u8],
+    ) -> (
+        SocketAddr,
+        mpsc::Receiver<RecordedRequest>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                if !response.is_empty() {
+                    let _ = stream.write_all(response);
+                }
+                req_tx.send(req).unwrap();
+            }
+        });
+
+        (addr, req_rx, server)
+    }
 
     #[test]
     fn host_routing_matches_aptabase_key_prefixes() {
@@ -560,13 +633,79 @@ mod tests {
     }
 
     #[test]
-    fn custom_host_overrides_key_prefix_routing() {
+    fn custom_host_overrides_key_prefix_routing_and_ignores_blank_host() {
         let config = AptabaseConfig::new("A-SH-123456", "2.1.0")
-            .with_host("https://analytics.alchitry.com/");
+            .with_host("https://analytics.alchitry.com///");
         assert_eq!(
             config.endpoint_url(),
             "https://analytics.alchitry.com/api/v0/events"
         );
+
+        let blank_host = AptabaseConfig::new("A-EU-123456", "2.1.0").with_host("   ///  ");
+        assert_eq!(blank_host.host, None);
+        assert_eq!(
+            blank_host.endpoint_url(),
+            "https://eu.aptabase.com/api/v0/events"
+        );
+
+        let default_us = AptabaseConfig::new("A-US-123456", "2.1.0");
+        assert_eq!(
+            default_us.endpoint_url(),
+            "https://us.aptabase.com/api/v0/events"
+        );
+    }
+
+    #[test]
+    fn disabled_and_blank_key_clients_are_inert() {
+        let disabled = AptabaseClient::disabled();
+        assert!(!disabled.is_configured());
+        assert!(!disabled.is_enabled());
+        disabled.set_enabled(true);
+        assert!(!disabled.is_enabled());
+        disabled.new_session();
+        disabled.track_event("ignored", Props::new());
+        disabled.flush(Duration::from_millis(50));
+        disabled.shutdown(Duration::from_millis(50));
+
+        let blank = AptabaseClient::new(AptabaseConfig::new("   ", "2.1.0").with_enabled(true));
+        assert!(!blank.is_configured());
+        assert!(!blank.is_enabled());
+        blank.shutdown(Duration::from_millis(50));
+    }
+
+    #[test]
+    fn props_builders_and_value_conversions_serialize_as_expected() {
+        let empty = Props::new();
+        assert!(empty.is_empty());
+
+        let props = Props::new()
+            .with("str", "hello")
+            .with("owned", String::from("world"))
+            .with("i32", -7_i32)
+            .with("i64", -9_000_000_000_i64)
+            .with("u32", 42_u32)
+            .with("u64", 9_000_000_000_u64)
+            .with("usize", 12_usize)
+            .with("f32", 1.5_f32)
+            .with("f64", 2.25_f64)
+            .with("bool", true)
+            .with_opt("present", Some("yes"))
+            .with_opt::<&str>("absent", None);
+
+        assert!(!props.is_empty());
+        let json: Value = serde_json::to_value(&props).unwrap();
+        assert_eq!(json["str"], "hello");
+        assert_eq!(json["owned"], "world");
+        assert_eq!(json["i32"], -7);
+        assert_eq!(json["i64"], -9_000_000_000_i64);
+        assert_eq!(json["u32"], 42);
+        assert_eq!(json["u64"], 9_000_000_000_u64);
+        assert_eq!(json["usize"], 12);
+        assert_eq!(json["f32"], 1.5);
+        assert_eq!(json["f64"], 2.25);
+        assert_eq!(json["bool"], true);
+        assert_eq!(json["present"], "yes");
+        assert!(json.get("absent").is_none());
     }
 
     #[test]
@@ -577,62 +716,62 @@ mod tests {
     }
 
     #[test]
-    fn client_respects_enabled_flag_and_delivers_expected_payload() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (req_tx, req_rx) = mpsc::channel();
+    fn session_state_rotates_after_timeout_and_preserves_within_timeout() {
+        let base = Instant::now();
+        let mut session = SessionState {
+            id: "initial-session".to_owned(),
+            last_touched: base,
+        };
 
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
+        assert_eq!(
+            session.current_id_at(base + SESSION_TIMEOUT),
+            "initial-session"
+        );
+        let rotated = session
+            .current_id_at(base + SESSION_TIMEOUT + SESSION_TIMEOUT + Duration::from_secs(1));
+        assert_ne!(rotated, "initial-session");
+        assert!(rotated.chars().all(|ch| ch.is_ascii_digit()));
+    }
 
-            let mut headers = Vec::new();
-            let mut content_length = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = trimmed.split_once(':') {
-                    let key = name.trim().to_ascii_lowercase();
-                    let val = value.trim().to_owned();
-                    if key == "content-length" {
-                        content_length = val.parse().unwrap_or(0);
-                    }
-                    headers.push((key, val));
-                }
-            }
-
-            let mut body = vec![0u8; content_length];
-            reader.read_exact(&mut body).unwrap();
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-
-            req_tx
-                .send((request_line, headers, String::from_utf8(body).unwrap()))
-                .unwrap();
-        });
+    #[test]
+    fn disabled_client_drops_events_until_enabled() {
+        let (addr, req_rx, server) = spawn_mock_server(1, HTTP_200_OK);
 
         let config = AptabaseConfig::new("A-DEV-0000000000", "2.1.0")
             .with_host(format!("http://{addr}"))
             .with_enabled(false)
-            .with_debug(true)
             .with_request_timeout(Duration::from_secs(2));
         let client = AptabaseClient::new(config);
         assert!(client.is_configured());
         assert!(!client.is_enabled());
 
-        // Disabled client must not send anything.
         client.track_event("ignored_event", Props::new());
         client.flush(Duration::from_secs(1));
 
-        // Enabling dynamically allows events to be delivered.
         client.set_enabled(true);
         assert!(client.is_enabled());
+        client.track_event("enabled_event", Props::new());
+        client.shutdown(Duration::from_secs(2));
+        server.join().unwrap();
+
+        let req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let payload: Value = serde_json::from_str(&req.body).unwrap();
+        let events = payload.as_array().expect("batch should be a JSON array");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["eventName"], "enabled_event");
+    }
+
+    #[test]
+    fn track_event_sends_expected_http_headers_and_json_payload() {
+        let (addr, req_rx, server) = spawn_mock_server(1, HTTP_200_OK);
+
+        let config = AptabaseConfig::new("A-DEV-0000000000", "2.1.0")
+            .with_host(format!("http://{addr}"))
+            .with_enabled(true)
+            .with_debug(true)
+            .with_request_timeout(Duration::from_secs(2));
+        let client = AptabaseClient::new(config);
+
         client.track_event(
             "build_project",
             Props::new()
@@ -643,20 +782,20 @@ mod tests {
         client.shutdown(Duration::from_secs(2));
         server.join().unwrap();
 
-        let (request_line, headers, body) = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(request_line.starts_with("POST /api/v0/events HTTP/"));
+        let req = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(req.request_line.starts_with("POST /api/v0/events HTTP/"));
         assert!(
-            headers
+            req.headers
                 .iter()
                 .any(|(k, v)| k == "app-key" && v == "A-DEV-0000000000")
         );
         assert!(
-            headers
+            req.headers
                 .iter()
                 .any(|(k, v)| k == "content-type" && v.contains("application/json"))
         );
 
-        let payload: Value = serde_json::from_str(&body).unwrap();
+        let payload: Value = serde_json::from_str(&req.body).unwrap();
         let events = payload.as_array().expect("batch should be a JSON array");
         assert_eq!(events.len(), 1);
         let event = &events[0];
@@ -671,39 +810,165 @@ mod tests {
     }
 
     #[test]
-    fn new_session_rotates_session_id_between_events() {
+    fn worker_batches_up_to_max_batch_size_and_splits_overflow() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (batch_tx, batch_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                if index == 0 {
+                    first_seen_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+                let _ = stream.write_all(HTTP_200_OK);
+                let payload: Value = serde_json::from_str(&req.body).unwrap();
+                batch_tx.send(payload.as_array().unwrap().len()).unwrap();
+            }
+        });
+
+        let client = AptabaseClient::new(
+            AptabaseConfig::new("A-DEV-0000000000", "2.1.0")
+                .with_host(format!("http://{addr}"))
+                .with_enabled(true)
+                .with_request_timeout(Duration::from_secs(2)),
+        );
+
+        // Hold the worker in its first HTTP request while we queue MAX_BATCH_SIZE + 5 events.
+        client.track_event("blocker", Props::new());
+        first_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        for i in 0..(MAX_BATCH_SIZE + 5) {
+            client.track_event(format!("event_{i}"), Props::new());
+        }
+        release_tx.send(()).unwrap();
+
+        client.shutdown(Duration::from_secs(2));
+        server.join().unwrap();
+
+        let sizes: Vec<usize> = (0..3)
+            .map(|_| batch_rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        assert_eq!(sizes, vec![1, MAX_BATCH_SIZE, 5]);
+    }
+
+    #[test]
+    fn queue_saturation_drops_overflow_without_blocking_caller() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_seen_tx, first_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (total_tx, total_rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let mut total_events = 0usize;
+            let mut first = true;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                if first {
+                    first = false;
+                    first_seen_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+                let _ = stream.write_all(HTTP_200_OK);
+                let payload: Value = serde_json::from_str(&req.body).unwrap();
+                let events = payload.as_array().unwrap();
+                total_events += events.len();
+                if events.iter().any(|e| e["eventName"] == "sentinel") {
+                    break;
+                }
+            }
+            total_tx.send(total_events).unwrap();
+        });
+
+        let client = AptabaseClient::new(
+            AptabaseConfig::new("A-DEV-0000000000", "2.1.0")
+                .with_host(format!("http://{addr}"))
+                .with_enabled(true)
+                .with_request_timeout(Duration::from_secs(2)),
+        );
+
+        client.track_event("blocker", Props::new());
+        first_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Enqueue far more than QUEUE_CAPACITY; calls must never block.
+        let started = Instant::now();
+        for i in 0..(QUEUE_CAPACITY + 64) {
+            client.track_event(format!("flood_{i}"), Props::new());
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        release_tx.send(()).unwrap();
+        client.flush(Duration::from_secs(2));
+        client.track_event("sentinel", Props::new());
+        client.shutdown(Duration::from_secs(2));
+        server.join().unwrap();
+
+        let delivered = total_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // 1 blocker + at most QUEUE_CAPACITY queued + 1 sentinel.
+        assert!(delivered <= QUEUE_CAPACITY + 2);
+        assert!(delivered >= 2);
+    }
+
+    #[test]
+    fn worker_survives_http_500_and_abrupt_connection_close() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (req_tx, req_rx) = mpsc::channel();
 
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            for step in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request_line = String::new();
-                reader.read_line(&mut request_line).unwrap();
-                let mut content_length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        break;
+                let req = read_http_request(&mut stream);
+                match step {
+                    0 => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                     }
-                    if let Some((name, value)) = trimmed.split_once(':')
-                        && name.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = value.trim().parse().unwrap_or(0);
+                    1 => {
+                        // Drop immediately without sending any HTTP response.
+                        drop(stream);
+                    }
+                    _ => {
+                        let _ = stream.write_all(HTTP_200_OK);
                     }
                 }
-                let mut body = vec![0u8; content_length];
-                reader.read_exact(&mut body).unwrap();
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                req_tx.send(String::from_utf8(body).unwrap()).unwrap();
+                req_tx.send(req.body).unwrap();
             }
         });
+
+        let client = AptabaseClient::new(
+            AptabaseConfig::new("A-DEV-0000000000", "2.1.0")
+                .with_host(format!("http://{addr}"))
+                .with_enabled(true)
+                .with_request_timeout(Duration::from_secs(2)),
+        );
+
+        client.track_event("after_500", Props::new());
+        client.flush(Duration::from_secs(2));
+        client.track_event("after_close", Props::new());
+        client.flush(Duration::from_secs(2));
+        client.track_event("recovered", Props::new());
+        client.shutdown(Duration::from_secs(2));
+        server.join().unwrap();
+
+        let bodies: Vec<Value> = (0..3)
+            .map(|_| serde_json::from_str(&req_rx.recv().unwrap()).unwrap())
+            .collect();
+        assert_eq!(bodies[0][0]["eventName"], "after_500");
+        assert_eq!(bodies[1][0]["eventName"], "after_close");
+        assert_eq!(bodies[2][0]["eventName"], "recovered");
+    }
+
+    #[test]
+    fn new_session_rotates_session_id_between_events() {
+        let (addr, req_rx, server) = spawn_mock_server(2, HTTP_200_OK);
 
         let client = AptabaseClient::new(
             AptabaseConfig::new("A-DEV-0000000000", "2.1.0")
@@ -718,8 +983,8 @@ mod tests {
         client.shutdown(Duration::from_secs(2));
         server.join().unwrap();
 
-        let first: Value = serde_json::from_str(&req_rx.recv().unwrap()).unwrap();
-        let second: Value = serde_json::from_str(&req_rx.recv().unwrap()).unwrap();
+        let first: Value = serde_json::from_str(&req_rx.recv().unwrap().body).unwrap();
+        let second: Value = serde_json::from_str(&req_rx.recv().unwrap().body).unwrap();
         assert_ne!(
             first[0]["sessionId"].as_str(),
             second[0]["sessionId"].as_str()

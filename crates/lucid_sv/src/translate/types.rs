@@ -381,3 +381,35 @@ pub(super) fn literal_width(text: &str, kind: lucid_syntax::SyntaxKind) -> Optio
         .split_once('\'')
         .map(|(width, _)| width.to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{is_parenthesized, replace_words, sized_cast};
+
+    #[test]
+    fn sized_cast_and_is_parenthesized_handle_split_parentheses() {
+        assert!(is_parenthesized("(a + b)"));
+        assert!(!is_parenthesized("(a) + (b)"));
+        assert!(!is_parenthesized("a + b"));
+
+        assert_eq!(sized_cast("8", "x"), "8'(x)");
+        assert_eq!(sized_cast("WIDTH", "x"), "WIDTH'(x)");
+        assert_eq!(sized_cast("(a + b)", "x"), "(a + b)'(x)");
+        assert_eq!(sized_cast("(a) + (b)", "x"), "((a) + (b))'(x)");
+        assert_eq!(sized_cast("$unsigned(w)", "x"), "($unsigned(w))'(x)");
+    }
+
+    #[test]
+    fn replace_words_respects_identifier_boundaries() {
+        let map = HashMap::from([
+            ("W".to_owned(), "_MP_u_W".to_owned()),
+            ("WIDTH".to_owned(), "_MP_u_WIDTH".to_owned()),
+        ]);
+        assert_eq!(
+            replace_words("W + WIDTH + W_EXTRA + MY_W + $clog2(W)", &map),
+            "_MP_u_W + _MP_u_WIDTH + W_EXTRA + MY_W + $clog2(_MP_u_W)"
+        );
+    }
+}

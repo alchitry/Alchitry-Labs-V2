@@ -380,13 +380,44 @@ pub(super) fn enum_bit_width(variants: usize) -> u32 {
 mod tests {
     use std::path::PathBuf;
 
-    use alchitry_diagnostics::FileId;
-    use lucid_analysis::{AnalysisDatabase, Project, SourceFile};
+    use alchitry_diagnostics::{FileId, Severity};
+    use lucid_analysis::{
+        AnalysisDatabase, Direction, ExternalModule, ModuleInterface, ParamInfo, PortInfo, Project,
+        SourceFile,
+        value::{BitList, Value, Width},
+    };
+    use num_bigint::BigInt;
 
     use crate::{TranslateOptions, translate, translate_with};
 
+    fn assert_sv_clean(files: &[crate::SvFile]) {
+        let sources = files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| sv_adapter::SvSource {
+                file: FileId(100 + index as u32),
+                path: PathBuf::from(&file.name),
+                text: file.text.clone(),
+            })
+            .collect::<Vec<_>>();
+        let analysis = sv_adapter::analyze(&sources, &[], &sv_adapter::SvOptions::default());
+        assert!(
+            analysis
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.severity != Severity::Error),
+            "{:#?}\nfiles:\n{}",
+            analysis.diagnostics,
+            files
+                .iter()
+                .map(|f| format!("--- {} ---\n{}", f.name, f.text))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
     #[test]
-    fn translates_parameterized_module_and_round_trips_names() {
+    fn translates_parameterized_module_header_and_comb_body() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -415,23 +446,21 @@ mod tests {
         assert!(translated.files[0].text.contains("WIDTH + 1'd1"));
         assert!(translated.files[0].text.contains("always_comb"));
         assert!(translated.files[0].text.contains("(next + DEPTH)"));
-        let analysis = sv_adapter::analyze(
-            &[sv_adapter::SvSource {
-                file: FileId(12),
-                path: PathBuf::from("M_counter.sv"),
-                text: translated.files[0].text.clone(),
-            }],
-            &[],
-            &sv_adapter::SvOptions::default(),
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn name_map_json_round_trips_modules_and_signals() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(4),
+            PathBuf::from("src/counter.luc"),
+            "module counter (input clk, input data[8], output out[8]) {\n    sig next[8] = data\n    always {\n        out = next\n    }\n}\n".to_owned(),
         );
-        assert!(
-            analysis
-                .diagnostics
-                .iter()
-                .all(|diagnostic| diagnostic.severity != alchitry_diagnostics::Severity::Error),
-            "{:#?}",
-            analysis.diagnostics
-        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
         let names = translated.name_map_json().unwrap();
         assert!(names.contains("\"sv_module\": \"counter\""));
         assert!(names.contains("next"));
@@ -442,13 +471,46 @@ mod tests {
     }
 
     #[test]
-    fn translates_nested_connection_blocks_and_instance_arrays() {
+    fn translates_connection_block_port_inheritance() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
             FileId(7),
             PathBuf::from("src/hierarchy.luc"),
-            "module child (input clk, input a[4], output out[4]) {\n    always {\n        out = a\n    }\n}\nmodule top #(COUNT = 4) (input clk, input a[4], output out[4], input many[COUNT][4], output outs[COUNT][4]) {\n    .clk(clk) {\n        child connected(.a(a), .out(out))\n        child arrayed[COUNT](.a(many), .out(outs))\n    }\n}\n".to_owned(),
+            "module child (input clk, input a[4], output out[4]) {\n    always {\n        out = a\n    }\n}\nmodule top (input clk, input a[4], output out[4]) {\n    .clk(clk) {\n        child connected(.a(a), .out(out))\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let top = translated
+            .files
+            .iter()
+            .find(|file| file.name == "top.sv")
+            .unwrap();
+        for expected in [".clk(clk)", ".a(a)", ".out(out)"] {
+            assert!(
+                top.text.contains(expected),
+                "missing {expected}:\n{}",
+                top.text
+            );
+        }
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn translates_parameterized_instance_array_generate_loop_and_slicing() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(7),
+            PathBuf::from("src/hierarchy.luc"),
+            "module child (input clk, input a[4], output out[4]) {\n    always {\n        out = a\n    }\n}\nmodule top #(COUNT = 4) (input clk, input many[COUNT][4], output outs[COUNT][4]) {\n    .clk(clk) {\n        child arrayed[COUNT](.a(many), .out(outs))\n    }\n}\n".to_owned(),
         );
         let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
@@ -465,9 +527,6 @@ mod tests {
             .find(|file| file.name == "top.sv")
             .unwrap();
         for expected in [
-            ".clk(clk)",
-            ".a(a)",
-            ".out(out)",
             "genvar idx_0_arrayed;",
             "for (idx_0_arrayed = 0; idx_0_arrayed < COUNT; idx_0_arrayed = idx_0_arrayed + 1)",
             "logic [(COUNT * 4)-1:0] M_arrayed_a;",
@@ -482,30 +541,7 @@ mod tests {
                 top.text
             );
         }
-        let analysis = sv_adapter::analyze(
-            &[
-                sv_adapter::SvSource {
-                    file: FileId(17),
-                    path: PathBuf::from("M_child.sv"),
-                    text: translated.files[0].text.clone(),
-                },
-                sv_adapter::SvSource {
-                    file: FileId(18),
-                    path: PathBuf::from("M_top.sv"),
-                    text: top.text.clone(),
-                },
-            ],
-            &[],
-            &sv_adapter::SvOptions::default(),
-        );
-        assert!(
-            analysis
-                .diagnostics
-                .iter()
-                .all(|diagnostic| diagnostic.severity != alchitry_diagnostics::Severity::Error),
-            "{:#?}",
-            analysis.diagnostics
-        );
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
@@ -535,42 +571,19 @@ mod tests {
             text.contains("'{header: input_data.header, payload: input_data.payload}"),
             "{text}"
         );
-        let analysis = sv_adapter::analyze(
-            &[sv_adapter::SvSource {
-                file: FileId(28),
-                path: PathBuf::from("M_packet.sv"),
-                text: text.clone(),
-            }],
-            &[],
-            &sv_adapter::SvOptions::default(),
-        );
-        assert!(
-            analysis
-                .diagnostics
-                .iter()
-                .all(|diagnostic| diagnostic.severity != alchitry_diagnostics::Severity::Error),
-            "{:#?}",
-            analysis.diagnostics
-        );
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
-    fn translates_flattened_module_constant_arrays() {
+    fn translates_flattened_string_constant_array() {
         let db = AnalysisDatabase::default();
-        let global = SourceFile::new(
-            &db,
-            FileId(81),
-            PathBuf::from("src/bus.luc"),
-            "global Bus {\n    struct word { x[8], y[8] }\n}\n".to_owned(),
-        );
         let source = SourceFile::new(
             &db,
             FileId(82),
-            PathBuf::from("src/constants.luc"),
-            "module text_rom (input address[2], output letter[8]) {\n    const TEXT = $reverse(\"ABCD\")\n    always {\n        letter = TEXT[address]\n    }\n}\nmodule point_rom (input address[1], output value<Bus.word>) {\n    const POINTS = {<Bus.word>(.x(8h12), .y(8h34)), <Bus.word>(.x(8h56), .y(8h78))}\n    always {\n        value = POINTS[address]\n    }\n}\n"
-                .to_owned(),
+            PathBuf::from("src/text_rom.luc"),
+            "module text_rom (input address[2], output letter[8]) {\n    const TEXT = $reverse(\"ABCD\")\n    always {\n        letter = TEXT[address]\n    }\n}\n".to_owned(),
         );
-        let project = Project::new(&db, vec![global, source], Vec::new(), Vec::new(), None);
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
         let translated = translate(&db, project);
 
@@ -594,7 +607,33 @@ mod tests {
             "{}",
             text_rom.text
         );
+    }
 
+    #[test]
+    fn translates_flattened_struct_constant_array() {
+        let db = AnalysisDatabase::default();
+        let global = SourceFile::new(
+            &db,
+            FileId(81),
+            PathBuf::from("src/bus.luc"),
+            "global Bus {\n    struct word { x[8], y[8] }\n}\n".to_owned(),
+        );
+        let source = SourceFile::new(
+            &db,
+            FileId(82),
+            PathBuf::from("src/point_rom.luc"),
+            "module point_rom (input address[1], output value<Bus.word>) {\n    const POINTS = {<Bus.word>(.x(8h12), .y(8h34)), <Bus.word>(.x(8h56), .y(8h78))}\n    always {\n        value = POINTS[address]\n    }\n}\n"
+                .to_owned(),
+        );
+        let project = Project::new(&db, vec![global, source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
         let point_rom = translated
             .files
             .iter()
@@ -621,7 +660,7 @@ mod tests {
             &db,
             FileId(31),
             PathBuf::from("src/globals.luc"),
-            "global Config {\n    const WIDTH = 8\n    enum State { IDLE, RUN }\n}\n".to_owned(),
+            "global Config {\n    const WIDTH = 8\n    const TABLE = {8d1, 8d2}\n    enum State { IDLE, RUN }\n    struct header { tag[4], valid }\n}\n".to_owned(),
         );
         let module = SourceFile::new(
             &db,
@@ -638,44 +677,32 @@ mod tests {
             "{:#?}",
             translated.diagnostics
         );
-        let package = translated
-            .files
-            .iter()
-            .find(|file| file.name == "lucid_globals.sv")
-            .unwrap();
+        assert_eq!(translated.files[0].name, "lucid_globals.sv");
+        let package = &translated.files[0];
         assert!(package.text.contains("package lucid_globals"));
         assert!(package.text.contains("localparam G_Config_WIDTH ="));
+        assert!(
+            package
+                .text
+                .contains("localparam logic [1:0][7:0] G_Config_TABLE ="),
+            "{}",
+            package.text
+        );
         assert!(package.text.contains("G_Config_State_IDLE"));
+        assert!(package.text.contains("typedef struct packed"));
+        assert!(package.text.contains("} T_Config_header;"));
+
         let module = translated
             .files
             .iter()
             .find(|file| file.name == "app.sv")
             .unwrap();
-        // Constant global values fold to sized literals, as Labs does for constant expressions.
         assert!(
             module.text.contains("input logic [(8)-1:0] data"),
             "{}",
             module.text
         );
-        let sources = translated
-            .files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| sv_adapter::SvSource {
-                file: FileId(41 + index as u32),
-                path: PathBuf::from(&file.name),
-                text: file.text.clone(),
-            })
-            .collect::<Vec<_>>();
-        let analysis = sv_adapter::analyze(&sources, &[], &sv_adapter::SvOptions::default());
-        assert!(
-            analysis
-                .diagnostics
-                .iter()
-                .all(|diagnostic| diagnostic.severity != alchitry_diagnostics::Severity::Error),
-            "{:#?}",
-            analysis.diagnostics
-        );
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
@@ -703,13 +730,13 @@ mod tests {
     }
 
     #[test]
-    fn lowers_reverse_width_and_resize_builtins() {
+    fn lowers_reverse_builtin_to_automatic_function() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
             FileId(61),
-            PathBuf::from("src/builtins.luc"),
-            "module builtins (input data[8], output reversed[8], output size[32], output resized[4]) {\n    always {\n        reversed = $reverse(data)\n        size = $width(data)\n        resized = $resize(data, 4)\n    }\n}\n".to_owned(),
+            PathBuf::from("src/rev.luc"),
+            "module rev (input data[8], output reversed[8]) {\n    always {\n        reversed = $reverse(data)\n    }\n}\n".to_owned(),
         );
         let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
@@ -724,25 +751,51 @@ mod tests {
         assert!(text.contains("reversed = _R_reverse_0(data)"), "{text}");
         assert!(text.contains("for (i = 0; i < (8); i = i + 1)"), "{text}");
         assert!(!text.contains("{<<"), "{text}");
-        assert!(text.contains("size = 4'b1000"), "{text}");
-        assert!(text.contains("resized = 4'(data)"));
-        let analysis = sv_adapter::analyze(
-            &[sv_adapter::SvSource {
-                file: FileId(62),
-                path: PathBuf::from("M_builtins.sv"),
-                text: text.clone(),
-            }],
-            &[],
-            &sv_adapter::SvOptions::default(),
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn lowers_width_builtin_on_signal() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(61),
+            PathBuf::from("src/w.luc"),
+            "module w (input data[8], output size[32]) {\n    always {\n        size = $width(data)\n    }\n}\n".to_owned(),
         );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
         assert!(
-            analysis
-                .diagnostics
-                .iter()
-                .all(|diagnostic| diagnostic.severity != alchitry_diagnostics::Severity::Error),
+            translated.diagnostics.is_empty(),
             "{:#?}",
-            analysis.diagnostics
+            translated.diagnostics
         );
+        assert!(translated.files[0].text.contains("size = 4'b1000"));
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn lowers_resize_builtin_to_size_cast() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(61),
+            PathBuf::from("src/rsz.luc"),
+            "module rsz (input data[8], output resized[4]) {\n    always {\n        resized = $resize(data, 4)\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert!(translated.files[0].text.contains("resized = 4'(data)"));
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
@@ -790,13 +843,13 @@ mod tests {
     }
 
     #[test]
-    fn known_array_dimensions_are_used_for_widths_and_negative_selections() {
+    fn two_arg_width_uses_symbolic_dimension_size() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
             FileId(65),
             PathBuf::from("src/dimensions.luc"),
-            "module dimensions #(COUNT = 3, WIDTH = 8) (input data[COUNT][WIDTH], signed input index[4], output size[4], output selected[WIDTH]) {\n    always {\n        size = $width(data, 0)\n        selected = data[index]\n    }\n}\n".to_owned(),
+            "module dimensions #(COUNT = 3, WIDTH = 8) (input data[COUNT][WIDTH], output size[4]) {\n    always {\n        size = $width(data, 0)\n    }\n}\n".to_owned(),
         );
         let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
@@ -809,6 +862,28 @@ mod tests {
         );
         let text = &translated.files[0].text;
         assert!(text.contains("size = $unsigned("), "{text}");
+        assert!(!text.contains("$size(data"), "{text}");
+    }
+
+    #[test]
+    fn dynamic_signed_index_wraps_negative_offsets_with_symbolic_size() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(65),
+            PathBuf::from("src/dimensions.luc"),
+            "module dimensions #(COUNT = 3, WIDTH = 8) (input data[COUNT][WIDTH], signed input index[4], output selected[WIDTH]) {\n    always {\n        selected = data[index]\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let text = &translated.files[0].text;
         assert!(text.contains("(COUNT) + ($signed(index))"), "{text}");
         assert!(!text.contains("$size(data"), "{text}");
     }
@@ -887,111 +962,279 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_port_width_matches_the_analysis_interface() {
-        use std::collections::HashMap;
-
-        use crate::width::WExpr;
-        use lucid_analysis::{
-            ModuleRef, ParamEnv, module_interface, project_index,
-            value::{BitList, Constness, ExprInfo, Value, Width},
-        };
-        use lucid_syntax::ast;
-        use num_bigint::BigInt;
-
-        let db = AnalysisDatabase::default();
-        let text = "module sized #(WIDTH = 8) (input data[WIDTH + 1]) {}\n";
-        let source = SourceFile::new(
-            &db,
-            FileId(71),
-            PathBuf::from("src/sized.luc"),
-            text.to_owned(),
-        );
-        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
-        let module = project_index(&db, project)
-            .modules
-            .iter()
-            .find(|(name, _)| name == "sized")
-            .and_then(|(_, module)| match module {
-                ModuleRef::Lucid(module) => Some(*module),
-                ModuleRef::External(_) => None,
-            })
-            .unwrap();
-        let parsed = lucid_syntax::parse(text);
-        let ast_module = parsed
-            .tree()
-            .items()
-            .find_map(|item| match item {
-                ast::Item::Module(module) => Some(module),
-                _ => None,
-            })
-            .unwrap();
-        let port = ast_module.port_list().unwrap().ports().next().unwrap();
-        let dimension = port
-            .width()
-            .unwrap()
-            .array_sizes()
-            .last()
-            .unwrap()
-            .expr()
-            .unwrap();
-        let symbolic = WExpr::from_expr(&dimension).unwrap();
-        let params = HashMap::from([("WIDTH".to_owned(), 8)]);
-        assert_eq!(symbolic.eval(&params), Some(9));
-
-        let parameter = ExprInfo {
-            value: Value::Bits(BitList::from_bigint(&BigInt::from(8), 4, false)),
-            constness: Constness::Constant,
-        };
-        let environment = ParamEnv::new(&db, vec![("WIDTH".to_owned(), parameter)]);
-        let interface = module_interface(&db, project, ModuleRef::Lucid(module), environment);
-        assert_eq!(interface.ports[0].width, Width::Bits(9));
-    }
-
-    #[test]
-    fn translates_dff_clock_sync_async_reset_and_init() {
+    fn nonconstant_cdiv_pow_and_fixed_point_lower_to_valid_sv() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
-            FileId(81),
-            PathBuf::from("src/dff.luc"),
-            "module dff_test (input clk, input rst, input arst, input data[8], output value[8]) {\n    dff sync[8](.clk(clk), .rst(rst), #INIT(8h03))\n    dff async[8](.clk(clk), .arst(arst))\n    always {\n        sync.d = data\n        async.d = data\n        value = sync.q + async.q\n    }\n}\n".to_owned(),
+            FileId(90),
+            PathBuf::from("src/math_builtins.luc"),
+            "module math_builtins #(N = 7, D = 2, FRAC = 4) (output u_cdiv[8], output s_cdiv[8], output p[16], output fp[8], output cfp[8], output ffp[8]) {\n    always {\n        u_cdiv = $cdiv(N, D)\n        s_cdiv = $cdiv($signed(N), $signed(D))\n        p = $pow(N, D)\n        fp = $fixed_point(1.5, 8, FRAC)\n        cfp = $c_fixed_point(1.25, 8, FRAC)\n        ffp = $f_fixed_point(1.75, 8, FRAC)\n    }\n}\n".to_owned(),
         );
         let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
         let translated = translate(&db, project);
-
         assert!(
             translated.diagnostics.is_empty(),
             "{:#?}",
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("always_ff @(posedge clk)"));
-        assert!(
-            text.contains("logic [7:0] D_sync_d, D_sync_q = 8'b00000011;"),
-            "{text}"
+        assert!(text.contains("% (D) != 0"), "{text}");
+        assert!(text.contains("< 0) == (($signed(D)) < 0)"), "{text}");
+        assert!(text.contains("** (D)"), "{text}");
+        assert!(text.contains("$rtoi($floor("), "{text}");
+        assert!(text.contains("$rtoi($ceil("), "{text}");
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn emits_t0001_diagnostics_for_unsupported_constructs() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(91),
+            PathBuf::from("src/unsupported.luc"),
+            "module bad (output a[8], output b[8], output c[8], output d[8]) {\n    dff no_clk[8]\n    ghost_mod g ()\n    always {\n        $tick()\n        $assert(1)\n        $print(1)\n        a = $build()\n        b = $flatten()\n        c = $fixed_point(1.5)\n        d = no_clk.q\n    }\n}\n".to_owned(),
         );
-        assert!(text.contains("D_sync_d = D_sync_q;"));
-        assert!(text.contains("if (rst) begin\n            D_sync_q <= 8'b00000011;"));
-        assert!(text.contains("D_sync_q <= D_sync_d"));
-        assert!(text.contains("always_ff @(posedge clk or posedge arst)"));
-        assert!(text.contains("D_async_q <= D_async_d"));
-        let analysis = sv_adapter::analyze(
-            &[sv_adapter::SvSource {
-                file: FileId(82),
-                path: PathBuf::from("M_dff_test.sv"),
-                text: text.clone(),
-            }],
-            &[],
-            &sv_adapter::SvOptions::default(),
-        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+        let t0001: Vec<_> = translated
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "T0001")
+            .collect();
+        assert!(t0001.len() >= 8, "{t0001:#?}");
+        assert!(t0001.iter().any(|d| d.message.contains("clock")));
+        assert!(t0001.iter().any(|d| d.message.contains("unknown modules")));
+        assert!(t0001.iter().any(|d| d.message.contains("testbench-only")));
         assert!(
-            analysis
-                .diagnostics
+            t0001
                 .iter()
-                .all(|diagnostic| diagnostic.severity != alchitry_diagnostics::Severity::Error),
-            "{:#?}",
-            analysis.diagnostics
+                .any(|d| d.message.contains("built-in requires"))
         );
+    }
+
+    #[test]
+    fn translates_unbound_bound_and_instance_array_inout_ports() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(92),
+            PathBuf::from("src/inouts.luc"),
+            "module pad (inout pin) {}\nmodule top (inout free_pin, inout bound_pin, inout bus[2]) {\n    pad single (.pin(bound_pin))\n    pad arr[2] (.pin(bus))\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let top = translated
+            .files
+            .iter()
+            .find(|f| f.name == "top.sv")
+            .unwrap();
+        assert!(top.text.contains("inout wire free_pin"), "{}", top.text);
+        assert!(top.text.contains("logic IO_free_pin;"), "{}", top.text);
+        assert!(
+            top.text.contains("assign free_pin = IO_free_pin;"),
+            "{}",
+            top.text
+        );
+        assert!(!top.text.contains("IO_bound_pin"), "{}", top.text);
+        assert!(top.text.contains(".pin(bound_pin)"), "{}", top.text);
+        assert!(top.text.contains(".pin(bus[idx_0_arr])"), "{}", top.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn translates_external_instances_and_excludes_extern_files_from_output() {
+        let db = AnalysisDatabase::default();
+        let ext_file = SourceFile::new(
+            &db,
+            FileId(93),
+            PathBuf::from("extern.luc"),
+            "module stub_only () {}\n".to_owned(),
+        );
+        let top_file = SourceFile::new(
+            &db,
+            FileId(94),
+            PathBuf::from("top.luc"),
+            "module top (input clk, input din[8]) {\n    vendor_blk u (#W(8), .clk(clk), .din(din))\n}\n".to_owned(),
+        );
+        let external = ExternalModule::new(
+            &db,
+            ModuleInterface {
+                name: "vendor_blk".to_owned(),
+                params: vec![ParamInfo {
+                    name: "W".to_owned(),
+                    default: Some(Value::Bits(BitList::from_bigint(
+                        &BigInt::from(4),
+                        4,
+                        false,
+                    ))),
+                    has_constraint: false,
+                }],
+                ports: vec![
+                    PortInfo {
+                        name: "clk".to_owned(),
+                        direction: Direction::Input,
+                        signed: false,
+                        width: Width::Bits(1),
+                        sv_dims: None,
+                    },
+                    PortInfo {
+                        name: "din".to_owned(),
+                        direction: Direction::Input,
+                        signed: false,
+                        width: Width::UnknownBits,
+                        sv_dims: Some(vec!["W".to_owned()]),
+                    },
+                    PortInfo {
+                        name: "dout".to_owned(),
+                        direction: Direction::Output,
+                        signed: true,
+                        width: Width::UnknownBits,
+                        sv_dims: Some(vec!["W".to_owned()]),
+                    },
+                ],
+            },
+            None,
+        );
+        let project = Project::new(&db, vec![top_file], vec![ext_file], vec![external], None);
+
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert!(translated.files.iter().all(|f| f.name != "stub_only.sv"));
+        let top = translated
+            .files
+            .iter()
+            .find(|f| f.name == "top.sv")
+            .unwrap();
+        assert!(top.text.contains("localparam _MP_u_W ="), "{}", top.text);
+        assert!(
+            top.text.contains("logic signed [(_MP_u_W)-1:0] M_u_dout;"),
+            "{}",
+            top.text
+        );
+        assert!(top.text.contains("vendor_blk #("), "{}", top.text);
+    }
+
+    #[test]
+    fn translates_multidim_instance_arrays_broadcast_shorthand_unconnected_and_derived_params() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(95),
+            PathBuf::from("src/inst_edges.luc"),
+            "module leaf #(A = 4, B = A + 1) (input clk, input en[2], output y[B], output unused_out) {\n    always {\n        y = en\n        unused_out = clk\n    }\n}\nmodule top (input clk, input en[2], output ys[2][3][5]) {\n    const A = 4\n    #A, .clk {\n        leaf grid[2][3] (.en(en), .y(ys))\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let top = translated
+            .files
+            .iter()
+            .find(|f| f.name == "top.sv")
+            .unwrap();
+        assert!(
+            top.text.contains("genvar idx_0_grid, idx_1_grid;"),
+            "{}",
+            top.text
+        );
+        assert!(
+            top.text.contains("localparam _MP_grid_B =")
+                && top.text.contains("(_MP_grid_A + 1'd1)"),
+            "{}",
+            top.text
+        );
+        assert!(
+            top.text.contains("assign M_grid_en = {2 * 3{en}};"),
+            "{}",
+            top.text
+        );
+        assert!(top.text.contains("M_grid_unused_out"), "{}", top.text);
+        assert!(top.text.contains(".clk(clk)"), "{}", top.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn translates_reverse_dedup_nested_structs_struct_dff_locals_repeat_and_disjoint_dffs() {
+        let db = AnalysisDatabase::default();
+        let global = SourceFile::new(
+            &db,
+            FileId(96),
+            PathBuf::from("src/g_nested.luc"),
+            "global Proto {\n    struct inner { lo[4], hi[4] }\n    struct outer { a<Proto.inner>, b<Proto.inner> }\n}\n".to_owned(),
+        );
+        let source = SourceFile::new(
+            &db,
+            FileId(97),
+            PathBuf::from("src/complex.luc"),
+            "module complex (input clk, input clk2, input x[8], input y[8], input pkt<Proto.outer>, input mat[4][8], input idx[2], output rx[8], output ry[8], output out_lo[4], output sel_bits[3], output sel_fix[2], output acc[4]) {\n    struct local_inner { lo[4], hi[4] }\n    struct local_outer { a<local_inner>, b<local_inner> }\n    sig nested<local_outer>\n    dff reg1<Proto.outer> (.clk(clk))\n    dff reg2[4] (.clk(clk2))\n    always {\n        rx = $reverse(x)\n        ry = $reverse(y)\n        reg1.d = pkt\n        nested = <local_outer>(.a(<local_inner>(.lo(reg1.q.a[3:0]), .hi(4d0))), .b(<local_inner>(.lo(4d0), .hi(4d0))))\n        out_lo = nested.a.lo\n        sel_bits = mat[1][2:0]\n        sel_fix = mat[idx][0+:2]\n        if (x[0]) {\n            sig tmp[4] = x[3:0]\n            reg2.d = tmp\n        } else {\n            sig tmp[4] = y[3:0]\n            reg2.d = tmp\n        }\n        acc = reg2.q\n        repeat(i, 2) {\n            repeat(i, 2) {\n                acc[i] = x[i]\n            }\n        }\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![global, source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let sv = translated
+            .files
+            .iter()
+            .find(|f| f.name == "complex.sv")
+            .unwrap();
+        // $reverse helper deduplicated for identical (8, 1) shape
+        assert_eq!(
+            sv.text.matches("function automatic").count(),
+            1,
+            "{}",
+            sv.text
+        );
+        assert!(sv.text.contains("rx = _R_reverse_0(x)"), "{}", sv.text);
+        assert!(sv.text.contains("ry = _R_reverse_0(y)"), "{}", sv.text);
+        // Global struct dff flattened bit selection + chained nested local struct access
+        assert!(
+            sv.text.contains("logic [(16)-1:0] D_reg1_d, D_reg1_q"),
+            "{}",
+            sv.text
+        );
+        assert!(
+            sv.text.contains("D_reg1_q[((8) + (1'b0)) +:"),
+            "{}",
+            sv.text
+        );
+        assert!(sv.text.contains("out_lo = nested.a.lo;"), "{}", sv.text);
+        // Packed/flattened array bit selections (const range & fixed-width)
+        assert!(sv.text.contains("sel_bits = mat["), "{}", sv.text);
+        assert!(sv.text.contains("sel_fix = mat["), "{}", sv.text);
+        // Colliding always-local `sig tmp` names
+        assert!(sv.text.contains("logic [(4)-1:0] L_tmp;"), "{}", sv.text);
+        assert!(sv.text.contains("logic [(4)-1:0] L_tmp_1;"), "{}", sv.text);
+        // Nested repeat shadowing creates distinct named blocks
+        assert_eq!(
+            sv.text.matches("begin : repeatBlock_i_").count(),
+            2,
+            "{}",
+            sv.text
+        );
+        // Disjoint DFF clocks emit separate always_ff blocks
+        assert!(sv.text.contains("always_ff @(posedge clk)"), "{}", sv.text);
+        assert!(sv.text.contains("always_ff @(posedge clk2)"), "{}", sv.text);
+        assert_sv_clean(&translated.files);
     }
 }

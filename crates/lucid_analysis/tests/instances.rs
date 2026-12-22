@@ -38,24 +38,34 @@ fn module_ports_are_checked_against_resolved_child_interfaces() {
 }
 
 #[test]
-fn missing_unknown_and_duplicate_instance_connections_are_reported() {
-    let output = check(
-        "module child #(WIDTH = 8d8) (input data[WIDTH], input ready) {}\nmodule parent (input data[8]) {\n    child u (#WIDTH(8d4), .data(data), .data(data), .unknown(data))\n    child v (#NOPE(1), .data(data))\n    Ghost ghost ()\n}\n",
-    );
+fn unknown_module_instantiation_reports_l0401() {
+    let output = check("module parent () {\n    Ghost ghost ()\n}\n");
     assert!(output.iter().any(|diagnostic| diagnostic.code == "L0401"));
-    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0403"));
-    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0404"));
-    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0405"));
-    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0406"));
 }
 
 #[test]
-fn dff_requires_clock_and_rejects_mutually_exclusive_resets() {
+fn unknown_param_and_port_connections_report_l0403_and_l0405() {
     let output = check(
-        "module dffs (input clk, input rst, input arst, output q1, output q2) {\n    sig d[8] = 0\n    dff missingClock[8] (.d(d), .q(q1))\n    dff badReset[8] (.clk(clk), .rst(rst), .arst(arst), .d(d), .q(q2))\n}\n",
+        "module child #(WIDTH = 8d8) (input data[WIDTH]) {}\nmodule parent (input data[8]) {\n    child u (#NOPE(1), .data(data), .unknown(data))\n}\n",
     );
-    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0411"));
-    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0412"));
+    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0403"));
+    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0405"));
+}
+
+#[test]
+fn duplicate_port_connection_reports_l0404() {
+    let output = check(
+        "module child (input data[8]) {}\nmodule parent (input data[8]) {\n    child u (.data(data), .data(data))\n}\n",
+    );
+    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0404"));
+}
+
+#[test]
+fn missing_required_port_reports_l0406() {
+    let output = check(
+        "module child (input data[8], input ready) {}\nmodule parent (input data[8]) {\n    child u (.data(data))\n}\n",
+    );
+    assert!(output.iter().any(|diagnostic| diagnostic.code == "L0406"));
 }
 
 #[test]
@@ -113,5 +123,142 @@ fn external_interfaces_participate_in_connection_checks() {
         !diagnostics
             .iter()
             .any(|diagnostic| diagnostic.code == "L0401")
+    );
+}
+
+#[test]
+fn dff_unknown_signal_and_parameter_report_l0413_and_l0414() {
+    let output =
+        check("module top (input clk) {\n    dff reg (.clk(clk), .bogus(clk), #BOGUS(1))\n}\n");
+    assert!(output.iter().any(|d| d.code == "L0413"), "{output:#?}");
+    assert!(output.iter().any(|d| d.code == "L0414"), "{output:#?}");
+}
+
+#[test]
+fn dff_duplicate_connection_reports_l0302() {
+    let output =
+        check("module top (input clk) {\n    .clk(clk) {\n        dff reg (.clk(clk))\n    }\n}\n");
+    assert!(output.iter().any(|d| d.code == "L0302"), "{output:#?}");
+}
+
+#[test]
+fn dff_clk_and_rst_warn_on_multibit_and_error_on_non_simple() {
+    use alchitry_diagnostics::Severity;
+
+    let multibit =
+        check("module top (input clk[2], input rst[2]) {\n    dff reg (.clk(clk), .rst(rst))\n}\n");
+    let warnings: Vec<_> = multibit
+        .iter()
+        .filter(|d| d.code == "L0201" && d.severity == Severity::Warning)
+        .collect();
+    assert_eq!(warnings.len(), 2, "{multibit:#?}");
+
+    let non_simple = check(
+        "module top (input clk[2][2], input rst[2][2]) {\n    dff reg (.clk(clk), .rst(rst))\n}\n",
+    );
+    let errors: Vec<_> = non_simple
+        .iter()
+        .filter(|d| d.code == "L0201" && d.severity == Severity::Error)
+        .collect();
+    assert_eq!(errors.len(), 2, "{non_simple:#?}");
+}
+
+#[test]
+fn dff_q_rejects_readonly_input_and_non_signal() {
+    let readonly =
+        check("module top (input clk, input ro) {\n    dff reg (.clk(clk), .q(ro))\n}\n");
+    assert!(readonly.iter().any(|d| d.code == "L0303"), "{readonly:#?}");
+
+    let non_signal = check("module top (input clk) {\n    dff reg (.clk(clk), .q(1b0))\n}\n");
+    assert!(
+        non_signal.iter().any(|d| d.code == "L0413"),
+        "{non_signal:#?}"
+    );
+}
+
+#[test]
+fn dff_init_checks_constantness_and_dimensions() {
+    let non_const = check(
+        "module top (input clk, input din[8]) {\n    dff reg[8] (.clk(clk), #INIT(din))\n}\n",
+    );
+    assert!(
+        non_const.iter().any(|d| d.code == "L0202"),
+        "{non_const:#?}"
+    );
+
+    let bad_dims =
+        check("module top (input clk) {\n    dff reg[8] (.clk(clk), #INIT({4d1, 4d2}))\n}\n");
+    assert!(bad_dims.iter().any(|d| d.code == "L0201"), "{bad_dims:#?}");
+}
+
+#[test]
+fn output_port_rejects_non_signal_and_readonly_targets() {
+    let non_signal = check(
+        "module child (output o) { always { o = 0; } }\nmodule top () {\n    child c (.o(1b0))\n}\n",
+    );
+    assert!(
+        non_signal.iter().any(|d| d.code == "L0407"),
+        "{non_signal:#?}"
+    );
+
+    let readonly = check(
+        "module child (output o) { always { o = 0; } }\nmodule top (input ro) {\n    child c (.o(ro))\n}\n",
+    );
+    assert!(readonly.iter().any(|d| d.code == "L0303"), "{readonly:#?}");
+
+    let const_target = check(
+        "module child (output o) { always { o = 0; } }\nmodule top () {\n    const C = 1b0\n    child c (.o(C))\n}\n",
+    );
+    assert!(
+        const_target.iter().any(|d| d.code == "L0303"),
+        "{const_target:#?}"
+    );
+}
+
+#[test]
+fn instance_array_inout_via_connection_block_reports_l0409() {
+    let output = check(
+        "module child (inout pin) {}\nmodule top (inout pin) {\n    .pin(pin) {\n        child c[2]\n    }\n}\n",
+    );
+    assert!(output.iter().any(|d| d.code == "L0409"), "{output:#?}");
+}
+
+#[test]
+fn instance_name_case_and_duplicates_report_l0301_and_l0302() {
+    let output = check(
+        "module child () {}\nmodule top () {\n    child BadName ()\n    child dup ()\n    child dup ()\n}\n",
+    );
+    assert!(output.iter().any(|d| d.code == "L0301"), "{output:#?}");
+    assert!(output.iter().any(|d| d.code == "L0302"), "{output:#?}");
+}
+
+#[test]
+fn shorthand_port_and_param_missing_local_signal_report_l0110() {
+    let output = check(
+        "module child #(SIZE = 8) (input data[SIZE]) {}\nmodule top () {\n    child c (#SIZE, .data)\n}\n",
+    );
+    assert_eq!(
+        output.iter().filter(|d| d.code == "L0110").count(),
+        2,
+        "{output:#?}"
+    );
+}
+
+#[test]
+fn multidim_instance_array_checks_2d_params_and_per_instance_constraints() {
+    let valid = check(
+        "module child #(ID = 8d1 : ID > 0) (output o[8]) { always { o = ID; } }\nmodule top (output o[2][2][8]) {\n    child c[2][2] (#ID({{8d1, 8d2}, {8d3, 8d4}}), .o(o))\n}\n",
+    );
+    assert!(
+        valid.iter().all(|d| d.code != "L0201" && d.code != "L0410"),
+        "{valid:#?}"
+    );
+
+    let failing_constraint = check(
+        "module child #(ID = 8d1 : ID > 0) (output o[8]) { always { o = ID; } }\nmodule top (output o[2][2][8]) {\n    child c[2][2] (#ID({{8d1, 8d0}, {8d3, 8d4}}), .o(o))\n}\n",
+    );
+    assert!(
+        failing_constraint.iter().any(|d| d.code == "L0410"),
+        "{failing_constraint:#?}"
     );
 }

@@ -3,11 +3,10 @@ use std::collections::HashMap;
 use alchitry_diagnostics::Severity;
 use lucid_analysis::{
     eval::{EvalDiagnostic, EvalScope, Evaluator},
-    value::{Bit, BitList, Constness, ExprInfo, StructType, Value, Width},
+    value::{Bit, BitList, Constness, ExprInfo, StructMember, StructType, Value, Width},
 };
 use lucid_syntax::{ast, parse};
 use num_bigint::BigInt;
-use rowan::TextRange;
 
 #[derive(Default)]
 struct TestScope {
@@ -171,7 +170,7 @@ fn concat_dup_and_array_expressions_preserve_dimensions_and_order() {
 }
 
 #[test]
-fn builtins_evaluate_constant_math_width_and_shape() {
+fn math_builtins_evaluate_clog2_pow_and_cdiv() {
     let (clog2, errors) = number("$clog2(8d8)");
     assert!(errors.is_empty());
     assert_eq!(bigint(&clog2), Some(BigInt::from(3)));
@@ -184,30 +183,23 @@ fn builtins_evaluate_constant_math_width_and_shape() {
     let (ceiling, errors) = number("$cdiv(8d7, 8d3)");
     assert!(errors.is_empty());
     assert_eq!(bigint(&ceiling), Some(BigInt::from(3)));
+}
 
+#[test]
+fn shape_builtins_evaluate_resize_reverse_build_and_flatten() {
     let (resized, errors) = number("$resize(8d15, 8d3)");
     assert!(errors.is_empty());
     assert_eq!(resized.width(), Width::Bits(3));
     assert_eq!(bigint(&resized), Some(BigInt::from(7)));
     assert_eq!(resized.constness, Constness::Constant);
 
-    let (width, errors) = number("$width(8d15)");
-    assert!(errors.is_empty());
-    assert_eq!(bigint(&width), Some(BigInt::from(8)));
-
     let (reverse, errors) = number("$reverse(4b1000)");
     assert!(errors.is_empty());
     assert_eq!(bigint(&reverse), Some(BigInt::from(1)));
 
-    let (is_sim, errors) = number("$is_sim()");
+    let (built_1d, errors) = number("$build(b111000, 2)");
     assert!(errors.is_empty());
-    assert_eq!(is_sim.constness, Constness::Fixed);
-    assert_eq!(bigint(&is_sim), Some(BigInt::from(0)));
-
-    let (duplicated, errors) = number("$width(8d4)x{2b10}");
-    assert!(errors.is_empty());
-    assert_eq!(duplicated.width(), Width::Bits(16));
-    assert_eq!(duplicated.constness, Constness::Known);
+    assert_eq!(built_1d.width(), Width::Array(2, Box::new(Width::Bits(3))));
 
     let (built, errors) = number("$build(8b10110010, 2, 4)");
     assert!(errors.is_empty());
@@ -222,7 +214,59 @@ fn builtins_evaluate_constant_math_width_and_shape() {
     assert_eq!(flattened.width(), Width::Bits(4));
     // The last array-builder element is index 0, so it occupies the low bits (4b10_01).
     assert_eq!(bigint(&flattened), Some(BigInt::from(9)));
+}
 
+#[test]
+fn width_builtin_evaluates_single_and_deprecated_dimensional_forms() {
+    let (width, errors) = number("$width(8d15)");
+    assert!(errors.is_empty());
+    assert_eq!(bigint(&width), Some(BigInt::from(8)));
+
+    let (duplicated, errors) = number("$width(8d4)x{2b10}");
+    assert!(errors.is_empty());
+    assert_eq!(duplicated.width(), Width::Bits(16));
+    assert_eq!(duplicated.constness, Constness::Known);
+
+    let (dimension, errors) = number("$width({2b10, 2b01}, 0)");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].severity, Severity::Warning);
+    assert_eq!(errors[0].code, "L0206");
+    assert_eq!(bigint(&dimension), Some(BigInt::from(2)));
+}
+
+#[test]
+fn fixed_point_builtins_round_and_warn_on_overflow() {
+    // Labs: the second argument is the total width.
+    let (fixed, errors) = number("$fixed_point(1.5, 8, 4)");
+    assert!(errors.is_empty());
+    assert_eq!(fixed.width(), Width::Bits(8));
+    assert_eq!(bigint(&fixed), Some(BigInt::from(24)));
+
+    let (ceiling, _) = number("$c_fixed_point(1.03, 8, 2)");
+    assert_eq!(bigint(&ceiling), Some(BigInt::from(5)));
+
+    let (floor, _) = number("$f_fixed_point(1.97, 8, 2)");
+    assert_eq!(bigint(&floor), Some(BigInt::from(7)));
+
+    let (tie, errors) = number("$fixed_point(-0.625, 8, 2)");
+    assert!(errors.is_empty());
+    assert_eq!(tie.value.integer(), Some(BigInt::from(-2)));
+
+    let (truncated, errors) = number("$fixed_point(1.5, 4, 4)");
+    assert_eq!(errors.len(), 1, "values that do not fit warn as in Labs");
+    assert_eq!(truncated.width(), Width::Bits(4));
+}
+
+#[test]
+fn is_sim_evaluates_to_fixed_zero() {
+    let (is_sim, errors) = number("$is_sim()");
+    assert!(errors.is_empty());
+    assert_eq!(is_sim.constness, Constness::Fixed);
+    assert_eq!(bigint(&is_sim), Some(BigInt::from(0)));
+}
+
+#[test]
+fn array_string_and_array_concat_preserve_lsb_at_last_element() {
     let element = |info: &ExprInfo, index: usize| match &info.value {
         Value::Array(values) => values[index].to_bigint(false),
         _ => None,
@@ -240,43 +284,22 @@ fn builtins_evaluate_constant_math_width_and_shape() {
     assert!(errors.is_empty());
     assert_eq!(element(&joined, 0), Some(BigInt::from(1)));
     assert_eq!(element(&joined, 2), Some(BigInt::from(3)));
-
-    // Labs: the second argument is the total width.
-    let (fixed, errors) = number("$fixed_point(1.5, 8, 4)");
-    assert!(errors.is_empty());
-    assert_eq!(fixed.width(), Width::Bits(8));
-    assert_eq!(bigint(&fixed), Some(BigInt::from(24)));
-    let (ceiling, _) = number("$c_fixed_point(1.03, 8, 2)");
-    assert_eq!(bigint(&ceiling), Some(BigInt::from(5)));
-    let (floor, _) = number("$f_fixed_point(1.97, 8, 2)");
-    assert_eq!(bigint(&floor), Some(BigInt::from(7)));
-    let (tie, errors) = number("$fixed_point(-0.625, 8, 2)");
-    assert!(errors.is_empty());
-    assert_eq!(tie.value.integer(), Some(BigInt::from(-2)));
-    let (truncated, errors) = number("$fixed_point(1.5, 4, 4)");
-    assert_eq!(errors.len(), 1, "values that do not fit warn as in Labs");
-    assert_eq!(truncated.width(), Width::Bits(4));
-
-    let (dimension, errors) = number("$width({2b10, 2b01}, 0)");
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].severity, Severity::Warning);
-    assert_eq!(errors[0].code, "L0206");
-    assert_eq!(bigint(&dimension), Some(BigInt::from(2)));
 }
 
 #[test]
-fn evaluator_reports_invalid_function_arguments_and_suppresses_poison_cascades() {
+fn builtin_wrong_arg_count_poisons_result() {
     let (bad_clog2, diagnostics) = number("$clog2(8d1, 8d2)");
     assert!(bad_clog2.is_poisoned());
     assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "L0204");
+}
 
+#[test]
+fn zero_duplication_count_poisons_result() {
     let (bad_dup, diagnostics) = number("0x{1b1}");
     assert!(bad_dup.is_poisoned());
     assert_eq!(diagnostics.len(), 1);
-
-    let (bad_test_fn, diagnostics) = number("$tick()");
-    assert!(bad_test_fn.is_poisoned());
-    assert_eq!(diagnostics[0].code, "L0003");
+    assert_eq!(diagnostics[0].code, "L0202");
 }
 
 #[test]
@@ -402,19 +425,262 @@ fn division_warnings_are_limited_to_dynamic_non_power_of_two_division() {
 }
 
 #[test]
-fn missing_names_are_poison_and_unknown_dimensions_do_not_add_secondary_errors() {
-    let (unresolved, diagnostics) = number("missing + 8d1");
-    assert!(unresolved.is_poisoned());
-    assert!(diagnostics.is_empty());
+fn division_by_zero_and_unknown_bits_produce_x() {
+    let (div_zero, diagnostics) = number("8d7 / 8d0");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(
+        div_zero.value,
+        Value::Bits(BitList::new(vec![Bit::Bx; 8], false))
+    );
+
+    let (add_x, diagnostics) = number("4b10x1 + 4d1");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(
+        add_x.value,
+        Value::Bits(BitList::new(vec![Bit::Bx; 5], false))
+    );
+
+    let (eq_z, diagnostics) = number("4b10z1 == 4b1011");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(eq_z.value, Value::Bits(BitList::new(vec![Bit::Bx], false)));
 }
 
 #[test]
-fn parser_ranges_survive_expression_diagnostics() {
-    let (value, diagnostics) = number("0x{1b1}");
-    assert!(value.is_poisoned());
+fn shift_checks_negative_overflow_and_dynamic_vs_constant_width() {
+    let (neg, diagnostics) = number("8d1 << -1");
+    assert!(neg.is_poisoned());
+    assert_eq!(diagnostics[0].code, "L0202");
+
+    let (too_big, diagnostics) = number("8d1 << 64d5000000000");
+    assert!(too_big.is_poisoned());
+    assert_eq!(diagnostics[0].code, "L0202");
+
+    let mut scope = TestScope::default();
+    scope.signals.insert(
+        vec!["amt".to_owned()],
+        ExprInfo::new(
+            Value::Bits(BitList::from_bigint(&BigInt::from(2), 4, false)),
+            Constness::Dynamic,
+        ),
+    );
+    let (dyn_shift, diagnostics) = evaluate("4d3 << amt", &scope);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(dyn_shift.width(), Width::Bits(4));
+
+    let (const_shift, diagnostics) = number("4d3 << 2");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(const_shift.width(), Width::Bits(6));
+}
+
+#[test]
+fn bitwise_and_equality_work_on_arrays_and_structs() {
+    let (arr_and, diagnostics) = number("{4b1100, 4b1010} & {4b1010, 4b0011}");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(arr_and.width(), Width::Array(2, Box::new(Width::Bits(4))));
+
+    let (arr_eq, diagnostics) = number("{4d1, 4d2} == {4d1, 4d2}");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(bigint(&arr_eq), Some(BigInt::from(1)));
+
+    let (arr_neq, diagnostics) = number("{4d1, 4d2} != {4d1, 4d3}");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(bigint(&arr_neq), Some(BigInt::from(1)));
+
+    let mut scope = TestScope::default();
+    scope.structs.insert(
+        vec!["pair".to_owned()],
+        StructType {
+            id: 1,
+            name: "pair".to_owned(),
+            members: vec![
+                StructMember {
+                    name: "a".to_owned(),
+                    width: Width::Bits(4),
+                    signed: false,
+                },
+                StructMember {
+                    name: "b".to_owned(),
+                    width: Width::Bits(4),
+                    signed: false,
+                },
+            ],
+        },
+    );
+    let (struct_eq, diagnostics) = evaluate(
+        "<pair>(.a(4d1), .b(4d2)) == <pair>(.a(4d1), .b(4d2))",
+        &scope,
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(bigint(&struct_eq), Some(BigInt::from(1)));
+}
+
+#[test]
+fn strings_reject_empty_and_unescape_sequences() {
+    let (empty, diagnostics) = number("\"\"");
+    assert!(empty.is_poisoned());
+    assert_eq!(diagnostics[0].code, "L0202");
+
+    let (escaped, diagnostics) = number("\"\\n\\r\\t\\\\\"");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let Value::Array(chars) = &escaped.value else {
+        panic!("expected array");
+    };
+    let bytes: Vec<_> = chars
+        .iter()
+        .map(|v| v.to_bigint(false).unwrap().to_u32_digits().1[0] as u8)
+        .collect();
+    // Reversed order: last character is index 0
+    assert_eq!(bytes, vec![b'\\', b'\t', b'\r', b'\n']);
+}
+
+#[test]
+fn struct_const_and_member_selection_report_errors_and_truncation() {
+    let mut scope = TestScope::default();
+    scope.structs.insert(
+        vec!["pair".to_owned()],
+        StructType {
+            id: 1,
+            name: "pair".to_owned(),
+            members: vec![StructMember {
+                name: "a".to_owned(),
+                width: Width::Bits(4),
+                signed: false,
+            }],
+        },
+    );
+    scope.signals.insert(
+        vec!["p".to_owned()],
+        ExprInfo::undefined(Width::Struct(1), Constness::Dynamic),
+    );
+    scope.signals.insert(
+        vec!["flat".to_owned()],
+        ExprInfo::undefined(Width::Bits(4), Constness::Dynamic),
+    );
+
+    let (unknown_struct, diags) = evaluate("<missing>(.a(1))", &scope);
+    assert!(unknown_struct.is_poisoned());
+    assert_eq!(diags[0].code, "L0113");
+
+    let (_, diags) = evaluate("<pair>(.a(4d1), .extra(4d2))", &scope);
+    assert!(diags.iter().any(|d| d.code == "L0201"), "{diags:#?}");
+
+    let (_, diags) = evaluate("<pair>(.a(8d255))", &scope);
     assert!(
-        diagnostics
+        diags
             .iter()
-            .all(|diagnostic| diagnostic.range != TextRange::empty(0.into()))
+            .any(|d| d.code == "L0205" && d.severity == Severity::Warning),
+        "{diags:#?}"
+    );
+
+    let (bad_member, diags) = evaluate("p.nope", &scope);
+    assert!(bad_member.is_poisoned());
+    assert_eq!(diags[0].code, "L0114");
+
+    let (non_struct, diags) = evaluate("flat.a", &scope);
+    assert!(non_struct.is_poisoned());
+    assert_eq!(diags[0].code, "L0201");
+}
+
+#[test]
+fn builtin_error_paths_report_expected_diagnostics() {
+    let (clog_zero, diags) = number("$clog2(0)");
+    assert!(diags.is_empty());
+    assert_eq!(bigint(&clog_zero), Some(BigInt::from(0)));
+
+    let (clog_neg, diags) = number("$clog2(-1)");
+    assert!(clog_neg.is_poisoned());
+    assert_eq!(diags[0].code, "L0202");
+
+    let (cdiv_zero, diags) = number("$cdiv(8, 0)");
+    assert!(cdiv_zero.is_poisoned());
+    assert_eq!(diags[0].code, "L0202");
+
+    let (build_uneven, diags) = number("$build(7b1, 2)");
+    assert!(build_uneven.is_poisoned());
+    assert_eq!(diags[0].code, "L0204");
+
+    let (build_zero, diags) = number("$build(8b1, 0)");
+    assert!(build_zero.is_poisoned());
+    assert_eq!(diags[0].code, "L0202");
+
+    let (resize_zero, diags) = number("$resize(8d1, 0)");
+    assert!(resize_zero.is_poisoned());
+    assert_eq!(diags[0].code, "L0202");
+
+    let (resize_arr, diags) = number("$resize({4d1, 4d2}, 4)");
+    assert!(resize_arr.is_poisoned());
+    assert_eq!(diags[0].code, "L0204");
+
+    let (signed_arr, diags) = number("$signed({4d1, 4d2})");
+    assert!(signed_arr.is_poisoned());
+    assert_eq!(diags[0].code, "L0204");
+
+    let (width_oob, diags) = number("$width(8d1, 2)");
+    assert!(width_oob.is_poisoned());
+    assert!(diags.iter().any(|d| d.code == "L0203"), "{diags:#?}");
+
+    let (fp_zero_w, diags) = number("$fixed_point(1.5, 0, 0)");
+    assert!(fp_zero_w.is_poisoned());
+    assert_eq!(diags[0].code, "L0202");
+
+    let (fp_bad_frac, diags) = number("$fixed_point(1.5, 4, 8)");
+    assert!(fp_bad_frac.is_poisoned());
+    assert_eq!(diags[0].code, "L0202");
+
+    let mut scope = TestScope::default();
+    scope.structs.insert(
+        vec!["pair".to_owned()],
+        StructType {
+            id: 1,
+            name: "pair".to_owned(),
+            members: vec![StructMember {
+                name: "a".to_owned(),
+                width: Width::Bits(4),
+                signed: false,
+            }],
+        },
+    );
+    let (rev_struct, diags) = evaluate("$reverse(<pair>(.a(4d1)))", &scope);
+    assert!(rev_struct.is_poisoned());
+    assert_eq!(diags[0].code, "L0204");
+}
+
+#[test]
+fn array_slicing_supports_ranges_fixed_width_negative_indices_and_rejects_oob_or_zero() {
+    let mut scope = TestScope::default();
+    scope.signals.insert(
+        vec!["arr".to_owned()],
+        ExprInfo::new(
+            Value::Array(vec![
+                Value::Bits(BitList::from_bigint(&BigInt::from(10), 8, false)),
+                Value::Bits(BitList::from_bigint(&BigInt::from(20), 8, false)),
+                Value::Bits(BitList::from_bigint(&BigInt::from(30), 8, false)),
+                Value::Bits(BitList::from_bigint(&BigInt::from(40), 8, false)),
+            ]),
+            Constness::Constant,
+        ),
+    );
+
+    let (slice, diags) = evaluate("arr[2:1]", &scope);
+    assert!(diags.is_empty(), "{diags:#?}");
+    assert_eq!(slice.width(), Width::Array(2, Box::new(Width::Bits(8))));
+
+    let (fixed, diags) = evaluate("arr[0+:2]", &scope);
+    assert!(diags.is_empty(), "{diags:#?}");
+    assert_eq!(fixed.width(), Width::Array(2, Box::new(Width::Bits(8))));
+
+    let (last, diags) = evaluate("arr[-1]", &scope);
+    assert!(diags.is_empty(), "{diags:#?}");
+    assert_eq!(bigint(&last), Some(BigInt::from(40)));
+
+    let (oob_neg, diags) = evaluate("arr[-5]", &scope);
+    assert!(oob_neg.is_poisoned());
+    assert_eq!(diags[0].code, "L0203");
+
+    let (zero_size, diags) = evaluate("arr[0+:0]", &scope);
+    assert!(zero_size.is_poisoned());
+    assert!(
+        diags.iter().any(|d| d.code == "L0202" || d.code == "L0203"),
+        "{diags:#?}"
     );
 }

@@ -398,4 +398,64 @@ mod tests {
         field.set_radix(Radix::Decimal);
         assert_eq!(field.text, "13.0");
     }
+
+    #[test]
+    fn parse_and_format_handle_integer_boundaries_and_overflow() {
+        assert_eq!(
+            parse_value(&i32::MIN.to_string(), 0, Radix::Decimal, true),
+            Some(i32::MIN)
+        );
+        assert_eq!(
+            parse_value(&i32::MAX.to_string(), 0, Radix::Decimal, true),
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            parse_value(&u32::MAX.to_string(), 0, Radix::Decimal, false),
+            Some(-1)
+        );
+        assert_eq!(parse_value("2147483648", 0, Radix::Decimal, true), None);
+        assert_eq!(parse_value("-2147483649", 0, Radix::Decimal, true), None);
+        assert_eq!(parse_value("4294967296", 0, Radix::Decimal, false), None);
+
+        // Fixed-point overflow and malformed inputs.
+        assert_eq!(parse_value("1.2.3", 4, Radix::Decimal, false), None);
+        assert_eq!(parse_value(".", 4, Radix::Decimal, false), None);
+        assert_eq!(parse_value("1.2G", 4, Radix::Hex, false), None);
+        assert_eq!(parse_value("999999999.0", 4, Radix::Decimal, true), None);
+        assert_eq!(parse_value("", 4, Radix::Decimal, true), None);
+    }
+
+    #[test]
+    fn fractional_bits_clamps_and_invalid_state_recovers_on_mode_changes() {
+        let mut field = NumberFieldState::new(1, 99, true, Radix::Decimal);
+        assert_eq!(field.fractional_bits, super::MAX_FRACTIONAL_BITS);
+        field.set_fractional_bits(128);
+        assert_eq!(field.fractional_bits, super::MAX_FRACTIONAL_BITS);
+
+        // Typing hex while in Decimal marks invalid; switching radix to Hex re-parses and recovers.
+        let mut state = NumberFieldState::new(0, 0, false, Radix::Decimal);
+        state.set_text("ff".to_owned());
+        assert!(!state.valid);
+        assert_eq!(state.text, "FF");
+
+        state.set_radix(Radix::Hex);
+        assert!(state.valid);
+        assert_eq!(state.value, 0xFF);
+
+        // Typing a negative value while unsigned marks invalid; toggling signed recovers.
+        state.set_radix(Radix::Decimal);
+        state.set_text("-10".to_owned());
+        assert!(!state.valid);
+        state.set_signed(true);
+        assert!(state.valid);
+        assert_eq!(state.value, -10);
+
+        // Invalid fixed-point text recovers when fractional bits allow it.
+        state.set_text("1.5".to_owned());
+        assert!(!state.valid);
+        state.set_fractional_bits(2);
+        assert!(state.valid);
+        assert_eq!(state.value, 6);
+        assert_eq!(state.text, "1.5");
+    }
 }

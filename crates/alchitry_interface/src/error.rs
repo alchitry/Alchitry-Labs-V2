@@ -251,3 +251,56 @@ pub enum InterfaceError {
     #[error("Invalid Base64 EEPROM image: {0}")]
     Base64(#[from] base64::DecodeError),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{D2xxStatus, D3xxStatus, InterfaceError};
+
+    #[test]
+    fn d2xx_status_from_code_format_code_and_display_cover_all_variants() {
+        for code in 0..=19 {
+            let status = D2xxStatus::from_code(code).expect("valid D2XX status code");
+            assert_eq!(status as u32, code);
+            assert!(status.to_string().starts_with("FT_"));
+            assert_eq!(D2xxStatus::format_code(code), status.to_string());
+        }
+        assert_eq!(D2xxStatus::from_code(20), None);
+        assert_eq!(D2xxStatus::format_code(99), "FT_STATUS(99)");
+        assert_eq!(D2xxStatus::Ok.to_string(), "FT_OK");
+        assert_eq!(
+            D2xxStatus::DeviceListNotReady.to_string(),
+            "FT_DEVICE_LIST_NOT_READY"
+        );
+
+        let err = InterfaceError::D2xx {
+            function: "FT_Open".to_owned(),
+            code: 2,
+        };
+        assert_eq!(err.to_string(), "FT_Open failed: FT_DEVICE_NOT_FOUND");
+    }
+
+    #[test]
+    fn d3xx_status_from_code_format_code_and_display_cover_all_variants() {
+        for code in (0..=12).chain(16..=32) {
+            let status = D3xxStatus::from_code(code).expect("valid D3XX status code");
+            assert_eq!(status as u32, code);
+            assert!(status.to_string().starts_with("FT_"));
+            assert_eq!(D3xxStatus::format_code(code), status.to_string());
+        }
+        for unknown in [13, 14, 15, 33, 999] {
+            assert_eq!(D3xxStatus::from_code(unknown), None);
+            assert_eq!(
+                D3xxStatus::format_code(unknown),
+                format!("FT_STATUS({unknown})")
+            );
+        }
+        assert_eq!(D3xxStatus::Timeout.to_string(), "FT_TIMEOUT");
+        assert_eq!(D3xxStatus::OtherError.to_string(), "FT_OTHER_ERROR");
+
+        let err = InterfaceError::D3xx {
+            function: "FT_ReadPipeEx".to_owned(),
+            code: 19,
+        };
+        assert_eq!(err.to_string(), "FT_ReadPipeEx failed: FT_TIMEOUT");
+    }
+}

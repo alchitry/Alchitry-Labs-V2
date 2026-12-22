@@ -227,3 +227,149 @@ impl Log {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{Log, LogListener, ProgressBarHandle, set_log_listener};
+
+    static LOG_UNIT_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Default)]
+    struct RecordedEvents {
+        errors: Vec<String>,
+        warnings: Vec<String>,
+        progress_ops: Vec<String>,
+    }
+
+    struct RecordingBar {
+        events: Arc<Mutex<RecordedEvents>>,
+    }
+
+    impl ProgressBarHandle for RecordingBar {
+        fn step(&mut self) {
+            self.events
+                .lock()
+                .unwrap()
+                .progress_ops
+                .push("step".to_owned());
+        }
+        fn step_by(&mut self, n: u64) {
+            self.events
+                .lock()
+                .unwrap()
+                .progress_ops
+                .push(format!("step_by:{n}"));
+        }
+        fn step_to(&mut self, pos: u64) {
+            self.events
+                .lock()
+                .unwrap()
+                .progress_ops
+                .push(format!("step_to:{pos}"));
+        }
+        fn finish(&mut self) {
+            self.events
+                .lock()
+                .unwrap()
+                .progress_ops
+                .push("finish".to_owned());
+        }
+    }
+
+    struct DefaultWarningListener(Arc<Mutex<RecordedEvents>>);
+
+    impl LogListener for DefaultWarningListener {
+        fn on_message(&self, _: &str) {}
+        fn on_error(&self, message: &str) {
+            self.0.lock().unwrap().errors.push(message.to_owned());
+        }
+        fn on_success(&self, _: &str) {}
+        fn start_progress(&self, name: &str, total: u64) -> Box<dyn ProgressBarHandle> {
+            self.0
+                .lock()
+                .unwrap()
+                .progress_ops
+                .push(format!("start:{name}:{total}"));
+            Box::new(RecordingBar {
+                events: Arc::clone(&self.0),
+            })
+        }
+    }
+
+    struct CustomWarningListener(Arc<Mutex<RecordedEvents>>);
+
+    impl LogListener for CustomWarningListener {
+        fn on_message(&self, _: &str) {}
+        fn on_error(&self, message: &str) {
+            self.0.lock().unwrap().errors.push(message.to_owned());
+        }
+        fn on_success(&self, _: &str) {}
+        fn on_warning(&self, message: &str) {
+            self.0.lock().unwrap().warnings.push(message.to_owned());
+        }
+        fn start_progress(&self, name: &str, total: u64) -> Box<dyn ProgressBarHandle> {
+            self.0
+                .lock()
+                .unwrap()
+                .progress_ops
+                .push(format!("start:{name}:{total}"));
+            Box::new(RecordingBar {
+                events: Arc::clone(&self.0),
+            })
+        }
+    }
+
+    #[test]
+    fn warning_defaults_to_on_error_and_respects_custom_override() {
+        let _lock = LOG_UNIT_LOCK.lock().unwrap();
+
+        let default_events = Arc::new(Mutex::new(RecordedEvents::default()));
+        set_log_listener(Some(Arc::new(DefaultWarningListener(Arc::clone(
+            &default_events,
+        )))));
+        Log::warning("fallback warn");
+        assert_eq!(default_events.lock().unwrap().errors, vec!["fallback warn"]);
+
+        let custom_events = Arc::new(Mutex::new(RecordedEvents::default()));
+        set_log_listener(Some(Arc::new(CustomWarningListener(Arc::clone(
+            &custom_events,
+        )))));
+        Log::warning("dedicated warn");
+        assert!(custom_events.lock().unwrap().errors.is_empty());
+        assert_eq!(
+            custom_events.lock().unwrap().warnings,
+            vec!["dedicated warn"]
+        );
+
+        set_log_listener(None);
+    }
+
+    #[test]
+    fn progress_bar_starts_forwards_steps_and_always_finishes() {
+        let _lock = LOG_UNIT_LOCK.lock().unwrap();
+        let events = Arc::new(Mutex::new(RecordedEvents::default()));
+        set_log_listener(Some(Arc::new(DefaultWarningListener(Arc::clone(&events)))));
+
+        let result = Log::progress_bar("Upload", 10, |bar| {
+            bar.step();
+            bar.step_by(3);
+            bar.step_to(10);
+            42
+        });
+        set_log_listener(None);
+
+        assert_eq!(result, 42);
+        assert_eq!(
+            events.lock().unwrap().progress_ops,
+            vec![
+                "start:Upload:10",
+                "step",
+                "step_by:3",
+                "step_to:10",
+                "finish"
+            ]
+        );
+    }
+}

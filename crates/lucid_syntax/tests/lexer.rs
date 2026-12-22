@@ -151,19 +151,167 @@ fn minus_before_an_integer_remains_a_separate_operator() {
 }
 
 #[test]
-fn punctuation_real_strings_comments_and_newlines_are_lossless() {
-    let source = "#( # c{ x{ ( ) [ ] { } < > . , ; : = ~ ! - + * / >> << <<< >>> & ^ | && || == != >= <= ?\n-1.5 2. STRING\\\"x\" // note\r\n/* block */";
+fn lexes_all_punctuation_and_operators() {
+    let source =
+        "#( # c{ x{ ( ) [ ] { } < > . , ; : = ~ ! - + * / >> << <<< >>> & ^ | && || == != >= <= ?";
     assert_eq!(text_from_tokens(source), source);
-    let actual = kinds(source);
-    assert!(actual.contains(&K::HASH_PAREN));
-    assert!(actual.contains(&K::C_OPEN));
-    assert!(actual.contains(&K::REAL));
-    assert!(actual.contains(&K::STRING));
-    assert!(actual.contains(&K::COMMENT));
-    assert!(actual.contains(&K::BLOCK_COMMENT), "{:?}", lex(source));
-    assert_eq!(actual.iter().filter(|kind| **kind == K::NEWLINE).count(), 2);
-    assert!(actual.contains(&K::SHL_ARITH));
-    assert!(actual.contains(&K::SHR_ARITH));
+    let non_ws: Vec<_> = kinds(source)
+        .into_iter()
+        .filter(|kind| *kind != K::WHITESPACE)
+        .collect();
+    assert_eq!(
+        non_ws,
+        vec![
+            K::HASH_PAREN,
+            K::HASH,
+            K::C_OPEN,
+            K::X_OPEN,
+            K::L_PAREN,
+            K::R_PAREN,
+            K::L_BRACKET,
+            K::R_BRACKET,
+            K::L_BRACE,
+            K::R_BRACE,
+            K::LT,
+            K::GT,
+            K::DOT,
+            K::COMMA,
+            K::SEMICOLON,
+            K::COLON,
+            K::EQ,
+            K::TILDE,
+            K::BANG,
+            K::MINUS,
+            K::PLUS,
+            K::STAR,
+            K::SLASH,
+            K::SHR,
+            K::SHL,
+            K::SHL_ARITH,
+            K::SHR_ARITH,
+            K::AMP,
+            K::CARET,
+            K::PIPE,
+            K::AND_AND,
+            K::OR_OR,
+            K::EQ_EQ,
+            K::NOT_EQ,
+            K::GE,
+            K::LE,
+            K::QUESTION,
+        ]
+    );
+}
+
+#[test]
+fn lexes_real_literals() {
+    let source = "-1.5 .5 -.5 2. -2. 0.0";
+    assert_eq!(text_from_tokens(source), source);
+    let non_ws: Vec<_> = kinds(source)
+        .into_iter()
+        .filter(|kind| *kind != K::WHITESPACE)
+        .collect();
+    assert_eq!(non_ws, vec![K::REAL; 6]);
+}
+
+#[test]
+fn lexes_string_literals_and_escapes() {
+    let source = r#""hello" "a\"b\\c" """#;
+    assert_eq!(text_from_tokens(source), source);
+    assert_eq!(
+        kinds(source),
+        vec![
+            K::STRING,
+            K::WHITESPACE,
+            K::STRING,
+            K::WHITESPACE,
+            K::STRING,
+        ]
+    );
+}
+
+#[test]
+fn lexes_line_and_block_comments() {
+    let source = "// line note\n/* block\ncomment */";
+    assert_eq!(text_from_tokens(source), source);
+    assert_eq!(
+        kinds(source),
+        vec![K::COMMENT, K::NEWLINE, K::BLOCK_COMMENT]
+    );
+}
+
+#[test]
+fn lexes_lf_and_crlf_newlines() {
+    let source = "a\nb\r\nc";
+    assert_eq!(text_from_tokens(source), source);
+    assert_eq!(
+        kinds(source),
+        vec![K::TYPE_ID, K::NEWLINE, K::TYPE_ID, K::NEWLINE, K::TYPE_ID,]
+    );
+}
+
+#[test]
+fn unterminated_block_comment_and_string_literal_are_lossless() {
+    let unclosed_comment = "/* unclosed";
+    assert_eq!(text_from_tokens(unclosed_comment), unclosed_comment);
+    assert_eq!(
+        kinds(unclosed_comment),
+        vec![K::SLASH, K::STAR, K::WHITESPACE, K::TYPE_ID]
+    );
+
+    let unclosed_string = "\"unclosed\nnext";
+    assert_eq!(text_from_tokens(unclosed_string), unclosed_string);
+    assert_eq!(
+        kinds(unclosed_string),
+        vec![K::ERROR_TOKEN, K::TYPE_ID, K::NEWLINE, K::TYPE_ID]
+    );
+}
+
+#[test]
+fn function_ids_require_lowercase_start() {
+    let source = "$clog2 $fixed_point $ $UPPER";
+    assert_eq!(text_from_tokens(source), source);
+    assert_eq!(
+        kinds(source),
+        vec![
+            K::FUNCTION_ID,
+            K::WHITESPACE,
+            K::FUNCTION_ID,
+            K::WHITESPACE,
+            K::ERROR_TOKEN,
+            K::WHITESPACE,
+            K::ERROR_TOKEN,
+            K::CONST_ID,
+        ]
+    );
+}
+
+#[test]
+fn radix_literals_handle_xz_underscores_leading_zero_widths_and_bare_markers() {
+    let source = "8hF_xZ 4b1_0xz 16d1_000 0b10 0d5 h b d";
+    assert_eq!(text_from_tokens(source), source);
+    assert_eq!(
+        kinds(source),
+        vec![
+            K::HEX,
+            K::WHITESPACE,
+            K::BIN,
+            K::WHITESPACE,
+            K::DEC,
+            K::WHITESPACE,
+            K::INT,
+            K::BIN,
+            K::WHITESPACE,
+            K::INT,
+            K::DEC,
+            K::WHITESPACE,
+            K::TYPE_ID,
+            K::WHITESPACE,
+            K::TYPE_ID,
+            K::WHITESPACE,
+            K::TYPE_ID,
+        ]
+    );
 }
 
 #[test]

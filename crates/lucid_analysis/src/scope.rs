@@ -159,4 +159,77 @@ mod tests {
             Some(global_value)
         );
     }
+
+    #[test]
+    fn unresolved_signal_distinguishes_global_namespaces_members_and_locals() {
+        let mut globals = GlobalScope::default();
+        globals.global_names.push("Pins".to_owned());
+        let mut scope = Scope::new(globals);
+        scope.add_local(
+            vec!["inst".to_owned()],
+            ExprInfo::undefined(Width::Bits(1), Constness::Dynamic),
+        );
+
+        assert_eq!(
+            scope.unresolved_signal(&["inst".to_owned(), "port".to_owned()]),
+            None
+        );
+        assert_eq!(
+            scope.unresolved_signal(&["Pins".to_owned(), "MISSING".to_owned()]),
+            Some((
+                crate::codes::UNKNOWN_GLOBAL,
+                "Unknown global member 'Pins.MISSING'".to_owned()
+            ))
+        );
+        assert_eq!(
+            scope.unresolved_signal(&["Ghost".to_owned(), "VAL".to_owned()]),
+            Some((
+                crate::codes::UNKNOWN_GLOBAL,
+                "Unknown global namespace 'Ghost'".to_owned()
+            ))
+        );
+        assert_eq!(
+            scope.unresolved_signal(&["missing".to_owned()]),
+            Some((
+                crate::codes::UNKNOWN_SIGNAL,
+                "Unknown signal 'missing'".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn struct_lookup_resolves_local_before_global_and_by_id() {
+        use crate::value::{StructMember, StructType};
+
+        let mut globals = GlobalScope::default();
+        let global_struct = StructType {
+            id: 10,
+            name: "Bus.packet".to_owned(),
+            members: vec![StructMember {
+                name: "data".to_owned(),
+                width: Width::Bits(8),
+                signed: false,
+            }],
+        };
+        globals.structs.push(global_struct.clone());
+        let mut scope = Scope::new(globals);
+        let local_struct = StructType {
+            id: 20,
+            name: "packet".to_owned(),
+            members: vec![StructMember {
+                name: "flag".to_owned(),
+                width: Width::Bits(1),
+                signed: false,
+            }],
+        };
+        scope.add_struct(local_struct.clone());
+
+        assert_eq!(
+            scope.resolve_struct(&["packet".to_owned()]),
+            Some(local_struct.clone())
+        );
+        assert_eq!(scope.struct_type(20), Some(local_struct));
+        assert_eq!(scope.struct_type(10), Some(global_struct));
+        assert_eq!(scope.struct_type(99), None);
+    }
 }

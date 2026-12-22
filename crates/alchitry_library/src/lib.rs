@@ -982,7 +982,10 @@ fn join_relative(prefix: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::list_templates;
+    use super::{
+        humanize, list_templates, matches_component_path, normalize_requested_path,
+        parse_metadata_header, snake_case_file_name, split_component_header,
+    };
 
     #[test]
     fn templates_are_sorted_by_non_decreasing_priority() {
@@ -992,5 +995,106 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].priority <= pair[1].priority)
         );
+    }
+
+    #[test]
+    fn normalize_requested_path_strips_scheme_normalizes_separators_and_rejects_traversal() {
+        assert_eq!(
+            normalize_requested_path("alchitry-component:/Conditioning/resetConditioner.luc"),
+            Some("Conditioning/reset_conditioner.luc".to_owned())
+        );
+        assert_eq!(
+            normalize_requested_path(r"/Memory\./simpleDualPortRam.v"),
+            Some("Memory/simple_dual_port_ram.v".to_owned())
+        );
+        assert_eq!(normalize_requested_path(""), None);
+        assert_eq!(normalize_requested_path("/./"), None);
+        assert_eq!(normalize_requested_path("Memory/../fifo.luc"), None);
+        assert_eq!(normalize_requested_path("../escape.luc"), None);
+    }
+
+    #[test]
+    fn snake_case_file_name_handles_acronyms_digits_and_extensionless_names() {
+        assert_eq!(
+            snake_case_file_name("resetConditioner.luc"),
+            "reset_conditioner.luc"
+        );
+        assert_eq!(
+            snake_case_file_name("HDMIReceiver.luc"),
+            "hdmi_receiver.luc"
+        );
+        assert_eq!(snake_case_file_name("spi2Master.v"), "spi2_master.v");
+        assert_eq!(snake_case_file_name("UARTTx"), "uart_tx");
+        assert_eq!(snake_case_file_name("already_snake.sv"), "already_snake.sv");
+        assert_eq!(snake_case_file_name("DDR3"), "ddr3");
+    }
+
+    #[test]
+    fn matches_component_path_supports_exact_prefix_basename_and_stem_matching() {
+        assert!(matches_component_path("Memory/fifo.luc", "Memory/fifo.luc"));
+        assert!(matches_component_path(
+            "library/components/Memory/fifo.luc",
+            "Memory/fifo.luc"
+        ));
+        assert!(matches_component_path(
+            r"Memory\fifo.luc",
+            "Memory/fifo.luc"
+        ));
+        assert!(matches_component_path("Memory/fifo.luc", "fifo.luc"));
+        assert!(matches_component_path("Memory/fifo.luc", "fifo"));
+        assert!(!matches_component_path("Memory/fifo.luc", "fifo.v"));
+        assert!(!matches_component_path("Memory/fifo.luc", "Other/fifo.luc"));
+    }
+
+    #[test]
+    fn split_component_header_handles_bom_crlf_and_rejects_non_metadata_comments() {
+        let with_bom_crlf = "\u{feff}/**\r\n\"name\": \"Demo\"\r\n**/  \r\n\r\nmodule demo {}\r\n";
+        let (header, body) = split_component_header(with_bom_crlf).unwrap();
+        assert_eq!(header.trim(), "\"name\": \"Demo\"");
+        assert_eq!(body, "module demo {}\r\n");
+
+        // Triple-star doc comments are not metadata headers.
+        assert_eq!(
+            split_component_header("/*** banner ***/\nmodule a {}"),
+            None
+        );
+        // Embedded `*/` terminates a regular comment, so it is rejected as a metadata header.
+        assert_eq!(
+            split_component_header("/** \"name\": \"x\" */ stray **/\nmodule a {}"),
+            None
+        );
+        // Unterminated header returns None.
+        assert_eq!(split_component_header("/** \"name\": \"x\""), None);
+    }
+
+    #[test]
+    fn parse_metadata_header_handles_valid_loose_and_malformed_json() {
+        let strict = parse_metadata_header(
+            r#""name": "Strict", "description": "Desc", "supportedBoards": ["Au"]"#,
+        );
+        assert_eq!(strict.name.as_deref(), Some("Strict"));
+        assert_eq!(strict.description.as_deref(), Some("Desc"));
+        assert_eq!(strict.supported_boards, vec!["Au"]);
+
+        // Loose JSON: trailing comma and missing comma between fields.
+        let loose = parse_metadata_header(
+            "\"name\": \"Loose\"\n\"description\": \"No comma\", \"supportedBoards\": [\"Cu\"],",
+        );
+        assert_eq!(loose.name.as_deref(), Some("Loose"));
+        assert_eq!(loose.description.as_deref(), Some("No comma"));
+        assert_eq!(loose.supported_boards, vec!["Cu"]);
+
+        // Malformed header falls back to defaults without panicking.
+        let malformed = parse_metadata_header("not valid json at all");
+        assert_eq!(malformed.name, None);
+        assert_eq!(malformed.description, None);
+        assert!(malformed.supported_boards.is_empty());
+    }
+
+    #[test]
+    fn humanize_formats_underscores_hyphens_and_spaces() {
+        assert_eq!(humanize("reset_conditioner"), "Reset Conditioner");
+        assert_eq!(humanize("my-custom  module"), "My Custom Module");
+        assert_eq!(humanize("___"), "");
     }
 }

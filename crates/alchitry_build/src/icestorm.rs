@@ -318,17 +318,50 @@ fn parse_clock_constraints(text: &str) -> Vec<(String, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use alchitry_boards::Board;
 
-    use super::{merged_pcf, nextpnr_args, parse_clock_constraints, yosys_script};
+    use super::{
+        merged_pcf, nextpnr_args, parse_clock_constraints, remove_stale_icecube_reports,
+        source_files, yosys_escape, yosys_script,
+    };
+    use crate::BuildError;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-icestorm-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn merges_generated_and_native_pcf_and_converts_sdc_periods() {
-        let root = std::env::temp_dir().join(format!("alchitry-pcf-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let temp = TempDir::new("pcf");
+        let root = temp.path();
         fs::write(root.join("alchitry.pcf"), "set_io clk A1\n").unwrap();
         fs::write(root.join("extra.pcf"), "set_io led B2").unwrap();
         fs::write(
@@ -337,36 +370,54 @@ mod tests {
         )
         .unwrap();
 
-        let merged = merged_pcf(&root).unwrap();
+        let merged = merged_pcf(root).unwrap();
         assert!(merged.contains("set_io clk A1\n"));
         assert!(merged.contains("set_io led B2\n"));
         assert!(merged.contains("set_frequency clk 100.000000\n"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn parses_braced_and_plain_clock_ports_and_ignores_invalid_periods() {
+    fn parses_clock_constraints_edge_cases_and_ignores_invalid_entries() {
+        let sdc = "\
+# create_clock -period 10 [get_ports commented]
+create_clock -period 5.0; [get_ports {clk}]
+create_clock -period 20 [get_ports \"data_clk\"]
+create_clock -period 25 [get_ports 'aux_clk']
+create_clock -period 0 [get_ports zero]
+create_clock -period -5 [get_ports neg]
+create_clock -period NaN [get_ports nan_clk]
+create_clock -period inf [get_ports inf_clk]
+create_clock -period 10 [get_ports {}]
+create_clock -period 10 [get_ports unclosed
+";
         assert_eq!(
-            parse_clock_constraints(
-                "create_clock -period 5.0 [get_ports {clk}]\ncreate_clock -period 20 [get_ports data]\ncreate_clock -period 0 [get_ports bad]"
-            ),
-            [("clk".to_owned(), 200.0), ("data".to_owned(), 50.0)]
+            parse_clock_constraints(sdc),
+            [
+                ("clk".to_owned(), 200.0),
+                ("data_clk".to_owned(), 50.0),
+                ("aux_clk".to_owned(), 40.0),
+            ]
         );
     }
 
     #[test]
-    fn generates_slang_script_with_top_include_and_sources() {
+    fn generates_slang_script_escaping_spaces_and_backslashes() {
+        assert_eq!(yosys_escape(r"a\b c.sv"), r"a\\b\ c.sv");
         let script = yosys_script(
             "alchitry_top",
-            &[Path::new("build/source/a.sv").to_path_buf()],
+            &[
+                PathBuf::from("build/source/a.sv"),
+                PathBuf::from(r"build/source/my mod.sv"),
+            ],
         );
         assert!(script.contains("read_slang -top alchitry_top -I source"));
         assert!(script.contains("source/a.sv"));
+        assert!(script.contains(r"source/my\ mod.sv"));
         assert!(script.contains("synth_ice40 -top alchitry_top -json alchitry.json"));
     }
 
     #[test]
-    fn derives_supported_nextpnr_arguments_from_board_metadata() {
+    fn derives_supported_nextpnr_arguments_and_rejects_non_ice40_boards() {
         let args = nextpnr_args(
             Board::Cu,
             Path::new("alchitry.json"),
@@ -379,5 +430,56 @@ mod tests {
         assert_eq!(args[1..3], ["--package", "cb132"]);
         assert!(args.contains(&"--opt-timing".to_owned()));
         assert!(args.contains(&"--timing-allow-fail".to_owned()));
+
+        assert!(matches!(
+            nextpnr_args(
+                Board::Au,
+                Path::new("a.json"),
+                Path::new("a.pcf"),
+                Path::new("a.asc"),
+                Path::new("r.json"),
+            ),
+            Err(BuildError::MissingTool { .. })
+        ));
+    }
+
+    #[test]
+    fn source_files_filters_verilog_extensions_and_sorts() {
+        let temp = TempDir::new("sources");
+        for name in ["z.sv", "a.v", "B.SV", "ignored.luc", "notes.txt"] {
+            fs::write(temp.path().join(name), "").unwrap();
+        }
+        let files: Vec<_> = source_files(temp.path())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec!["B.SV", "a.v", "z.sv"]);
+    }
+
+    #[test]
+    fn remove_stale_icecube_reports_cleans_nested_reports_and_keeps_other_files() {
+        let temp = TempDir::new("stale-reports");
+        let nested = temp.path().join("alchitry_imp/sbt/outputs");
+        fs::create_dir_all(&nested).unwrap();
+        let stale = [
+            temp.path().join("timing_summary_routed.rpt"),
+            nested.join("top_timing_summary_routed.rpt"),
+            nested.join("top.srr"),
+            nested.join("utilization_routed.rpt"),
+            nested.join("placer.log"),
+        ];
+        for path in &stale {
+            fs::write(path, "old").unwrap();
+        }
+        let keep = nested.join("keep.txt");
+        fs::write(&keep, "keep").unwrap();
+
+        remove_stale_icecube_reports(temp.path()).unwrap();
+
+        for path in &stale {
+            assert!(!path.exists(), "should have removed {}", path.display());
+        }
+        assert!(keep.is_file());
     }
 }

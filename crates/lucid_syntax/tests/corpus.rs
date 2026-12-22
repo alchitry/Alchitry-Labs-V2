@@ -96,7 +96,7 @@ fn testbench_corpus_has_only_targeted_errors_and_is_lossless() {
 }
 
 #[test]
-fn truncation_and_byte_mutation_never_panic_or_lose_source() {
+fn corpus_prefix_truncations_never_panic_or_lose_source() {
     let mut samples: Vec<_> = library_files()
         .into_iter()
         .map(|file| (fs::read_to_string(&file).unwrap(), file))
@@ -114,6 +114,15 @@ fn truncation_and_byte_mutation_never_panic_or_lose_source() {
             assert_eq!(parsed.syntax_node().text().to_string(), prefix);
         }
     }
+}
+
+#[test]
+fn corpus_byte_mutations_never_panic_or_lose_source() {
+    let mut samples: Vec<_> = library_files()
+        .into_iter()
+        .map(|file| (fs::read_to_string(&file).unwrap(), file))
+        .collect();
+    samples.sort_by_key(|(text, _)| text.len());
 
     let (text, _) = &samples[0];
     let mut offsets = vec![

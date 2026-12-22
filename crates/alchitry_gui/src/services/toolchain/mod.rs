@@ -468,21 +468,15 @@ mod tests {
     }
 
     #[test]
-    fn manager_switches_and_removes_each_package_independently() {
-        let (root, stores) = test_stores("operations");
+    fn manager_switches_and_removes_oss_cad() {
+        let (root, stores) = test_stores("operations-oss-cad");
         seed_oss_cad(&stores.oss_cad_user, "first", "2026-01-01");
         seed_oss_cad(&stores.oss_cad_user, "second", "2026-12-08");
         stores.oss_cad_user.set_active("first").unwrap();
         seed_openxc7(&stores.openxc7_user, "2026-10-01");
-        seed_openxc7(&stores.openxc7_user, "2026-12-15");
         stores.openxc7_user.set_active("2026-10-01").unwrap();
-        seed_ty(&stores.ty_user, "1.4.0");
-        seed_ty(&stores.ty_user, "1.5.0");
-        stores.ty_user.set_active("1.4.0").unwrap();
 
         let mut manager = ToolchainManager::with_stores(stores.clone());
-
-        // Switch & remove OSS CAD Suite
         manager
             .start(ToolchainAction::Use {
                 package: PackageId::OssCad,
@@ -508,8 +502,21 @@ mod tests {
         ));
         manager.finish_operation();
         assert_eq!(stores.oss_cad_user.list().len(), 1);
+        assert_eq!(stores.openxc7_user.active().unwrap().version, "2026-10-01");
 
-        // Switch & remove openXC7 independently without touching OSS CAD Suite
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manager_switches_and_removes_openxc7() {
+        let (root, stores) = test_stores("operations-openxc7");
+        seed_oss_cad(&stores.oss_cad_user, "first", "2026-01-01");
+        stores.oss_cad_user.set_active("first").unwrap();
+        seed_openxc7(&stores.openxc7_user, "2026-10-01");
+        seed_openxc7(&stores.openxc7_user, "2026-12-15");
+        stores.openxc7_user.set_active("2026-10-01").unwrap();
+
+        let mut manager = ToolchainManager::with_stores(stores.clone());
         manager
             .start(ToolchainAction::Use {
                 package: PackageId::OpenXc7,
@@ -535,8 +542,19 @@ mod tests {
         ));
         manager.finish_operation();
         assert_eq!(stores.openxc7_user.list().len(), 1);
+        assert_eq!(stores.oss_cad_user.active().unwrap().id, "first");
 
-        // Switch & remove Ty independently
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manager_switches_and_removes_ty() {
+        let (root, stores) = test_stores("operations-ty");
+        seed_ty(&stores.ty_user, "1.4.0");
+        seed_ty(&stores.ty_user, "1.5.0");
+        stores.ty_user.set_active("1.4.0").unwrap();
+
+        let mut manager = ToolchainManager::with_stores(stores.clone());
         manager
             .start(ToolchainAction::Use {
                 package: PackageId::Ty,

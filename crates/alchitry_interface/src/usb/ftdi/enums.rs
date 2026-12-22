@@ -387,3 +387,44 @@ pub enum CbusxFunc {
     CbusxTimeStamp,
     CbusxAwake,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PortInterfaceType;
+
+    #[test]
+    fn port_interface_type_maps_indices_letters_numbers_and_endpoints() {
+        assert_eq!(PortInterfaceType::InterfaceAny.index(), 0);
+        assert_eq!(PortInterfaceType::InterfaceA.index(), 1);
+        assert_eq!(PortInterfaceType::InterfaceB.index(), 2);
+        assert_eq!(PortInterfaceType::InterfaceC.index(), 3);
+        assert_eq!(PortInterfaceType::InterfaceD.index(), 4);
+
+        assert!(PortInterfaceType::InterfaceAny.letter_matches('A'));
+        assert!(PortInterfaceType::InterfaceAny.letter_matches('Z'));
+        assert!(PortInterfaceType::InterfaceA.letter_matches('A'));
+        assert!(!PortInterfaceType::InterfaceA.letter_matches('B'));
+        assert!(PortInterfaceType::InterfaceB.letter_matches('B'));
+        assert!(PortInterfaceType::InterfaceC.letter_matches('C'));
+        assert!(PortInterfaceType::InterfaceD.letter_matches('D'));
+        assert!(!PortInterfaceType::InterfaceD.letter_matches('C'));
+
+        assert_eq!(PortInterfaceType::InterfaceAny.interface_number(), 0);
+        assert_eq!(PortInterfaceType::InterfaceA.interface_number(), 0);
+        assert_eq!(PortInterfaceType::InterfaceB.interface_number(), 1);
+        assert_eq!(PortInterfaceType::InterfaceC.interface_number(), 2);
+        assert_eq!(PortInterfaceType::InterfaceD.interface_number(), 3);
+
+        assert_eq!(PortInterfaceType::InterfaceAny.in_endpoint(), 0x02);
+        assert_eq!(PortInterfaceType::InterfaceA.in_endpoint(), 0x02);
+        assert_eq!(PortInterfaceType::InterfaceB.in_endpoint(), 0x04);
+        assert_eq!(PortInterfaceType::InterfaceC.in_endpoint(), 0x06);
+        assert_eq!(PortInterfaceType::InterfaceD.in_endpoint(), 0x08);
+
+        assert_eq!(PortInterfaceType::InterfaceAny.out_endpoint(), 0x81);
+        assert_eq!(PortInterfaceType::InterfaceA.out_endpoint(), 0x81);
+        assert_eq!(PortInterfaceType::InterfaceB.out_endpoint(), 0x83);
+        assert_eq!(PortInterfaceType::InterfaceC.out_endpoint(), 0x84);
+        assert_eq!(PortInterfaceType::InterfaceD.out_endpoint(), 0x87);
+    }
+}

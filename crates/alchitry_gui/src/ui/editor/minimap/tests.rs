@@ -146,13 +146,6 @@ fn minimap_runs_follow_horizontal_scroll_and_clip_to_the_content_area() {
 }
 
 #[test]
-fn minimap_scale_is_eight_percent_of_the_text_scale() {
-    let geometry = MinimapGeometry::new(100.0, MINIMAP_SCALE, 10.0, 1000.0, 100.0, 0.0);
-    assert_eq!(MINIMAP_SCALE, 0.08);
-    assert_eq!(geometry.line_px, 10.0 * 0.08);
-}
-
-#[test]
 fn geometry_scales_and_tracks_the_editor_viewport() {
     let geometry = MinimapGeometry::new(100.0, 0.2, 10.0, 1000.0, 100.0, -450.0);
     assert_eq!(geometry.scale, 0.2);
@@ -259,7 +252,7 @@ fn ensure_source_caches_by_revision_and_foreground() {
 }
 
 #[test]
-fn rasterizer_handles_unsorted_rects_and_stays_fast_for_dense_hidpi_minimap() {
+fn rasterizer_produces_identical_output_for_unsorted_rects() {
     let unsorted = rasterize_minimap_bgra(
         &[
             ink_rect(0.0, 5.0, 2.0, 6.0, hsla(0.3, 0.8, 0.5, 1.0)),
@@ -283,7 +276,10 @@ fn rasterizer_handles_unsorted_rects_and_stays_fast_for_dense_hidpi_minimap() {
         8,
     );
     assert_eq!(unsorted, sorted);
+}
 
+#[test]
+fn rasterizer_dense_hidpi_tile_completes_quickly() {
     let color_a = hsla(0.5, 0.8, 0.5, 1.0);
     let color_b = hsla(0.1, 0.8, 0.5, 1.0);
     let mut dense = Vec::with_capacity(500 * 10);

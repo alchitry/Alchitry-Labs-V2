@@ -357,14 +357,23 @@ mod tests {
 
     use super::AnalysisController;
 
-    #[test]
-    fn worker_serializes_revisions_answers_queries_and_discards_stale_results() {
+    fn analysis_fixture() -> (
+        AnalysisController,
+        alchitry_diagnostics::FileId,
+        &'static str,
+    ) {
         let text = "module top () {\n    sig ready\n    always { ready = ready + 1 }\n}\n";
         let mut workspace = Workspace::new();
         let file = workspace
             .upsert_file("top.luc", text, FileRole::Source)
             .unwrap();
-        let mut controller = AnalysisController::new(workspace, [file], Vec::new());
+        let controller = AnalysisController::new(workspace, [file], Vec::new());
+        (controller, file, text)
+    }
+
+    #[test]
+    fn worker_answers_completions_and_definition_queries() {
+        let (controller, file, text) = analysis_fixture();
         let offset = text.find("ready =").unwrap() + 3;
 
         let completions = controller
@@ -377,6 +386,7 @@ mod tests {
                 .iter()
                 .any(|completion| completion.label == "ready")
         );
+
         let definition = controller
             .definition(file, TextSize::from(offset as u32), 0)
             .recv_blocking()
@@ -389,6 +399,12 @@ mod tests {
                 ..u32::from(definition.range.end()) as usize],
             "ready"
         );
+    }
+
+    #[test]
+    fn worker_emits_diagnostics_on_document_update_and_refresh() {
+        let (mut controller, file, text) = analysis_fixture();
+        let events = controller.take_events().unwrap();
 
         let sequence = controller
             .update_document(
@@ -399,9 +415,30 @@ mod tests {
                 1,
             )
             .unwrap();
-        let event = controller.take_events().unwrap().recv_blocking().unwrap();
+        let event = events.recv_blocking().unwrap();
         assert_eq!(event.generation, controller.generation());
         assert_eq!(event.sequence, sequence);
+
+        let refresh_sequence = controller.refresh_diagnostics().unwrap();
+        assert_eq!(refresh_sequence, sequence + 1);
+        let refresh_event = events.recv_blocking().unwrap();
+        assert_eq!(refresh_event.sequence, refresh_sequence);
+    }
+
+    #[test]
+    fn worker_rejects_queries_for_stale_document_revision() {
+        let (controller, file, text) = analysis_fixture();
+        let offset = text.find("ready =").unwrap() + 3;
+
+        controller
+            .update_document(
+                file,
+                "top.luc".into(),
+                format!("{text}// changed\n"),
+                FileRole::Source,
+                1,
+            )
+            .unwrap();
 
         assert!(
             controller
@@ -416,8 +453,5 @@ mod tests {
                 .unwrap()
                 .is_ok()
         );
-
-        let refresh_sequence = controller.refresh_diagnostics().unwrap();
-        assert_eq!(refresh_sequence, sequence + 1);
     }
 }

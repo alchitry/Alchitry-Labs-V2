@@ -675,12 +675,44 @@ fn write_backend_report(directory: &Path, top: &str) -> Result<(), std::io::Erro
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsString, path::Path};
+    use std::{
+        ffi::OsString,
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use super::{
-        bitmap_args, device_file, edifparser_args, lib_file, market_name, netlister_args,
-        package_name, packer_args, router_args, timer_args,
+        bitmap_args, create_backend_directories, device_file, display_command, edifparser_args,
+        lib_file, market_name, netlister_args, package_name, packer_args, placer_args, router_args,
+        timer_args, write_backend_report,
     };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-icecube-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn strings(args: Vec<OsString>) -> Vec<String> {
         args.into_iter()
@@ -698,6 +730,26 @@ mod tests {
         assert_eq!(device_file("iCE40UP5K-SG48"), Some("ICE40T05.dev"));
         assert_eq!(lib_file("iCE40UP5K-SG48"), Some("ice40UP5K.lib"));
         assert_eq!(market_name("iCE40HX8K-CB132"), Some("iCE40HX8K"));
+    }
+
+    #[test]
+    fn device_lookup_respects_prefix_ordering_case_insensitivity_and_unknown_devices() {
+        // Longer prefix iCE40HX4KA must match before iCE40HX4K.
+        assert_eq!(device_file("iCE40HX4KA-TQ144"), Some("ICE40R04.dev"));
+        assert_eq!(lib_file("iCE40HX4KA-TQ144"), Some("ice40HX4KA.lib"));
+        assert_eq!(device_file("iCE40HX4K-TQ144"), Some("ICE40P04.dev"));
+        assert_eq!(lib_file("iCE40HX4K-TQ144"), Some("ice40HX8K.lib"));
+
+        // Case-insensitive matching.
+        assert_eq!(device_file("ice40hx8k-cb132"), Some("ICE40P08.dev"));
+        assert_eq!(package_name("ice40hx8k-cb132"), Some("cb132"));
+
+        // Unknown device or missing package separator returns None.
+        assert_eq!(device_file("xc7a35t-ftg256"), None);
+        assert_eq!(lib_file("xc7a35t-ftg256"), None);
+        assert_eq!(package_name("xc7a35t-ftg256"), None);
+        assert_eq!(device_file("iCE40HX8K"), None);
+        assert_eq!(package_name("iCE40HX8K"), None);
     }
 
     #[test]
@@ -748,8 +800,8 @@ mod tests {
     }
 
     #[test]
-    fn builds_backend_tool_arguments_with_expected_sdc_variants() {
-        let placer = strings(super::placer_args(
+    fn builds_placer_args_with_and_without_sdc() {
+        let with_sdc = strings(placer_args(
             Path::new("device.dev"),
             "design.oadb",
             "placer",
@@ -760,7 +812,7 @@ mod tests {
             "iCE40HX8K",
         ));
         assert_eq!(
-            placer,
+            with_sdc,
             [
                 "--des-lib",
                 "design.oadb",
@@ -781,7 +833,28 @@ mod tests {
             ]
         );
 
-        let packer = strings(packer_args(
+        let without_sdc = strings(placer_args(
+            Path::new("device.dev"),
+            "design.oadb",
+            "placer",
+            "CB132",
+            Path::new("device.lib"),
+            None,
+            "output.sdc",
+            "iCE40HX8K",
+        ));
+        assert!(!without_sdc.iter().any(|arg| arg == "--sdc-file"));
+        assert!(without_sdc.ends_with(&[
+            "--out-sdc-file".to_owned(),
+            "output.sdc".to_owned(),
+            "--deviceMarketName".to_owned(),
+            "iCE40HX8K".to_owned(),
+        ]));
+    }
+
+    #[test]
+    fn builds_packer_args_with_and_without_sdc_translation() {
+        let with_sdc = strings(packer_args(
             Path::new("device.dev"),
             "design.oadb",
             "packer",
@@ -794,7 +867,7 @@ mod tests {
             "iCE40HX8K",
         ));
         assert_eq!(
-            packer,
+            with_sdc,
             [
                 "device.dev",
                 "design.oadb",
@@ -814,7 +887,8 @@ mod tests {
                 "iCE40HX8K",
             ]
         );
-        let packer_without_sdc = strings(packer_args(
+
+        let without_sdc = strings(packer_args(
             Path::new("device.dev"),
             "design.oadb",
             "packer",
@@ -826,18 +900,21 @@ mod tests {
             Path::new("translator.tcl"),
             "iCE40HX8K",
         ));
-        assert!(!packer_without_sdc.iter().any(|arg| arg == "--src_sdc_file"));
+        assert!(!without_sdc.iter().any(|arg| arg == "--src_sdc_file"));
+        assert!(!without_sdc.iter().any(|arg| arg == "--translator"));
+    }
 
-        let router = strings(router_args(
-            Path::new("device.dev"),
-            "design.oadb",
-            Path::new("device.lib"),
-            Some("packer.sdc"),
-            "router",
-            "top.sdf",
-        ));
+    #[test]
+    fn builds_router_args_with_and_without_sdc() {
         assert_eq!(
-            router,
+            strings(router_args(
+                Path::new("device.dev"),
+                "design.oadb",
+                Path::new("device.lib"),
+                Some("packer.sdc"),
+                "router",
+                "top.sdf",
+            )),
             [
                 "device.dev",
                 "design.oadb",
@@ -870,17 +947,111 @@ mod tests {
                 "--pin_permutation",
             ]
         );
+    }
 
-        let timer = strings(timer_args(
+    #[test]
+    fn builds_bitmap_args() {
+        let args = strings(bitmap_args(
             Path::new("device.dev"),
             "design.oadb",
-            Path::new("device.lib"),
-            "timing.sdc",
-            "top.sdf",
-            "timing.rpt",
+            "bitmap",
+            "iCE40HX8K",
+            "CB132",
         ));
         assert_eq!(
-            timer,
+            args,
+            [
+                "device.dev",
+                "--design",
+                "design.oadb",
+                "--outdir",
+                "bitmap",
+                "--device_name",
+                "iCE40HX8K",
+                "--package",
+                "CB132",
+                "--low_power",
+                "on",
+                "--init_ram",
+                "on",
+                "--init_ram_bank",
+                "1111",
+                "--warm_boot",
+                "on",
+                "--frequency",
+                "low",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_netlister_args_with_and_without_sdc() {
+        let with_sdc = strings(netlister_args(
+            Path::new("device.dev"),
+            "design.oadb",
+            "top.v",
+            "top.vhd",
+            Some("packer.sdc"),
+            "netlister.sdc",
+        ));
+        assert_eq!(
+            with_sdc,
+            [
+                "--device",
+                "device.dev",
+                "--view",
+                "rt",
+                "--lib",
+                "design.oadb",
+                "--verilog",
+                "top.v",
+                "--vhdl",
+                "top.vhd",
+                "--in-sdc-file",
+                "packer.sdc",
+                "--out-sdc-file",
+                "netlister.sdc",
+                "--splitio",
+            ]
+        );
+
+        let without_sdc = strings(netlister_args(
+            Path::new("device.dev"),
+            "design.oadb",
+            "top.v",
+            "top.vhd",
+            None,
+            "netlister.sdc",
+        ));
+        assert_eq!(
+            without_sdc,
+            [
+                "--device",
+                "device.dev",
+                "--view",
+                "rt",
+                "--lib",
+                "design.oadb",
+                "--verilog",
+                "top.v",
+                "--vhdl",
+                "top.vhd",
+                "--splitio",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_timer_args() {
+        assert_eq!(
+            strings(timer_args(
+                Path::new("device.dev"),
+                "design.oadb",
+                Path::new("device.lib"),
+                "timing.sdc",
+                "top.sdf",
+                "timing.rpt",
+            )),
             [
                 "--des-lib",
                 "design.oadb",
@@ -897,53 +1068,61 @@ mod tests {
                 "--timing-summary",
             ]
         );
+    }
 
-        assert!(
-            strings(bitmap_args(
-                Path::new("device.dev"),
-                "design.oadb",
-                "bitmap",
-                "iCE40HX8K",
-                "CB132",
-            ))
-            .windows(2)
-            .any(|pair| pair == ["--frequency", "low"])
+    #[test]
+    fn display_command_braces_arguments_containing_whitespace() {
+        let displayed = display_command(
+            Path::new("/opt/sbt/edifparser"),
+            &[
+                OsString::from("--flag"),
+                OsString::from("path with spaces/file.edf"),
+            ],
         );
         assert_eq!(
-            strings(netlister_args(
-                Path::new("device.dev"),
-                "design.oadb",
-                "top.v",
-                "top.vhd",
-                Some("packer.sdc"),
-                "netlister.sdc",
-            ))
-            .last()
-            .map(String::as_str),
-            Some("--splitio")
+            displayed,
+            "/opt/sbt/edifparser --flag {path with spaces/file.edf}"
         );
-        assert_eq!(
-            strings(netlister_args(
-                Path::new("device.dev"),
-                "design.oadb",
-                "top.v",
-                "top.vhd",
-                None,
-                "netlister.sdc",
-            )),
-            [
-                "--device",
-                "device.dev",
-                "--view",
-                "rt",
-                "--lib",
-                "design.oadb",
-                "--verilog",
-                "top.v",
-                "--vhdl",
-                "top.vhd",
-                "--splitio",
-            ]
-        );
+    }
+
+    #[test]
+    fn create_backend_directories_creates_expected_sbt_layout() {
+        let temp = TempDir::new("dirs");
+        create_backend_directories(temp.path()).unwrap();
+        for rel in [
+            "alchitry_imp",
+            "alchitry_imp/sbt/netlist",
+            "alchitry_imp/sbt/constraint",
+            "alchitry_imp/sbt/outputs/router",
+            "alchitry_imp/sbt/outputs/packer",
+            "alchitry_imp/sbt/outputs/placer",
+            "alchitry_imp/sbt/outputs/bitmap",
+        ] {
+            assert!(temp.path().join(rel).is_dir(), "missing {rel}");
+        }
+    }
+
+    #[test]
+    fn write_backend_report_combines_packer_and_router_and_requires_router() {
+        let temp = TempDir::new("report");
+        create_backend_directories(temp.path()).unwrap();
+        let outputs = temp.path().join("alchitry_imp/sbt/outputs");
+        let packer = outputs.join("packer/top_pack.rpt");
+        let router = outputs.join("router/top_router.rpt");
+        let combined = outputs.join("top_sbt.rpt");
+
+        // Missing router report returns Err.
+        assert!(write_backend_report(temp.path(), "top").is_err());
+
+        // Missing packer report still succeeds with router report alone.
+        let _ = fs::remove_file(&combined);
+        fs::write(&router, "ROUTER").unwrap();
+        write_backend_report(temp.path(), "top").unwrap();
+        assert_eq!(fs::read_to_string(&combined).unwrap(), "\n\nROUTER");
+
+        // Both present concatenates packer + "\n\n" + router.
+        fs::write(&packer, "PACKER").unwrap();
+        write_backend_report(temp.path(), "top").unwrap();
+        assert_eq!(fs::read_to_string(&combined).unwrap(), "PACKER\n\nROUTER");
     }
 }

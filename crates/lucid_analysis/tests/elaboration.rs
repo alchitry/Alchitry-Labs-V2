@@ -73,3 +73,105 @@ fn recursive_module_instantiation_is_reported_as_a_loop() {
             .any(|note| note.contains("a.instanceB.instanceA"))
     );
 }
+
+#[test]
+fn unknown_top_module_reports_l0416() {
+    let db = AnalysisDatabase::default();
+    let file = source_file(&db, 0, "top.luc", "module real_top () {}\n");
+    let project = Project::new(
+        &db,
+        vec![file],
+        Vec::new(),
+        Vec::new(),
+        Some("missing_top".to_owned()),
+    );
+
+    assert!(elaborate(&db, project).is_none());
+    let diagnostics = project_diagnostics(&db, project);
+    assert!(
+        diagnostics.iter().any(|d| d.code == "L0416"),
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn external_module_can_be_elaborated_as_top() {
+    use lucid_analysis::{
+        Direction, ExternalModule, ModuleInterface, ModuleRef, ParamInfo, PortInfo,
+        value::{BitList, Value, Width},
+    };
+    use num_bigint::BigInt;
+
+    let db = AnalysisDatabase::default();
+    let external = ExternalModule::new(
+        &db,
+        ModuleInterface {
+            name: "ext_top".to_owned(),
+            params: vec![
+                ParamInfo {
+                    name: "WIDTH".to_owned(),
+                    default: Some(Value::Bits(BitList::from_bigint(
+                        &BigInt::from(8),
+                        8,
+                        false,
+                    ))),
+                    has_constraint: false,
+                },
+                ParamInfo {
+                    name: "REQUIRED".to_owned(),
+                    default: None,
+                    has_constraint: false,
+                },
+            ],
+            ports: vec![PortInfo {
+                name: "clk".to_owned(),
+                direction: Direction::Input,
+                signed: false,
+                width: Width::Bits(1),
+                sv_dims: None,
+            }],
+        },
+        None,
+    );
+    let project = Project::new(
+        &db,
+        Vec::new(),
+        Vec::new(),
+        vec![external],
+        Some("ext_top".to_owned()),
+    );
+
+    let tree = elaborate(&db, project).as_ref().unwrap();
+    assert_eq!(tree.root.path, "ext_top");
+    assert!(matches!(tree.root.module, ModuleRef::External(_)));
+    assert_eq!(tree.root.env.values(&db).len(), 2);
+    assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn instance_array_with_per_instance_params_creates_indexed_paths() {
+    let db = AnalysisDatabase::default();
+    let child = source_file(
+        &db,
+        0,
+        "child.luc",
+        "module child #(ID = 8d0) (output o[8]) {\n    always { o = ID; }\n}\n",
+    );
+    let top = source_file(
+        &db,
+        1,
+        "top.luc",
+        "module top (output o[2][8]) {\n    child c[2] (#ID({8d1, 8d2}), .o(o))\n}\n",
+    );
+    let project = Project::new(
+        &db,
+        vec![child, top],
+        Vec::new(),
+        Vec::new(),
+        Some("top".to_owned()),
+    );
+
+    let tree = elaborate(&db, project).as_ref().unwrap();
+    let paths: Vec<_> = tree.root.children.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["top.c[0]", "top.c[1]"]);
+}

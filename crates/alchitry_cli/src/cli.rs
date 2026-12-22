@@ -301,24 +301,42 @@ mod tests {
     }
 
     #[test]
-    fn next_arg_str_validates_presence_and_parses_shared_values() {
+    fn next_arg_str_reads_and_errors_when_missing() {
         let args = os_args(&["--format", "rich"]);
         let mut index = 0;
-        let value = next_arg_str(&args, &mut index, usage_error).unwrap();
-        assert_eq!(parse_output_format(value).unwrap(), OutputFormat::Rich);
-        assert_eq!(parse_output_format("short").unwrap(), OutputFormat::Short);
-        assert!(parse_output_format("json").is_err());
+        assert_eq!(
+            next_arg_str(&args, &mut index, usage_error).unwrap(),
+            "rich"
+        );
+        assert_eq!(index, 1);
 
         let err = next_arg_str(&args, &mut index, sim_usage_error).unwrap_err();
         assert!(err.to_string().starts_with("usage: alchitry sim "));
+    }
 
+    #[test]
+    fn parse_output_format_validates_values() {
+        assert_eq!(parse_output_format("rich").unwrap(), OutputFormat::Rich);
+        assert_eq!(parse_output_format("short").unwrap(), OutputFormat::Short);
+        assert!(parse_output_format("json").is_err());
+        assert!(parse_output_format("").is_err());
+    }
+
+    #[test]
+    fn parse_board_resolves_names_and_rejects_unknown() {
         assert_eq!(parse_board("Alchitry Au").unwrap(), Board::Au);
         assert_eq!(parse_board("Cu").unwrap(), Board::Cu);
+        assert_eq!(parse_board("AuV2-35T").unwrap(), Board::AuV2T35);
         assert!(parse_board("nonexistent").is_err());
+    }
 
+    #[test]
+    fn parse_jobs_rejects_zero_and_non_numeric() {
         assert_eq!(parse_jobs("4", "--jobs must be positive").unwrap(), 4);
-        assert!(parse_jobs("0", "--jobs must be positive").is_err());
-        assert!(parse_jobs("nope", "--jobs must be positive").is_err());
+        let zero_err = parse_jobs("0", "--jobs must be positive").unwrap_err();
+        assert!(zero_err.to_string().contains("--jobs must be positive"));
+        let nan_err = parse_jobs("nope", "--jobs must be positive").unwrap_err();
+        assert!(nan_err.to_string().contains("invalid --jobs value 'nope'"));
     }
 
     #[test]
@@ -365,19 +383,26 @@ mod tests {
     }
 
     #[test]
-    fn project_translate_and_build_flags() {
+    fn project_command_flags() {
         let project =
             parse_project_args(&os_args(&["proj.alp", "--components", "comp_a"])).unwrap();
         assert_eq!(project.path, PathBuf::from("proj.alp"));
         assert_eq!(project.component_paths, vec![PathBuf::from("comp_a")]);
         assert!(parse_project_args(&os_args(&["proj.txt"])).is_err());
         assert!(parse_project_args(&os_args(&["proj.alp", "--components"])).is_err());
+    }
 
+    #[test]
+    fn translate_command_flags() {
         let translate = parse_translate_args(&os_args(&["proj.alp", "--out", "out_dir"])).unwrap();
         assert_eq!(translate.path, PathBuf::from("proj.alp"));
         assert_eq!(translate.output_directory, Some(PathBuf::from("out_dir")));
         assert!(parse_translate_args(&os_args(&["proj.alp", "--bogus"])).is_err());
+        assert!(parse_translate_args(&os_args(&["proj.luc"])).is_err());
+    }
 
+    #[test]
+    fn build_command_flags() {
         let build = parse_build_args(&os_args(&[
             "proj.alp",
             "--vivado",
@@ -456,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn toolchain_command_flags() {
+    fn toolchain_install_flags() {
         let defaults = parse_install_args(&[]).unwrap();
         assert_eq!(defaults.release, None);
         assert_eq!(defaults.profiles, default_profiles_for_host().unwrap());
@@ -480,18 +505,24 @@ mod tests {
         assert!(parse_install_args(&string_args(&["--release"])).is_err());
         assert!(parse_install_args(&string_args(&["--profile", "unknown"])).is_err());
         assert!(parse_install_args(&string_args(&["--bogus"])).is_err());
+    }
 
+    #[test]
+    fn toolchain_status_flags() {
         assert!(!parse_status_flag(&[]).unwrap());
         assert!(parse_status_flag(&string_args(&["--json"])).unwrap());
         assert!(parse_status_flag(&string_args(&["--bogus"])).is_err());
+    }
 
+    #[test]
+    fn toolchain_update_flags() {
         assert!(!parse_update_flag(&[]).unwrap());
         assert!(parse_update_flag(&string_args(&["--check"])).unwrap());
         assert!(parse_update_flag(&string_args(&["--bogus"])).is_err());
     }
 
     #[test]
-    fn load_erase_and_boards_flags() {
+    fn load_command_flags() {
         use alchitry_interface::UsbBackend;
 
         let load = parse_load_args(&os_args(&[
@@ -518,6 +549,11 @@ mod tests {
 
         assert!(parse_load_args(&os_args(&["a.bin", "--ram", "--flash"])).is_err());
         assert!(parse_load_args(&[]).is_err());
+    }
+
+    #[test]
+    fn erase_command_flags() {
+        use alchitry_interface::UsbBackend;
 
         let erase = parse_erase_args(&os_args(&[
             "--board",
@@ -531,6 +567,12 @@ mod tests {
         assert_eq!(erase.board, Some(Board::Cu));
         assert_eq!(erase.index, 2);
         assert_eq!(erase.backend, Some(UsbBackend::D2xx));
+        assert!(parse_erase_args(&os_args(&["unexpected"])).is_err());
+    }
+
+    #[test]
+    fn boards_command_flags() {
+        use alchitry_interface::UsbBackend;
 
         let boards = parse_boards_args(&os_args(&["--backend", "libusb"])).unwrap();
         assert_eq!(boards.backend, Some(UsbBackend::LibUsb));

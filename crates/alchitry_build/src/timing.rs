@@ -192,12 +192,33 @@ mod tests {
     use super::{parse_icecube_timing, parse_nextpnr_report, parse_vivado_timing};
 
     #[test]
-    fn parses_nextpnr_clock_slack_and_ice40_utilization() {
+    fn parse_nextpnr_report_parses_object_and_array_fmax_clocks() {
         let report = r#"{
             "fmax": {
                 "clk_main": {"constraint": 100.0, "achieved": 125.0},
                 "clk_slow": {"constraint": 50.0, "achieved": 40.0}
-            },
+            }
+        }"#;
+        let (timing, _) = parse_nextpnr_report(report);
+        assert!(!timing.constraints_met);
+        assert!((timing.wns_ns.unwrap() + 5.0).abs() < 0.0001);
+        assert!((timing.tns_ns.unwrap() + 5.0).abs() < 0.0001);
+        assert_eq!(timing.clocks.len(), 2);
+        assert_eq!(timing.clocks[0].name, "clk_main");
+        assert_eq!(timing.clocks[0].period_ns, Some(10.0));
+        assert_eq!(timing.clocks[0].wns_ns, Some(2.0));
+        assert!(timing.clocks[0].constraints_met);
+        assert!(!timing.clocks[1].constraints_met);
+
+        let array_report = r#"{"fmax":[{"clk":"array_clock","constraint":50,"achieved":50}]}"#;
+        let (array_timing, _) = parse_nextpnr_report(array_report);
+        assert_eq!(array_timing.clocks[0].name, "array_clock");
+        assert!(array_timing.constraints_met);
+    }
+
+    #[test]
+    fn parse_nextpnr_report_parses_ice40_utilization_with_candidate_precedence() {
+        let report = r#"{
             "utilization": {
                 "ICESTORM_LC": {"used": 1200, "available": 7680},
                 "ICESTORM_RAM": {"used": 4, "available": 32},
@@ -209,17 +230,7 @@ mod tests {
                 "SB_PLL40_CORE": {"used": 1, "available": 2}
             }
         }"#;
-        let (timing, utilization) = parse_nextpnr_report(report);
-
-        assert!(!timing.constraints_met);
-        assert!((timing.wns_ns.unwrap() + 5.0).abs() < 0.0001);
-        assert!((timing.tns_ns.unwrap() + 5.0).abs() < 0.0001);
-        assert_eq!(timing.clocks.len(), 2);
-        assert_eq!(timing.clocks[0].name, "clk_main");
-        assert_eq!(timing.clocks[0].period_ns, Some(10.0));
-        assert_eq!(timing.clocks[0].wns_ns, Some(2.0));
-        assert!(timing.clocks[0].constraints_met);
-        assert!(!timing.clocks[1].constraints_met);
+        let (_, utilization) = parse_nextpnr_report(report);
         assert_eq!(
             utilization
                 .resources
@@ -231,12 +242,39 @@ mod tests {
         assert_eq!(utilization.resources[0].used, 1200.0);
         assert_eq!(utilization.resources[0].available, Some(7680.0));
         assert_eq!(utilization.resources[2].used, 24.0);
-        assert_eq!(utilization.resources.len(), 5);
+        assert_eq!(utilization.resources[3].used, 3.0);
+        assert_eq!(utilization.resources[4].used, 0.0);
+    }
 
-        let array_report = r#"{"fmax":[{"clk":"array_clock","constraint":50,"achieved":50}]}"#;
-        let (array_timing, _) = parse_nextpnr_report(array_report);
-        assert_eq!(array_timing.clocks[0].name, "array_clock");
-        assert!(array_timing.constraints_met);
+    #[test]
+    fn parse_nextpnr_report_handles_invalid_json_string_numbers_nonpositive_freqs_and_empty_fmax() {
+        let (bad_timing, bad_util) = parse_nextpnr_report("{invalid json");
+        assert!(!bad_timing.constraints_met);
+        assert!(bad_timing.clocks.is_empty());
+        assert!(bad_util.resources.is_empty());
+
+        let (empty_timing, _) = parse_nextpnr_report(r#"{"fmax":{}}"#);
+        assert!(!empty_timing.constraints_met);
+        assert_eq!(empty_timing.wns_ns, None);
+        assert_eq!(empty_timing.tns_ns, None);
+
+        let report = r#"{
+            "fmax": {
+                "str_clk": {"constraint": "100", "achieved": "125"},
+                "zero_clk": {"constraint": 0, "achieved": 100},
+                "neg_clk": {"constraint": 100, "achieved": -50}
+            },
+            "utilization": {
+                "ICESTORM_LC": {"used": "42", "available": "1000"}
+            }
+        }"#;
+        let (timing, util) = parse_nextpnr_report(report);
+        assert!(timing.constraints_met);
+        assert_eq!(timing.clocks.len(), 1);
+        assert_eq!(timing.clocks[0].name, "str_clk");
+        assert_eq!(timing.wns_ns, Some(2.0));
+        assert_eq!(util.resources[0].used, 42.0);
+        assert_eq!(util.resources[0].available, Some(1000.0));
     }
 
     #[test]
@@ -274,28 +312,71 @@ mod tests {
     }
 
     #[test]
-    fn parses_vendor_slack_and_constraint_status() {
-        let vivado = parse_vivado_timing("WNS(ns): 0.125 TNS(ns): 0.000");
-        assert!(vivado.constraints_met);
-        assert_eq!(vivado.wns_ns, Some(0.125));
-        assert_eq!(vivado.tns_ns, Some(0.0));
+    fn parse_vivado_timing_handles_inline_and_tabular_reports() {
+        let inline = parse_vivado_timing("WNS(ns): 0.125 TNS(ns): 0.000");
+        assert!(inline.constraints_met);
+        assert_eq!(inline.wns_ns, Some(0.125));
+        assert_eq!(inline.tns_ns, Some(0.0));
 
+        let tabular = parse_vivado_timing(
+            "    WNS(ns)      TNS(ns)  TNS Failing Endpoints\n    -------      -------  ---------------------\n      7.389        0.000                      0\n\nAll user specified timing constraints are met.\n",
+        );
+        assert!(tabular.constraints_met);
+        assert_eq!(tabular.wns_ns, Some(7.389));
+        assert_eq!(tabular.tns_ns, Some(0.0));
+    }
+
+    #[test]
+    fn parse_vivado_timing_handles_failing_slack_banner_only_and_empty_reports() {
+        let failing = parse_vivado_timing("WNS(ns): -0.5 TNS(ns): -3.2");
+        assert!(!failing.constraints_met);
+        assert_eq!(failing.wns_ns, Some(-0.5));
+        assert_eq!(failing.tns_ns, Some(-3.2));
+
+        let banner_only = parse_vivado_timing("All user specified timing constraints are met.\n");
+        assert!(banner_only.constraints_met);
+        assert_eq!(banner_only.wns_ns, None);
+
+        // Negative WNS overrides the met banner.
+        let negative_with_banner = parse_vivado_timing(
+            "WNS(ns): -0.2 TNS(ns): -0.2\nAll user specified timing constraints are met.\n",
+        );
+        assert!(!negative_with_banner.constraints_met);
+
+        let empty = parse_vivado_timing("");
+        assert!(!empty.constraints_met);
+        assert_eq!(empty.wns_ns, None);
+        assert_eq!(empty.tns_ns, None);
+    }
+
+    #[test]
+    fn parse_icecube_timing_handles_generic_and_srr_reports() {
         let icecube = parse_icecube_timing("Worst Slack : -0.75\nTotal Negative Slack : -2.0");
         assert!(!icecube.constraints_met);
         assert_eq!(icecube.wns_ns, Some(-0.75));
         assert_eq!(icecube.tns_ns, Some(-2.0));
 
-        let real_vivado = parse_vivado_timing(
-            "    WNS(ns)      TNS(ns)  TNS Failing Endpoints\n    -------      -------  ---------------------\n      7.389        0.000                      0\n\nAll user specified timing constraints are met.\n",
-        );
-        assert!(real_vivado.constraints_met);
-        assert_eq!(real_vivado.wns_ns, Some(7.389));
-        assert_eq!(real_vivado.tns_ns, Some(0.0));
-
-        let real_icecube = parse_icecube_timing(
+        let srr = parse_icecube_timing(
             "Worst slack in design: 2.830\n\nStarting Clock     Frequency     Slack\n--------------------------------------\nclk_clk            100.0 MHz     2.830\n",
         );
-        assert!(real_icecube.constraints_met);
-        assert_eq!(real_icecube.wns_ns, Some(2.830));
+        assert!(srr.constraints_met);
+        assert_eq!(srr.wns_ns, Some(2.830));
+    }
+
+    #[test]
+    fn parse_icecube_timing_handles_negative_tns_slack_label_and_empty() {
+        let neg_tns = parse_icecube_timing("Worst Slack : 0.5\nTotal Negative Slack : -0.1");
+        assert!(!neg_tns.constraints_met);
+        assert_eq!(neg_tns.wns_ns, Some(0.5));
+        assert_eq!(neg_tns.tns_ns, Some(-0.1));
+
+        let slack_only = parse_icecube_timing("Slack: 1.250 ns");
+        assert!(slack_only.constraints_met);
+        assert_eq!(slack_only.wns_ns, Some(1.25));
+
+        let empty = parse_icecube_timing("");
+        assert!(!empty.constraints_met);
+        assert_eq!(empty.wns_ns, None);
+        assert_eq!(empty.tns_ns, None);
     }
 }

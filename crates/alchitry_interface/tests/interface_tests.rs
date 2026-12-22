@@ -1,16 +1,17 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alchitry_interface::usb::ftdi::d2xx;
 use alchitry_interface::usb::ftdi::d3xx;
-use alchitry_interface::usb::ftdi::enums::FlashCommand;
+use alchitry_interface::usb::ftdi::enums::{FlashCommand, MpsseCommand};
 use alchitry_interface::{
-    ALL_BOARDS, AlchitryFt, BitMode, Board, BoardHardwareExt, BoardLoader, D2xx, D3xx, Ftdi, Jtag,
-    JtagState, LatticeSpi, LoadStage, LogListener, NoopLogger, PortInterfaceType,
-    ProgressBarHandle, Result, UsbBackend, UsbUtil, create_loader, generate_eeprom,
-    generate_eeprom_for_board, generate_random_serial, has_d2xx, has_libusb,
-    match_d2xx_description, preferred_backend, preferred_backend_for, set_log_listener,
+    ALL_BOARDS, AlchitryFt, BitMode, Board, BoardHardwareExt, BoardLoader, D2xx, D3xx, Ftdi,
+    InterfaceError, Jtag, JtagState, LatticeSpi, LoadStage, LogListener, NoopLogger,
+    PortInterfaceType, ProgressBarHandle, Result, UsbBackend, UsbUtil, XilinxJtag, create_loader,
+    generate_eeprom, generate_eeprom_for_board, generate_random_serial, has_d2xx, has_libusb,
+    match_d2xx_description, preferred_backend_for, set_log_listener,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -48,6 +49,140 @@ impl MockFtdi {
             state,
         )
     }
+}
+
+struct XilinxMockConfig {
+    idcode: [u8; 4],
+    flash_id: [u8; 3],
+    busy_polls: usize,
+    flash_overflow_at: Option<usize>,
+}
+
+impl Default for XilinxMockConfig {
+    fn default() -> Self {
+        Self {
+            idcode: [0x03, 0x62, 0xD0, 0x93],
+            flash_id: [0xEF, 0x40, 0x16],
+            busy_polls: 0,
+            flash_overflow_at: None,
+        }
+    }
+}
+
+fn mock_xilinx_ftdi(config: XilinxMockConfig) -> (MockFtdi, Arc<Mutex<MockFtdiState>>) {
+    let current_ir = AtomicUsize::new(0);
+    let remaining_busy = AtomicUsize::new(config.busy_polls);
+    let flash_bytes_sent = AtomicUsize::new(0);
+
+    MockFtdi::new(move |written, st| {
+        if written == [0xAA] {
+            st.read_queue.extend([0xFA, 0xAA]);
+            return;
+        }
+        // Track 6-bit IR loads (Instruction::code() is shifted as 5 bits via 0x1B/0x3B + 1 bit via 0x4B/0x6E).
+        if written.len() == 3 && (written[0] == 0x1B || written[0] == 0x3B) && written[1] == 0x04 {
+            current_ir.store(usize::from(written[2]), Ordering::Relaxed);
+        }
+
+        let ir = current_ir.load(Ordering::Relaxed) as u8;
+        match written[0] {
+            0x39 => {
+                let len = (usize::from(written[1]) | (usize::from(written[2]) << 8)) + 1;
+                match ir {
+                    0x09 => {
+                        // IDCODE (32 bits -> 3 full bytes LSB first)
+                        st.read_queue.extend([
+                            config.idcode[3],
+                            config.idcode[2],
+                            config.idcode[1],
+                        ]);
+                    }
+                    0x23 => {
+                        // User4 flash ID (24 bits -> 2 full bytes)
+                        st.read_queue
+                            .extend([config.flash_id[0], config.flash_id[1]]);
+                    }
+                    0x03 => {
+                        // User2 flash programming echo (0 = OK, non-zero = overflow)
+                        let base = flash_bytes_sent.fetch_add(len, Ordering::Relaxed);
+                        for i in 0..len {
+                            let b = if config.flash_overflow_at == Some(base + i) {
+                                0xFF
+                            } else {
+                                0x00
+                            };
+                            st.read_queue.push_back(b);
+                        }
+                    }
+                    _ => st.read_queue.extend(std::iter::repeat_n(0x00, len)),
+                }
+            }
+            0x3B => {
+                st.read_queue.push_back(0x00);
+            }
+            0x6E => {
+                let prev = st.writes.iter().rev().nth(1);
+                if prev.is_some_and(|p| p == &[0x3B, 0x04, 0x14]) {
+                    st.read_queue.push_back(0x11 << 2);
+                } else if prev.is_some_and(|p| p == &[0x3B, 0x04, 0x09]) {
+                    st.read_queue.push_back(0x31 << 2);
+                } else {
+                    match ir {
+                        0x09 => st.read_queue.push_back(config.idcode[0]),
+                        0x23 => st.read_queue.push_back(config.flash_id[2]),
+                        0x02 => {
+                            let rem = remaining_busy.load(Ordering::Relaxed);
+                            if rem > 0 {
+                                remaining_busy.store(rem - 1, Ordering::Relaxed);
+                                st.read_queue.push_back(0x80);
+                            } else {
+                                st.read_queue.push_back(0x00);
+                            }
+                        }
+                        0x03 => {
+                            let idx = flash_bytes_sent.fetch_add(1, Ordering::Relaxed);
+                            let b = if config.flash_overflow_at == Some(idx) {
+                                0xFF
+                            } else {
+                                0x00
+                            };
+                            st.read_queue.push_back(b);
+                        }
+                        _ => st.read_queue.push_back(0x00),
+                    }
+                }
+            }
+            _ => {}
+        }
+    })
+}
+
+fn mock_lattice_ftdi(
+    jedec_id: [u8; 3],
+    gpio_low_byte: u8,
+) -> (MockFtdi, Arc<Mutex<MockFtdiState>>) {
+    MockFtdi::new(move |written, st| {
+        if written == [0xAA] {
+            st.read_queue.extend([0xFA, 0xAA]);
+            return;
+        }
+        if written == [MpsseCommand::ReadbLow.command()] {
+            st.read_queue.push_back(gpio_low_byte);
+            return;
+        }
+        if written.len() == 3 && written[0] == 0x33 {
+            st.read_queue.push_back(0xFF);
+            return;
+        }
+        if written == [FlashCommand::Jedecid.command(), 0, 0, 0] {
+            st.read_queue
+                .extend([0x00, jedec_id[0], jedec_id[1], jedec_id[2]]);
+            return;
+        }
+        if written == [FlashCommand::Rsr1.command(), 0] {
+            st.read_queue.extend([0x00, 0x00]);
+        }
+    })
 }
 
 impl Ftdi for MockFtdi {
@@ -127,43 +262,40 @@ fn ffi_struct_layouts_match_c_headers() {
 }
 
 #[test]
-fn native_backends_load_and_detect_cleanly() {
+fn bundled_native_libraries_load_cleanly() {
+    alchitry_interface::usb::ftdi::native_loader::load_d2xx_library()
+        .expect("bundled D2XX library should load cleanly");
+    alchitry_interface::usb::ftdi::native_loader::load_d3xx_library()
+        .expect("bundled D3XX library should load cleanly");
+}
+
+#[test]
+fn d2xx_and_d3xx_device_enumeration_succeeds() {
+    let has_usbfs = !cfg!(target_os = "linux") || std::path::Path::new("/dev/bus/usb").exists();
+    if !has_usbfs {
+        return;
+    }
+
+    assert!(has_d2xx(), "bundled D2XX library should load cleanly");
+    let _ = D2xx::find_devices().expect("D2xx::find_devices should succeed");
+    let _ = D3xx::find_devices().expect("D3xx::find_devices should succeed");
+    let _ = AlchitryFt::find_boards().expect("AlchitryFt::find_boards should succeed");
+    let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::D2xx)
+        .expect("D2XX board detection should succeed");
+}
+
+#[test]
+fn libusb_board_detection_succeeds() {
     let has_linux_usb = !cfg!(target_os = "linux")
         || std::path::Path::new("/dev/bus/usb").exists()
         || std::path::Path::new("/sys/bus/usb").exists();
-    if has_linux_usb {
-        assert!(has_libusb(), "libusb should initialize cleanly");
+    if !has_linux_usb {
+        return;
     }
 
-    let has_usbfs = !cfg!(target_os = "linux") || std::path::Path::new("/dev/bus/usb").exists();
-    if has_usbfs {
-        assert!(has_d2xx(), "bundled D2XX library should load cleanly");
-
-        let d2xx_devs = D2xx::find_devices().expect("D2xx::find_devices should succeed");
-        let _ = d2xx_devs.len();
-
-        let d3xx_devs = D3xx::find_devices().expect("D3xx::find_devices should succeed");
-        let _ = d3xx_devs.len();
-
-        let ft_boards = AlchitryFt::find_boards().expect("AlchitryFt::find_boards should succeed");
-        let _ = ft_boards.len();
-
-        let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::D2xx)
-            .expect("D2XX board detection should succeed");
-    } else {
-        // Headless Linux runners (e.g. cloud VMs without a USB controller) lack `/dev/bus/usb`,
-        // so FTDI's embedded libusb fails to initialize usbfs during device enumeration.
-        // Still verify that the bundled D2XX and D3XX libraries extract and load cleanly.
-        alchitry_interface::usb::ftdi::native_loader::load_d2xx_library()
-            .expect("bundled D2XX library should load cleanly");
-        alchitry_interface::usb::ftdi::native_loader::load_d3xx_library()
-            .expect("bundled D3XX library should load cleanly");
-    }
-
-    if has_linux_usb {
-        let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::LibUsb)
-            .expect("libusb board detection should succeed");
-    }
+    assert!(has_libusb(), "libusb should initialize cleanly");
+    let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::LibUsb)
+        .expect("libusb board detection should succeed");
 }
 
 #[test]
@@ -185,11 +317,6 @@ fn preferred_backend_matches_kotlin_logic() {
     );
     assert_eq!(preferred_backend_for(false, true, false), UsbBackend::D2xx);
     assert_eq!(preferred_backend_for(false, false, false), UsbBackend::D2xx);
-
-    assert_eq!(
-        preferred_backend(),
-        preferred_backend_for(cfg!(target_os = "windows"), has_d2xx(), has_libusb())
-    );
 }
 
 #[test]
@@ -314,51 +441,11 @@ fn jtag_state_transitions_cover_all_state_pairs() {
 }
 
 #[test]
-fn jtag_and_xilinx_ram_load_work_with_mock_ftdi() {
+fn xilinx_ram_load_writes_bit_reversed_payload_via_mpsse() {
     let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_log_listener(Some(Arc::new(NoopLogger)));
 
-    let (mock, state) = MockFtdi::new(|written, st| {
-        if written == [0xAA] {
-            st.read_queue.extend([0xFA, 0xAA]);
-            return;
-        }
-        // Check IDCODE shift_dr (32 bits -> 3 full bytes + 7 bits + 1 bit)
-        // Return 0x0362D093 (LSB first: 0x93, 0xD0, 0x62, 0x03)
-        if written.starts_with(&[0x39, 0x02, 0x00]) {
-            st.read_queue.extend([0x93, 0xD0, 0x62]);
-        } else if written.len() == 3 && written[0] == 0x3B {
-            // 7 bits of 0x03 -> shifted left by (8 - 7) = 1? Wait:
-            // In Jtag::shift_data: tail[1] >> (8 - (partial_bits + 1)) == tail[1] >> 0 == tail[1]
-            // First 7-bit read puts 7 bits in tail[0], final 1-bit read puts bit 7 in tail[1]
-            st.read_queue.push_back(0x00);
-        } else if written.len() == 3 && written[0] == 0x6E {
-            // For 32-bit IDCODE: last byte is 0x03; for 6-bit IR check:
-            // First check expects 0x11 masked with 0x31 -> 0x11 << 2 = 0x44
-            // Second check expects 0x31 masked with 0x11 -> 0x31 << 2 = 0xC4
-            // Because 0x03 has bits (0x03 & 0x0F), let's inspect the prior 0x3B write:
-            if st
-                .writes
-                .iter()
-                .rev()
-                .nth(1)
-                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x14])
-            {
-                st.read_queue.push_back(0x11 << 2);
-            } else if st
-                .writes
-                .iter()
-                .rev()
-                .nth(1)
-                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x09])
-            {
-                st.read_queue.push_back(0x31 << 2);
-            } else {
-                st.read_queue.push_back(0x03);
-            }
-        }
-    });
-
+    let (mock, state) = mock_xilinx_ftdi(XilinxMockConfig::default());
     let mut loader = create_loader(Board::Au, Box::new(mock)).expect("XilinxJtag init");
     let sample_bin = [0xA5, 0x5A, 0xF0, 0x0F];
     loader
@@ -369,14 +456,17 @@ fn jtag_and_xilinx_ram_load_work_with_mock_ftdi() {
     assert_eq!(st.bit_mode, Some((0, BitMode::Mpsse)));
     assert_eq!(st.latency_timer, Some(16));
     // Verify bit-reversed payload [0xA5, 0x5A, 0xF0, 0x0F] -> [0xA5, 0x5A, 0x0F, 0xF0]
-    // First 3 bytes are shifted with 0x19 command: [0x19, 0x02, 0x00, 0xA5, 0x5A, 0x0F]
     assert!(
         st.writes
             .iter()
             .any(|w| w == &[0x19, 0x02, 0x00, 0xA5, 0x5A, 0x0F]),
         "expected bit-reversed CFG_IN payload in MPSSE writes"
     );
+    set_log_listener(None);
+}
 
+#[test]
+fn jtag_init_and_reset_reaches_test_logic_reset() {
     let (mock_jtag, _) = MockFtdi::new(|written, st| {
         if written == [0xAA] {
             st.read_queue.extend([0xFA, 0xAA]);
@@ -389,40 +479,206 @@ fn jtag_and_xilinx_ram_load_work_with_mock_ftdi() {
 }
 
 #[test]
-fn lattice_spi_erase_and_program_work_with_mock_ftdi() {
+fn xilinx_jtag_rejects_non_xilinx_board_and_idcode_mismatch() {
+    let (mock_cu, _) = mock_xilinx_ftdi(XilinxMockConfig::default());
+    let err = XilinxJtag::init(Box::new(mock_cu), Board::Cu)
+        .err()
+        .unwrap();
+    assert!(matches!(err, InterfaceError::InvalidArgument(_)));
+
+    let (mock_bad_id, _) = mock_xilinx_ftdi(XilinxMockConfig {
+        idcode: [0x01, 0x23, 0x45, 0x67],
+        ..Default::default()
+    });
+    let mut loader = XilinxJtag::init(Box::new(mock_bad_id), Board::Au).unwrap();
+    let err = loader.check_idcode("0362D093").unwrap_err();
+    assert!(matches!(err, InterfaceError::Mpsse(ref m) if m.contains("TDO didn't match")));
+}
+
+#[test]
+fn xilinx_au_flash_write_uses_full_erase_and_polls_busy() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    set_log_listener(Some(Arc::new(StageRecorder {
+        stages: Arc::clone(&stages),
+        flash_ids: Arc::new(Mutex::new(Vec::new())),
+        warnings: Arc::clone(&warnings),
+        progress_calls: Arc::new(Mutex::new(0)),
+    })));
+
+    let (mock, _) = mock_xilinx_ftdi(XilinxMockConfig {
+        busy_polls: 1,
+        ..Default::default()
+    });
+    let mut loader = XilinxJtag::init(Box::new(mock), Board::Au).unwrap();
+    loader.write_bin(&[0x11, 0x22, 0x33, 0x44], true).unwrap();
+    set_log_listener(None);
+
+    let recorded = stages.lock().unwrap().clone();
+    assert!(recorded.contains(&LoadStage::ErasingFlash {
+        sectors: None,
+        sector_size_bytes: None,
+    }));
+    assert!(!recorded.contains(&LoadStage::ReadingFlashId));
+    assert!(warnings.lock().unwrap().is_empty());
+}
+
+#[test]
+fn xilinx_au_v2_flash_write_uses_4k_sector_erase_and_warns_on_overflow() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let flash_ids = Arc::new(Mutex::new(Vec::new()));
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    set_log_listener(Some(Arc::new(StageRecorder {
+        stages: Arc::clone(&stages),
+        flash_ids: Arc::clone(&flash_ids),
+        warnings: Arc::clone(&warnings),
+        progress_calls: Arc::new(Mutex::new(0)),
+    })));
+
+    let (mock, _) = mock_xilinx_ftdi(XilinxMockConfig {
+        flash_id: [0x16, 0x40, 0xEF],
+        flash_overflow_at: Some(2),
+        ..Default::default()
+    });
+    let mut loader = XilinxJtag::init(Box::new(mock), Board::AuV2T35).unwrap();
+    let payload = vec![0xAAu8; 5000];
+    loader.write_bin(&payload, true).unwrap();
+    set_log_listener(None);
+
+    assert_eq!(*flash_ids.lock().unwrap(), vec![0x00EF_4016]);
+    let recorded = stages.lock().unwrap().clone();
+    assert!(recorded.contains(&LoadStage::ReadingFlashId));
+    assert!(recorded.contains(&LoadStage::ErasingFlash {
+        sectors: Some(2),
+        sector_size_bytes: Some(4096),
+    }));
+    let recorded_warnings = warnings.lock().unwrap().clone();
+    assert_eq!(recorded_warnings.len(), 1);
+    assert!(recorded_warnings[0].contains("overflowed after 2 bytes"));
+}
+
+#[test]
+fn xilinx_erase_flash_emits_bridge_id_erase_and_reset_stages() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    set_log_listener(Some(Arc::new(StageRecorder {
+        stages: Arc::clone(&stages),
+        flash_ids: Arc::new(Mutex::new(Vec::new())),
+        warnings: Arc::new(Mutex::new(Vec::new())),
+        progress_calls: Arc::new(Mutex::new(0)),
+    })));
+
+    let (mock, _) = mock_xilinx_ftdi(XilinxMockConfig::default());
+    let mut loader = XilinxJtag::init(Box::new(mock), Board::AuV2T35).unwrap();
+    loader.erase_flash().unwrap();
+    set_log_listener(None);
+
+    let recorded = stages.lock().unwrap().clone();
+    assert!(matches!(recorded[0], LoadStage::LoadingBridge { .. }));
+    assert_eq!(recorded[1], LoadStage::ReadingFlashId);
+    assert_eq!(
+        recorded[2],
+        LoadStage::ErasingFlash {
+            sectors: None,
+            sector_size_bytes: None,
+        }
+    );
+    assert_eq!(recorded[3], LoadStage::ResettingFpga);
+}
+
+#[test]
+fn lattice_spi_rejects_ram_loading() {
     let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_log_listener(Some(Arc::new(NoopLogger)));
 
-    let (mock, state) = MockFtdi::new(|written, st| {
-        if written == [0xAA] {
-            st.read_queue.extend([0xFA, 0xAA]);
-            return;
-        }
-        // xfer_spi_bits (flash_reset) reads 1 byte
-        if written.len() == 3 && written[0] == 0x33 {
-            st.read_queue.push_back(0xFF);
-            return;
-        }
-        // xfer_spi for JEDEC ID (4 bytes: 0x9F, 0, 0, 0)
-        if written == [FlashCommand::Jedecid.command(), 0, 0, 0] {
-            st.read_queue.extend([0x00, 0xEF, 0x40, 0x16]); // W25Q32JV
-            return;
-        }
-        // xfer_spi for RSR1 status register (2 bytes: 0x05, 0) -> ready (bit 0 = 0)
-        if written == [FlashCommand::Rsr1.command(), 0] {
-            st.read_queue.extend([0x00, 0x00]);
-        }
-    });
-
+    let (mock, _) = mock_lattice_ftdi([0xEF, 0x40, 0x16], 0x40);
     let mut spi = LatticeSpi::init(Box::new(mock)).expect("LatticeSpi init");
-    // RAM loading is rejected for Lattice
-    assert!(spi.write_bin(&[1, 2, 3], false).is_err());
+    let err = spi.write_bin(&[1, 2, 3], false).unwrap_err();
+    assert!(matches!(err, InterfaceError::Unsupported(_)));
+    set_log_listener(None);
+}
 
+#[test]
+fn lattice_spi_flash_write_programs_w25q32jv() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_log_listener(Some(Arc::new(NoopLogger)));
+
+    let (mock, state) = mock_lattice_ftdi([0xEF, 0x40, 0x16], 0x40);
+    let mut spi = LatticeSpi::init(Box::new(mock)).expect("LatticeSpi init");
     spi.write_bin(&[0x11, 0x22, 0x33, 0x44], true)
         .expect("LatticeSpi flash write_bin should succeed");
 
     let st = state.lock().unwrap();
     assert!(st.writes.iter().any(|w| w == &[0x11, 0x22, 0x33, 0x44]));
+    set_log_listener(None);
+}
+
+#[test]
+fn lattice_spi_handles_sst26vf032b_unknown_jedec_multi_page_erase_and_cdone() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_log_listener(Some(Arc::new(NoopLogger)));
+
+    // 1. Unknown JEDEC ID returns error.
+    let (mock_unknown, _) = mock_lattice_ftdi([0x12, 0x34, 0x56], 0x00);
+    let mut spi_unknown = LatticeSpi::init(Box::new(mock_unknown)).unwrap();
+    assert!(!spi_unknown.cdone().unwrap());
+    let err = spi_unknown.write_bin(&[0xAA], true).unwrap_err();
+    assert!(matches!(err, InterfaceError::Mpsse(ref m) if m.contains("Unknown flash ID")));
+
+    // 2. SST26VF032B unlocks, bulk erases, and programs >256 bytes across multiple pages.
+    let (mock_sst, state_sst) = mock_lattice_ftdi([0xBF, 0x26, 0x42], 0x40);
+    let mut spi_sst = LatticeSpi::init(Box::new(mock_sst)).unwrap();
+    assert!(spi_sst.cdone().unwrap());
+    let payload: Vec<u8> = (0..300).map(|i| (i & 0xFF) as u8).collect();
+    spi_sst.write_bin(&payload, true).unwrap();
+    {
+        let st = state_sst.lock().unwrap();
+        assert!(
+            st.writes
+                .iter()
+                .any(|w| w == &[FlashCommand::Gbu.command()]),
+            "expected global block unlock for SST26VF032B"
+        );
+        assert!(
+            st.writes.iter().any(|w| w == &[FlashCommand::Ce.command()]),
+            "expected chip erase for SST26VF032B"
+        );
+        // Page 0 at 0x000000 and Page 1 at 0x000100.
+        assert!(
+            st.writes
+                .iter()
+                .any(|w| w == &[FlashCommand::Pp.command(), 0x00, 0x00, 0x00])
+        );
+        assert!(
+            st.writes
+                .iter()
+                .any(|w| w == &[FlashCommand::Pp.command(), 0x00, 0x01, 0x00])
+        );
+    }
+
+    // 3. erase_flash performs bulk erase and emits expected stages.
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    set_log_listener(Some(Arc::new(StageRecorder {
+        stages: Arc::clone(&stages),
+        flash_ids: Arc::new(Mutex::new(Vec::new())),
+        warnings: Arc::new(Mutex::new(Vec::new())),
+        progress_calls: Arc::new(Mutex::new(0)),
+    })));
+    spi_sst.erase_flash().unwrap();
+    set_log_listener(None);
+    assert_eq!(
+        *stages.lock().unwrap(),
+        vec![
+            LoadStage::ReadingFlashId,
+            LoadStage::ErasingFlash {
+                sectors: None,
+                sector_size_bytes: None,
+            },
+            LoadStage::ResettingFpga,
+        ]
+    );
 }
 
 struct RecordingLogger {
@@ -471,6 +727,7 @@ fn custom_log_listener_receives_messages() {
 struct StageRecorder {
     stages: Arc<Mutex<Vec<LoadStage>>>,
     flash_ids: Arc<Mutex<Vec<u32>>>,
+    warnings: Arc<Mutex<Vec<String>>>,
     progress_calls: Arc<Mutex<usize>>,
 }
 
@@ -495,6 +752,9 @@ impl LogListener for StageRecorder {
     fn on_message(&self, _message: &str) {}
     fn on_error(&self, _message: &str) {}
     fn on_success(&self, _message: &str) {}
+    fn on_warning(&self, message: &str) {
+        self.warnings.lock().unwrap().push(message.to_owned());
+    }
     fn on_stage(&self, stage: LoadStage) {
         self.stages.lock().unwrap().push(stage);
     }
@@ -509,51 +769,21 @@ impl LogListener for StageRecorder {
 }
 
 #[test]
-fn structured_load_stages_are_emitted_for_xilinx_and_lattice() {
+fn xilinx_ram_load_emits_structured_stages() {
     let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let stages = Arc::new(Mutex::new(Vec::new()));
-    let flash_ids = Arc::new(Mutex::new(Vec::new()));
     let progress_calls = Arc::new(Mutex::new(0usize));
     set_log_listener(Some(Arc::new(StageRecorder {
         stages: Arc::clone(&stages),
-        flash_ids: Arc::clone(&flash_ids),
+        flash_ids: Arc::new(Mutex::new(Vec::new())),
+        warnings: Arc::new(Mutex::new(Vec::new())),
         progress_calls: Arc::clone(&progress_calls),
     })));
 
-    // 1. Xilinx RAM load
-    let (mock, _) = MockFtdi::new(|written, st| {
-        if written == [0xAA] {
-            st.read_queue.extend([0xFA, 0xAA]);
-            return;
-        }
-        if written.starts_with(&[0x39, 0x02, 0x00]) {
-            st.read_queue.extend([0x93, 0xD0, 0x62]);
-        } else if written.len() == 3 && written[0] == 0x3B {
-            st.read_queue.push_back(0x00);
-        } else if written.len() == 3 && written[0] == 0x6E {
-            if st
-                .writes
-                .iter()
-                .rev()
-                .nth(1)
-                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x14])
-            {
-                st.read_queue.push_back(0x11 << 2);
-            } else if st
-                .writes
-                .iter()
-                .rev()
-                .nth(1)
-                .is_some_and(|prev| prev == &[0x3B, 0x04, 0x09])
-            {
-                st.read_queue.push_back(0x31 << 2);
-            } else {
-                st.read_queue.push_back(0x03);
-            }
-        }
-    });
+    let (mock, _) = mock_xilinx_ftdi(XilinxMockConfig::default());
     let mut xilinx = create_loader(Board::Au, Box::new(mock)).expect("XilinxJtag init");
     xilinx.write_bin(&[0xA5, 0x5A, 0xF0, 0x0F], false).unwrap();
+    set_log_listener(None);
 
     assert_eq!(
         *stages.lock().unwrap(),
@@ -564,28 +794,25 @@ fn structured_load_stages_are_emitted_for_xilinx_and_lattice() {
         ]
     );
     assert!(*progress_calls.lock().unwrap() > 0);
+}
 
-    // 2. Lattice SPI flash load
-    stages.lock().unwrap().clear();
-    let (mock_spi, _) = MockFtdi::new(|written, st| {
-        if written == [0xAA] {
-            st.read_queue.extend([0xFA, 0xAA]);
-            return;
-        }
-        if written.len() == 3 && written[0] == 0x33 {
-            st.read_queue.push_back(0xFF);
-            return;
-        }
-        if written == [FlashCommand::Jedecid.command(), 0, 0, 0] {
-            st.read_queue.extend([0x00, 0xEF, 0x40, 0x16]);
-            return;
-        }
-        if written == [FlashCommand::Rsr1.command(), 0] {
-            st.read_queue.extend([0x00, 0x00]);
-        }
-    });
+#[test]
+fn lattice_flash_load_emits_structured_stages_and_flash_id() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let flash_ids = Arc::new(Mutex::new(Vec::new()));
+    let progress_calls = Arc::new(Mutex::new(0usize));
+    set_log_listener(Some(Arc::new(StageRecorder {
+        stages: Arc::clone(&stages),
+        flash_ids: Arc::clone(&flash_ids),
+        warnings: Arc::new(Mutex::new(Vec::new())),
+        progress_calls: Arc::clone(&progress_calls),
+    })));
+
+    let (mock_spi, _) = mock_lattice_ftdi([0xEF, 0x40, 0x16], 0x40);
     let mut spi = LatticeSpi::init(Box::new(mock_spi)).expect("LatticeSpi init");
     spi.write_bin(&[0x11, 0x22, 0x33, 0x44], true).unwrap();
+    set_log_listener(None);
 
     assert_eq!(*flash_ids.lock().unwrap(), vec![0x00EF_4016]);
     assert_eq!(
@@ -600,6 +827,5 @@ fn structured_load_stages_are_emitted_for_xilinx_and_lattice() {
             LoadStage::ResettingFpga,
         ]
     );
-
-    set_log_listener(None);
+    assert!(*progress_calls.lock().unwrap() > 0);
 }

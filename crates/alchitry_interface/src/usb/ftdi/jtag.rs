@@ -217,7 +217,7 @@ impl Jtag {
                 tdo_buf[tdo_bytes] = if bytes_to_read == 2 {
                     tail[1] >> (8 - (partial_bits + 1))
                 } else {
-                    tail[0] >> (8 - partial_bits)
+                    tail[0] >> 7
                 };
             }
         }
@@ -379,4 +379,269 @@ pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>> {
         out.push(((hi << 4) + lo) as u8);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use crate::error::{InterfaceError, Result};
+    use crate::usb::ftdi::Ftdi;
+    use crate::usb::ftdi::enums::{BitMode, MpsseCommand};
+    use crate::usb::ftdi::jtag_state::JtagState;
+
+    use super::{Jtag, hex_to_bytes};
+
+    #[derive(Default)]
+    struct DummyFtdiState {
+        writes: Vec<Vec<u8>>,
+        reads: VecDeque<u8>,
+    }
+
+    type WriteHook = Box<dyn Fn(&[u8], &mut DummyFtdiState) + Send>;
+
+    struct DummyFtdi {
+        state: Arc<Mutex<DummyFtdiState>>,
+        on_write: WriteHook,
+    }
+
+    impl DummyFtdi {
+        fn new<F>(on_write: F) -> (Self, Arc<Mutex<DummyFtdiState>>)
+        where
+            F: Fn(&[u8], &mut DummyFtdiState) + Send + 'static,
+        {
+            let state = Arc::new(Mutex::new(DummyFtdiState::default()));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                    on_write: Box::new(on_write),
+                },
+                state,
+            )
+        }
+    }
+
+    impl Ftdi for DummyFtdi {
+        fn set_timeouts(&mut self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn usb_reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn set_chars(&mut self, _: u8, _: bool, _: u8, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn set_latency_timer(&mut self, _: u8) -> Result<()> {
+            Ok(())
+        }
+        fn set_bit_mode(&mut self, _: u8, _: BitMode) -> Result<()> {
+            Ok(())
+        }
+        fn write_data(&mut self, data: &[u8]) -> Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            st.writes.push(data.to_vec());
+            (self.on_write)(data, &mut st);
+            Ok(data.len())
+        }
+        fn read_data(&mut self, data: &mut [u8]) -> Result<usize> {
+            let mut st = self.state.lock().unwrap();
+            let n = data.len().min(st.reads.len());
+            for slot in data.iter_mut().take(n) {
+                *slot = st.reads.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+        fn read_data_with_timeout(&mut self, data: &mut [u8]) -> Result<usize> {
+            self.read_data(data)
+        }
+        fn usb_purge_buffers(&mut self) -> Result<()> {
+            self.state.lock().unwrap().reads.clear();
+            Ok(())
+        }
+        fn read_eeprom(&mut self) -> Result<String> {
+            Ok(String::new())
+        }
+        fn program_eeprom(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hex_to_bytes_parses_and_validates_inputs() {
+        assert_eq!(hex_to_bytes("").unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            hex_to_bytes("0362D093").unwrap(),
+            vec![0x03, 0x62, 0xD0, 0x93]
+        );
+        assert_eq!(
+            hex_to_bytes("deadbeef").unwrap(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        assert!(matches!(
+            hex_to_bytes("ABC"),
+            Err(InterfaceError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            hex_to_bytes("0G"),
+            Err(InterfaceError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn navigate_to_state_emits_single_and_split_tms_writes() {
+        let (ftdi, state) = DummyFtdi::new(|_, _| {});
+        let mut jtag = Jtag::new(Box::new(ftdi));
+
+        // 0 moves (already in RunTestIdle) -> no write.
+        jtag.navigate_to_state(JtagState::RunTestIdle).unwrap();
+        assert!(state.lock().unwrap().writes.is_empty());
+
+        // < 8 moves: RunTestIdle -> ShiftDr (3 moves: 1, 0, 0 -> tms = 0b001).
+        jtag.navigate_to_state(JtagState::ShiftDr).unwrap();
+        assert_eq!(jtag.current_state(), JtagState::ShiftDr);
+        assert_eq!(
+            state.lock().unwrap().writes.last().unwrap(),
+            &[0x4B, 2, 0x01]
+        );
+
+        // >= 8 moves: CaptureDr -> Exit2Ir (8 moves) splits into two 0x4B writes.
+        jtag.navigate_to_state(JtagState::CaptureDr).unwrap();
+        state.lock().unwrap().writes.clear();
+        let trans = JtagState::CaptureDr.get_transitions(JtagState::Exit2Ir);
+        assert!(trans.moves >= 8);
+        jtag.navigate_to_state(JtagState::Exit2Ir).unwrap();
+        assert_eq!(jtag.current_state(), JtagState::Exit2Ir);
+        let writes = &state.lock().unwrap().writes;
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0][0], 0x4B);
+        assert_eq!(writes[0][1], 6);
+        assert_eq!(writes[1][0], 0x4B);
+    }
+
+    #[test]
+    fn send_clocks_emits_single_and_recursive_split_commands() {
+        let (ftdi, state) = DummyFtdi::new(|_, _| {});
+        let mut jtag = Jtag::new(Box::new(ftdi));
+
+        jtag.send_clocks(80).unwrap();
+        assert_eq!(
+            state.lock().unwrap().writes,
+            vec![vec![MpsseCommand::ClkN8.command(), 9, 0]]
+        );
+
+        state.lock().unwrap().writes.clear();
+        // 65536 * 8 + 16 cycles -> recursive call for 16 cycles (2*8 -> len 1), then 65536 (0xFFFF).
+        jtag.send_clocks(65536 * 8 + 16).unwrap();
+        assert_eq!(
+            state.lock().unwrap().writes,
+            vec![
+                vec![MpsseCommand::ClkN8.command(), 1, 0],
+                vec![MpsseCommand::ClkN8.command(), 0xFF, 0xFF],
+            ]
+        );
+    }
+
+    #[test]
+    fn shift_data_validates_state_zero_bits_and_buffer_lengths() {
+        let (ftdi, state) = DummyFtdi::new(|_, _| {});
+        let mut jtag = Jtag::new(Box::new(ftdi));
+
+        // 0 bits is a no-op even outside shift states.
+        jtag.shift_data(0, &[], None, |_| {}).unwrap();
+        assert!(state.lock().unwrap().writes.is_empty());
+
+        // Non-shift state fails.
+        let err = jtag.shift_data(8, &[0xAA], None, |_| {}).unwrap_err();
+        assert!(matches!(err, InterfaceError::Mpsse(ref m) if m.contains("not a shift state")));
+
+        // Too-short TDI buffer fails.
+        jtag.navigate_to_state(JtagState::ShiftDr).unwrap();
+        let err = jtag.shift_data(9, &[0xAA], None, |_| {}).unwrap_err();
+        assert!(matches!(err, InterfaceError::Mpsse(ref m) if m.contains("tdi length")));
+
+        // Mismatched TDO buffer length fails.
+        let mut tdo = [0u8; 2];
+        let err = jtag
+            .shift_data(8, &[0xAA], Some(&mut tdo), |_| {})
+            .unwrap_err();
+        assert!(matches!(err, InterfaceError::Mpsse(ref m) if m.contains("tdo length")));
+    }
+
+    #[test]
+    fn shift_data_handles_1_8_9_bits_and_multi_chunk_progress() {
+        let (ftdi, state) = DummyFtdi::new(|written, st| match written[0] {
+            0x6E => st.reads.push_back(0x80),
+            0x3B => st.reads.push_back(0x00),
+            0x39 => {
+                let len = (usize::from(written[1]) | (usize::from(written[2]) << 8)) + 1;
+                st.reads.extend(std::iter::repeat_n(0x5A, len));
+            }
+            _ => {}
+        });
+        let mut jtag = Jtag::new(Box::new(ftdi));
+
+        // 1-bit shift with TDO.
+        jtag.navigate_to_state(JtagState::ShiftDr).unwrap();
+        let mut tdo1 = [0u8; 1];
+        jtag.shift_data(1, &[0x01], Some(&mut tdo1), |_| {})
+            .unwrap();
+        assert_eq!(tdo1, [0x01]);
+        assert_eq!(jtag.current_state(), JtagState::Exit1Dr);
+
+        // 8-bit shift with TDO.
+        jtag.navigate_to_state(JtagState::ShiftIr).unwrap();
+        let mut tdo8 = [0u8; 1];
+        jtag.shift_data(8, &[0xA5], Some(&mut tdo8), |_| {})
+            .unwrap();
+        assert_eq!(tdo8, [0x80]);
+        assert_eq!(jtag.current_state(), JtagState::Exit1Ir);
+
+        // 9-bit shift (1 full byte + 1 final bit, no partial 0x3B write).
+        jtag.navigate_to_state(JtagState::ShiftDr).unwrap();
+        state.lock().unwrap().writes.clear();
+        let mut tdo9 = [0u8; 2];
+        jtag.shift_data(9, &[0x12, 0x01], Some(&mut tdo9), |_| {})
+            .unwrap();
+        assert_eq!(tdo9, [0x5A, 0x01]);
+        assert!(state.lock().unwrap().writes.iter().all(|w| w[0] != 0x3B));
+
+        // Multi-chunk (> 4096 bytes) shift triggers multiple 0x19 writes and progress callbacks.
+        jtag.navigate_to_state(JtagState::ShiftDr).unwrap();
+        let payload = vec![0x33u8; 5000];
+        let mut progress = Vec::new();
+        jtag.shift_data(payload.len() * 8, &payload, None, |offset| {
+            progress.push(offset);
+        })
+        .unwrap();
+        assert_eq!(progress, vec![4096, 4999]);
+    }
+
+    #[test]
+    fn shift_data_with_check_validates_mask_matches_and_mismatches() {
+        let (ftdi, _) = DummyFtdi::new(|written, st| match written[0] {
+            0x3B => st.reads.push_back(0x00),
+            0x6E => st.reads.push_back(0x15 << 2), // 6-bit value 0x15
+            _ => {}
+        });
+        let mut jtag = Jtag::new(Box::new(ftdi));
+
+        // Missing mask errors.
+        jtag.navigate_to_state(JtagState::ShiftIr).unwrap();
+        let err = jtag
+            .shift_data_with_check(6, &[0x14], Some(&[0x15]), None)
+            .unwrap_err();
+        assert!(matches!(err, InterfaceError::InvalidArgument(_)));
+
+        // Masked bits ignored -> succeeds even though bit 2 differs (0x15 vs 0x11 with mask 0x31).
+        jtag.shift_data_with_check(6, &[0x14], Some(&[0x11]), Some(&[0x31]))
+            .unwrap();
+
+        // Unmasked bit differs -> fails with mismatch error.
+        jtag.navigate_to_state(JtagState::ShiftIr).unwrap();
+        let err = jtag
+            .shift_data_with_check(6, &[0x14], Some(&[0x31]), Some(&[0x31]))
+            .unwrap_err();
+        assert!(matches!(err, InterfaceError::Mpsse(ref m) if m.contains("TDO didn't match")));
+    }
 }

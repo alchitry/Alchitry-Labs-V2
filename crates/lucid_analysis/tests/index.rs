@@ -222,3 +222,157 @@ fn parameter_defaults_are_checked_against_their_constraints() {
     );
     assert!(diagnostics[0].message.contains("Default value"));
 }
+
+#[test]
+fn global_duplicate_members_and_reserved_width_enum_variant_are_reported() {
+    let db = AnalysisDatabase::default();
+    let input = file(
+        &db,
+        0,
+        "globals_err.luc",
+        "global Bad {\n    const DUP = 1\n    const DUP = 2\n    enum Mode { IDLE, WIDTH, IDLE }\n    struct BadStruct { BadField[4], ok[4], ok[4] }\n}\nmodule local_enum () {\n    enum Local { A, WIDTH }\n}\n",
+    );
+    let project = Project::new(&db, vec![input], Vec::new(), Vec::new(), None);
+    let diagnostics = project_diagnostics(&db, project);
+
+    assert!(
+        diagnostics.iter().any(|d| d.code == "L0105"),
+        "{diagnostics:#?}"
+    );
+    assert_eq!(
+        diagnostics.iter().filter(|d| d.code == "L0106").count(),
+        2,
+        "{diagnostics:#?}"
+    );
+    assert!(
+        diagnostics.iter().filter(|d| d.code == "L0103").count() >= 2,
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn global_constants_resolve_out_of_order_and_handle_cycles_without_hanging() {
+    let db = AnalysisDatabase::default();
+    let input = file(
+        &db,
+        0,
+        "order.luc",
+        "global Ordered {\n    const SECOND = FIRST + 1\n    const FIRST = 4\n    const CYC_A = CYC_B + 1\n    const CYC_B = CYC_A + 1\n}\n",
+    );
+    let project = Project::new(&db, vec![input], Vec::new(), Vec::new(), None);
+    let index = project_index(&db, project);
+    let scope = global_scope(&db, project, index.global("Ordered").unwrap());
+    let second = scope
+        .constants
+        .iter()
+        .find(|(path, _)| path == &["Ordered", "SECOND"])
+        .expect("out-of-order constant SECOND resolved");
+    assert_eq!(second.1.value.integer(), Some(num_bigint::BigInt::from(5)));
+    assert!(
+        !scope
+            .constants
+            .iter()
+            .any(|(path, _)| path == &["Ordered", "CYC_A"])
+    );
+}
+
+#[test]
+fn nested_global_structs_and_enum_width_are_exposed_in_global_scope() {
+    let db = AnalysisDatabase::default();
+    let input = file(
+        &db,
+        0,
+        "nested.luc",
+        "global Types {\n    enum State { A, B, C, D, E }\n    struct inner { x[4] }\n    struct outer { sub<inner>, arr[2]<inner>, bits[State.WIDTH] }\n}\n",
+    );
+    let project = Project::new(&db, vec![input], Vec::new(), Vec::new(), None);
+    let index = project_index(&db, project);
+    let scope = global_scope(&db, project, index.global("Types").unwrap());
+
+    let enum_width = scope
+        .constants
+        .iter()
+        .find(|(path, _)| path == &["Types", "State", "WIDTH"])
+        .expect("Types.State.WIDTH");
+    assert_eq!(
+        enum_width.1.value.integer(),
+        Some(num_bigint::BigInt::from(3))
+    );
+
+    let inner = scope
+        .structs
+        .iter()
+        .find(|s| s.name == "Types.inner")
+        .unwrap();
+    let outer = scope
+        .structs
+        .iter()
+        .find(|s| s.name == "Types.outer")
+        .unwrap();
+    assert_eq!(
+        outer.members[0].width,
+        lucid_analysis::value::Width::Struct(inner.id)
+    );
+    assert_eq!(
+        outer.members[1].width,
+        lucid_analysis::value::Width::Array(
+            2,
+            Box::new(lucid_analysis::value::Width::Struct(inner.id))
+        )
+    );
+    assert_eq!(
+        outer.members[2].width,
+        lucid_analysis::value::Width::Bits(3)
+    );
+}
+
+#[test]
+fn example_module_overrides_component_module_without_duplicate_error() {
+    let db = AnalysisDatabase::default();
+    let comp = file(
+        &db,
+        0,
+        "/library/components/helper.luc",
+        "module helper (input a) {}\n",
+    );
+    let example = file(
+        &db,
+        1,
+        "/library/projects/Lucid/demo/helper.luc",
+        "module helper (input b[4]) {}\n",
+    );
+    let project = Project::new(&db, vec![comp, example], Vec::new(), Vec::new(), None);
+    let index = project_index(&db, project);
+    let ModuleRef::Lucid(module) = index.module("helper").unwrap() else {
+        panic!("expected lucid module");
+    };
+    assert_eq!(module.file(&db).id(&db), example.id(&db));
+    let diagnostics = project_diagnostics(&db, project);
+    assert!(
+        !diagnostics.iter().any(|d| d.code == "L0101"),
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn lucid_and_external_module_with_same_name_report_l0101() {
+    use lucid_analysis::{ExternalModule, ModuleInterface};
+
+    let db = AnalysisDatabase::default();
+    let lucid = file(&db, 0, "dup.luc", "module shared () {}\n");
+    let external = ExternalModule::new(
+        &db,
+        ModuleInterface {
+            name: "shared".to_owned(),
+            params: Vec::new(),
+            ports: Vec::new(),
+        },
+        Some((FileId(1), Default::default())),
+    );
+    let project = Project::new(&db, vec![lucid], Vec::new(), vec![external], None);
+    let diagnostics = project_diagnostics(&db, project);
+    assert!(
+        diagnostics.iter().any(|d| d.code == "L0101"),
+        "{diagnostics:#?}"
+    );
+}

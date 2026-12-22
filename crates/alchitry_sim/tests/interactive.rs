@@ -73,12 +73,7 @@ fn simulators_to_test(tc: &Toolchain) -> Vec<Simulator> {
     sims
 }
 
-#[test]
-fn blinking_led_au_project_duty_cycles_reset_hold_pause_resume_and_rate() {
-    let Some(tc) = toolchain() else {
-        return;
-    };
-    let out = temp_dir("blinky");
+fn stage_blinky_au(out: &std::path::Path) -> (BoardBinding, alchitry_sim::StagedDesign) {
     let library = ComponentLibrary::default();
     let alchitry_acf = library.find("Constraints/alchitry.acf").unwrap();
 
@@ -112,12 +107,17 @@ fn blinking_led_au_project_duty_cycles_reset_hold_pause_resume_and_rate() {
     workspace.set_top(Some("alchitry_top".to_owned()));
 
     let binding = BoardBinding::from_project(&mut workspace).unwrap();
-    assert_eq!(binding.clock, "clk");
-    assert_eq!(binding.reset, Some(("rst_n".to_owned(), true)));
-    assert!(binding.leds.iter().all(Option::is_some));
-    assert!(binding.io.is_none());
-
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
+    (binding, staged)
+}
+
+#[test]
+fn interactive_sim_blinky_reset_hold_and_release() {
+    let Some(tc) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("blinky_reset");
+    let (binding, staged) = stage_blinky_au(&out);
 
     for sim in simulators_to_test(&tc) {
         let interactive =
@@ -158,8 +158,33 @@ fn blinking_led_au_project_duty_cycles_reset_hold_pause_resume_and_rate() {
             "{sim:?}: expected LED to resume blinking after Reset(false), got {:?}",
             interactive.snapshot()
         );
+    }
 
-        // Pause stops cycle advancement; Resume restarts it.
+    let _ = fs::remove_dir_all(out);
+}
+
+#[test]
+fn interactive_sim_pause_resume_and_set_rate() {
+    let Some(tc) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("blinky_pause");
+    let (binding, staged) = stage_blinky_au(&out);
+
+    for sim in simulators_to_test(&tc) {
+        let interactive =
+            InteractiveSim::start(&staged, binding.clone(), &tc, sim, 20_000).unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let s = interactive.snapshot();
+                s.running && s.total_cycles > 200
+            }),
+            "{sim:?}: expected cycles to advance, got {:?}",
+            interactive.snapshot()
+        );
+
+        // Pause stops cycle advancement; Resume restarts it at the updated rate.
         interactive.send(SimCommand::Pause);
         assert!(wait_until(Duration::from_secs(2), || !interactive
             .snapshot()

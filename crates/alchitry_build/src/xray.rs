@@ -490,25 +490,55 @@ fn extract_bit_payload(bitstream: &[u8]) -> Result<&[u8], &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use alchitry_boards::Board;
 
     use super::{
-        chipdb_path, extract_bit_payload, nextpnr_args, sanitize_xdc, unbrace_single_tokens,
-        yosys_script,
+        chipdb_path, extract_bit_payload, merged_xdc, nextpnr_args, remove_stale_vivado_reports,
+        sanitize_xdc, source_files, unbrace_single_tokens, yosys_script,
     };
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("alchitry-xray-{label}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
-    fn xdc_sanitizer_removes_vivado_only_syntax_and_unbraces_tokens() {
+    fn xdc_sanitizer_removes_comments_blank_lines_vivado_syntax_and_unbraces_tokens() {
         let sanitized = sanitize_xdc(
-            "[current_design]\ncreate_clock -period 10 -name sys_clk [get_ports {clk}]\nset_property PACKAGE_PIN {M16} [get_ports {clk}]\nset_property -dict { PACKAGE_PIN L14 IOSTANDARD LVCMOS33 } [get_ports led]\n",
+            "\n# a comment\n  \n[current_design]\ncreate_clock -period 10 -name sys_clk [get_ports {clk}]\nset_property PACKAGE_PIN {M16} [get_ports {clk}]\nset_property -dict { PACKAGE_PIN L14 IOSTANDARD LVCMOS33 } [get_ports led]\nset_property RAW {unclosed\n",
         );
+        assert!(!sanitized.contains("# a comment"));
         assert!(!sanitized.contains("current_design"));
         assert!(!sanitized.contains("-name"));
         assert!(sanitized.contains("[get_ports clk]"));
         assert!(sanitized.contains("PACKAGE_PIN M16"));
         assert!(sanitized.contains("-dict { PACKAGE_PIN L14 IOSTANDARD LVCMOS33 }"));
+        assert!(sanitized.contains("RAW {unclosed"));
     }
 
     #[test]
@@ -527,15 +557,15 @@ mod tests {
     }
 
     #[test]
-    fn nextpnr_uses_the_board_device_and_shared_a35_chipdb() {
+    fn nextpnr_uses_the_board_device_and_selects_chipdb_by_part_family() {
         let args = nextpnr_args(
             Board::Au,
-            PathBuf::from("chipdb.bin").as_path(),
-            PathBuf::from("netlist.json").as_path(),
-            PathBuf::from("routed.json").as_path(),
-            PathBuf::from("constraints.xdc").as_path(),
-            PathBuf::from("design.fasm").as_path(),
-            PathBuf::from("report.json").as_path(),
+            Path::new("chipdb.bin"),
+            Path::new("netlist.json"),
+            Path::new("routed.json"),
+            Path::new("constraints.xdc"),
+            Path::new("design.fasm"),
+            Path::new("report.json"),
         );
         assert!(
             args.windows(2)
@@ -543,12 +573,25 @@ mod tests {
         );
         assert!(args.iter().any(|arg| arg == "xdc=constraints.xdc"));
         assert!(args.iter().any(|arg| arg == "fasm=design.fasm"));
+
         assert_eq!(
-            chipdb_path(PathBuf::from("openxc7").as_path(), Board::Au),
+            chipdb_path(Path::new("openxc7"), Board::Au),
             PathBuf::from("openxc7/share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin")
         );
         assert_eq!(
-            chipdb_path(PathBuf::from("toolchain").as_path(), Board::PtV2T200)
+            chipdb_path(Path::new("openxc7"), Board::AuV2T50)
+                .file_name()
+                .unwrap(),
+            "chipdb-xc7a50t.bin"
+        );
+        assert_eq!(
+            chipdb_path(Path::new("openxc7"), Board::PtV2T100)
+                .file_name()
+                .unwrap(),
+            "chipdb-xc7a100t.bin"
+        );
+        assert_eq!(
+            chipdb_path(Path::new("openxc7"), Board::PtV2T200)
                 .file_name()
                 .unwrap(),
             "chipdb-xc7a200t.bin"
@@ -556,12 +599,79 @@ mod tests {
     }
 
     #[test]
-    fn strips_bitstream_header_and_rejects_truncation() {
+    fn extract_bit_payload_parses_multi_tlv_and_rejects_malformed_inputs() {
         let mut bitstream = vec![0, 9, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f];
-        bitstream.extend_from_slice(b"\0\x01a\0\x01x");
+        bitstream.extend_from_slice(b"\0\x01a\0\x03top");
+        bitstream.extend_from_slice(b"b\0\x04part");
+        bitstream.extend_from_slice(b"c\0\x04date");
+        bitstream.extend_from_slice(b"d\0\x04time");
         bitstream.extend_from_slice(b"e\0\0\0\x03\x11\x22\x33");
         assert_eq!(extract_bit_payload(&bitstream).unwrap(), [0x11, 0x22, 0x33]);
+
+        // Truncated payload.
         assert!(extract_bit_payload(&bitstream[..bitstream.len() - 1]).is_err());
+        // Fewer than 2 bytes.
+        assert!(extract_bit_payload(&[]).is_err());
+        assert!(extract_bit_payload(&[0]).is_err());
+        // Truncated preamble.
+        assert!(extract_bit_payload(&[0, 10, 1, 2]).is_err());
+        // Bad tag.
+        assert!(extract_bit_payload(&[0, 0, b'z', 0, 1, 0]).is_err());
+        // Truncated TLV field length / value.
+        assert!(extract_bit_payload(&[0, 0, b'a', 0]).is_err());
+        assert!(extract_bit_payload(&[0, 0, b'a', 0, 5, 1, 2]).is_err());
+        // Truncated payload length.
+        assert!(extract_bit_payload(&[0, 0, b'e', 0, 0]).is_err());
+    }
+
+    #[test]
+    fn merged_xdc_concatenates_sorted_xdc_and_sdc_files_only() {
+        let temp = TempDir::new("merged-xdc");
+        fs::write(temp.path().join("b.xdc"), "line_b").unwrap();
+        fs::write(temp.path().join("a.sdc"), "line_a").unwrap();
+        fs::write(temp.path().join("ignored.pcf"), "set_io x 1\n").unwrap();
+
+        let merged = merged_xdc(temp.path()).unwrap();
+        assert_eq!(merged, "line_a\nline_b\n");
+    }
+
+    #[test]
+    fn remove_stale_vivado_reports_cleans_nested_reports_only() {
+        let temp = TempDir::new("stale-vivado");
+        let nested = temp.path().join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let stale = [
+            temp.path().join("timing_summary_routed.rpt"),
+            nested.join("top_timing_summary_routed.rpt"),
+            nested.join("top.srr"),
+            nested.join("utilization_routed.rpt"),
+            nested.join("placer.log"),
+        ];
+        for path in &stale {
+            fs::write(path, "stale").unwrap();
+        }
+        let keep = nested.join("keep.json");
+        fs::write(&keep, "{}").unwrap();
+
+        remove_stale_vivado_reports(temp.path()).unwrap();
+        for path in &stale {
+            assert!(!path.exists(), "expected removed: {}", path.display());
+        }
+        assert!(keep.is_file());
+    }
+
+    #[test]
+    fn source_files_filters_verilog_extensions_and_sorts() {
+        let temp = TempDir::new("xray-sources");
+        for name in ["z.sv", "a.v", "B.SV", "ignored.luc", "readme.md"] {
+            fs::write(temp.path().join(name), "").unwrap();
+        }
+        let names: Vec<_> = source_files(temp.path())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["B.SV", "a.v", "z.sv"]);
     }
 
     #[test]

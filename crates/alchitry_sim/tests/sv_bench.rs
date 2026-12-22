@@ -61,23 +61,35 @@ fn detects_portless_top_and_rejects_ported_only_file() {
     assert!(err.is_err());
 }
 
-#[test]
-fn counter_sv_bench_passes_on_icarus_and_verilator_with_waveforms() {
+fn simulators_to_test(toolchain: &Toolchain) -> Vec<Simulator> {
+    let mut simulators = vec![Simulator::Icarus];
+    if matches!(toolchain.cxx, CxxStatus::Available { .. }) {
+        simulators.push(Simulator::Verilator);
+    }
+    simulators
+}
+
+fn assert_sv_bench_passes_with_fst(simulator: Simulator, dir_name: &str) {
     let Some(toolchain) = toolchain() else {
         return;
     };
+    if simulator == Simulator::Verilator && !matches!(toolchain.cxx, CxxStatus::Available { .. }) {
+        return;
+    }
+
     let (mut workspace, project_dir) = load_io_v2_demo();
-    let out = temp_dir("counter bench");
+    let out = temp_dir(dir_name);
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
     let bench = project_dir.join("tests/counter_tb.sv");
 
-    // Default: Icarus with FST waveform.
-    let icarus_opts = SimOptions {
-        out_dir: out.join("icarus"),
+    let opts = SimOptions {
+        out_dir: out.join("run"),
+        simulator: Some(simulator),
         trace: Trace::Fst,
+        jobs: 2,
         ..SimOptions::default()
     };
-    let report = run_sv_bench(&staged, &bench, &toolchain, &icarus_opts);
+    let report = run_sv_bench(&staged, &bench, &toolchain, &opts);
     assert_eq!(
         report.status,
         TestStatus::Passed,
@@ -87,10 +99,9 @@ fn counter_sv_bench_passes_on_icarus_and_verilator_with_waveforms() {
     );
     assert_eq!(report.name, "counter_tb");
     assert!(report.sim_time_ps > 0);
-    let wave = report.waveform.as_ref().expect("Icarus FST wave missing");
-    assert!(wave.is_file());
 
-    // Confirm internal signals exist in the FST waveform.
+    let wave = report.waveform.as_ref().expect("FST waveform missing");
+    assert!(wave.is_file());
     let vcd = out.join("counter_tb.vcd");
     let status = toolchain
         .command(Tool::Fst2vcd)
@@ -104,143 +115,133 @@ fn counter_sv_bench_passes_on_icarus_and_verilator_with_waveforms() {
     let vcd_text = fs::read_to_string(&vcd).unwrap();
     assert!(vcd_text.contains("D_ctr_q"));
 
-    // Opt-in Verilator when a C++20 compiler is detected (including Windows MSYS2 g++).
-    if matches!(toolchain.cxx, CxxStatus::Available { .. }) {
-        let verilator_opts = SimOptions {
-            out_dir: out.join("verilator"),
-            simulator: Some(Simulator::Verilator),
-            trace: Trace::Fst,
-            jobs: 2,
-            ..SimOptions::default()
-        };
-        let v_report = run_sv_bench(&staged, &bench, &toolchain, &verilator_opts);
-        assert_eq!(
-            v_report.status,
-            TestStatus::Passed,
-            "{:?}\n{}",
-            v_report.message,
-            v_report.output
-        );
-        let v_wave = v_report
-            .waveform
-            .as_ref()
-            .expect("Verilator FST wave missing");
-        assert!(v_wave.is_file());
-        let v_vcd = out.join("counter_tb_verilator.vcd");
-        let v_status = toolchain
-            .command(Tool::Fst2vcd)
-            .arg("-f")
-            .arg(v_wave)
-            .arg("-o")
-            .arg(&v_vcd)
-            .status()
-            .unwrap();
-        assert!(v_status.success());
-        let v_vcd_text = fs::read_to_string(&v_vcd).unwrap();
-        assert!(v_vcd_text.contains("D_ctr_q"));
-    }
-
     let _ = fs::remove_dir_all(out);
 }
 
-#[test]
-fn sv_bench_classifies_error_assert_fatal_missing_finish_and_compile_error() {
+fn run_synthetic_sv_bench_across_simulators(
+    dir_name: &str,
+    file_name: &str,
+    source: &str,
+    check: impl Fn(Simulator, &alchitry_sim::TestReport),
+) {
     let Some(toolchain) = toolchain() else {
         return;
     };
     let (mut workspace, _) = load_io_v2_demo();
-    let out = temp_dir("sv_bench_failures");
+    let out = temp_dir(dir_name);
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
+    let tb_path = out.join(file_name);
+    fs::write(&tb_path, source).unwrap();
 
-    let err_tb = out.join("err_tb.sv");
-    fs::write(
-        &err_tb,
-        "`timescale 1ns/1ps\nmodule err_tb; initial begin #5; $error(\"explicit error\"); $finish; end endmodule\n",
-    )
-    .unwrap();
-
-    let assert_tb = out.join("assert_tb.sv");
-    fs::write(
-        &assert_tb,
-        "`timescale 1ns/1ps\nmodule assert_tb; initial begin #5; assert (1 == 0) else $error(\"bad assert\"); $finish; end endmodule\n",
-    )
-    .unwrap();
-
-    let fatal_tb = out.join("fatal_tb.sv");
-    fs::write(
-        &fatal_tb,
-        "`timescale 1ns/1ps\nmodule fatal_tb; initial begin #5; $fatal(1, \"fatal stop\"); end endmodule\n",
-    )
-    .unwrap();
-
-    let no_finish_tb = out.join("no_finish_tb.sv");
-    fs::write(
-        &no_finish_tb,
-        "`timescale 1ns/1ps\nmodule no_finish_tb; initial begin #5; $display(\"forgot finish\"); end endmodule\n",
-    )
-    .unwrap();
-
-    let compile_err_tb = out.join("compile_err_tb.sv");
-    fs::write(
-        &compile_err_tb,
-        "module compile_err_tb; assign = ???; endmodule\n",
-    )
-    .unwrap();
-
-    let mut simulators = vec![Simulator::Icarus];
-    if matches!(toolchain.cxx, CxxStatus::Available { .. }) {
-        simulators.push(Simulator::Verilator);
-    }
-
-    for sim in simulators {
+    for sim in simulators_to_test(&toolchain) {
         let opts = SimOptions {
             out_dir: out.join(format!("{sim:?}")),
             simulator: Some(sim),
             trace: Trace::None,
             ..SimOptions::default()
         };
-
-        let r_err = run_sv_bench(&staged, &err_tb, &toolchain, &opts);
-        assert_eq!(r_err.status, TestStatus::Failed, "{sim:?}: {r_err:#?}");
-        assert!(
-            r_err.output.contains("explicit error"),
-            "{sim:?}: {r_err:#?}"
-        );
-
-        let r_assert = run_sv_bench(&staged, &assert_tb, &toolchain, &opts);
-        assert_eq!(
-            r_assert.status,
-            TestStatus::Failed,
-            "{sim:?}: {r_assert:#?}"
-        );
-        assert!(
-            r_assert.output.contains("bad assert"),
-            "{sim:?}: {r_assert:#?}"
-        );
-
-        let r_fatal = run_sv_bench(&staged, &fatal_tb, &toolchain, &opts);
-        assert_eq!(r_fatal.status, TestStatus::Failed, "{sim:?}: {r_fatal:#?}");
-        assert!(
-            r_fatal.output.contains("fatal stop"),
-            "{sim:?}: {r_fatal:#?}"
-        );
-
-        let r_nofin = run_sv_bench(&staged, &no_finish_tb, &toolchain, &opts);
-        assert_eq!(r_nofin.status, TestStatus::Failed, "{sim:?}: {r_nofin:#?}");
-        assert!(
-            r_nofin.message.as_deref().unwrap_or("").contains("$finish"),
-            "{sim:?}: {r_nofin:#?}"
-        );
-
-        let r_compile = run_sv_bench(&staged, &compile_err_tb, &toolchain, &opts);
-        assert_eq!(
-            r_compile.status,
-            TestStatus::Errored,
-            "{sim:?}: {r_compile:#?}"
-        );
+        let report = run_sv_bench(&staged, &tb_path, &toolchain, &opts);
+        check(sim, &report);
     }
 
-    // Missing compiler for Verilator reports Errored clearly.
+    let _ = fs::remove_dir_all(out);
+}
+
+#[test]
+fn counter_sv_bench_passes_on_icarus_with_fst_waveform() {
+    assert_sv_bench_passes_with_fst(Simulator::Icarus, "counter bench icarus");
+}
+
+#[test]
+fn counter_sv_bench_passes_on_verilator_with_fst_waveform() {
+    assert_sv_bench_passes_with_fst(Simulator::Verilator, "counter bench verilator");
+}
+
+#[test]
+fn sv_bench_reports_dollar_error_as_failed() {
+    run_synthetic_sv_bench_across_simulators(
+        "sv_bench_dollar_error",
+        "err_tb.sv",
+        "`timescale 1ns/1ps\nmodule err_tb; initial begin #5; $error(\"explicit error\"); $finish; end endmodule\n",
+        |sim, report| {
+            assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
+            assert!(
+                report.output.contains("explicit error"),
+                "{sim:?}: {report:#?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn sv_bench_reports_assertion_failure_as_failed() {
+    run_synthetic_sv_bench_across_simulators(
+        "sv_bench_assert",
+        "assert_tb.sv",
+        "`timescale 1ns/1ps\nmodule assert_tb; initial begin #5; assert (1 == 0) else $error(\"bad assert\"); $finish; end endmodule\n",
+        |sim, report| {
+            assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
+            assert!(report.output.contains("bad assert"), "{sim:?}: {report:#?}");
+        },
+    );
+}
+
+#[test]
+fn sv_bench_reports_dollar_fatal_as_failed() {
+    run_synthetic_sv_bench_across_simulators(
+        "sv_bench_fatal",
+        "fatal_tb.sv",
+        "`timescale 1ns/1ps\nmodule fatal_tb; initial begin #5; $fatal(1, \"fatal stop\"); end endmodule\n",
+        |sim, report| {
+            assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
+            assert!(report.output.contains("fatal stop"), "{sim:?}: {report:#?}");
+        },
+    );
+}
+
+#[test]
+fn sv_bench_reports_missing_finish_as_failed() {
+    run_synthetic_sv_bench_across_simulators(
+        "sv_bench_missing_finish",
+        "no_finish_tb.sv",
+        "`timescale 1ns/1ps\nmodule no_finish_tb; initial begin #5; $display(\"forgot finish\"); end endmodule\n",
+        |sim, report| {
+            assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
+            assert!(
+                report.message.as_deref().unwrap_or("").contains("$finish"),
+                "{sim:?}: {report:#?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn sv_bench_reports_compile_error_as_errored() {
+    run_synthetic_sv_bench_across_simulators(
+        "sv_bench_compile_error",
+        "compile_err_tb.sv",
+        "module compile_err_tb; assign = ???; endmodule\n",
+        |sim, report| {
+            assert_eq!(report.status, TestStatus::Errored, "{sim:?}: {report:#?}");
+        },
+    );
+}
+
+#[test]
+fn sv_bench_verilator_missing_cxx_reports_errored() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let (mut workspace, _) = load_io_v2_demo();
+    let out = temp_dir("sv_bench_missing_cxx");
+    let staged = stage(&mut workspace, out.join("staged")).unwrap();
+    let err_tb = out.join("err_tb.sv");
+    fs::write(
+        &err_tb,
+        "`timescale 1ns/1ps\nmodule err_tb; initial begin #5; $finish; end endmodule\n",
+    )
+    .unwrap();
+
     let mut no_cxx = toolchain.clone();
     no_cxx.cxx = CxxStatus::Missing {
         reason: "forced missing compiler".to_owned(),
@@ -251,10 +252,10 @@ fn sv_bench_classifies_error_assert_fatal_missing_finish_and_compile_error() {
         trace: Trace::None,
         ..SimOptions::default()
     };
-    let r_no_cxx = run_sv_bench(&staged, &err_tb, &no_cxx, &v_opts);
-    assert_eq!(r_no_cxx.status, TestStatus::Errored);
+    let report = run_sv_bench(&staged, &err_tb, &no_cxx, &v_opts);
+    assert_eq!(report.status, TestStatus::Errored);
     assert!(
-        r_no_cxx
+        report
             .message
             .as_deref()
             .unwrap_or("")

@@ -615,10 +615,15 @@ mod tests {
             "module clk_wiz_0(input clk_in, output clk_out); endmodule\n",
         )
         .unwrap();
+        std::fs::write(
+            project_root.join("top.luc"),
+            "module top (input clk, output led) {\n    clk_wiz_0 wiz (.clk_in(clk))\n    always {\n        led = wiz.clk_out\n    }\n}\n",
+        )
+        .unwrap();
         let mut workspace = Workspace::new();
         workspace.load_project(
             project_root.join("project.alp"),
-            r#"{"project":{"type":"V1.3","projectName":"IP Build","board":"Alchitry Au","top":"top","sourceFiles":[{"file":{"type":"StringFile","path":"top.luc","content":"module top (input clk, output led) {\n    clk_wiz_0 wiz (.clk_in(clk))\n    always {\n        led = wiz.clk_out\n    }\n}\n"}}],"ipCores":[{"name":"clk_wiz_0","stub":{"type":"DiskFile","path":"cores/clk_wiz_0/clk_wiz_0_stub.v"},"files":[{"type":"DiskFile","path":"cores/clk_wiz_0/clk_wiz_0.xci"}]}]}}"#,
+            r#"{"project":{"type":"V1.3","projectName":"IP Build","board":"Alchitry Au","top":"top","sourceFiles":[{"file":{"type":"DiskFile","path":"top.luc"}}],"ipCores":[{"name":"clk_wiz_0","stub":{"type":"DiskFile","path":"cores/clk_wiz_0/clk_wiz_0_stub.v"},"files":[{"type":"DiskFile","path":"cores/clk_wiz_0/clk_wiz_0.xci"}]}]}}"#,
             &ComponentLibrary::default(),
         );
         let build_directory = project_root.join("build");
@@ -876,20 +881,16 @@ mod tests {
     }
 
     #[test]
-    fn prepare_stages_native_xdc_for_xilinx_and_pcf_sdc_for_lattice_without_acf() {
+    fn prepare_stages_native_xdc_for_xilinx_without_acf() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
             .join("target")
-            .join(format!(
-                "build-native-constraints-test-{}",
-                std::process::id()
-            ));
+            .join(format!("build-native-xdc-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
 
-        // Xilinx project constrained purely with XDC.
         let mut xilinx = Workspace::new();
         xilinx
             .upsert_file(
@@ -907,11 +908,25 @@ mod tests {
             .unwrap();
         xilinx.set_top(Some("top".to_owned()));
         xilinx.set_board(Some(Board::Au));
-        let prepared_au = prepare(&mut xilinx, root.join("au")).unwrap();
+
+        let prepared_au = prepare(&mut xilinx, &root).unwrap();
         let script = std::fs::read_to_string(&prepared_au.script).unwrap();
         assert!(script.contains("board.xdc"), "{script}");
 
-        // Lattice project constrained purely with PCF + SDC.
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_stages_native_pcf_and_sdc_for_lattice_without_acf() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!("build-native-lattice-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
         let mut lattice = Workspace::new();
         lattice
             .upsert_file(
@@ -936,7 +951,8 @@ mod tests {
             .unwrap();
         lattice.set_top(Some("top".to_owned()));
         lattice.set_board(Some(Board::Cu));
-        let prepared_cu = prepare(&mut lattice, root.join("cu")).unwrap();
+
+        let prepared_cu = prepare(&mut lattice, &root).unwrap();
         let prj = std::fs::read_to_string(&prepared_cu.script).unwrap();
         assert!(prj.contains("timing.sdc"), "{prj}");
         assert!(
@@ -947,5 +963,255 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_rejects_wrong_family_native_constraints() {
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-stage-wrong-family-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut xilinx = Workspace::new();
+        xilinx
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        xilinx
+            .upsert_file("constraints/wrong.pcf", "set_io clk P7\n", FileRole::Source)
+            .unwrap();
+        xilinx.set_top(Some("top".to_owned()));
+        xilinx.set_board(Some(Board::Au));
+        assert!(matches!(
+            prepare(&mut xilinx, root.join("au")),
+            Err(BuildError::Diagnostics(_))
+        ));
+
+        let mut lattice = Workspace::new();
+        lattice
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        lattice
+            .upsert_file(
+                "constraints/wrong.xdc",
+                "set_property PACKAGE_PIN N14 [get_ports {clk}]\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        lattice.set_top(Some("top".to_owned()));
+        lattice.set_board(Some(Board::Cu));
+        assert!(matches!(
+            prepare(&mut lattice, root.join("cu")),
+            Err(BuildError::Diagnostics(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_reports_missing_board_missing_top_and_invalid_top() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-stage-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut no_board = Workspace::new();
+        no_board
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        no_board.set_top(Some("top".to_owned()));
+        assert!(matches!(
+            prepare(&mut no_board, root.join("no-board")),
+            Err(BuildError::MissingBoard)
+        ));
+
+        let mut no_top = Workspace::new();
+        no_top
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        no_top.set_board(Some(Board::Au));
+        no_top.set_top(None);
+        assert!(matches!(
+            prepare(&mut no_top, root.join("no-top")),
+            Err(BuildError::MissingTop)
+        ));
+
+        let mut bad_top = Workspace::new();
+        bad_top.set_board(Some(Board::Au));
+        bad_top.set_top(Some("nonexistent".to_owned()));
+        assert!(matches!(
+            prepare(&mut bad_top, root.join("bad-top")),
+            Err(BuildError::InvalidTop(name)) if name == "nonexistent"
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_sources_copies_raw_verilog_and_sv_with_sanitized_staged_names() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-stage-raw-hdl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            super::staged_name(7, Path::new("dir/my-mod 1.v"), "sv"),
+            "7_my_mod_1.v"
+        );
+        assert_eq!(
+            super::staged_name(3, Path::new("noext"), "sv"),
+            "3_noext.sv"
+        );
+
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file("top.luc", "module top () {}\n", FileRole::Source)
+            .unwrap();
+        workspace
+            .upsert_file(
+                "raw/helper-1.v",
+                "module helper_1(); endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "raw/extra.sv",
+                "module extra(); endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+
+        let staged = super::stage_sources(&mut workspace, &root).unwrap();
+        let names: Vec<_> = staged
+            .sources
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n.ends_with("_helper_1.v")),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|n| n.ends_with("_extra.sv")), "{names:?}");
+        assert!(names.iter().any(|n| n == "top.sv"), "{names:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_ip_core_handles_missing_xci_fallback_copy_and_skips_vivado_scratch_dirs() {
+        use alchitry_project::IpCoreInfo;
+
+        let root =
+            std::env::temp_dir().join(format!("alchitry-stage-ip-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. xci == None returns Ok(None).
+        let no_xci = IpCoreInfo {
+            name: "empty".to_owned(),
+            stub: None,
+            xci: None,
+            xci_file: None,
+            files: Vec::new(),
+            vlnv: None,
+            part: None,
+            sim_sources: Vec::new(),
+            generated: false,
+        };
+        assert_eq!(stage_ip_core(&no_xci, &root.join("cores1")).unwrap(), None);
+
+        // 2. Fallback copy when xci lives in a shared directory not matching core name or stem.
+        let shared = root.join("shared_dir");
+        std::fs::create_dir_all(&shared).unwrap();
+        let loose_xci = shared.join("my_ip.xci");
+        let helper = shared.join("helper.v");
+        let unrelated = shared.join("unrelated.v");
+        std::fs::write(&loose_xci, "{}").unwrap();
+        std::fs::write(&helper, "module helper; endmodule\n").unwrap();
+        std::fs::write(&unrelated, "module unrelated; endmodule\n").unwrap();
+
+        let loose_core = IpCoreInfo {
+            name: "custom_core".to_owned(),
+            stub: None,
+            xci: Some(loose_xci),
+            xci_file: None,
+            files: vec![helper],
+            vlnv: None,
+            part: None,
+            sim_sources: Vec::new(),
+            generated: false,
+        };
+        let staged = stage_ip_core(&loose_core, &root.join("cores2"))
+            .unwrap()
+            .unwrap();
+        assert!(staged.is_file());
+        assert!(staged.parent().unwrap().join("helper.v").is_file());
+        assert!(!staged.parent().unwrap().join("unrelated.v").exists());
+
+        // 3. Whole-directory copy skips .Xil, managed_ip_project, ip_user_files.
+        let matching = root.join("clk_wiz");
+        for sub in [".Xil", "managed_ip_project", "ip_user_files", "hdl"] {
+            std::fs::create_dir_all(matching.join(sub)).unwrap();
+            std::fs::write(matching.join(sub).join("f.txt"), "x").unwrap();
+        }
+        let matching_xci = matching.join("clk_wiz.xci");
+        std::fs::write(&matching_xci, "{}").unwrap();
+        let dir_core = IpCoreInfo {
+            name: "clk_wiz".to_owned(),
+            stub: None,
+            xci: Some(matching_xci),
+            xci_file: None,
+            files: Vec::new(),
+            vlnv: None,
+            part: None,
+            sim_sources: Vec::new(),
+            generated: false,
+        };
+        let staged_dir_xci = stage_ip_core(&dir_core, &root.join("cores3"))
+            .unwrap()
+            .unwrap();
+        let out_dir = staged_dir_xci.parent().unwrap();
+        assert!(out_dir.join("hdl/f.txt").is_file());
+        assert!(!out_dir.join(".Xil").exists());
+        assert!(!out_dir.join("managed_ip_project").exists());
+        assert!(!out_dir.join("ip_user_files").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_xci_references_escapes_xml_skips_absolute_and_deduplicates() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-stage-xml-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let special_root = root.join("a&b<c>");
+        let source_xci = special_root.join("cores/test_ip/test_ip.xci");
+        let staged_xci = special_root.join("build/cores/test_ip/test_ip.xci");
+        let cores_dir = special_root.join("build/cores");
+        let target = special_root.join("mig.prj");
+        std::fs::create_dir_all(source_xci.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(staged_xci.parent().unwrap()).unwrap();
+        std::fs::write(&target, "<Project/>").unwrap();
+
+        let xml = r#"<xci>
+            <p name="XML_INPUT_FILE">../../mig.prj</p>
+            <p name="XML_INPUT_FILE">../../mig.prj</p>
+            <p name="XML_INPUT_FILE">/abs/keep.prj</p>
+        </xci>"#;
+        assert_eq!(xci_file_references(xml), ["../../mig.prj", "/abs/keep.prj"]);
+        std::fs::write(&source_xci, xml).unwrap();
+        std::fs::write(&staged_xci, xml).unwrap();
+
+        stage_xci_references(&source_xci, &staged_xci, &cores_dir).unwrap();
+        let rewritten = std::fs::read_to_string(&staged_xci).unwrap();
+        assert!(rewritten.contains("a&amp;b&lt;c&gt;"), "{rewritten}");
+        assert!(rewritten.contains("/abs/keep.prj"), "{rewritten}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitized_core_name_replaces_unsafe_chars_and_handles_empty() {
+        assert_eq!(super::sanitized_core_name(""), "ip_core");
+        assert_eq!(super::sanitized_core_name("mig_7-v1"), "mig_7-v1");
+        assert_eq!(super::sanitized_core_name("clk wiz/0"), "clk_wiz_0");
     }
 }

@@ -79,36 +79,8 @@ pub(super) fn run_simulation(
         let (mut workspace, info) = load_saved_workspace_with_library(project, component_library)?;
         let toolchain = Toolchain::locate().map_err(|missing| missing.hint)?;
 
-        let mut python_tests = Vec::new();
-        let mut system_verilog_benches = Vec::new();
-        if let Some(requested_files) = &config.files {
-            for path in requested_files {
-                let ext = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                match ext.as_str() {
-                    "py" => python_tests.push(path.clone()),
-                    "sv" | "v" => system_verilog_benches.push(path.clone()),
-                    _ => {}
-                }
-            }
-        } else {
-            for file in workspace.test_files() {
-                match file.language {
-                    Language::Python => python_tests.push(file.path.clone()),
-                    Language::SystemVerilog => system_verilog_benches.push(file.path.clone()),
-                    _ => {}
-                }
-            }
-        }
-
-        if python_tests.is_empty() && system_verilog_benches.is_empty() {
-            return Err(
-                "No Python or SystemVerilog testbenches are registered in this project.".to_owned(),
-            );
-        }
+        let (python_tests, system_verilog_benches) =
+            collect_simulation_testbenches(&workspace, config.files.as_deref())?;
 
         let root = info.path.parent().unwrap_or_else(|| Path::new("."));
         let output_directory = root.join("sim_out");
@@ -164,9 +136,135 @@ pub(super) fn run_simulation(
     }
 }
 
+fn collect_simulation_testbenches(
+    workspace: &alchitry_project::Workspace,
+    requested_files: Option<&[PathBuf]>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mut python_tests = Vec::new();
+    let mut system_verilog_benches = Vec::new();
+    if let Some(requested_files) = requested_files {
+        for path in requested_files {
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match ext.as_str() {
+                "py" => python_tests.push(path.clone()),
+                "sv" | "v" => system_verilog_benches.push(path.clone()),
+                _ => {}
+            }
+        }
+    } else {
+        for file in workspace.test_files() {
+            match file.language {
+                Language::Python => python_tests.push(file.path.clone()),
+                Language::SystemVerilog => system_verilog_benches.push(file.path.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    if python_tests.is_empty() && system_verilog_benches.is_empty() {
+        return Err(
+            "No Python or SystemVerilog testbenches are registered in this project.".to_owned(),
+        );
+    }
+    Ok((python_tests, system_verilog_benches))
+}
+
 fn format_summary(summary: &RunSummary) -> String {
     format!(
         "{} passed, {} failed, {} errored, {} skipped",
         summary.passed, summary.failed, summary.errored, summary.skipped
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use alchitry_project::{FileRole, Workspace};
+    use alchitry_sim::RunSummary;
+
+    use super::{SimulationJobConfig, collect_simulation_testbenches, format_summary};
+
+    #[test]
+    fn status_title_covers_all_single_file_and_filtered_test_configs() {
+        assert_eq!(
+            SimulationJobConfig::all().status_title(),
+            "Running simulations"
+        );
+        assert_eq!(
+            SimulationJobConfig::for_file(PathBuf::from("sim/tb_alu.sv")).status_title(),
+            "Simulating tb_alu.sv"
+        );
+        assert_eq!(
+            SimulationJobConfig::for_test(PathBuf::from("sim/test_alu.py"), "test_add".to_owned(),)
+                .status_title(),
+            "Simulating test_add"
+        );
+        let multi = SimulationJobConfig {
+            files: Some(vec![PathBuf::from("a.py"), PathBuf::from("b.sv")]),
+            filter: Some("test_add".to_owned()),
+            simulator: None,
+        };
+        assert_eq!(multi.status_title(), "Running simulations");
+    }
+
+    #[test]
+    fn collect_simulation_testbenches_classifies_extensions_and_errors_when_empty() {
+        let workspace = Workspace::new();
+        let requested = vec![
+            PathBuf::from("sim/test_a.PY"),
+            PathBuf::from("sim/tb_b.sv"),
+            PathBuf::from("sim/tb_c.V"),
+            PathBuf::from("source/ignored.luc"),
+        ];
+        let (py, sv) = collect_simulation_testbenches(&workspace, Some(&requested)).unwrap();
+        assert_eq!(py, vec![PathBuf::from("sim/test_a.PY")]);
+        assert_eq!(
+            sv,
+            vec![PathBuf::from("sim/tb_b.sv"), PathBuf::from("sim/tb_c.V")]
+        );
+
+        let err = collect_simulation_testbenches(&workspace, Some(&[PathBuf::from("top.luc")]))
+            .unwrap_err();
+        assert!(
+            err.contains("No Python or SystemVerilog testbenches"),
+            "{err}"
+        );
+
+        let err_workspace = collect_simulation_testbenches(&workspace, None).unwrap_err();
+        assert!(
+            err_workspace.contains("No Python or SystemVerilog testbenches"),
+            "{err_workspace}"
+        );
+
+        let mut ws_with_tests = Workspace::new();
+        ws_with_tests
+            .upsert_file("sim/test_top.py", "def test_ok(): pass\n", FileRole::Test)
+            .unwrap();
+        ws_with_tests
+            .upsert_file("sim/tb_top.sv", "module tb; endmodule\n", FileRole::Test)
+            .unwrap();
+        let (py, sv) = collect_simulation_testbenches(&ws_with_tests, None).unwrap();
+        assert_eq!(py, vec![PathBuf::from("sim/test_top.py")]);
+        assert_eq!(sv, vec![PathBuf::from("sim/tb_top.sv")]);
+    }
+
+    #[test]
+    fn format_summary_renders_all_four_counters() {
+        let summary = RunSummary {
+            passed: 3,
+            failed: 1,
+            errored: 2,
+            skipped: 4,
+            reports: Vec::new(),
+        };
+        assert_eq!(
+            format_summary(&summary),
+            "3 passed, 1 failed, 2 errored, 4 skipped"
+        );
+    }
 }

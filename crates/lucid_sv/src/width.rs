@@ -229,4 +229,158 @@ mod tests {
             "$bits(WIDTH)"
         );
     }
+
+    fn parse_const_expr(expr: &str) -> ast::Expr {
+        let parsed = parse(&format!("module m () {{\n    const C = {expr}\n}}\n"));
+        assert!(parsed.errors().is_empty(), "{}", parsed.debug_tree());
+        parsed
+            .tree()
+            .items()
+            .find_map(|item| match item {
+                ast::Item::Module(module) => Some(module),
+                _ => None,
+            })
+            .unwrap()
+            .body()
+            .unwrap()
+            .stats()
+            .find_map(|stat| match stat {
+                ast::Stat::Const(constant) => constant.value(),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn from_expr_parses_literals_globals_groups_binary_ops_and_builtins() {
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("8h10")),
+            Some(WExpr::Const(16))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("4b10_10")),
+            Some(WExpr::Const(10))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("8d12")),
+            Some(WExpr::Const(12))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("Cfg.SIZE")),
+            Some(WExpr::Global("Cfg".to_owned(), "SIZE".to_owned()))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("((A - B) * 2)")),
+            Some(WExpr::Mul(
+                Box::new(WExpr::Sub(
+                    Box::new(WExpr::Param("A".to_owned())),
+                    Box::new(WExpr::Param("B".to_owned())),
+                )),
+                Box::new(WExpr::Const(2)),
+            ))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("$clog2(N)")),
+            Some(WExpr::Clog2(Box::new(WExpr::Param("N".to_owned()))))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("$pow(2, K)")),
+            Some(WExpr::Pow(
+                Box::new(WExpr::Const(2)),
+                Box::new(WExpr::Param("K".to_owned())),
+            ))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("$cdiv(N, 4)")),
+            Some(WExpr::CDiv(
+                Box::new(WExpr::Param("N".to_owned())),
+                Box::new(WExpr::Const(4)),
+            ))
+        );
+        assert_eq!(WExpr::from_expr(&parse_const_expr("A / B")), None);
+        assert_eq!(WExpr::from_expr(&parse_const_expr("A.B.C")), None);
+    }
+
+    #[test]
+    fn eval_supports_all_operations_and_handles_underflow_overflow_and_div_by_zero() {
+        let params = HashMap::from([("A".to_owned(), 10), ("B".to_owned(), 3)]);
+        let a = || Box::new(WExpr::Param("A".to_owned()));
+        let b = || Box::new(WExpr::Param("B".to_owned()));
+
+        assert_eq!(WExpr::Sub(a(), b()).eval(&params), Some(7));
+        assert_eq!(WExpr::Sub(b(), a()).eval(&params), None);
+        assert_eq!(WExpr::Mul(a(), b()).eval(&params), Some(30));
+        assert_eq!(
+            WExpr::Mul(Box::new(WExpr::Const(u64::MAX)), Box::new(WExpr::Const(2))).eval(&params),
+            None
+        );
+        assert_eq!(WExpr::Max(a(), b()).eval(&params), Some(10));
+        assert_eq!(
+            WExpr::Clog2(Box::new(WExpr::Const(0))).eval(&params),
+            Some(0)
+        );
+        assert_eq!(
+            WExpr::Clog2(Box::new(WExpr::Const(1))).eval(&params),
+            Some(0)
+        );
+        assert_eq!(
+            WExpr::Clog2(Box::new(WExpr::Const(8))).eval(&params),
+            Some(3)
+        );
+        assert_eq!(
+            WExpr::Clog2(Box::new(WExpr::Const(9))).eval(&params),
+            Some(4)
+        );
+        assert_eq!(
+            WExpr::Pow(Box::new(WExpr::Const(2)), b()).eval(&params),
+            Some(8)
+        );
+        assert_eq!(
+            WExpr::Pow(Box::new(WExpr::Const(2)), Box::new(WExpr::Const(64))).eval(&params),
+            None
+        );
+        assert_eq!(WExpr::CDiv(a(), b()).eval(&params), Some(4));
+        assert_eq!(
+            WExpr::CDiv(a(), Box::new(WExpr::Const(0))).eval(&params),
+            None
+        );
+        assert_eq!(
+            WExpr::Global("G".to_owned(), "X".to_owned()).eval(&params),
+            None
+        );
+        assert_eq!(WExpr::BitsOf("x".to_owned()).eval(&params), None);
+    }
+
+    #[test]
+    fn to_sv_and_to_sv_with_context_render_all_variants() {
+        let params = HashMap::from([("P".to_owned(), "_MP_u_P".to_owned())]);
+        let expr = WExpr::Max(
+            Box::new(WExpr::Sub(
+                Box::new(WExpr::Param("P".to_owned())),
+                Box::new(WExpr::Const(1)),
+            )),
+            Box::new(WExpr::CDiv(
+                Box::new(WExpr::Pow(
+                    Box::new(WExpr::Const(2)),
+                    Box::new(WExpr::Clog2(Box::new(WExpr::Global(
+                        "Cfg".to_owned(),
+                        "N".to_owned(),
+                    )))),
+                )),
+                Box::new(WExpr::BitsOf("LOCAL".to_owned())),
+            )),
+        );
+        assert_eq!(
+            expr.to_sv(&params),
+            "(((_MP_u_P - 1)) > ((((2 ** $clog2(lucid_globals::G_Cfg_N)) + $bits(LOCAL) - 1) / $bits(LOCAL))) ? ((_MP_u_P - 1)) : ((((2 ** $clog2(lucid_globals::G_Cfg_N)) + $bits(LOCAL) - 1) / $bits(LOCAL))))"
+        );
+        assert_eq!(
+            WExpr::Param("LOCAL".to_owned()).to_sv_with_context(&params, Some("Bus")),
+            "G_Bus_LOCAL"
+        );
+        assert_eq!(
+            WExpr::Param("P".to_owned()).to_sv_with_context(&params, Some("Bus")),
+            "_MP_u_P"
+        );
+    }
 }

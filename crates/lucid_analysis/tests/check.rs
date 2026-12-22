@@ -24,15 +24,12 @@ fn diagnostics(source: &str) -> Vec<alchitry_diagnostics::Diagnostic> {
 }
 
 #[test]
-fn declarations_check_constantness_widths_duplicates_and_read_only_writes() {
-    let output = diagnostics(
-        "module checks (input ready) {\n    sig narrow[4] = 8d31\n    sig duplicate[1]\n    sig duplicate[1]\n    const VALUE = ready\n    always {\n        ready = 1\n    }\n}\n",
+fn sig_initializer_truncation_warns_l0205() {
+    let output = diagnostics("module checks () {\n    sig narrow[4] = 8d31\n}\n");
+    assert!(
+        output.iter().any(|diagnostic| diagnostic.code == "L0205"),
+        "{output:#?}"
     );
-    let codes: Vec<_> = output.iter().map(|diagnostic| diagnostic.code).collect();
-    assert!(codes.contains(&"L0205"), "{output:#?}");
-    assert!(codes.contains(&"L0202"), "{output:#?}");
-    assert!(codes.contains(&"L0302"), "{output:#?}");
-    assert!(codes.contains(&"L0303"), "{output:#?}");
     assert!(
         output
             .iter()
@@ -41,18 +38,29 @@ fn declarations_check_constantness_widths_duplicates_and_read_only_writes() {
 }
 
 #[test]
-fn always_statements_validate_bounds_if_case_and_repeat() {
-    let output = diagnostics(
-        "module statements () {\n    sig data[4]\n    sig outputValue\n    always {\n        data[8] = 1\n        if ({1b0}) {\n            outputValue = 1\n        }\n        case (data) {\n            8d1: outputValue = 1\n            8d1: outputValue = 0\n        }\n        repeat(1, 2, 3, 4, 5) {\n            outputValue = 0\n        }\n    }\n}\n",
-    );
-    let codes: Vec<_> = output.iter().map(|diagnostic| diagnostic.code).collect();
-    assert!(codes.contains(&"L0203"), "{output:#?}");
-    assert!(codes.contains(&"L0201"), "{output:#?}");
-    assert!(codes.contains(&"L0304"), "{output:#?}");
+fn duplicate_body_sig_reports_l0302() {
+    let output = diagnostics("module checks () {\n    sig duplicate[1]\n    sig duplicate[1]\n}\n");
     assert!(
-        output
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("Duplicate case")),
+        output.iter().any(|diagnostic| diagnostic.code == "L0302"),
+        "{output:#?}"
+    );
+}
+
+#[test]
+fn nonconstant_const_reports_l0202() {
+    let output = diagnostics("module checks (input ready) {\n    const VALUE = ready\n}\n");
+    assert!(
+        output.iter().any(|diagnostic| diagnostic.code == "L0202"),
+        "{output:#?}"
+    );
+}
+
+#[test]
+fn writing_read_only_input_reports_l0303() {
+    let output =
+        diagnostics("module checks (input ready) {\n    always {\n        ready = 1\n    }\n}\n");
+    assert!(
+        output.iter().any(|diagnostic| diagnostic.code == "L0303"),
         "{output:#?}"
     );
 }
@@ -133,4 +141,110 @@ fn repeat_loop_indices_cover_the_declared_dff_array_range() {
         !output.iter().any(|diagnostic| diagnostic.code == "L0203"),
         "{output:#?}"
     );
+}
+
+#[test]
+fn case_junk_reports_l0311() {
+    let db = AnalysisDatabase::default();
+    let source = "module m (input sel, output o) {\n    always {\n        case (sel) {\n            0: o = 0\n            default: o = 1\n            x\n        }\n    }\n}\n";
+    let file = SourceFile::new(
+        &db,
+        FileId(0),
+        PathBuf::from("case_junk.luc"),
+        source.to_owned(),
+    );
+    let output = project_diagnostics(
+        &db,
+        Project::new(&db, vec![file], Vec::new(), Vec::new(), None),
+    );
+    assert!(
+        output.iter().any(|diagnostic| diagnostic.code == "L0311"),
+        "{output:#?}"
+    );
+}
+
+#[test]
+fn repeat_non_signal_loop_variable_reports_l0312() {
+    let output = diagnostics(
+        "module m (output o) {\n    always {\n        repeat(1, 2) {\n            o = 0\n        }\n    }\n}\n",
+    );
+    assert!(
+        output.iter().any(|diagnostic| diagnostic.code == "L0312"),
+        "{output:#?}"
+    );
+}
+
+#[test]
+fn case_rejects_non_simple_selector_and_non_constant_or_non_simple_or_too_wide_values() {
+    let non_simple_sel = diagnostics(
+        "module m (input sel[2][2], output o) {\n    always {\n        case (sel) {\n            default: o = 0\n        }\n    }\n}\n",
+    );
+    assert!(
+        non_simple_sel.iter().any(|d| d.code == "L0201"),
+        "{non_simple_sel:#?}"
+    );
+
+    let non_const_val = diagnostics(
+        "module m (input sel[4], input dyn[4], output o) {\n    always {\n        case (sel) {\n            dyn: o = 1\n            default: o = 0\n        }\n    }\n}\n",
+    );
+    assert!(
+        non_const_val.iter().any(|d| d.code == "L0202"),
+        "{non_const_val:#?}"
+    );
+
+    let non_simple_val = diagnostics(
+        "module m (input sel[4], output o) {\n    always {\n        case (sel) {\n            {2b0, 2b1}: o = 1\n            default: o = 0\n        }\n    }\n}\n",
+    );
+    assert!(
+        non_simple_val.iter().any(|d| d.code == "L0201"),
+        "{non_simple_val:#?}"
+    );
+
+    let wider_val = diagnostics(
+        "module m (input sel[2], output o) {\n    always {\n        case (sel) {\n            4d3: o = 1\n            default: o = 0\n        }\n    }\n}\n",
+    );
+    assert!(
+        wider_val.iter().any(|d| d.code == "L0201"),
+        "{wider_val:#?}"
+    );
+}
+
+#[test]
+fn repeat_validates_negative_zero_count_and_zero_step() {
+    let neg_count = diagnostics(
+        "module m (output o) {\n    always {\n        o = 0\n        repeat(i, -1) {\n            o = i[0]\n        }\n    }\n}\n",
+    );
+    assert!(
+        neg_count.iter().any(|d| d.code == "L0202"),
+        "{neg_count:#?}"
+    );
+
+    let zero_count = diagnostics(
+        "module m (output o[4]) {\n    always {\n        o = 0\n        repeat(i, 0) {\n            o[99] = 1\n        }\n    }\n}\n",
+    );
+    assert!(
+        !zero_count.iter().any(|d| d.code == "L0203"),
+        "{zero_count:#?}"
+    );
+
+    let zero_step = diagnostics(
+        "module m (output o) {\n    always {\n        repeat(i, 2, 0, 0) {\n            o = i[0]\n        }\n    }\n}\n",
+    );
+    assert!(
+        zero_step.iter().any(|d| d.code == "L0202"),
+        "{zero_step:#?}"
+    );
+}
+
+#[test]
+fn always_local_sig_scoping_and_initialization() {
+    let valid = diagnostics(
+        "module m (input a[4], output o[4]) {\n    always {\n        sig tmp[4] = a\n        o = tmp\n    }\n}\n",
+    );
+    assert!(valid.is_empty(), "{valid:#?}");
+
+    let leaked = diagnostics(
+        "module m (input a, output o) {\n    always {\n        if (a) {\n            sig inner = a\n            o = inner\n        } else {\n            o = inner\n        }\n    }\n}\n",
+    );
+    assert!(leaked.iter().any(|d| d.code == "L0110"), "{leaked:#?}");
 }

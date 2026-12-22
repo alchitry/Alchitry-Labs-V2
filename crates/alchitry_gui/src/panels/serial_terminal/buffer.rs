@@ -339,4 +339,54 @@ mod tests {
         assert_eq!(terminal.text(), "😀");
         assert!(pending.is_empty());
     }
+
+    #[test]
+    fn tabs_backspace_del_and_csi_positioning_and_erase_modes_work() {
+        // Tab advances to next multiple-of-8 stop.
+        let mut terminal = TerminalBuffer::default();
+        terminal.feed("ab\tX");
+        assert_eq!(terminal.text(), "ab      X");
+        assert_eq!(terminal.cursor_offset(), 9);
+
+        // Backspace at col 0 is a no-op; 0x7f DEL deletes previous char.
+        let mut term_bs = TerminalBuffer::default();
+        term_bs.feed("\x08\x7fab\x7f");
+        assert_eq!(term_bs.text(), "a");
+
+        // CSI G (column), d (row), f (row;col), and private-mode prefixes (? / > / !).
+        let mut term_csi = TerminalBuffer::default();
+        term_csi.feed("12345\n67890\x1b[2d\x1b[3GX\x1b[1;2fY\x1b[?25l!");
+        assert_eq!(term_csi.text(), "1Y!45\n67X90");
+
+        // erase_line(1) replaces start..=col with spaces; erase_line(2) clears whole line.
+        let mut term_el = TerminalBuffer::default();
+        term_el.feed("abcdef\x1b[3G\x1b[1K");
+        assert_eq!(term_el.text(), "   def");
+        term_el.feed("\x1b[2K");
+        assert_eq!(term_el.text(), "");
+
+        // erase_display(0) truncates from cursor to end; erase_display(1) clears above and up to cursor.
+        let mut term_ed0 = TerminalBuffer::default();
+        term_ed0.feed("line1\nline2\nline3\x1b[2;3H\x1b[0J");
+        assert_eq!(term_ed0.text(), "line1\nli");
+
+        let mut term_ed1 = TerminalBuffer::default();
+        term_ed1.feed("line1\nline2\nline3\x1b[2;3H\x1b[1J");
+        assert_eq!(term_ed1.text(), "\n   e2\nline3");
+    }
+
+    #[test]
+    fn csi_overflow_guard_resets_parser_and_invalid_utf8_emits_replacement() {
+        // Overlong CSI (>64 parameter bytes) aborts sequence safely without hanging or panicking.
+        let mut terminal = TerminalBuffer::default();
+        let long_params = "1".repeat(70);
+        terminal.feed(&format!("\x1b[{long_params}ok"));
+        assert!(terminal.text().ends_with("ok"), "{}", terminal.text());
+
+        let mut pending = Vec::new();
+        let mut utf_term = TerminalBuffer::default();
+        feed_utf8_bytes(&mut pending, &mut utf_term, &[b'a', 0xff, b'b']);
+        assert_eq!(utf_term.text(), "a\u{fffd}b");
+        assert!(pending.is_empty());
+    }
 }

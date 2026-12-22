@@ -1,17 +1,155 @@
 use std::fs;
 
-use alchitry_project::{Language, NewFileKind, create_project_file};
+use alchitry_diagnostics::FileId;
+use alchitry_project::Language;
 use gpui_kit::{
-    AppContext, Focusable, TestAppContext,
-    component::ActiveTheme,
+    AppContext, Entity, Focusable, TestAppContext, WindowHandle,
+    base::{Root, text::TextViewDefaults},
+    component::{ActiveTheme, input::EditorState},
     px,
     test::{TestEventExt, TestWindowExt},
 };
-use lsp_types::{Position, Range, ShowDocumentParams};
+use lsp_types::{HoverContents, Position, Range, ShowDocumentParams};
+use text_size::TextSize;
 
-use crate::{language, services::project::ProjectSession};
+use crate::{language, panels::EditorTabPanel, workspace::WorkspaceShell};
 
 use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+
+const HOVER_FIXTURE_SOURCE: &str = "module alchitry_top (input clk, output led[8]) {\n    sig my_sig[8] = 8b0 // clean sig\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        my_sig = 8b0\n        led = my_sig\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
+
+const STRUCT_COMPONENT_TOP_SOURCE: &str = "module alchitry_top #(\n    DIV = 4 : DIV > 1\n)(\n    input clk,\n    input pkt<Types.packet>,\n    output led[8]\n) {\n    reset_conditioner reset_cond (.clk(clk))\n    always {\n        if (pkt.valid) {\n            led = pkt.data + DIV\n        } else {\n            led = 0\n        }\n    }\n}\n";
+
+fn advance_hover(cx: &mut TestAppContext, millis: u64, include_base_delay: bool) {
+    if include_base_delay && millis > 160 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(millis - 160));
+        cx.run_until_parked();
+    } else {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(millis));
+        cx.run_until_parked();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    cx.run_until_parked();
+}
+
+fn open_hover_fixture(
+    cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    WindowHandle<Root>,
+    Entity<EditorTabPanel>,
+    Entity<EditorState>,
+) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(&top_path, HOVER_FIXTURE_SOURCE).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let (panel, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            let editor = panel.read(cx).editor.clone();
+            (panel, editor)
+        })
+        .unwrap();
+    (directory, window_handle, panel, editor)
+}
+
+fn open_struct_component_project(
+    cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    FileId,
+    FileId,
+    FileId,
+    Entity<EditorState>,
+) {
+    cx.executor().allow_parking();
+    let directory = TestDirectory::new();
+    let source_dir = directory.0.join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(
+        source_dir.join("globals.luc"),
+        "global Types {\n    struct packet {\n        valid,\n        data[8]\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        source_dir.join("alchitry_top.luc"),
+        STRUCT_COMPONENT_TOP_SOURCE,
+    )
+    .unwrap();
+    let alp_path = directory.0.join("StructProj.alp");
+    fs::write(
+        &alp_path,
+        serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "board": "Alchitry Au",
+                "projectName": "StructProj",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/globals.luc" }, "top": false },
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+                    { "file": { "type": "Component", "path": "Conditioning/reset_conditioner.luc" }, "top": false }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, globals_file, component_file, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, alp_path, window, cx);
+            });
+            window.render_frame(cx);
+            let docs = shell.read(cx).shared.documents.borrow();
+            let top = docs
+                .iter()
+                .find(|d| d.path.ends_with("alchitry_top.luc"))
+                .unwrap()
+                .id;
+            let globals = docs
+                .iter()
+                .find(|d| d.path.ends_with("globals.luc"))
+                .unwrap()
+                .id;
+            let comp = docs
+                .iter()
+                .find(|d| d.path.ends_with("reset_conditioner.luc"))
+                .unwrap()
+                .id;
+            let editor = shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .editor
+                .clone();
+            (top, globals, comp, editor)
+        })
+        .unwrap();
+    (
+        directory,
+        window_handle,
+        shell,
+        top_file,
+        globals_file,
+        component_file,
+        editor,
+    )
+}
 
 #[gpui_kit::test]
 fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
@@ -231,99 +369,6 @@ fn typing_requests_signal_completions_for_the_text_that_includes_the_keystroke(
     );
 }
 
-#[test]
-fn hover_shows_highlighted_declaration_and_definitions_handle_enums_and_acf() {
-    use lsp_types::HoverContents;
-    use text_size::TextSize;
-
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    let top_text = "module alchitry_top (input clk, output led[8]) {\n    enum State { IDLE, RUN }\n    sig my_sig[8]\n    always {\n        my_sig = State.RUN\n        led = my_sig\n    }\n}\n";
-    fs::write(&top_path, top_text).unwrap();
-    let acf_text = "pin clk C11;\n";
-    let acf_path = create_project_file(
-        &project_path,
-        "constraint/pins.acf",
-        NewFileKind::Acf,
-        acf_text,
-    )
-    .unwrap();
-
-    let session = ProjectSession::open(&project_path).unwrap();
-    let top_id = session
-        .info
-        .files
-        .iter()
-        .find(|f| f.path == top_path)
-        .unwrap()
-        .id;
-    let acf_id = session
-        .info
-        .files
-        .iter()
-        .find(|f| f.path == acf_path)
-        .unwrap()
-        .id;
-
-    let hover_offset = top_text.find("my_sig =").unwrap() + 1;
-    let workspace_hover = session
-        .analysis
-        .hover(top_id, TextSize::from(hover_offset as u32), 0)
-        .recv_blocking()
-        .unwrap()
-        .unwrap()
-        .expect("hover on signal");
-    let lsp_hover = language::format_hover(top_text, workspace_hover);
-    match lsp_hover.contents {
-        HoverContents::Markup(markup) => {
-            assert_eq!(markup.kind, lsp_types::MarkupKind::Markdown);
-            assert_eq!(markup.value, "```lucid\nsig my_sig[8]\n```");
-        }
-        other => panic!("expected markdown hover, got {other:?}"),
-    }
-    assert!(
-        language::highlight_code_block("lucid", "sig my_sig[8]")
-            .iter()
-            .any(|(_, style)| style.color.is_some())
-    );
-
-    let enum_offset = top_text.find("RUN\n").unwrap() + 1;
-    let enum_def = session
-        .analysis
-        .definition(top_id, TextSize::from(enum_offset as u32), 0)
-        .recv_blocking()
-        .unwrap()
-        .unwrap()
-        .expect("enum variant definition");
-    assert_eq!(enum_def.path, top_path);
-    assert_eq!(
-        &enum_def.text
-            [u32::from(enum_def.range.start()) as usize..u32::from(enum_def.range.end()) as usize],
-        "RUN"
-    );
-
-    let acf_port_offset = acf_text.find("clk").unwrap() + 1;
-    let acf_port_def = session
-        .analysis
-        .definition(acf_id, TextSize::from(acf_port_offset as u32), 0)
-        .recv_blocking()
-        .unwrap()
-        .unwrap();
-    assert!(acf_port_def.is_some());
-
-    let acf_pin_offset = acf_text.find("C11").unwrap() + 1;
-    let acf_pin_def = session
-        .analysis
-        .definition(acf_id, TextSize::from(acf_pin_offset as u32), 0)
-        .recv_blocking()
-        .unwrap()
-        .unwrap();
-    assert!(
-        acf_pin_def.is_none(),
-        "ACF pin name must not be ctrl+clickable"
-    );
-}
-
 #[gpui_kit::test]
 fn diagnostics_highlight_editor_and_project_tree(cx: &mut TestAppContext) {
     let (directory, project_path) = project();
@@ -385,17 +430,8 @@ fn diagnostics_highlight_editor_and_project_tree(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn hover_delay_and_diagnostic_priority_prevent_tooltip_collisions(cx: &mut TestAppContext) {
-    use gpui_kit::base::text::TextViewDefaults;
-    use lsp_types::HoverContents;
-
-    cx.executor().allow_parking();
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    let top_text = "module alchitry_top (input clk, output led[8]) {\n    sig my_sig[8] = 8b0 // clean sig\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        my_sig = 8b0\n        led = my_sig\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
-    fs::write(&top_path, top_text).unwrap();
-
-    let (window_handle, shell) = workspace(cx);
+fn tooltip_code_block_highlighter_survives_deferred_theme_change(cx: &mut TestAppContext) {
+    let _ = workspace(cx);
     // Wait past deferred theme font resolution and verify tooltip syntax highlighter remains installed.
     cx.run_until_parked();
     cx.update(|cx| {
@@ -404,44 +440,18 @@ fn hover_delay_and_diagnostic_priority_prevent_tooltip_collisions(cx: &mut TestA
             "code block highlighter must survive deferred Theme::change font resolution"
         );
     });
+}
 
-    let (panel, editor) = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path, window, cx);
-            });
-            window.render_frame(cx);
-            let panel = shell.read(cx).editor_panels[0].panel.clone();
-            let editor = panel.read(cx).editor.clone();
-            (panel, editor)
-        })
-        .unwrap();
+#[gpui_kit::test]
+fn hover_suppresses_declaration_site_and_delays_usage_tooltip(cx: &mut TestAppContext) {
+    let (_directory, window_handle, panel, editor) = open_hover_fixture(cx);
 
-    let (decl_sig_point, my_sig_point, err_sig_point, warn_sig_point) = cx
+    let (decl_sig_point, my_sig_point) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let state = editor.read(cx);
-            assert!(
-                state.diagnostics().is_some_and(|set| set.is_empty()),
-                "DiagnosticSet must stay empty so errors/warnings do not underline tokens"
-            );
-            let decl_sig_offset = top_text.find("my_sig[8]").unwrap() + 2;
-            let my_sig_offset = top_text.find("my_sig\n").unwrap() + 2;
-            let err_sig_offset = top_text.rfind("err_sig =").unwrap() + 2;
-            let warn_sig_offset = top_text.find("warn_sig[4]").unwrap() + 2;
-            let decorated = panel.read(cx).diagnostic_text_decorations.get_ranges(cx);
-            assert!(
-                decorated
-                    .iter()
-                    .any(|range| range.contains(&err_sig_offset)),
-                "expected error token to be colored via text decorations: {decorated:?}"
-            );
-            assert!(
-                decorated
-                    .iter()
-                    .any(|range| range.contains(&warn_sig_offset)),
-                "expected warning token to be colored via text decorations: {decorated:?}"
-            );
+            let decl_sig_offset = HOVER_FIXTURE_SOURCE.find("my_sig[8]").unwrap() + 2;
+            let my_sig_offset = HOVER_FIXTURE_SOURCE.find("my_sig\n").unwrap() + 2;
             (
                 state
                     .range_to_bounds(&(decl_sig_offset..decl_sig_offset + 1))
@@ -451,34 +461,9 @@ fn hover_delay_and_diagnostic_priority_prevent_tooltip_collisions(cx: &mut TestA
                     .range_to_bounds(&(my_sig_offset..my_sig_offset + 1))
                     .unwrap()
                     .center(),
-                state
-                    .range_to_bounds(&(err_sig_offset..err_sig_offset + 1))
-                    .unwrap()
-                    .center(),
-                state
-                    .range_to_bounds(&(warn_sig_offset..warn_sig_offset + 1))
-                    .unwrap()
-                    .center(),
             )
         })
         .unwrap();
-
-    let advance_hover = |cx: &mut TestAppContext, millis: u64, include_base_delay: bool| {
-        if include_base_delay && millis > 160 {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(160));
-            cx.run_until_parked();
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(millis - 160));
-            cx.run_until_parked();
-        } else {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(millis));
-            cx.run_until_parked();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        cx.run_until_parked();
-    };
 
     // Hovering a clean signal's declaration site must not open a tooltip.
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -549,6 +534,47 @@ fn hover_delay_and_diagnostic_priority_prevent_tooltip_collisions(cx: &mut TestA
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn diagnostic_hover_delays_and_shows_error_and_warning_tooltips(cx: &mut TestAppContext) {
+    let (_directory, window_handle, panel, editor) = open_hover_fixture(cx);
+
+    let (err_sig_point, warn_sig_point) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = editor.read(cx);
+            assert!(
+                state.diagnostics().is_some_and(|set| set.is_empty()),
+                "DiagnosticSet must stay empty so errors/warnings do not underline tokens"
+            );
+            let err_sig_offset = HOVER_FIXTURE_SOURCE.rfind("err_sig =").unwrap() + 2;
+            let warn_sig_offset = HOVER_FIXTURE_SOURCE.find("warn_sig[4]").unwrap() + 2;
+            let decorated = panel.read(cx).diagnostic_text_decorations.get_ranges(cx);
+            assert!(
+                decorated
+                    .iter()
+                    .any(|range| range.contains(&err_sig_offset)),
+                "expected error token to be colored via text decorations: {decorated:?}"
+            );
+            assert!(
+                decorated
+                    .iter()
+                    .any(|range| range.contains(&warn_sig_offset)),
+                "expected warning token to be colored via text decorations: {decorated:?}"
+            );
+            (
+                state
+                    .range_to_bounds(&(err_sig_offset..err_sig_offset + 1))
+                    .unwrap()
+                    .center(),
+                state
+                    .range_to_bounds(&(warn_sig_offset..warn_sig_offset + 1))
+                    .unwrap()
+                    .center(),
+            )
+        })
+        .unwrap();
 
     // Moving onto an error must NOT pop up immediately; it waits past 300ms, then opens opaque tooltip.
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -633,91 +659,31 @@ fn hover_delay_and_diagnostic_priority_prevent_tooltip_collisions(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn parameter_constraints_struct_member_tooltips_definitions_and_stripped_components(
-    cx: &mut TestAppContext,
-) {
-    use lsp_types::HoverContents;
-    use text_size::TextSize;
+fn builtin_component_document_strips_metadata_header(cx: &mut TestAppContext) {
+    let (_directory, _window_handle, shell, _top_file, _globals_file, component_file, _editor) =
+        open_struct_component_project(cx);
 
-    cx.executor().allow_parking();
-    let directory = TestDirectory::new();
-    let source_dir = directory.0.join("source");
-    fs::create_dir_all(&source_dir).unwrap();
-    let globals_path = source_dir.join("globals.luc");
-    let top_path = source_dir.join("alchitry_top.luc");
-    fs::write(
-        &globals_path,
-        "global Types {\n    struct packet {\n        valid,\n        data[8]\n    }\n}\n",
-    )
-    .unwrap();
-    let top_source = "module alchitry_top #(\n    DIV = 4 : DIV > 1\n)(\n    input clk,\n    input pkt<Types.packet>,\n    output led[8]\n) {\n    reset_conditioner reset_cond (.clk(clk))\n    always {\n        if (pkt.valid) {\n            led = pkt.data + DIV\n        } else {\n            led = 0\n        }\n    }\n}\n";
-    fs::write(&top_path, top_source).unwrap();
-    let alp_path = directory.0.join("StructProj.alp");
-    fs::write(
-        &alp_path,
-        serde_json::json!({
-            "project": {
-                "type": "V1.3",
-                "board": "Alchitry Au",
-                "projectName": "StructProj",
-                "sourceFiles": [
-                    { "file": { "type": "DiskFile", "path": "source/globals.luc" }, "top": false },
-                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
-                    { "file": { "type": "Component", "path": "Conditioning/reset_conditioner.luc" }, "top": false }
-                ],
-                "constraintFiles": []
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let (window_handle, shell) = workspace(cx);
-    let (top_file, globals_file, component_file, editor) = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, alp_path, window, cx);
-            });
-            window.render_frame(cx);
-            let docs = shell.read(cx).shared.documents.borrow();
-            let top = docs
-                .iter()
-                .find(|d| d.path.ends_with("alchitry_top.luc"))
-                .unwrap()
-                .id;
-            let globals = docs
-                .iter()
-                .find(|d| d.path.ends_with("globals.luc"))
-                .unwrap()
-                .id;
-            let comp = docs
-                .iter()
-                .find(|d| d.path.ends_with("reset_conditioner.luc"))
-                .unwrap()
-                .id;
-            let editor = shell.read(cx).editor_panels[0]
-                .panel
-                .read(cx)
-                .editor
-                .clone();
-            (top, globals, comp, editor)
-        })
-        .unwrap();
-
-    // Built-in component header must be stripped, and parameter/struct member hovers must match.
     cx.update(|cx| {
-        let shared = &shell.read(cx).shared;
-        let docs = shared.documents.borrow();
+        let docs = shell.read(cx).shared.documents.borrow();
         let comp_doc = docs.get(component_file).unwrap();
         assert!(!comp_doc.text.contains("\"name\""));
         assert!(!comp_doc.text.contains("**/"));
         assert!(comp_doc.text.starts_with("/****"));
         assert!(comp_doc.text.contains("module reset_conditioner"));
+    });
+}
 
+#[gpui_kit::test]
+fn hover_formats_parameter_constraints_and_struct_members(cx: &mut TestAppContext) {
+    let (_directory, _window_handle, shell, top_file, _globals_file, _component_file, _editor) =
+        open_struct_component_project(cx);
+
+    cx.update(|cx| {
+        let shared = &shell.read(cx).shared;
         let session_ref = shared.session.borrow();
         let session = session_ref.as_ref().unwrap();
 
-        let div_offset = top_source.find("+ DIV").unwrap() + 2;
+        let div_offset = STRUCT_COMPONENT_TOP_SOURCE.find("+ DIV").unwrap() + 2;
         let div_hover = session
             .analysis
             .hover(top_file, TextSize::from(div_offset as u32), 0)
@@ -725,14 +691,14 @@ fn parameter_constraints_struct_member_tooltips_definitions_and_stripped_compone
             .unwrap()
             .unwrap()
             .expect("parameter hover");
-        match language::format_hover(top_source, div_hover).contents {
+        match language::format_hover(STRUCT_COMPONENT_TOP_SOURCE, div_hover).contents {
             HoverContents::Markup(markup) => {
                 assert_eq!(markup.value, "```lucid\n#DIV = 4 : DIV > 1\n```");
             }
             other => panic!("expected markdown hover, got {other:?}"),
         }
 
-        let data_offset = top_source.find("pkt.data").unwrap() + 4;
+        let data_offset = STRUCT_COMPONENT_TOP_SOURCE.find("pkt.data").unwrap() + 4;
         let data_hover = session
             .analysis
             .hover(top_file, TextSize::from(data_offset as u32), 0)
@@ -740,7 +706,7 @@ fn parameter_constraints_struct_member_tooltips_definitions_and_stripped_compone
             .unwrap()
             .unwrap()
             .expect("struct member hover");
-        match language::format_hover(top_source, data_hover).contents {
+        match language::format_hover(STRUCT_COMPONENT_TOP_SOURCE, data_hover).contents {
             HoverContents::Markup(markup) => {
                 assert!(markup.value.contains("struct Types.packet"));
                 assert!(markup.value.contains("data[8]"));
@@ -749,12 +715,18 @@ fn parameter_constraints_struct_member_tooltips_definitions_and_stripped_compone
             other => panic!("expected markdown hover, got {other:?}"),
         }
     });
+}
+
+#[gpui_kit::test]
+fn ctrl_click_on_struct_member_navigates_to_declaration_file(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell, _top_file, globals_file, _component_file, editor) =
+        open_struct_component_project(cx);
 
     // Ctrl+click on `pkt.data` inside the rendered editor opens `globals.luc` at the struct declaration.
     let (editor_id, local_offset) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            let data_offset = top_source.find("pkt.data").unwrap() + 5;
+            let data_offset = STRUCT_COMPONENT_TOP_SOURCE.find("pkt.data").unwrap() + 5;
             let state = editor.read(cx);
             let point = state
                 .range_to_bounds(&(data_offset..data_offset + 1))

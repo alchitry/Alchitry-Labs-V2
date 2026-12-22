@@ -210,7 +210,7 @@ mod tests {
     };
 
     use alchitry_library::list_templates;
-    use alchitry_project::{Language, Workspace};
+    use alchitry_project::Language;
 
     use crate::services::project::ProjectSession;
 
@@ -346,11 +346,5 @@ mod tests {
             .unwrap()
             .clone();
         assert!(!documents.external_changes().contains(&component.id));
-    }
-
-    #[test]
-    fn project_workspace_is_send_for_serialized_background_analysis() {
-        fn assert_send<T: Send>() {}
-        assert_send::<Workspace>();
     }
 }

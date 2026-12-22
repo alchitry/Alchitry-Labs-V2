@@ -1,55 +1,133 @@
+use std::path::PathBuf;
+
+use alchitry_diagnostics::FileId;
 use gpui_kit::{
-    AppContext, EntityInputHandler, Focusable, TestAppContext,
+    AnyWindowHandle, AppContext, Entity, EntityInputHandler, Focusable, TestAppContext,
+    WindowHandle,
+    base::Root,
+    component::input::EditorState,
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::services::settings::SettingsStore;
+use crate::{services::settings::SettingsStore, workspace::WorkspaceShell};
 
 use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 
-#[gpui_kit::test]
-fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut TestAppContext) {
-    let directory = TestDirectory::new();
-    let settings_file = directory.0.join("gui_settings.json");
-    let (_proj_dir, project_path) = project();
-    let (main_window, shell) = workspace(cx);
+fn mod_key(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
 
-    let mod_key = |key: &str| {
-        if cfg!(target_os = "macos") {
-            format!("cmd-{key}")
-        } else {
-            format!("ctrl-{key}")
-        }
-    };
-    let save_default = mod_key("s");
-    let undo_default = mod_key("z");
-    let custom_wrap = mod_key("shift-w");
-    let custom_undo = mod_key("u");
-
-    let editor = cx
-        .update_window(main_window.into(), |_, window, cx| {
-            let editor = shell.update(cx, |shell, cx| {
-                shell.settings_store = SettingsStore::load_from(settings_file.clone());
-                open_project_for_ui_test(shell, project_path.clone(), window, cx);
-                shell.editor_panels[0].panel.read(cx).editor.clone()
-            });
-            window.render_frame(cx);
-            window.click("application-menu", cx);
-            let item = window.find_by_label("Settings…");
-            window.click(item.path().last().unwrap().clone(), cx);
-            editor
-        })
-        .unwrap();
+fn open_settings_shortcuts_section(
+    cx: &mut TestAppContext,
+    main_window: WindowHandle<Root>,
+    shell: &Entity<WorkspaceShell>,
+) -> AnyWindowHandle {
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
     cx.run_until_parked();
 
     let dialog_window = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("settings dialog should open");
-
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-shortcuts", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    dialog_window
+}
+
+fn setup_shortcuts_workspace(
+    cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    TestDirectory,
+    PathBuf,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    Entity<EditorState>,
+) {
+    let settings_dir = TestDirectory::new();
+    let settings_file = settings_dir.0.join("gui_settings.json");
+    let (proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+    let editor = cx
+        .update_window(main_window.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.settings_store = SettingsStore::load_from(settings_file.clone());
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                shell.editor_panels[0].panel.read(cx).editor.clone()
+            })
+        })
+        .unwrap();
+    (
+        settings_dir,
+        proj_dir,
+        settings_file,
+        main_window,
+        shell,
+        editor,
+    )
+}
+
+fn filter_shortcuts(window: &mut gpui_kit::Window, query: &str, cx: &mut gpui_kit::App) {
+    window.click("settings-shortcuts-search", cx);
+    window.press(&mod_key("a"), cx);
+    window.press("backspace", cx);
+    window.input(query, cx);
+    window.render_frame(cx);
+}
+
+fn open_three_file_tabs(
+    cx: &mut TestAppContext,
+    main_window: WindowHandle<Root>,
+    shell: &Entity<WorkspaceShell>,
+    project_path: PathBuf,
+) -> (FileId, FileId, FileId) {
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            let mut files: Vec<_> = shell
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .map(|doc| doc.id)
+                .collect();
+            assert!(
+                files.len() >= 3,
+                "base project should have at least 3 files"
+            );
+            let a = files.remove(0);
+            let b = files.remove(0);
+            let c = files.remove(0);
+            shell.open_file(a, window, cx).unwrap();
+            shell.open_file(b, window, cx).unwrap();
+            shell.open_file(c, window, cx).unwrap();
+            shell.open_file(a, window, cx).unwrap();
+            (a, b, c)
+        })
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn shortcuts_settings_search_filters_rows(cx: &mut TestAppContext) {
+    let (_settings_dir, _proj_dir, _settings_file, main_window, shell, _editor) =
+        setup_shortcuts_workspace(cx);
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+
+    cx.update_window(dialog_window, |_, window, cx| {
         assert!(window.try_find("settings-shortcuts-search").is_some());
         assert!(
             window
@@ -62,10 +140,7 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
                 .is_some()
         );
 
-        // Search filters rows by name.
-        window.click("settings-shortcuts-search", cx);
-        window.input("Toggle Editor Line Wrap", cx);
-        window.render_frame(cx);
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
         assert!(
             window
                 .try_find("settings-shortcut-row-view.toggle_editor_line_wrap")
@@ -76,8 +151,20 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
                 .try_find("settings-shortcut-row-file.open_project")
                 .is_none()
         );
+    })
+    .unwrap();
+}
 
-        // Start recording, cancel with Escape, then test invalid bare key feedback.
+#[gpui_kit::test]
+fn shortcuts_settings_record_cancel_and_reject_invalid_bare_key(cx: &mut TestAppContext) {
+    let (_settings_dir, _proj_dir, _settings_file, main_window, shell, _editor) =
+        setup_shortcuts_workspace(cx);
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+
+    cx.update_window(dialog_window, |_, window, cx| {
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
+
+        // Start recording and cancel with Escape.
         window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
         window.render_frame(cx);
         window.press("escape", cx);
@@ -88,6 +175,7 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
                 .is_none()
         );
 
+        // Recording a bare unmodified key displays validation feedback.
         window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
         window.render_frame(cx);
         window.press("a", cx);
@@ -97,8 +185,24 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
                 .try_find("settings-shortcut-recording-error")
                 .is_some()
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn shortcuts_settings_detects_and_clears_conflicts(cx: &mut TestAppContext) {
+    let (_settings_dir, _proj_dir, _settings_file, main_window, shell, _editor) =
+        setup_shortcuts_workspace(cx);
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+    let save_default = mod_key("s");
+    let custom_wrap = mod_key("shift-w");
+
+    cx.update_window(dialog_window, |_, window, cx| {
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
 
         // Assign the same shortcut as Save All Files to verify conflict detection.
+        window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
+        window.render_frame(cx);
         window.press(&save_default, cx);
         window.render_frame(cx);
         assert!(
@@ -122,24 +226,37 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
                 .try_find("settings-shortcut-conflict-view.toggle_editor_line_wrap")
                 .is_none()
         );
+    })
+    .unwrap();
+}
 
-        // Filter to Undo and rebind a built-in editor shortcut.
-        window.click("settings-shortcuts-search", cx);
-        window.press(&mod_key("a"), cx);
-        window.press("backspace", cx);
-        window.input("Undo", cx);
+#[gpui_kit::test]
+fn shortcuts_settings_rebind_workspace_and_editor_actions_persist_and_fire_live(
+    cx: &mut TestAppContext,
+) {
+    let (_settings_dir, _proj_dir, settings_file, main_window, shell, editor) =
+        setup_shortcuts_workspace(cx);
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+    let undo_default = mod_key("z");
+    let custom_wrap = mod_key("shift-w");
+    let custom_undo = mod_key("u");
+
+    cx.update_window(dialog_window, |_, window, cx| {
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
+        window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
         window.render_frame(cx);
+        window.press(&custom_wrap, cx);
+        window.render_frame(cx);
+
+        // Rebind a built-in editor shortcut.
+        filter_shortcuts(window, "Undo", cx);
         window.click("settings-shortcut-record-editor.undo", cx);
         window.render_frame(cx);
         window.press(&custom_undo, cx);
         window.render_frame(cx);
 
-        // Filter to Open Project and clear its default binding.
-        window.click("settings-shortcuts-search", cx);
-        window.press(&mod_key("a"), cx);
-        window.press("backspace", cx);
-        window.input("Open Project", cx);
-        window.render_frame(cx);
+        // Clear a default binding.
+        filter_shortcuts(window, "Open Project", cx);
         window.click("settings-shortcut-clear-file.open_project", cx);
         window.render_frame(cx);
 
@@ -148,7 +265,7 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
     .unwrap();
     cx.run_until_parked();
 
-    let reloaded = SettingsStore::load_from(settings_file.clone());
+    let reloaded = SettingsStore::load_from(settings_file);
     assert_eq!(
         reloaded
             .settings()
@@ -178,7 +295,6 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
             "custom workspace shortcut should toggle editor line wrap"
         );
 
-        // Edit the buffer, verify old Undo shortcut no longer triggers, and new Undo shortcut does.
         let before = editor.read(cx).value().to_string();
         editor.update(cx, |state, cx| {
             state.replace_text_in_range(
@@ -205,22 +321,40 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
             before,
             "custom Undo shortcut should undo the edit"
         );
+    })
+    .unwrap();
+}
 
-        // Re-open Settings and reset all shortcuts back to defaults.
-        window.click("application-menu", cx);
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
+#[gpui_kit::test]
+fn shortcuts_settings_reset_all_restores_defaults_and_unregisters_custom_bindings(
+    cx: &mut TestAppContext,
+) {
+    let (_settings_dir, _proj_dir, settings_file, main_window, shell, editor) =
+        setup_shortcuts_workspace(cx);
+    let custom_wrap = mod_key("shift-w");
+
+    // Save a custom binding first.
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+    cx.update_window(dialog_window, |_, window, cx| {
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
+        window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
+        window.render_frame(cx);
+        window.press(&custom_wrap, cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
+    assert!(
+        !SettingsStore::load_from(settings_file.clone())
+            .settings()
+            .shortcuts
+            .is_empty()
+    );
 
-    let dialog_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should re-open");
+    // Re-open Settings and reset all shortcuts back to defaults.
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
     cx.update_window(dialog_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("settings-section-shortcuts", cx);
-        window.render_frame(cx);
         window.click("settings-shortcuts-reset-all", cx);
         window.render_frame(cx);
         window.click("save-settings", cx);
@@ -248,42 +382,16 @@ fn shortcuts_settings_search_record_conflict_clear_reset_and_persist(cx: &mut Te
 
 #[gpui_kit::test]
 fn shortcuts_settings_cancel_discards_unsaved_changes(cx: &mut TestAppContext) {
-    let (_proj_dir, project_path) = project();
-    let (main_window, shell) = workspace(cx);
-    let custom_wrap = if cfg!(target_os = "macos") {
-        "cmd-shift-w"
-    } else {
-        "ctrl-shift-w"
-    };
+    let (_settings_dir, _proj_dir, _settings_file, main_window, shell, editor) =
+        setup_shortcuts_workspace(cx);
+    let custom_wrap = mod_key("shift-w");
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
 
-    let editor = cx
-        .update_window(main_window.into(), |_, window, cx| {
-            let editor = shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path.clone(), window, cx);
-                shell.editor_panels[0].panel.read(cx).editor.clone()
-            });
-            window.render_frame(cx);
-            window.click("application-menu", cx);
-            let item = window.find_by_label("Settings…");
-            window.click(item.path().last().unwrap().clone(), cx);
-            editor
-        })
-        .unwrap();
-    cx.run_until_parked();
-
-    let dialog_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should open");
     cx.update_window(dialog_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("settings-section-shortcuts", cx);
-        window.render_frame(cx);
-        window.click("settings-shortcuts-search", cx);
-        window.input("Toggle Editor Line Wrap", cx);
-        window.render_frame(cx);
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
         window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
         window.render_frame(cx);
-        window.press(custom_wrap, cx);
+        window.press(&custom_wrap, cx);
         window.render_frame(cx);
         window.click("cancel-settings", cx);
     })
@@ -294,7 +402,7 @@ fn shortcuts_settings_cancel_discards_unsaved_changes(cx: &mut TestAppContext) {
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
         assert!(!shell.read(cx).shared.editor_line_wrap.get());
-        window.press(custom_wrap, cx);
+        window.press(&custom_wrap, cx);
         window.render_frame(cx);
         assert!(
             !shell.read(cx).shared.editor_line_wrap.get(),
@@ -305,38 +413,11 @@ fn shortcuts_settings_cancel_discards_unsaved_changes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn next_and_previous_tab_shortcuts_cycle_tabs_and_are_customizable(cx: &mut TestAppContext) {
+fn next_and_previous_tab_shortcuts_cycle_with_wrap_around(cx: &mut TestAppContext) {
     let (_directory, project_path) = project();
     let (main_window, shell) = workspace(cx);
+    let (file_a, file_b, file_c) = open_three_file_tabs(cx, main_window, &shell, project_path);
 
-    let (file_a, file_b, file_c) = cx
-        .update_window(main_window.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path.clone(), window, cx);
-                let mut files: Vec<_> = shell
-                    .shared
-                    .documents
-                    .borrow()
-                    .iter()
-                    .map(|doc| doc.id)
-                    .collect();
-                assert!(
-                    files.len() >= 3,
-                    "base project should have at least 3 files"
-                );
-                let a = files.remove(0);
-                let b = files.remove(0);
-                let c = files.remove(0);
-                shell.open_file(a, window, cx).unwrap();
-                shell.open_file(b, window, cx).unwrap();
-                shell.open_file(c, window, cx).unwrap();
-                shell.open_file(a, window, cx).unwrap();
-                (a, b, c)
-            })
-        })
-        .unwrap();
-
-    // Default ctrl-tab / ctrl-shift-tab cycle forward and backward with wrap-around.
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_a));
@@ -360,25 +441,19 @@ fn next_and_previous_tab_shortcuts_cycle_tabs_and_are_customizable(cx: &mut Test
         window.press("ctrl-shift-tab", cx);
         window.render_frame(cx);
         assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_b));
-
-        // Open Settings and rebind Next Tab to ctrl-pagedown.
-        window.click("application-menu", cx);
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
-    cx.run_until_parked();
+}
 
-    let dialog_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should open");
+#[gpui_kit::test]
+fn next_tab_shortcut_can_be_rebound_in_settings(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+    let (file_a, file_b, _file_c) = open_three_file_tabs(cx, main_window, &shell, project_path);
+
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
     cx.update_window(dialog_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("settings-section-shortcuts", cx);
-        window.render_frame(cx);
-        window.click("settings-shortcuts-search", cx);
-        window.input("Next Tab", cx);
-        window.render_frame(cx);
+        filter_shortcuts(window, "Next Tab", cx);
         window.click("settings-shortcut-record-view.next_tab", cx);
         window.render_frame(cx);
         window.press("ctrl-pagedown", cx);
@@ -393,7 +468,7 @@ fn next_and_previous_tab_shortcuts_cycle_tabs_and_are_customizable(cx: &mut Test
             .read(cx)
             .editor_panels
             .iter()
-            .find(|entry| entry.panel.read(cx).file == file_b)
+            .find(|entry| entry.panel.read(cx).file == file_a)
             .unwrap()
             .panel
             .read(cx)
@@ -405,12 +480,12 @@ fn next_and_previous_tab_shortcuts_cycle_tabs_and_are_customizable(cx: &mut Test
         // Old default ctrl-tab no longer switches tabs.
         window.press("ctrl-tab", cx);
         window.render_frame(cx);
-        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_b));
+        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_a));
 
         // New custom shortcut switches to the next tab.
         window.press("ctrl-pagedown", cx);
         window.render_frame(cx);
-        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_c));
+        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_b));
     })
     .unwrap();
 }

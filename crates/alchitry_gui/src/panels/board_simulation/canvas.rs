@@ -608,3 +608,35 @@ fn paint_dip_switch(
     let knob_radius = px((knob_w * sx * 0.12).max(0.5));
     window.paint_quad(fill(knob_bounds, rgb(0xffffff)).corner_radii(knob_radius));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::BoardInteractionState;
+
+    #[test]
+    fn step_animations_eases_snaps_within_threshold_and_reports_settled() {
+        let mut state = BoardInteractionState::default();
+        assert!(!state.step_animations());
+
+        // Flip a DIP switch on: first step eases toward 1.0 by 0.32.
+        state.dips[1][3] = true;
+        assert!(state.step_animations());
+        assert!((state.dip_anim[1][3] - 0.32).abs() < 1e-6);
+
+        // Within 0.005 of target snaps directly to target in one step, then settles.
+        state.dip_anim[1][3] = 0.996;
+        assert!(state.step_animations());
+        assert_eq!(state.dip_anim[1][3], 1.0);
+        assert!(!state.step_animations());
+
+        // Flipping back off eases down and converges to 0.0 within a finite number of steps.
+        state.dips[1][3] = false;
+        let mut steps = 0;
+        while state.step_animations() {
+            steps += 1;
+            assert!(steps < 64, "animation failed to converge");
+        }
+        assert_eq!(state.dip_anim[1][3], 0.0);
+        assert!(!state.step_animations());
+    }
+}

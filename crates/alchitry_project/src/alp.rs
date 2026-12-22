@@ -140,9 +140,9 @@ impl Workspace {
         }
 
         let version = project.get("type").and_then(Value::as_str);
-        if version.is_some_and(|version| {
-            !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3" | "V1.4")
-        }) {
+        if version
+            .is_some_and(|version| !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3" | "V1.4"))
+        {
             let version = version.unwrap_or_default();
             self.project_load_diagnostics.push(project_diagnostic(
                 Severity::Error,
@@ -189,10 +189,10 @@ impl Workspace {
             .map(str::to_owned);
 
         if let Some(source_files) = project.get("sourceFiles").and_then(Value::as_array) {
-            for (index, source) in source_files.iter().enumerate() {
+            for source in source_files {
                 let top_marker = source.get("top").and_then(Value::as_bool).unwrap_or(false);
                 let candidate =
-                    self.load_reference(source, base, FileRole::Source, index, &text, alp_file);
+                    self.load_reference(source, base, FileRole::Source, &text, alp_file);
                 if let Some(file) = candidate {
                     files.push(project_file_info(&file));
                     if top_marker {
@@ -207,9 +207,9 @@ impl Workspace {
         }
 
         if let Some(test_files) = project.get("testFiles").and_then(Value::as_array) {
-            for (index, test_file) in test_files.iter().enumerate() {
+            for test_file in test_files {
                 if let Some(file) =
-                    self.load_reference(test_file, base, FileRole::Test, index, &text, alp_file)
+                    self.load_reference(test_file, base, FileRole::Test, &text, alp_file)
                 {
                     files.push(project_file_info(&file));
                 }
@@ -217,9 +217,9 @@ impl Workspace {
         }
 
         if let Some(constraint_files) = project.get("constraintFiles").and_then(Value::as_array) {
-            for (index, source) in constraint_files.iter().enumerate() {
+            for source in constraint_files {
                 if let Some(file) =
-                    self.load_reference(source, base, FileRole::Source, index, &text, alp_file)
+                    self.load_reference(source, base, FileRole::Source, &text, alp_file)
                 {
                     files.push(project_file_info(&file));
                 }
@@ -227,7 +227,7 @@ impl Workspace {
         }
 
         if let Some(cores) = project.get("ipCores").and_then(Value::as_array) {
-            for (index, core) in cores.iter().enumerate() {
+            for core in cores {
                 let name = core
                     .get("name")
                     .and_then(Value::as_str)
@@ -238,7 +238,7 @@ impl Workspace {
                     .get("stub")
                     .filter(|stub| !stub.is_null())
                     .and_then(|stub| {
-                        self.load_reference(stub, base, FileRole::IpStub, index, &text, alp_file)
+                        self.load_reference(stub, base, FileRole::IpStub, &text, alp_file)
                     })
                     .map(|file| {
                         files.push(project_file_info(&file));
@@ -260,7 +260,7 @@ impl Workspace {
                 let mut vlnv = None;
                 let mut part = None;
                 if let Some(stub) = core.get("stub")
-                    && let (_, Some(stub_path), _) = file_reference(stub)
+                    && let (_, Some(stub_path)) = file_reference(stub)
                 {
                     let stub_path = resolve_path(base, &stub_path);
                     if !stub_path
@@ -272,7 +272,7 @@ impl Workspace {
                 }
                 if let Some(core_sources) = core.get("files").and_then(Value::as_array) {
                     for source in core_sources {
-                        let (_, Some(source_path), _) = file_reference(source) else {
+                        let (_, Some(source_path)) = file_reference(source) else {
                             continue;
                         };
                         let source_path = resolve_path(base, &source_path);
@@ -501,11 +501,10 @@ impl Workspace {
         reference: &Value,
         base: &Path,
         default_role: FileRole,
-        index: usize,
         alp_text: &str,
         alp_file: FileId,
     ) -> Option<WorkspaceFile> {
-        let (kind, path, content) = file_reference(reference);
+        let (kind, path) = file_reference(reference);
         let source_path = path.clone().unwrap_or_default();
         let range = string_value_range(alp_text, &source_path);
         let role = default_role;
@@ -532,48 +531,6 @@ impl Workspace {
                     return None;
                 };
                 (PathBuf::from(component.path), component.text, role)
-            }
-            Some("StringFile") => {
-                let content = content
-                    .or_else(|| {
-                        reference
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        reference
-                            .get("contents")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    });
-                let Some(content) = content else {
-                    self.project_load_diagnostics.push(project_diagnostic(
-                        Severity::Error,
-                        INVALID_PROJECT,
-                        "StringFile is missing its source text.",
-                        alp_file,
-                        range,
-                    ));
-                    return None;
-                };
-                let extension = if default_role == FileRole::Test {
-                    "py"
-                } else {
-                    "luc"
-                };
-                let name = if source_path.is_empty() {
-                    format!("string_file_{index}.{extension}")
-                } else if Path::new(&source_path).extension().is_some() {
-                    source_path.clone()
-                } else {
-                    format!("{source_path}.{extension}")
-                };
-                (
-                    PathBuf::from(format!("alchitry-string:/{name}")),
-                    content,
-                    role,
-                )
             }
             Some("DiskFile") | None => {
                 let Some(path) = path else {
@@ -740,20 +697,14 @@ fn project_file_info(file: &WorkspaceFile) -> ProjectFileInfo {
     }
 }
 
-fn file_reference(reference: &Value) -> (Option<String>, Option<String>, Option<String>) {
+fn file_reference(reference: &Value) -> (Option<String>, Option<String>) {
     let file = reference.get("file").unwrap_or(reference);
     if let Some(path) = file.as_str() {
-        return (None, Some(path.to_owned()), None);
+        return (None, Some(path.to_owned()));
     }
     (
         file.get("type").and_then(Value::as_str).map(str::to_owned),
         file.get("path").and_then(Value::as_str).map(str::to_owned),
-        file.get("content")
-            .or_else(|| file.get("text"))
-            .or_else(|| reference.get("content"))
-            .or_else(|| reference.get("text"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
     )
 }
 
@@ -832,7 +783,7 @@ fn string_value_range(text: &str, value: &str) -> TextRange {
 }
 
 fn reference_path_range(text: &str, reference: &Value) -> TextRange {
-    let (_, path, _) = file_reference(reference);
+    let (_, path) = file_reference(reference);
     path.as_deref()
         .map(|path| string_value_range(text, path))
         .unwrap_or_else(|| TextRange::empty(TextSize::from(0)))

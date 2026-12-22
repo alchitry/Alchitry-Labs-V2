@@ -36,7 +36,7 @@ fn upstream_constraint_corpus_parses_without_errors_and_round_trips() {
 }
 
 #[test]
-fn corpus_prefix_truncations_and_mutations_never_panic_or_lose_text() {
+fn corpus_prefix_truncations_never_panic_or_lose_text() {
     for file in corpus_files().into_iter().take(3) {
         let text = fs::read_to_string(&file).unwrap();
         for end in text
@@ -47,7 +47,13 @@ fn corpus_prefix_truncations_and_mutations_never_panic_or_lose_text() {
             let prefix = &text[..end];
             assert_eq!(parse(prefix).syntax_node().text().to_string(), prefix);
         }
+    }
+}
 
+#[test]
+fn corpus_byte_mutations_never_panic_or_lose_text() {
+    for file in corpus_files().into_iter().take(3) {
+        let text = fs::read_to_string(&file).unwrap();
         let mut bytes = text.as_bytes().to_vec();
         if let Some(byte) = bytes.iter_mut().find(|byte| byte.is_ascii_alphanumeric()) {
             *byte = b'@';

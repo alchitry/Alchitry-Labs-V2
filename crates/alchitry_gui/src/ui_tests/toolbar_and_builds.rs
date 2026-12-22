@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,7 +10,8 @@ use alchitry_boards::Board;
 use alchitry_build::{TimingSummary, board_bin_path};
 use alchitry_project::set_project_board;
 use gpui_kit::{
-    AppContext, TestAppContext,
+    AppContext, Entity, TestAppContext, WindowHandle,
+    base::Root,
     component::dock::PanelId,
     px,
     test::{TestQueryExt, TestWindowExt},
@@ -21,7 +22,7 @@ use crate::{
         jobs::{JobEvent, JobHandle, LoadTarget},
         settings::{SettingsStore, StaleBuildBehavior},
     },
-    workspace::BuildState,
+    workspace::{BuildState, WorkspaceShell},
 };
 
 use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
@@ -372,11 +373,21 @@ fn settle_fit_dialog(cx: &mut TestAppContext, dialog: gpui_kit::AnyWindowHandle)
     cx.run_until_parked();
 }
 
+type RecordedBuildSenders = Rc<RefCell<Vec<async_channel::Sender<JobEvent>>>>;
 type RecordedLoadCalls = Rc<RefCell<Vec<(LoadTarget, async_channel::Sender<JobEvent>)>>>;
 
-#[gpui_kit::test]
-fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut TestAppContext) {
-    let (_directory, project_path) = project();
+struct StaleBitstreamHarness {
+    _proj_dir: TestDirectory,
+    _settings_dir: TestDirectory,
+    settings_file: PathBuf,
+    window_handle: WindowHandle<Root>,
+    shell: Entity<WorkspaceShell>,
+    build_senders: RecordedBuildSenders,
+    load_calls: RecordedLoadCalls,
+}
+
+fn setup_stale_bitstream_harness(cx: &mut TestAppContext) -> StaleBitstreamHarness {
+    let (proj_dir, project_path) = project();
     set_project_board(&project_path, Board::Au).unwrap();
     // Create a bitstream older than the project files so it is stale.
     write_test_bin(&project_path, Board::Au, 1_000_000_000);
@@ -384,8 +395,7 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     let settings_dir = TestDirectory::new();
     let settings_file = settings_dir.0.join("gui_settings.json");
 
-    let build_senders: Rc<RefCell<Vec<async_channel::Sender<JobEvent>>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let build_senders: RecordedBuildSenders = Rc::new(RefCell::new(Vec::new()));
     let load_calls: RecordedLoadCalls = Rc::new(RefCell::new(Vec::new()));
 
     let (window_handle, shell) = workspace(cx);
@@ -404,17 +414,35 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
                 load_calls_hook.borrow_mut().push((target, tx));
                 job
             })));
-            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            open_project_for_ui_test(shell, project_path, window, cx);
         });
         window.render_frame(cx);
+    })
+    .unwrap();
+
+    StaleBitstreamHarness {
+        _proj_dir: proj_dir,
+        _settings_dir: settings_dir,
+        settings_file,
+        window_handle,
+        shell,
+        build_senders,
+        load_calls,
+    }
+}
+
+#[gpui_kit::test]
+fn stale_bitstream_cancel_does_not_build_load_or_persist_remember(cx: &mut TestAppContext) {
+    let harness = setup_stale_bitstream_harness(cx);
+
+    cx.update_window(harness.window_handle.into(), |_, window, cx| {
         window.click("load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
 
-    // 1. Default ("Ask") opens the stale build prompt. Checking "Remember" + Cancel does neither.
     let dialog = cx
-        .update(|cx| shell.read(cx).dialog_window)
+        .update(|cx| harness.shell.read(cx).dialog_window)
         .expect("stale build dialog should open");
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
@@ -436,28 +464,33 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
-    assert!(build_senders.borrow().is_empty());
-    assert!(load_calls.borrow().is_empty());
+    assert_eq!(cx.update(|cx| harness.shell.read(cx).dialog_window), None);
+    assert!(harness.build_senders.borrow().is_empty());
+    assert!(harness.load_calls.borrow().is_empty());
     assert_eq!(
-        cx.update(|cx| shell
+        cx.update(|cx| harness
+            .shell
             .read(cx)
             .settings_store
             .settings()
             .stale_build_behavior),
         StaleBuildBehavior::Ask
     );
+}
 
-    // 2. Clicking "Load Stale File" without "Remember" loads the stale file and keeps "Ask".
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
+#[gpui_kit::test]
+fn stale_bitstream_skip_loads_without_remembering(cx: &mut TestAppContext) {
+    let harness = setup_stale_bitstream_harness(cx);
+
+    cx.update_window(harness.window_handle.into(), |_, window, cx| {
         window.click("load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
+
     let dialog = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("stale build dialog should open again");
+        .update(|cx| harness.shell.read(cx).dialog_window)
+        .expect("stale build dialog should open");
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
@@ -466,36 +499,32 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(load_calls.borrow().len(), 1);
-    assert_eq!(load_calls.borrow()[0].0, LoadTarget::Flash);
-    assert!(build_senders.borrow().is_empty());
+    assert_eq!(harness.load_calls.borrow().len(), 1);
+    assert_eq!(harness.load_calls.borrow()[0].0, LoadTarget::Flash);
+    assert!(harness.build_senders.borrow().is_empty());
     assert_eq!(
-        cx.update(|cx| shell
+        cx.update(|cx| harness
+            .shell
             .read(cx)
             .settings_store
             .settings()
             .stale_build_behavior),
         StaleBuildBehavior::Ask
     );
-    load_calls.borrow()[0]
-        .1
-        .send_blocking(JobEvent::Finished {
-            message: "Loaded".to_owned(),
-            success: true,
-        })
-        .unwrap();
-    cx.run_until_parked();
+}
 
-    // 3. Checking "Remember my choice" + "Rebuild" persists Rebuild, runs build, then auto-loads
-    //    without re-prompting even if the bin timestamp is still older than sources.
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
+#[gpui_kit::test]
+fn stale_bitstream_remember_rebuild_persists_builds_and_auto_loads(cx: &mut TestAppContext) {
+    let harness = setup_stale_bitstream_harness(cx);
+
+    cx.update_window(harness.window_handle.into(), |_, window, cx| {
         window.click("load-ram", cx);
     })
     .unwrap();
     cx.run_until_parked();
+
     let dialog = cx
-        .update(|cx| shell.read(cx).dialog_window)
+        .update(|cx| harness.shell.read(cx).dialog_window)
         .expect("stale build dialog should open for RAM load");
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
@@ -507,15 +536,15 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(build_senders.borrow().len(), 1);
-    assert_eq!(load_calls.borrow().len(), 1);
+    assert_eq!(harness.build_senders.borrow().len(), 1);
+    assert!(harness.load_calls.borrow().is_empty());
     assert_eq!(
-        SettingsStore::load_from(settings_file.clone())
+        SettingsStore::load_from(harness.settings_file.clone())
             .settings()
             .stale_build_behavior,
         StaleBuildBehavior::Rebuild
     );
-    build_senders.borrow()[0]
+    harness.build_senders.borrow()[0]
         .send_blocking(JobEvent::Finished {
             message: "Build complete".to_owned(),
             success: true,
@@ -524,11 +553,11 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     cx.run_until_parked();
 
     // Follow-up load runs directly without re-opening the stale dialog or looping builds.
-    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
-    assert_eq!(build_senders.borrow().len(), 1);
-    assert_eq!(load_calls.borrow().len(), 2);
-    assert_eq!(load_calls.borrow()[1].0, LoadTarget::Ram);
-    load_calls.borrow()[1]
+    assert_eq!(cx.update(|cx| harness.shell.read(cx).dialog_window), None);
+    assert_eq!(harness.build_senders.borrow().len(), 1);
+    assert_eq!(harness.load_calls.borrow().len(), 1);
+    assert_eq!(harness.load_calls.borrow()[0].0, LoadTarget::Ram);
+    harness.load_calls.borrow()[0]
         .1
         .send_blocking(JobEvent::Finished {
             message: "Loaded".to_owned(),
@@ -537,36 +566,30 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
         .unwrap();
     cx.run_until_parked();
 
-    // 4. Subsequent stale load with remembered "Rebuild" automatically builds without prompting.
-    cx.update_window(window_handle.into(), |_, window, cx| {
+    // Subsequent stale load with remembered "Rebuild" automatically builds without prompting.
+    cx.update_window(harness.window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
-    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
-    assert_eq!(build_senders.borrow().len(), 2);
-    build_senders.borrow()[1]
-        .send_blocking(JobEvent::Cancelled)
-        .unwrap();
+    assert_eq!(cx.update(|cx| harness.shell.read(cx).dialog_window), None);
+    assert_eq!(harness.build_senders.borrow().len(), 2);
+}
+
+#[gpui_kit::test]
+fn stale_bitstream_remember_skip_loads_directly_without_prompting(cx: &mut TestAppContext) {
+    let harness = setup_stale_bitstream_harness(cx);
+
+    cx.update_window(harness.window_handle.into(), |_, window, cx| {
+        window.click("load-flash", cx);
+    })
+    .unwrap();
     cx.run_until_parked();
 
-    // 5. Remembered "Skip" loads directly without prompting.
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, _| {
-            shell
-                .settings_store
-                .set_stale_build_behavior(StaleBuildBehavior::Ask)
-                .unwrap();
-        });
-        window.render_frame(cx);
-        window.click("load-flash", cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
     let dialog = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("stale build dialog should open after resetting to Ask");
+        .update(|cx| harness.shell.read(cx).dialog_window)
+        .expect("stale build dialog should open");
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
@@ -577,13 +600,13 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
     .unwrap();
     cx.run_until_parked();
     assert_eq!(
-        SettingsStore::load_from(settings_file.clone())
+        SettingsStore::load_from(harness.settings_file.clone())
             .settings()
             .stale_build_behavior,
         StaleBuildBehavior::Skip
     );
-    assert_eq!(load_calls.borrow().len(), 3);
-    load_calls.borrow()[2]
+    assert_eq!(harness.load_calls.borrow().len(), 1);
+    harness.load_calls.borrow()[0]
         .1
         .send_blocking(JobEvent::Finished {
             message: "Loaded".to_owned(),
@@ -592,22 +615,15 @@ fn stale_bitstream_prompts_and_handles_cancel_skip_rebuild_and_remember(cx: &mut
         .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window_handle.into(), |_, window, cx| {
+    // Subsequent load skips the stale dialog and loads immediately.
+    cx.update_window(harness.window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
-    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
-    assert_eq!(load_calls.borrow().len(), 4);
-    load_calls.borrow()[3]
-        .1
-        .send_blocking(JobEvent::Finished {
-            message: "Loaded".to_owned(),
-            success: true,
-        })
-        .unwrap();
-    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| harness.shell.read(cx).dialog_window), None);
+    assert_eq!(harness.load_calls.borrow().len(), 2);
 }
 
 #[gpui_kit::test]
@@ -680,4 +696,245 @@ fn fresh_missing_and_erase_loads_do_not_trigger_stale_prompt(cx: &mut TestAppCon
     assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
     assert_eq!(load_calls.borrow().len(), 3);
     assert_eq!(load_calls.borrow()[2].0, LoadTarget::Erase);
+}
+
+#[gpui_kit::test]
+fn build_autosaves_dirty_documents_and_cancels_when_save_fails(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let build_senders: RecordedBuildSenders = Rc::new(RefCell::new(Vec::new()));
+    let build_senders_hook = build_senders.clone();
+
+    let (window_handle, shell) = workspace(cx);
+    let top_id = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.test_build_hook = Some(Rc::new(RefCell::new(move || {
+                    let (tx, job) = JobHandle::for_test();
+                    build_senders_hook.borrow_mut().push(tx);
+                    job
+                })));
+                open_project_for_ui_test(shell, project_path, window, cx);
+                shell
+                    .shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|doc| doc.path == top_path)
+                    .unwrap()
+                    .id
+            })
+        })
+        .unwrap();
+
+    // 1. Save path: triggering Build with a saveable dirty document saves it to disk and launches the build.
+    let saved_edit = "module alchitry_top () {\n    // saved before build\n}\n";
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            assert!(
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(top_id, saved_edit.to_owned())
+            );
+        });
+        window.render_frame(cx);
+        window.click("build-project", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(fs::read_to_string(&top_path).unwrap(), saved_edit);
+    assert_eq!(build_senders.borrow().len(), 1);
+    assert!(!cx.update(|cx| {
+        shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .has_unsaved_changes()
+    }));
+
+    build_senders.borrow()[0]
+        .send_blocking(JobEvent::Finished {
+            message: "Build complete".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // 2. Unwritable path (allow_discard = false): replacing the file with a directory makes save fail,
+    //    so Build cancels with an error status instead of launching a stale build.
+    fs::remove_file(&top_path).unwrap();
+    fs::create_dir(&top_path).unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            assert!(
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(top_id, "// cannot save\n".to_owned())
+            );
+        });
+        window.render_frame(cx);
+        window.click("build-project", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(build_senders.borrow().len(), 1);
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .status
+                .borrow()
+                .contains("Could not save changes before you run the build")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn unsaved_changes_confirmation_dialog_supports_cancel_and_discard(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = project();
+    let new_workspace_dir = TestDirectory::new();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let (window_handle, shell) = workspace(cx);
+
+    let (top_id, template) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                let top_id = shell
+                    .shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|doc| doc.path == top_path)
+                    .unwrap()
+                    .id;
+                let template = shell.templates[0].clone();
+                (top_id, template)
+            })
+        })
+        .unwrap();
+
+    // Make the dirty file unwritable so `with_unsaved_confirmation(..., allow_discard: true)`
+    // opens the confirmation dialog offering "Continue Anyway" (discard) vs "Cancel".
+    fs::remove_file(&top_path).unwrap();
+    fs::create_dir(&top_path).unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            assert!(
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(top_id, "// unsaved edit\n".to_owned())
+            );
+            shell
+                .create_project_from_template(
+                    template.clone(),
+                    "Replacement Project".to_owned(),
+                    template.compatible_boards[0],
+                    new_workspace_dir.0.clone(),
+                    window,
+                    cx,
+                )
+                .unwrap();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // 1. Clicking Cancel keeps the current project open and does not create the replacement project.
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("unsaved changes confirmation dialog should open");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!new_workspace_dir.0.join("Replacement Project").exists());
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .map(|s| s.info.path.clone()),
+            Some(project_path.clone())
+        );
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .has_unsaved_changes()
+        );
+    });
+
+    // 2. Re-triggering and clicking Continue Anyway discards the unsaved changes and switches projects.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell
+                .create_project_from_template(
+                    template.clone(),
+                    "Replacement Project".to_owned(),
+                    template.compatible_boards[0],
+                    new_workspace_dir.0.clone(),
+                    window,
+                    cx,
+                )
+                .unwrap();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("unsaved changes confirmation dialog should reopen");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(new_workspace_dir.0.join("Replacement Project").is_dir());
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .map(|s| s.info.name.as_str()),
+            Some("Replacement Project")
+        );
+        assert!(
+            !shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .has_unsaved_changes()
+        );
+    });
 }

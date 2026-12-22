@@ -190,7 +190,35 @@ fn inspect_directory(
 
 #[cfg(test)]
 mod tests {
-    use super::{XciMetadata, parse};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::{XciMetadata, inspect_simulation_files, parse};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-xci-test-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn parses_vivado_json_metadata() {
@@ -200,6 +228,26 @@ mod tests {
         .unwrap();
         assert_eq!(metadata.vlnv.as_deref(), Some("xilinx.com:ip:clk_wiz:6.0"));
         assert_eq!(metadata.part.as_deref(), Some("xc7a35tftg256-1"));
+    }
+
+    #[test]
+    fn parses_alternate_json_metadata_shapes() {
+        let direct_part =
+            parse(r#"{"vlnv":"xilinx.com:ip:mig_7series:4.2","part":"xc7a35tftg256-2"}"#).unwrap();
+        assert_eq!(
+            direct_part,
+            XciMetadata {
+                vlnv: Some("xilinx.com:ip:mig_7series:4.2".to_owned()),
+                part: Some("xc7a35tftg256-2".to_owned()),
+            }
+        );
+
+        let project_part = parse(
+            r#"{"ip_inst":{"vlnv":"xilinx.com:ip:fifo:1.0","parameters":{"project_parameters":{"PART":{"value":"xc7a100tcsg324-1"}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(project_part.vlnv.as_deref(), Some("xilinx.com:ip:fifo:1.0"));
+        assert_eq!(project_part.part.as_deref(), Some("xc7a100tcsg324-1"));
     }
 
     #[test]
@@ -215,5 +263,61 @@ mod tests {
                 part: Some("xc7a35tftg256-1".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn parses_xml_component_reference_and_direct_part_variants() {
+        let with_direct = parse(
+            r#"<xci><component_reference>xilinx.com:ip:bram:8.4</component_reference><part>xc7a35tftg256-1</part></xci>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_direct,
+            XciMetadata {
+                vlnv: Some("xilinx.com:ip:bram:8.4".to_owned()),
+                part: Some("xc7a35tftg256-1".to_owned()),
+            }
+        );
+
+        let with_part_param = parse(
+            r#"<spirit:component><spirit:configurableElementValue spirit:referenceId="PROJECT_PARAM.PART">xc7a50t-1</spirit:configurableElementValue></spirit:component>"#,
+        )
+        .unwrap();
+        assert_eq!(with_part_param.vlnv, None);
+        assert_eq!(with_part_param.part.as_deref(), Some("xc7a50t-1"));
+    }
+
+    #[test]
+    fn parse_errors_on_invalid_input() {
+        let err = parse("not json and no recognized xml tags").unwrap_err();
+        assert!(err.contains("invalid JSON or XML XCI metadata"), "{err}");
+    }
+
+    #[test]
+    fn inspect_simulation_files_filters_directories_stubs_and_collects_sim_sources() {
+        let dir = TempDir::new("simfiles");
+        let write = |rel: &str| {
+            let p = dir.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "// stub\n").unwrap();
+            p
+        };
+
+        let netlist = write("clk_wiz_0_sim_netlist.v");
+        let veo = write("clk_wiz_0.veo");
+        let sim_sv = write("sim/clk_wiz_0.sv");
+        let rtl_vh = write("rtl/defs.vh");
+        let _root_other = write("other.v");
+        let _sim_stub_v = write("sim/clk_wiz_0_stub.v");
+        let _rtl_stub_sv = write("rtl/clk_wiz_0_stub.sv");
+        let _example = write("example_design/sim/ignored.v");
+        let _synth = write("synth/rtl/ignored.v");
+
+        let found = inspect_simulation_files(&dir.0, "clk_wiz_0");
+        assert!(found.contains(&netlist), "{found:#?}");
+        assert!(found.contains(&veo), "{found:#?}");
+        assert!(found.contains(&sim_sv), "{found:#?}");
+        assert!(found.contains(&rtl_vh), "{found:#?}");
+        assert_eq!(found.len(), 4, "{found:#?}");
     }
 }

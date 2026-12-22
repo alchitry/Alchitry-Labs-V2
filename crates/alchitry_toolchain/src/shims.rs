@@ -259,14 +259,44 @@ pub(crate) fn install(root: &Path, spec: &PlatformSpec) -> Result<(), ToolchainE
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use crate::{Platform, platform::platform_spec};
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-shims-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn install_provides_lz4_header_and_strips_llz4_for_fstcpp() {
-        let root = std::env::temp_dir().join(format!("alchitry-shims-lz4-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let temp = TempDir::new("lz4");
+        let root = temp.path();
         let inc = root.join("share/verilator/include");
         fs::create_dir_all(inc.join("fstcpp")).unwrap();
         fs::write(inc.join("fstcpp/fstcpp_writer.cpp"), "// fstcpp\n").unwrap();
@@ -277,13 +307,103 @@ mod tests {
         .unwrap();
 
         let spec = platform_spec(Platform::WindowsX64).unwrap();
-        super::install(&root, &spec).unwrap();
+        super::install(root, &spec).unwrap();
 
         assert!(inc.join("lz4.h").is_file());
         let mk = fs::read_to_string(inc.join("verilated.mk")).unwrap();
         assert!(!mk.contains("-llz4"), "{mk}");
         assert!(mk.contains("-lz"), "{mk}");
+        assert!(mk.contains("PYTHON3 = python3"), "{mk}");
+        let cmd = fs::read_to_string(root.join("bin/verilator.cmd")).unwrap();
+        assert!(cmd.contains("VERILATOR_ROOT="));
+        assert!(cmd.contains("verilator_bin.exe"));
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn install_unix_shims_for_linux_wraps_with_ld_linux_and_patches_python3() {
+        let temp = TempDir::new("linux");
+        let root = temp.path();
+        let inc = root.join("share/verilator/include");
+        fs::create_dir_all(&inc).unwrap();
+        fs::write(
+            inc.join("verilated.mk"),
+            "PYTHON3 = /usr/bin/python3\nLDLIBS += -llz4 -lz\n",
+        )
+        .unwrap();
+
+        let spec = platform_spec(Platform::LinuxX64).unwrap();
+        super::install(root, &spec).unwrap();
+
+        let verilator = fs::read_to_string(root.join("bin/verilator")).unwrap();
+        assert!(verilator.contains("ld-linux-x86-64.so.2"));
+        assert!(verilator.contains("libexec/verilator_bin"));
+        let python3 = fs::read_to_string(root.join("bin/python3")).unwrap();
+        assert!(python3.contains("ld-linux-x86-64.so.2"));
+        assert!(python3.contains("libexec/python3.11"));
+        assert!(root.join("bin/make").is_file());
+
+        // Without fstcpp_writer.cpp, lz4.h is not created and -llz4 is preserved.
+        assert!(!inc.join("lz4.h").exists());
+        let mk = fs::read_to_string(inc.join("verilated.mk")).unwrap();
+        assert!(mk.contains("PYTHON3 = $(VERILATOR_ROOT)/../../bin/python3"));
+        assert!(mk.contains("-llz4"));
+    }
+
+    #[test]
+    fn install_unix_shims_for_darwin_uses_dyld_and_no_ld_linux() {
+        let temp = TempDir::new("darwin");
+        let root = temp.path();
+
+        let spec = platform_spec(Platform::DarwinArm64).unwrap();
+        super::install(root, &spec).unwrap();
+
+        let verilator = fs::read_to_string(root.join("bin/verilator")).unwrap();
+        assert!(!verilator.contains("ld-linux"));
+        assert!(verilator.contains("libexec/verilator_bin"));
+        let python3 = fs::read_to_string(root.join("bin/python3")).unwrap();
+        assert!(python3.contains("DYLD_FALLBACK_LIBRARY_PATH"));
+        assert!(python3.contains("libexec/python3.11"));
+        assert!(root.join("bin/make").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_shim_strips_self_dir_and_library_paths_and_invokes_real_make() {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+
+        let temp = TempDir::new("make-exec");
+        let root = temp.path();
+        let spec = platform_spec(Platform::LinuxX64).unwrap();
+        super::install(root, &spec).unwrap();
+
+        let fake_real = root.join("real-make");
+        fs::write(
+            &fake_real,
+            "#!/bin/sh\nprintf 'LD=%s|PATH=%s|ARGS=%s\\n' \"$LD_LIBRARY_PATH\" \"$PATH\" \"$*\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_real, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin_dir = root.join("bin");
+        let path_with_self = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let output = Command::new(bin_dir.join("make"))
+            .args(["-j4", "all"])
+            .env("PATH", path_with_self)
+            .env("LD_LIBRARY_PATH", "/bundled/lib")
+            .env("ALCHITRY_MAKE_REAL", &fake_real)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("LD=|"),
+            "expected LD_LIBRARY_PATH unset: {stdout}"
+        );
+        assert!(
+            !stdout.contains(&bin_dir.display().to_string()),
+            "expected shim dir removed from PATH: {stdout}"
+        );
+        assert!(stdout.contains("ARGS=-j4 all"), "{stdout}");
     }
 }

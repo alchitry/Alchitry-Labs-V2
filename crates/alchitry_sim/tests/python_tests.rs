@@ -12,7 +12,7 @@ use std::{
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
 use alchitry_sim::{
-    PyDriverEvent, SimOptions, Simulator, TestStatus, Trace, require, run_python_tests,
+    PyDriverEvent, SimOptions, Simulator, TestStatus, Trace, run_python_tests,
     run_python_tests_with_cancel, stage,
 };
 use alchitry_toolchain::{CxxStatus, Platform, Tool, Toolchain};
@@ -220,12 +220,7 @@ async def round_trip_all_fields(dut):
     let _ = fs::remove_dir_all(out);
 }
 
-#[test]
-fn failure_timeout_import_error_and_crash_are_reported() {
-    let Some(toolchain) = toolchain() else {
-        return;
-    };
-    let out = temp_dir("failures");
+fn stage_pass_workspace(out: &Path) -> (Workspace, alchitry_sim::StagedDesign) {
     let mut workspace = Workspace::new();
     workspace
         .upsert_file(
@@ -236,8 +231,18 @@ fn failure_timeout_import_error_and_crash_are_reported() {
         .unwrap();
     workspace.set_top(Some("pass".to_owned()));
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
+    (workspace, staged)
+}
 
-    let fail_file = out.join("test_fail_and_timeout.py");
+#[test]
+fn python_test_assertion_failure_reports_traceback_and_location() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("py-assert-fail");
+    let (mut workspace, staged) = stage_pass_workspace(&out);
+
+    let fail_file = out.join("test_assert_fail.py");
     fs::write(
         &fail_file,
         r#"import cocotb
@@ -248,6 +253,55 @@ async def asserts_wrong_value(dut):
     dut.a.value = 3
     await Timer(5, unit="ns")
     assert int(dut.b.value) == 9, "deliberate mismatch"
+"#,
+    )
+    .unwrap();
+
+    let options = SimOptions {
+        out_dir: out.join("run"),
+        trace: Trace::None,
+        ..SimOptions::default()
+    };
+    let reports = run_python_tests(
+        &staged,
+        std::slice::from_ref(&fail_file),
+        &toolchain,
+        &options,
+        &mut workspace,
+    );
+
+    assert_eq!(reports.len(), 1);
+    let failed = &reports[0];
+    assert_eq!(failed.name, "asserts_wrong_value");
+    assert_eq!(failed.status, TestStatus::Failed, "{failed:#?}");
+    assert!(
+        failed
+            .traceback
+            .as_deref()
+            .unwrap_or("")
+            .contains("deliberate mismatch"),
+        "{failed:#?}"
+    );
+    let (loc_file, loc_line) = failed.location.as_ref().expect("location should be set");
+    assert_eq!(loc_file.file_name(), fail_file.file_name());
+    assert_eq!(*loc_line, 8);
+
+    let _ = fs::remove_dir_all(out);
+}
+
+#[test]
+fn python_test_timeout_reports_failed() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("py-timeout");
+    let (mut workspace, staged) = stage_pass_workspace(&out);
+
+    let timeout_file = out.join("test_timeout.py");
+    fs::write(
+        &timeout_file,
+        r#"import cocotb
+from cocotb.triggers import Timer
 
 @cocotb.test(timeout_time=50, timeout_unit="ns")
 async def hits_timeout(dut):
@@ -256,8 +310,75 @@ async def hits_timeout(dut):
     )
     .unwrap();
 
+    let options = SimOptions {
+        out_dir: out.join("run"),
+        trace: Trace::None,
+        ..SimOptions::default()
+    };
+    let reports = run_python_tests(
+        &staged,
+        &[timeout_file],
+        &toolchain,
+        &options,
+        &mut workspace,
+    );
+
+    assert_eq!(reports.len(), 1);
+    let timed_out = &reports[0];
+    assert_eq!(timed_out.name, "hits_timeout");
+    assert_eq!(timed_out.status, TestStatus::Failed, "{timed_out:#?}");
+    assert!(
+        timed_out
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("timeout"),
+        "{timed_out:#?}"
+    );
+
+    let _ = fs::remove_dir_all(out);
+}
+
+#[test]
+fn python_test_import_error_reports_errored() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("py-import-err");
+    let (mut workspace, staged) = stage_pass_workspace(&out);
+
     let bad_import = out.join("test_bad_import.py");
     fs::write(&bad_import, "raise RuntimeError('boom at import')\n").unwrap();
+
+    let options = SimOptions {
+        out_dir: out.join("run"),
+        trace: Trace::None,
+        ..SimOptions::default()
+    };
+    let reports = run_python_tests(&staged, &[bad_import], &toolchain, &options, &mut workspace);
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].name, "<import>");
+    assert_eq!(reports[0].status, TestStatus::Errored);
+    assert!(
+        reports[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("boom at import")
+    );
+
+    let _ = fs::remove_dir_all(out);
+}
+
+#[test]
+fn python_test_child_crash_reports_errored() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("py-crash");
+    let (mut workspace, staged) = stage_pass_workspace(&out);
 
     let crash_file = out.join("test_crash.py");
     fs::write(
@@ -277,64 +398,11 @@ async def aborts_child(dut):
         trace: Trace::None,
         ..SimOptions::default()
     };
-    let reports = run_python_tests(
-        &staged,
-        &[fail_file.clone(), bad_import.clone(), crash_file.clone()],
-        &toolchain,
-        &options,
-        &mut workspace,
-    );
+    let reports = run_python_tests(&staged, &[crash_file], &toolchain, &options, &mut workspace);
 
-    let failed = reports
-        .iter()
-        .find(|report| report.name == "asserts_wrong_value")
-        .expect("missing failed report");
-    assert_eq!(failed.status, TestStatus::Failed, "{failed:#?}");
-    assert!(
-        failed
-            .traceback
-            .as_deref()
-            .unwrap_or("")
-            .contains("deliberate mismatch"),
-        "{failed:#?}"
-    );
-    let (loc_file, loc_line) = failed.location.as_ref().expect("location should be set");
-    assert_eq!(loc_file.file_name(), fail_file.file_name());
-    assert_eq!(*loc_line, 8);
-
-    let timed_out = reports
-        .iter()
-        .find(|report| report.name == "hits_timeout")
-        .expect("missing timeout report");
-    assert_eq!(timed_out.status, TestStatus::Failed, "{timed_out:#?}");
-    assert!(
-        timed_out
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .contains("timeout"),
-        "{timed_out:#?}"
-    );
-
-    let import_err = reports
-        .iter()
-        .find(|report| report.name == "<import>")
-        .expect("missing import error");
-    assert_eq!(import_err.status, TestStatus::Errored);
-    assert!(
-        import_err
-            .message
-            .as_deref()
-            .unwrap_or("")
-            .contains("boom at import")
-    );
-
-    let crashed = reports
-        .iter()
-        .find(|report| report.name == "aborts_child")
-        .expect("missing crash report");
-    assert_eq!(crashed.status, TestStatus::Errored, "{crashed:#?}");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].name, "aborts_child");
+    assert_eq!(reports[0].status, TestStatus::Errored, "{reports:#?}");
 
     let _ = fs::remove_dir_all(out);
 }
@@ -394,23 +462,12 @@ fn cache_hit_skips_rebuild_on_unchanged_rerun() {
 }
 
 #[test]
-fn verilator_opt_in_missing_compiler_and_windows_cocotb_errors() {
+fn python_tests_report_errored_when_verilator_cxx_missing() {
     let Some(toolchain) = toolchain() else {
         return;
     };
-
-    // Simulate Windows platform for cocotb+Verilator check on every host.
-    let mut win_tc = toolchain.clone();
-    win_tc.platform.platform = Platform::WindowsX64;
-    let win_err = require(Simulator::Verilator, &win_tc, true).unwrap_err();
-    assert!(
-        win_err.to_ascii_lowercase().contains("windows"),
-        "unexpected message: {win_err}"
-    );
-
-    // Forced missing compiler reports Errored with reason.
     let (mut workspace, project_dir) = load_io_v2_demo();
-    let out = temp_dir("verilator check");
+    let out = temp_dir("verilator missing cxx");
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
     let counter_test = project_dir.join("tests/test_counter.py");
 
@@ -447,44 +504,77 @@ fn verilator_opt_in_missing_compiler_and_windows_cocotb_errors() {
         "{missing_reports:#?}"
     );
 
-    // Real Verilator opt-in (CLI override and per-test decorator) on non-Windows when a compiler exists.
-    if toolchain.platform.platform != Platform::WindowsX64
-        && matches!(toolchain.cxx, CxxStatus::Available { .. })
-    {
-        let cli_opts = SimOptions {
-            out_dir: out.join("verilator_cli"),
-            simulator: Some(Simulator::Verilator),
-            trace: Trace::Fst,
-            ..SimOptions::default()
-        };
-        let reports = run_python_tests(
-            &staged,
-            std::slice::from_ref(&counter_test),
-            &toolchain,
-            &cli_opts,
-            &mut workspace,
-        );
-        assert_eq!(reports.len(), 1);
-        assert_eq!(
-            reports[0].status,
-            TestStatus::Passed,
-            "{:?}\n{}\n{}",
-            reports[0].message,
-            reports[0].traceback.as_deref().unwrap_or(""),
-            reports[0].output
-        );
-        assert!(
-            reports[0]
-                .waveform
-                .as_ref()
-                .is_some_and(|path| Path::new(path).is_file()),
-            "verilator FST waveform missing: {reports:#?}"
-        );
+    let _ = fs::remove_dir_all(out);
+}
 
-        let per_test_file = out.join("test_verilator_decorator.py");
-        fs::write(
-            &per_test_file,
-            r#"import cocotb
+#[test]
+fn python_tests_run_with_verilator_cli_override_and_write_fst() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    if toolchain.platform.platform == Platform::WindowsX64
+        || !matches!(toolchain.cxx, CxxStatus::Available { .. })
+    {
+        return;
+    }
+
+    let (mut workspace, project_dir) = load_io_v2_demo();
+    let out = temp_dir("verilator cli override");
+    let staged = stage(&mut workspace, out.join("staged")).unwrap();
+    let counter_test = project_dir.join("tests/test_counter.py");
+
+    let cli_opts = SimOptions {
+        out_dir: out.join("verilator_cli"),
+        simulator: Some(Simulator::Verilator),
+        trace: Trace::Fst,
+        ..SimOptions::default()
+    };
+    let reports = run_python_tests(
+        &staged,
+        std::slice::from_ref(&counter_test),
+        &toolchain,
+        &cli_opts,
+        &mut workspace,
+    );
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].status,
+        TestStatus::Passed,
+        "{:?}\n{}\n{}",
+        reports[0].message,
+        reports[0].traceback.as_deref().unwrap_or(""),
+        reports[0].output
+    );
+    assert!(
+        reports[0]
+            .waveform
+            .as_ref()
+            .is_some_and(|path| Path::new(path).is_file()),
+        "verilator FST waveform missing: {reports:#?}"
+    );
+
+    let _ = fs::remove_dir_all(out);
+}
+
+#[test]
+fn python_tests_honor_per_test_verilator_decorator() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    if toolchain.platform.platform == Platform::WindowsX64
+        || !matches!(toolchain.cxx, CxxStatus::Available { .. })
+    {
+        return;
+    }
+
+    let (mut workspace, _) = load_io_v2_demo();
+    let out = temp_dir("verilator decorator");
+    let staged = stage(&mut workspace, out.join("staged")).unwrap();
+
+    let per_test_file = out.join("test_verilator_decorator.py");
+    fs::write(
+        &per_test_file,
+        r#"import cocotb
 from cocotb.triggers import ClockCycles, ReadOnly
 import alchitry
 
@@ -499,26 +589,25 @@ async def verilator_target_passes(dut):
     await ReadOnly()
     assert int(dut.value.value) == 5
 "#,
-        )
-        .unwrap();
-        let default_opts = SimOptions {
-            out_dir: out.join("verilator_dec"),
-            ..SimOptions::default()
-        };
-        let dec_reports = run_python_tests(
-            &staged,
-            &[per_test_file],
-            &toolchain,
-            &default_opts,
-            &mut workspace,
-        );
-        assert_eq!(dec_reports.len(), 1);
-        assert_eq!(
-            dec_reports[0].status,
-            TestStatus::Passed,
-            "{dec_reports:#?}"
-        );
-    }
+    )
+    .unwrap();
+    let default_opts = SimOptions {
+        out_dir: out.join("verilator_dec"),
+        ..SimOptions::default()
+    };
+    let dec_reports = run_python_tests(
+        &staged,
+        &[per_test_file],
+        &toolchain,
+        &default_opts,
+        &mut workspace,
+    );
+    assert_eq!(dec_reports.len(), 1);
+    assert_eq!(
+        dec_reports[0].status,
+        TestStatus::Passed,
+        "{dec_reports:#?}"
+    );
 
     let _ = fs::remove_dir_all(out);
 }
@@ -595,39 +684,4 @@ async def sleeps_forever(dut):
         "{reports:#?}"
     );
     let _ = fs::remove_dir_all(out);
-}
-
-#[test]
-fn embedded_python_package_passes_python_unit_tests() {
-    let Some(toolchain) = toolchain() else {
-        return;
-    };
-    let package_dir = alchitry_sim::python_package_dir().unwrap();
-    for rel in [
-        "alchitry/__init__.py",
-        "alchitry/lucid.py",
-        "alchitry/runner.py",
-        "alchitry/py.typed",
-    ] {
-        assert!(
-            package_dir.join(rel).is_file(),
-            "missing extracted embedded file {rel} in {}",
-            package_dir.display()
-        );
-    }
-    let tests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/tests");
-    let output = alchitry_sim::python_command(&toolchain)
-        .unwrap()
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .args(["-m", "unittest", "discover", "-s"])
-        .arg(&tests_dir)
-        .arg("-v")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "python unit tests failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
 }

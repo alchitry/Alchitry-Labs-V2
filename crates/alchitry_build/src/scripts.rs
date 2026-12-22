@@ -219,15 +219,44 @@ fn constraint_files(directory: &Path, extensions: &[&str]) -> Vec<std::path::Pat
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use alchitry_boards::Board;
 
-    use super::{icecube_pcf_list, icecube_project, vivado_script};
+    use super::{icecube_pcf_list, icecube_project, synplify_quote, tcl_text, vivado_script};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-scripts-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
-    fn vendor_scripts_include_the_selected_part_top_sources_and_constraints() {
-        let sources = vec![PathBuf::from("/build/source/M_top.sv")];
+    fn vivado_script_includes_part_top_sources_ip_and_constraints() {
         let xci = vec![PathBuf::from("/build/cores/clk/clk.xci")];
         let vivado = vivado_script(
             Board::Au,
@@ -243,23 +272,33 @@ mod tests {
         assert!(vivado.contains("alchitry.xdc"));
         assert!(vivado.contains("-include_dirs [list {/build/source}]"));
         assert!(vivado.contains("report_utilization -file {/build/utilization_routed.rpt}"));
+    }
 
+    #[test]
+    fn icecube_project_includes_device_top_sources_and_result_paths() {
+        let sources = vec![PathBuf::from("/build/source/M_top.sv")];
         let prj = icecube_project(Board::Cu, "M_top", &sources, Path::new("/build/constraint"));
         assert!(prj.contains("iCE40HX8K"));
         assert!(prj.contains("M_top"));
         assert!(prj.contains("set_option -technology SBTiCE40"));
         assert!(prj.contains("add_file -verilog -lib work \"source/M_top.sv\""));
         assert!(prj.contains("project -result_file ./alchitry_imp/M_top.edf"));
+    }
+
+    #[test]
+    fn icecube_pcf_list_returns_none_when_no_pcf_files_exist() {
         let pcf = icecube_pcf_list(Path::new("/build"), Path::new("/build/constraint"));
         assert_eq!(pcf, None);
     }
 
     #[test]
-    fn icecube_project_adds_lucid_globals_before_modules_that_import_it() {
+    fn icecube_project_adds_lucid_globals_before_modules_and_filters_non_hdl_files() {
         let sources = vec![
             PathBuf::from("/build/source/alchitry_top.sv"),
             PathBuf::from("/build/source/lucid_globals.sv"),
             PathBuf::from("/build/source/uart_tx.sv"),
+            PathBuf::from("/build/source/name_map.json"),
+            PathBuf::from("/build/source/legacy.v"),
         ];
         let prj = icecube_project(
             Board::Cu,
@@ -275,8 +314,33 @@ mod tests {
             files,
             [
                 "add_file -verilog -lib work \"source/lucid_globals.sv\"",
+                "add_file -verilog -lib work \"source/legacy.v\"",
                 "add_file -verilog -lib work \"source/uart_tx.sv\"",
                 "add_file -verilog -lib work \"source/alchitry_top.sv\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn icecube_project_places_alchitry_sdc_before_other_sdc_files() {
+        let temp = TempDir::new("sdc-order");
+        let constraint_dir = temp.path().join("constraint");
+        fs::create_dir_all(&constraint_dir).unwrap();
+        fs::write(constraint_dir.join("00_first.sdc"), "").unwrap();
+        fs::write(constraint_dir.join("alchitry.sdc"), "").unwrap();
+        fs::write(constraint_dir.join("zz_last.sdc"), "").unwrap();
+
+        let prj = icecube_project(Board::Cu, "top", &[], &constraint_dir);
+        let constraints: Vec<_> = prj
+            .lines()
+            .filter(|line| line.starts_with("add_file -constraint"))
+            .collect();
+        assert_eq!(
+            constraints,
+            [
+                "add_file -constraint -lib work \"constraint/alchitry.sdc\"",
+                "add_file -constraint -lib work \"constraint/00_first.sdc\"",
+                "add_file -constraint -lib work \"constraint/zz_last.sdc\"",
             ]
         );
     }
@@ -300,8 +364,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing `{needle}` in:\n{vivado}"))
         };
 
-        // An on-disk project would require launch_runs for IP; the in-memory
-        // (non-project) flow lets synth_design link synth_ip checkpoints.
         assert!(vivado.starts_with("create_project -in_memory -part "));
         assert!(!vivado.contains("create_project -force"));
         let clk = position("read_ip [list {/build/cores/clk_wiz_0/clk_wiz_0.xci}]");
@@ -362,33 +424,14 @@ mod tests {
     }
 
     #[test]
-    fn vendor_scripts_include_native_constraint_files() {
-        use std::{
-            fs,
-            time::{SystemTime, UNIX_EPOCH},
-        };
-
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "native-constraint-script-test-{}",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        let constraint_directory = directory.join("constraint");
+    fn vivado_script_includes_native_xdc_files_and_deduplicates_alchitry_xdc() {
+        let temp = TempDir::new("native-xdc");
+        let constraint_directory = temp.path().join("constraint");
         fs::create_dir_all(&constraint_directory).unwrap();
+        let generated = constraint_directory.join("alchitry.xdc");
         let xdc = constraint_directory.join("user.xdc");
-        let pcf = constraint_directory.join("user.pcf");
-        let sdc = constraint_directory.join("user.sdc");
+        fs::write(&generated, "# generated\n").unwrap();
         fs::write(&xdc, "set_property PACKAGE_PIN A1 [get_ports clk]\n").unwrap();
-        fs::write(&pcf, "set_io clk A1\n").unwrap();
-        fs::write(&sdc, "create_clock -name clk -period 10 [get_ports clk]\n").unwrap();
 
         let vivado = vivado_script(
             Board::Au,
@@ -397,14 +440,42 @@ mod tests {
             &constraint_directory,
             &[],
         );
-        let icecube_prj = icecube_project(Board::Cu, "M_top", &[], &constraint_directory);
-        let icecube_pcf = icecube_pcf_list(&directory, &constraint_directory);
 
         let expected_xdc = xdc.to_string_lossy().replace('\\', "/");
         assert!(vivado.contains(&format!("read_xdc [list {{{expected_xdc}}}]")));
-        assert!(vivado.contains("user.xdc"));
+        assert_eq!(vivado.matches("alchitry.xdc").count(), 2);
+        assert_eq!(vivado.matches("read_xdc").count(), 2);
+    }
+
+    #[test]
+    fn icecube_project_and_pcf_list_include_native_sdc_and_pcf_files() {
+        let temp = TempDir::new("native-lattice");
+        let constraint_directory = temp.path().join("constraint");
+        fs::create_dir_all(&constraint_directory).unwrap();
+        fs::write(constraint_directory.join("alchitry.pcf"), "set_io clk A1\n").unwrap();
+        fs::write(constraint_directory.join("user.pcf"), "set_io led B2\n").unwrap();
+        fs::write(
+            constraint_directory.join("user.sdc"),
+            "create_clock -name clk -period 10 [get_ports clk]\n",
+        )
+        .unwrap();
+
+        let icecube_prj = icecube_project(Board::Cu, "M_top", &[], &constraint_directory);
+        let icecube_pcf = icecube_pcf_list(temp.path(), &constraint_directory);
+
         assert!(icecube_prj.contains("constraint/user.sdc"));
-        assert_eq!(icecube_pcf.as_deref(), Some("constraint/user.pcf"));
-        fs::remove_dir_all(directory).unwrap();
+        assert_eq!(
+            icecube_pcf.as_deref(),
+            Some("constraint/alchitry.pcf constraint/user.pcf")
+        );
+    }
+
+    #[test]
+    fn tcl_text_and_synplify_quote_escape_special_characters() {
+        assert_eq!(tcl_text(r"a\b}c"), r"{a\\b\}c}");
+        assert_eq!(
+            synplify_quote(Path::new(r#"dir/"quoted"/top.sv"#)),
+            r#""dir/\"quoted\"/top.sv""#
+        );
     }
 }

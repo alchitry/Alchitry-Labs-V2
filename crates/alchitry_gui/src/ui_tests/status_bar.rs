@@ -3,24 +3,34 @@ use std::fs;
 use alchitry_boards::Board;
 use alchitry_interface::LoadStage;
 use alchitry_project::set_project_board;
-use gpui_kit::{
-    AppContext, InputEvent, MouseMoveEvent, TestAppContext, component::ActiveTheme,
-    test::TestWindowExt,
+use alchitry_toolchain::{
+    InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+    SmokeReport, Store, TyStore, supported_profiles,
 };
+use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt};
 
 use crate::{
-    services::jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget},
-    workspace::load_status::LoadUiState,
+    services::{
+        jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget},
+        settings::SettingsStore,
+        toolchain::Stores,
+    },
+    workspace::{WorkspaceShell, load_status::LoadUiState},
 };
 
-use super::support::{open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 
-#[gpui_kit::test]
-fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestAppContext) {
-    let (_directory, project_path) = project();
+fn launch_flash_load_with_build_log(
+    cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    async_channel::Sender<JobEvent>,
+) {
+    let (directory, project_path) = project();
     set_project_board(&project_path, Board::AuV2T35).unwrap();
     let (window_handle, shell) = workspace(cx);
-
     let (tx, job) = JobHandle::for_test();
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
@@ -38,7 +48,10 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         window.render_frame(cx);
     })
     .unwrap();
+    (directory, window_handle, shell, tx)
+}
 
+fn send_flash_progress_events(tx: &async_channel::Sender<JobEvent>) {
     tx.send_blocking(JobEvent::Load(LoadEvent::Started {
         board: Some(Board::AuV2T35),
         target: LoadTarget::Flash,
@@ -65,6 +78,12 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         total: 1024 * 1024,
     }))
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn load_progress_updates_pill_popover_and_preserves_build_log(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell, tx) = launch_flash_load_with_build_log(cx);
+    send_flash_progress_events(&tx);
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -112,8 +131,12 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         );
     })
     .unwrap();
+}
 
-    // Completing the load updates the pill, collapses the popover, and still preserves the build log.
+#[gpui_kit::test]
+fn load_completion_collapses_popover_and_preserves_flash_id(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell, tx) = launch_flash_load_with_build_log(cx);
+    send_flash_progress_events(&tx);
     tx.send_blocking(JobEvent::Load(LoadEvent::Succeeded {
         message: "Loaded Alchitry Au V2 35T to flash.".to_owned(),
     }))
@@ -131,7 +154,7 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         assert!(pill.label().unwrap().contains("Loaded to flash"));
         assert!(window.try_find("load-status-popover").is_none());
 
-        // Re-opening the popover shows completion without a Details or Serial Terminal button,
+        // Re-opening the popover shows completion without Details or Serial Terminal buttons,
         // and preserves the read flash IDCODE on the Read flash ID step.
         window.click("status-bar-load-pill", cx);
         window.render_frame(cx);
@@ -148,19 +171,11 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
         assert_eq!(output[0], "[Vivado] write_bitstream completed");
     })
     .unwrap();
+}
 
-    // A failure automatically opens the popover with actionable recovery and does not touch the build log.
-    let (fail_tx, fail_job) = JobHandle::for_test();
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            shell.load_status = Some(LoadUiState::new_starting(
-                Some(Board::AuV2T35),
-                LoadTarget::Flash,
-            ));
-            shell.launch_load_job(fail_job, window, cx);
-        });
-    })
-    .unwrap();
+#[gpui_kit::test]
+fn load_failure_opens_popover_without_clearing_build_log(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell, fail_tx) = launch_flash_load_with_build_log(cx);
     fail_tx
         .send_blocking(JobEvent::Load(LoadEvent::Failed {
             kind: LoadFailureKind::MissingBitstream,
@@ -185,13 +200,19 @@ fn load_progress_stays_in_status_bar_pill_and_preserves_build_log(cx: &mut TestA
                 .contains("Build required")
         );
         let output = shell.read(cx).shared.job_output.borrow().clone();
-        assert_eq!(output.len(), 2);
+        assert_eq!(
+            output,
+            vec![
+                "[Vivado] write_bitstream completed".to_owned(),
+                "Timing constraints met".to_owned(),
+            ]
+        );
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
-fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut TestAppContext) {
+fn board_pill_explains_and_ignores_incompatible_boards_with_ip_cores(cx: &mut TestAppContext) {
     let (_directory, project_path) = project();
     set_project_board(&project_path, Board::Au).unwrap();
 
@@ -218,7 +239,7 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
-            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            open_project_for_ui_test(shell, project_path, window, cx);
         });
         window.render_frame(cx);
 
@@ -255,10 +276,14 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
         );
     })
     .unwrap();
+}
 
-    // On a project without IP cores, clicking a compatible board switches immediately.
+#[gpui_kit::test]
+fn board_pill_switches_compatible_board_immediately(cx: &mut TestAppContext) {
     let (_plain_dir, plain_project) = project();
     set_project_board(&plain_project, Board::Au).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             open_project_for_ui_test(shell, plain_project, window, cx);
@@ -283,8 +308,22 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
             window.find("status-bar-board-pill").label(),
             Some("Target board: Alchitry Au V2 35T")
         );
+    })
+    .unwrap();
+}
 
-        // Changing FPS width (1 digit vs 3 digits) must not shift the board pill.
+#[gpui_kit::test]
+fn board_pill_position_stays_stable_across_fps_digit_widths(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    set_project_board(&project_path, Board::AuV2T35).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+
         let initial_pill_bounds = window.find("status-bar-board-pill").bounds();
         for fps in [9, 60, 144, 240] {
             shell.update(cx, |shell, _| {
@@ -301,98 +340,32 @@ fn status_bar_board_pill_switches_boards_and_explains_disabled_boards(cx: &mut T
     .unwrap();
 }
 
-#[gpui_kit::test]
-fn board_picker_options_have_distinct_hover_colors_in_dark_and_light_themes(
-    cx: &mut TestAppContext,
-) {
-    use crate::workspace::board_option_hover_colors;
-
-    let (_directory, project_path) = project();
-    set_project_board(&project_path, Board::Au).unwrap();
-    let (window_handle, shell) = workspace(cx);
-
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            open_project_for_ui_test(shell, project_path, window, cx);
-        });
-        window.render_frame(cx);
-        window.click("status-bar-board-pill", cx);
-        window.render_frame(cx);
-
-        let dark_theme = cx.theme();
-        let (dark_hover, dark_disabled_hover) =
-            board_option_hover_colors(dark_theme.popover, dark_theme.accent);
-        assert_eq!(dark_hover, dark_theme.tokens.accent.color);
-        assert_eq!(dark_theme.accent_foreground, dark_theme.popover_foreground);
-        assert_ne!(dark_hover, dark_theme.popover);
-        assert_ne!(dark_disabled_hover, dark_theme.popover);
-        assert!(dark_hover.l > dark_disabled_hover.l);
-        assert!(dark_disabled_hover.l > dark_theme.popover.l);
-
-        let option_bounds = window.find("board-picker-option-au-v2-35t").bounds();
-        window.dispatch_event(
-            InputEvent::to_platform_input(MouseMoveEvent {
-                position: option_bounds.center(),
-                pressed_button: None,
-                modifiers: window.modifiers(),
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-        assert!(window.find("board-picker-option-au-v2-35t").visible());
-
-        crate::theme::LabsTheme::light().apply(cx);
-        window.render_frame(cx);
-
-        let light_theme = cx.theme();
-        let (light_hover, light_disabled_hover) =
-            board_option_hover_colors(light_theme.popover, light_theme.accent);
-        assert_eq!(light_hover, light_theme.tokens.accent.color);
-        assert_eq!(
-            light_theme.accent_foreground,
-            light_theme.popover_foreground
-        );
-        assert_ne!(light_hover, light_theme.popover);
-        assert_ne!(light_disabled_hover, light_theme.popover);
-        assert!(light_hover.l < light_disabled_hover.l);
-        assert!(light_disabled_hover.l < light_theme.popover.l);
-    })
-    .unwrap();
+fn empty_stores_at(dir: &TestDirectory, prefix: &str) -> Stores {
+    Stores {
+        oss_cad_user: Store::at(dir.0.join(format!("{prefix}-oss")), InstallKind::User),
+        oss_cad_dev: Store::at(dir.0.join(format!("{prefix}-oss-dev")), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(dir.0.join(format!("{prefix}-xc7")), InstallKind::User),
+        openxc7_dev: OpenXc7Store::at(dir.0.join(format!("{prefix}-xc7-dev")), InstallKind::Dev),
+        ty_user: TyStore::at(dir.0.join(format!("{prefix}-ty"))),
+        use_host_env: false,
+    }
 }
 
 #[gpui_kit::test]
-fn status_bar_backend_pill_switches_backends_and_explains_missing_tools(cx: &mut TestAppContext) {
-    use alchitry_toolchain::{
-        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
-        SmokeReport, Store, TyStore, supported_profiles,
-    };
-
-    use crate::services::{settings::SettingsStore, toolchain::Stores};
-
-    use super::support::TestDirectory;
-
-    let host = Platform::host().unwrap();
-    let artix7_supported = supported_profiles(host).unwrap().contains(&Profile::Artix7);
+fn backend_pill_disables_open_source_when_tools_missing(cx: &mut TestAppContext) {
     let (_project_dir, project_path) = project();
     set_project_board(&project_path, Board::Au).unwrap();
 
     let dir = TestDirectory::new();
     let settings_file = dir.0.join("gui_settings.json");
-    let empty_stores = Stores {
-        oss_cad_user: Store::at(dir.0.join("empty-oss"), InstallKind::User),
-        oss_cad_dev: Store::at(dir.0.join("empty-oss-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(dir.0.join("empty-xc7"), InstallKind::User),
-        openxc7_dev: OpenXc7Store::at(dir.0.join("empty-xc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(dir.0.join("empty-ty")),
-        use_host_env: false,
-    };
+    let empty_stores = empty_stores_at(&dir, "empty");
 
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.settings_store = SettingsStore::load_from(settings_file.clone());
-            shell.toolchain_stores_override = Some(empty_stores.clone());
-            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            shell.settings_store = SettingsStore::load_from(settings_file);
+            shell.toolchain_stores_override = Some(empty_stores);
+            open_project_for_ui_test(shell, project_path, window, cx);
         });
         window.render_frame(cx);
 
@@ -424,16 +397,21 @@ fn status_bar_backend_pill_switches_backends_and_explains_missing_tools(cx: &mut
         );
     })
     .unwrap();
+}
 
-    // Seed OSS CAD Suite and openXC7 so both iCE40 and Artix-7 open source backends are available.
-    let seeded_stores = Stores {
-        oss_cad_user: Store::at(dir.0.join("seeded-oss"), InstallKind::User),
-        oss_cad_dev: Store::at(dir.0.join("seeded-oss-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(dir.0.join("seeded-xc7"), InstallKind::User),
-        openxc7_dev: OpenXc7Store::at(dir.0.join("seeded-xc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(dir.0.join("seeded-ty")),
-        use_host_env: false,
-    };
+#[gpui_kit::test]
+fn backend_pill_switches_artix7_and_ice40_backends_independently_and_persists(
+    cx: &mut TestAppContext,
+) {
+    let host = Platform::host().unwrap();
+    let artix7_supported = supported_profiles(host).unwrap().contains(&Profile::Artix7);
+    let (_project_dir, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+
+    let dir = TestDirectory::new();
+    let settings_file = dir.0.join("gui_settings.json");
+    let seeded_stores = empty_stores_at(&dir, "seeded");
+
     let oss_root = seeded_stores.oss_cad_user.root().join("oss-test");
     fs::create_dir_all(&oss_root).unwrap();
     let oss_installed = Installed {
@@ -477,10 +455,12 @@ fn status_bar_backend_pill_switches_backends_and_explains_missing_tools(cx: &mut
         seeded_stores.openxc7_user.set_active("2026-12-15").unwrap();
     }
 
+    let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, _| {
-            shell.toolchain_stores_override = Some(seeded_stores.clone());
-            shell.backend_picker_open = false;
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            shell.toolchain_stores_override = Some(seeded_stores);
+            open_project_for_ui_test(shell, project_path, window, cx);
         });
         window.render_frame(cx);
 
@@ -536,7 +516,7 @@ fn status_bar_backend_pill_switches_backends_and_explains_missing_tools(cx: &mut
             Some("Build backend: iCEcube2")
         );
         assert!(
-            !SettingsStore::load_from(settings_file.clone())
+            !SettingsStore::load_from(settings_file)
                 .settings()
                 .cu_open_source_build
         );

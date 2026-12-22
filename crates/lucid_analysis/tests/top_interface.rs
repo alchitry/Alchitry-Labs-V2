@@ -62,3 +62,60 @@ fn top_interface_exports_global_struct_member_widths() {
     );
     assert_eq!(interface.structs[0].members[1].name, "ready");
 }
+
+#[test]
+fn top_interface_returns_none_when_top_is_unset_or_unknown() {
+    let db = AnalysisDatabase::default();
+    let source = SourceFile::new(
+        &db,
+        FileId(0),
+        PathBuf::from("src/top.luc"),
+        "module top () {}".to_owned(),
+    );
+
+    let unset = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+    assert!(top_interface(&db, unset).is_none());
+
+    let unknown = Project::new(
+        &db,
+        vec![source],
+        Vec::new(),
+        Vec::new(),
+        Some("missing".to_owned()),
+    );
+    assert!(top_interface(&db, unknown).is_none());
+}
+
+#[test]
+fn top_interface_supports_external_top_with_empty_port_ranges() {
+    use lucid_analysis::{Direction, ExternalModule, ModuleInterface, PortInfo};
+
+    let db = AnalysisDatabase::default();
+    let external = ExternalModule::new(
+        &db,
+        ModuleInterface {
+            name: "ext_top".to_owned(),
+            params: Vec::new(),
+            ports: vec![PortInfo {
+                name: "clk".to_owned(),
+                direction: Direction::Input,
+                signed: false,
+                width: lucid_analysis::value::Width::Bits(1),
+                sv_dims: None,
+            }],
+        },
+        None,
+    );
+    let project = Project::new(
+        &db,
+        Vec::new(),
+        Vec::new(),
+        vec![external],
+        Some("ext_top".to_owned()),
+    );
+
+    let interface = top_interface(&db, project).unwrap();
+    assert_eq!(interface.interface.name, "ext_top");
+    assert_eq!(interface.interface.ports.len(), 1);
+    assert!(interface.port_ranges.is_empty());
+}

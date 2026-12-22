@@ -428,3 +428,110 @@ impl Render for NewProjectDialog {
             )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use alchitry_boards::Board;
+    use alchitry_library::Template;
+    use gpui_kit::{TestAppContext, WeakEntity};
+
+    use super::{NewProjectDialog, project_name_error};
+
+    fn temp_workspace() -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "alchitry-new-project-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn project_name_error_validates_whitespace_chars_collisions_and_empty_workspace() {
+        let workspace = temp_workspace();
+        let workspace_str = workspace.to_string_lossy();
+        fs::create_dir(workspace.join("Existing")).unwrap();
+
+        assert_eq!(
+            project_name_error("   ", &workspace_str).as_deref(),
+            Some("Enter a project name.")
+        );
+        assert!(
+            project_name_error("bad/name", &workspace_str)
+                .unwrap()
+                .contains("isn't a valid project name")
+        );
+        assert!(
+            project_name_error("Existing", &workspace_str)
+                .unwrap()
+                .contains("already exists")
+        );
+        // Empty workspace skips filesystem collision checks for valid names.
+        assert_eq!(project_name_error("Existing", "   "), None);
+        assert_eq!(project_name_error("FreshProject", &workspace_str), None);
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[gpui_kit::test]
+    fn update_auto_name_updates_default_and_preserves_custom_name(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let templates = vec![
+            Template {
+                id: "t1".to_owned(),
+                name: "Base Project".to_owned(),
+                description: String::new(),
+                compatible_boards: vec![Board::AuV2T35],
+                priority: 0,
+                requires_mig: false,
+            },
+            Template {
+                id: "t2".to_owned(),
+                name: "LED Blinker".to_owned(),
+                description: String::new(),
+                compatible_boards: vec![Board::AuV2T35],
+                priority: 1,
+                requires_mig: false,
+            },
+        ];
+        let window = cx.add_window(|window, cx| {
+            NewProjectDialog::new(
+                WeakEntity::new_invalid(),
+                window.window_handle(),
+                templates,
+                PathBuf::from("/tmp"),
+                window,
+                cx,
+            )
+        });
+
+        window
+            .update(cx, |dialog, window, cx| {
+                assert_eq!(dialog.name_input.read(cx).value().as_ref(), "Base Project");
+                // Selecting a new template updates the untouched auto-name.
+                dialog.select_template(1, window, cx);
+                assert_eq!(dialog.name_input.read(cx).value().as_ref(), "LED Blinker");
+                assert_eq!(dialog.auto_name, "LED Blinker");
+
+                // Typing a custom name prevents subsequent template changes from overwriting it.
+                dialog.name_input.update(cx, |input, cx| {
+                    input.set_value("My Custom Synth", window, cx);
+                });
+                dialog.select_template(0, window, cx);
+                assert_eq!(
+                    dialog.name_input.read(cx).value().as_ref(),
+                    "My Custom Synth"
+                );
+            })
+            .unwrap();
+    }
+}

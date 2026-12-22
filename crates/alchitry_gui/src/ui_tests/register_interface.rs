@@ -5,11 +5,15 @@ use std::{
 };
 
 use alchitry_interface::{Result as InterfaceResult, SerialDevice};
-use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+use gpui_kit::{
+    AppContext, Entity, TestAppContext, WindowHandle, base::Root, component::ActiveTheme,
+    test::TestWindowExt,
+};
 
 use crate::{
-    panels::register_interface::Radix,
+    panels::{RegisterInterfacePanel, register_interface::Radix},
     services::settings::{SavedPane, SavedTab},
+    workspace::WorkspaceShell,
 };
 
 use super::support::{workspace, workspace_with_width};
@@ -105,6 +109,25 @@ impl SerialDevice for MockRegisterSerial {
     }
 }
 
+fn open_register_interface_panel(
+    cx: &mut TestAppContext,
+) -> (
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    Entity<RegisterInterfacePanel>,
+) {
+    let (window_handle, shell) = workspace(cx);
+    let panel = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("register-interface", cx);
+            window.render_frame(cx);
+            shell.read(cx).register_interfaces[0].clone()
+        })
+        .unwrap();
+    (window_handle, shell, panel)
+}
+
 #[gpui_kit::test]
 fn register_interface_opens_from_toolbar_and_persists_in_layout(cx: &mut TestAppContext) {
     let (window_handle, shell) = workspace(cx);
@@ -112,7 +135,6 @@ fn register_interface_opens_from_toolbar_and_persists_in_layout(cx: &mut TestApp
         window.render_frame(cx);
         assert!(shell.read(cx).register_interfaces.is_empty());
 
-        // Launch via the toolbar button that previously held the TODO.
         window.click("register-interface", cx);
         window.render_frame(cx);
         assert_eq!(shell.read(cx).register_interfaces.len(), 1);
@@ -153,138 +175,133 @@ fn register_interface_opens_from_toolbar_and_persists_in_layout(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn register_interface_monitors_live_values_plots_graphs_and_shows_connection_indicator(
-    cx: &mut TestAppContext,
-) {
-    let (window_handle, shell) = workspace(cx);
+fn register_interface_connects_reads_writes_and_reorders_rows(cx: &mut TestAppContext) {
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
     let (mock_device, mock_state) = MockRegisterSerial::new([(0, 10), (1, 0)], Some(0));
 
-    let panel = cx
-        .update_window(window_handle.into(), |_, window, cx| {
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        // Not connected yet and no detected boards => connect button is disabled and unpressed,
+        // and pulsing link indicator is absent.
+        let connect_btn = window.find("register-connect-toggle");
+        assert_eq!(connect_btn.disabled(), Some(true));
+        assert_eq!(connect_btn.checked(), Some(false));
+        assert!(
+            window
+                .try_find("register-interface-link-indicator")
+                .is_none()
+        );
+
+        // Connect to the mock FPGA register device.
+        panel.update(cx, |panel, cx| {
+            panel.connect_with_device(Box::new(mock_device), cx);
+            panel.add_register(0, window, cx);
+            panel.add_register(1, window, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(panel.read(cx).is_connected());
+        assert_eq!(panel.read(cx).status(), "Connected");
+        let connect_btn = window.find("register-connect-toggle");
+        assert_ne!(connect_btn.disabled(), Some(true));
+        assert_eq!(connect_btn.checked(), Some(true));
+        assert!(
+            window
+                .try_find("register-interface-link-indicator")
+                .is_some()
+        );
+        assert_eq!(panel.read(cx).rows.len(), 2);
+
+        // Reordering moves address 1 before address 0 and back.
+        panel.update(cx, |panel, cx| {
+            panel.reorder_row(1, 0, cx);
+        });
+        assert_eq!(panel.read(cx).rows[0].address, 1);
+        panel.update(cx, |panel, cx| {
+            panel.reorder_row(0, 0, cx);
+        });
+        assert_eq!(panel.read(cx).rows[0].address, 0);
+
+        // Write 0x2A (42) to address 1 and trigger a manual Read of address 0.
+        panel.update(cx, |panel, cx| {
+            panel.rows[1].value_state.set_radix(Radix::Hex);
+            panel.rows[1].value_state.set_text("2A".to_owned());
+            panel.trigger_write(1, cx);
+            panel.trigger_read(0, cx);
+            panel.step_test_device(cx);
+        });
+        window.render_frame(cx);
+
+        assert_eq!(mock_state.lock().unwrap().registers.get(&1), Some(&42));
+        assert!(!panel.read(cx).rows[0].running);
+        assert!(!panel.read(cx).rows[1].running);
+        assert_eq!(panel.read(cx).rows[0].value_state.value, 10);
+        assert_eq!(panel.read(cx).rows[0].value_input.read(cx).value(), "10");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn register_interface_watch_polls_live_samples_into_graph_and_resets(cx: &mut TestAppContext) {
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+    let (mock_device, _mock_state) = MockRegisterSerial::new([(0, 11)], Some(0));
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.connect_with_device(Box::new(mock_device), cx);
+            panel.add_register(0, window, cx);
+            panel.toggle_watch(0, cx);
+            panel.toggle_graph(0, cx);
+        });
+        window.render_frame(cx);
+        assert!(panel.read(cx).collecting_values);
+        assert!(
+            window
+                .try_find(("register-graph-container", 0usize))
+                .is_some()
+        );
+
+        // Step several live monitoring polls and verify the values stream into the graph.
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(2));
+            panel.update(cx, |panel, cx| panel.step_test_device(cx));
             window.render_frame(cx);
-            window.click("register-interface", cx);
-            window.render_frame(cx);
-            let panel = shell.read(cx).register_interfaces[0].clone();
+        }
 
-            // Not connected yet and no detected boards => connect button is disabled and unpressed,
-            // and pulsing link indicator is absent.
-            let connect_btn = window.find("register-connect-toggle");
-            assert_eq!(connect_btn.disabled(), Some(true));
-            assert_eq!(connect_btn.checked(), Some(false));
-            assert!(
-                window
-                    .try_find("register-interface-link-indicator")
-                    .is_none()
-            );
+        let samples = panel.read(cx).rows[0].graph_data.borrow().points().to_vec();
+        assert_eq!(samples.len(), 4);
+        assert_eq!(
+            samples.iter().map(|s| s.raw_value).collect::<Vec<_>>(),
+            vec![11, 12, 13, 14]
+        );
+        assert_eq!(panel.read(cx).rows[0].value_state.value, 14);
+        assert_eq!(panel.read(cx).rows[0].value_input.read(cx).value(), "14");
 
-            // Connect to the mock FPGA register device.
-            panel.update(cx, |panel, cx| {
-                panel.connect_with_device(Box::new(mock_device), cx);
-                panel.add_register(0, window, cx);
-                panel.add_register(1, window, cx);
-            });
-            window.render_frame(cx);
-
-            assert!(panel.read(cx).is_connected());
-            assert_eq!(panel.read(cx).status(), "Connected");
-            let connect_btn = window.find("register-connect-toggle");
-            assert_ne!(connect_btn.disabled(), Some(true));
-            assert_eq!(connect_btn.checked(), Some(true));
-            assert!(
-                window
-                    .try_find("register-interface-link-indicator")
-                    .is_some()
-            );
-            assert_eq!(panel.read(cx).rows.len(), 2);
-
-            // Reordering moves address 1 before address 0 and back.
-            panel.update(cx, |panel, cx| {
-                panel.reorder_row(1, 0, cx);
-            });
-            assert_eq!(panel.read(cx).rows[0].address, 1);
-            panel.update(cx, |panel, cx| {
-                panel.reorder_row(0, 0, cx);
-            });
-            assert_eq!(panel.read(cx).rows[0].address, 0);
-
-            // Write 0x2A (42) to address 1 and trigger a manual Read of address 0.
-            panel.update(cx, |panel, cx| {
-                panel.rows[1].value_state.set_radix(Radix::Hex);
-                panel.rows[1].value_state.set_text("2A".to_owned());
-                panel.trigger_write(1, cx);
-                panel.trigger_read(0, cx);
-                panel.step_test_device(cx);
-            });
-            window.render_frame(cx);
-
-            assert_eq!(mock_state.lock().unwrap().registers.get(&1), Some(&42));
-            assert!(!panel.read(cx).rows[0].running);
-            assert!(!panel.read(cx).rows[1].running);
-            assert_eq!(panel.read(cx).rows[0].value_state.value, 10);
-            assert_eq!(panel.read(cx).rows[0].value_input.read(cx).value(), "10");
-
-            // Enable Watch & Show Graph on address 0 to start live polling and plotting.
-            panel.update(cx, |panel, cx| {
-                panel.toggle_watch(0, cx);
-                panel.toggle_graph(0, cx);
-            });
-            window.render_frame(cx);
-            assert!(panel.read(cx).collecting_values);
-            assert!(
-                window
-                    .try_find(("register-graph-container", 0usize))
-                    .is_some()
-            );
-
-            // Step several live monitoring polls and verify the values stream into the graph.
-            for _ in 0..4 {
-                std::thread::sleep(Duration::from_millis(2));
-                panel.update(cx, |panel, cx| panel.step_test_device(cx));
-                window.render_frame(cx);
-            }
-
-            let samples = panel.read(cx).rows[0].graph_data.borrow().points().to_vec();
-            assert_eq!(samples.len(), 4);
-            // Each poll increments register 0, so values strictly increase (11, 12, 13, 14).
-            assert_eq!(
-                samples.iter().map(|s| s.raw_value).collect::<Vec<_>>(),
-                vec![11, 12, 13, 14]
-            );
-            assert_eq!(panel.read(cx).rows[0].value_state.value, 14);
-            assert_eq!(panel.read(cx).rows[0].value_input.read(cx).value(), "14");
-
-            // Pause monitoring, reset graph history, and disconnect cleanly.
-            panel.update(cx, |panel, cx| {
-                panel.toggle_collecting(cx);
-                panel.reset_all_data(cx);
-                panel.disconnect(cx);
-            });
-            window.render_frame(cx);
-            assert!(!panel.read(cx).collecting_values);
-            assert!(!panel.read(cx).is_connected());
-            assert!(panel.read(cx).rows[0].graph_data.borrow().is_empty());
-            assert!(
-                window
-                    .try_find("register-interface-link-indicator")
-                    .is_none()
-            );
-            panel
-        })
-        .unwrap();
-    let _ = panel;
+        // Pause monitoring, reset graph history, and disconnect cleanly.
+        panel.update(cx, |panel, cx| {
+            panel.toggle_collecting(cx);
+            panel.reset_all_data(cx);
+            panel.disconnect(cx);
+        });
+        window.render_frame(cx);
+        assert!(!panel.read(cx).collecting_values);
+        assert!(!panel.read(cx).is_connected());
+        assert!(panel.read(cx).rows[0].graph_data.borrow().is_empty());
+        assert!(
+            window
+                .try_find("register-interface-link-indicator")
+                .is_none()
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
 fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_hidden(
     cx: &mut TestAppContext,
 ) {
-    let (window_handle, shell) = workspace(cx);
-    let (panel, initial_config_width) = cx
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+    let initial_config_width = cx
         .update_window(window_handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.click("register-interface", cx);
-            window.render_frame(cx);
-            let panel = shell.read(cx).register_interfaces[0].clone();
             panel.update(cx, |panel, cx| {
                 panel.add_register(0, window, cx);
             });
@@ -325,7 +342,7 @@ fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_
                     .is_some(),
                 "configuration should stay mounted while animating out"
             );
-            (panel, config_width)
+            config_width
         })
         .unwrap();
 
@@ -489,7 +506,7 @@ fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_
 
 #[gpui_kit::test]
 fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppContext) {
-    let (window_handle, shell) = workspace(cx);
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
     let parse_slider_pos = |label: Option<&str>| -> f32 {
         label
             .and_then(|value| value.strip_prefix("multi-slider:"))
@@ -499,10 +516,6 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
     };
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click("register-interface", cx);
-        window.render_frame(cx);
-
         let initial = parse_slider_pos(window.find("register-address-radix-slider").label());
         assert!((initial - 0.0).abs() < 0.001, "initial={initial}");
 
@@ -557,7 +570,6 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
         );
 
         // Verify clicking 'h' on a row's radix slider updates that row's radix.
-        let panel = shell.read(cx).register_interfaces[0].clone();
         panel.update(cx, |panel, cx| {
             panel.add_register(0, window, cx);
         });
@@ -573,7 +585,7 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
 fn register_row_drag_shrinks_source_grows_drop_placeholder_and_settles_solid(
     cx: &mut TestAppContext,
 ) {
-    let (window_handle, shell) = workspace(cx);
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
     let parse_overlay = |label: Option<&str>| -> (f32, f32) {
         let rest = label
             .and_then(|s| s.strip_prefix("drag-overlay:"))
@@ -595,12 +607,8 @@ fn register_row_drag_shrinks_source_grows_drop_placeholder_and_settles_solid(
         (h.parse().unwrap(), a.parse().unwrap())
     };
 
-    let (panel, row1_height) = cx
+    let row1_height = cx
         .update_window(window_handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.click("register-interface", cx);
-            window.render_frame(cx);
-            let panel = shell.read(cx).register_interfaces[0].clone();
             panel.update(cx, |panel, cx| {
                 for addr in 0..4 {
                     panel.add_register(addr, window, cx);
@@ -635,7 +643,7 @@ fn register_row_drag_shrinks_source_grows_drop_placeholder_and_settles_solid(
                     .try_find(("register-drag-source-spacer", 1usize))
                     .is_some()
             );
-            (panel, f32::from(row1_bounds.size.height))
+            f32::from(row1_bounds.size.height)
         })
         .unwrap();
 
@@ -729,18 +737,9 @@ fn register_row_drag_shrinks_source_grows_drop_placeholder_and_settles_solid(
 }
 
 #[gpui_kit::test]
-fn register_row_styling_centers_address_sizes_wide_toggles_and_themes_switch(
-    cx: &mut TestAppContext,
-) {
-    use gpui_kit::component::ActiveTheme;
-
-    let (window_handle, shell) = workspace(cx);
+fn register_row_controls_align_and_size_toggle_buttons(cx: &mut TestAppContext) {
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click("register-interface", cx);
-        window.render_frame(cx);
-
-        let panel = shell.read(cx).register_interfaces[0].clone();
         panel.update(cx, |panel, cx| {
             panel.add_register(0, window, cx);
         });
@@ -797,10 +796,16 @@ fn register_row_styling_centers_address_sizes_wide_toggles_and_themes_switch(
                 "expected {id:?} to have ~1.56:1 aspect ratio, got {size:?} (aspect={aspect:.2})"
             );
         }
+    })
+    .unwrap();
+}
 
-        // All buttons remain on the same single horizontal line without wrapping,
-        // and the list overflows horizontally so it scrolls instead of wrapping.
+#[gpui_kit::test]
+fn register_rows_and_toolbar_scroll_horizontally_without_wrapping(cx: &mut TestAppContext) {
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
         panel.update(cx, |panel, cx| {
+            panel.add_register(0, window, cx);
             panel.show_labels = true;
             panel.show_config = true;
             cx.notify();
@@ -816,8 +821,13 @@ fn register_row_styling_centers_address_sizes_wide_toggles_and_themes_switch(
         window.simulate_next_frame(cx);
         window.render_frame(cx);
 
-        let panel = shell.read(cx).register_interfaces[0].clone();
-        let address_y = f32::from(window.find(("register-row-address", 0usize)).bounds().center().y);
+        let address_y = f32::from(
+            window
+                .find(("register-row-address", 0usize))
+                .bounds()
+                .center()
+                .y,
+        );
         for id in [
             ("register-read", 0usize),
             ("register-write", 0usize),
@@ -841,7 +851,6 @@ fn register_row_styling_centers_address_sizes_wide_toggles_and_themes_switch(
             scroll_handle.max_offset()
         );
 
-        // Verify horizontal scroll offset applies cleanly on the rows list.
         scroll_handle.set_offset(gpui_kit::point(-max_x, gpui_kit::px(0.0)));
         window.render_frame(cx);
         assert!(

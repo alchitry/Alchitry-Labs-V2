@@ -318,17 +318,17 @@ mod tests {
     use std::{process::Command, sync::atomic::AtomicBool};
 
     #[cfg(unix)]
-    use super::run_to_file;
+    use super::{OutputStream, run_split, run_to_file};
     #[cfg(any(unix, windows))]
     use super::{ProcessError, run};
 
     #[test]
-    fn windows_and_unix_line_reading_normalizes_crlf() {
+    fn windows_and_unix_line_reading_normalizes_crlf_and_handles_missing_trailing_newline() {
         use std::sync::mpsc;
 
         let (sender, receiver) = mpsc::channel();
         super::forward_lines(
-            &b"first\r\nsecond\xff\r\n"[..],
+            &b"first\r\nsecond\xff\r\nfinal-no-newline"[..],
             sender,
             super::OutputStream::Stdout,
         );
@@ -337,7 +337,7 @@ mod tests {
                 .into_iter()
                 .map(|(_, line)| line)
                 .collect::<Vec<_>>(),
-            ["first", "second\u{FFFD}"]
+            ["first", "second\u{FFFD}", "final-no-newline"]
         );
     }
 
@@ -360,23 +360,86 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn captures_binary_stdout_without_text_conversion() {
+    fn run_split_tags_stdout_and_stderr_separately() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'out line\\n'; printf 'err line\\n' >&2"]);
+        let mut events = Vec::new();
+
+        let status = run_split(
+            &mut command,
+            &AtomicBool::new(false),
+            &mut |stream, line| {
+                events.push((stream, line.to_owned()));
+            },
+        )
+        .unwrap();
+
+        assert!(status.success());
+        assert!(events.contains(&(OutputStream::Stdout, "out line".to_owned())));
+        assert!(events.contains(&(OutputStream::Stderr, "err line".to_owned())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_reports_non_zero_exit_missing_binary_and_pre_cancelled_token() {
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "exit 7"]);
+        let status = run(&mut failing, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(status.code(), Some(7));
+
+        let mut missing = Command::new("/definitely/nonexistent/alchitry-binary");
+        assert!(matches!(
+            run(&mut missing, &AtomicBool::new(false), &mut |_| {}),
+            Err(ProcessError::Io(_))
+        ));
+
+        let mut cancelled_cmd = Command::new("sh");
+        cancelled_cmd.args(["-c", "sleep 5"]);
+        assert!(matches!(
+            run(&mut cancelled_cmd, &AtomicBool::new(true), &mut |_| {}),
+            Err(ProcessError::Cancelled)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captures_binary_stdout_and_forwards_stderr_in_run_to_file() {
         let output_path =
             std::env::temp_dir().join(format!("toolchain-stdout-{}.bin", std::process::id()));
         let mut command = Command::new("sh");
-        command.args(["-c", r#"printf '\000\377A'"#]);
+        command.args(["-c", r#"printf '\000\377A'; printf 'stderr note\n' >&2"#]);
+        let mut stderr_lines = Vec::new();
 
         let status = run_to_file(
             &mut command,
             &output_path,
             &AtomicBool::new(false),
-            &mut |_| {},
+            &mut |line| stderr_lines.push(line.to_owned()),
         )
         .unwrap();
 
         assert!(status.success());
         assert_eq!(std::fs::read(&output_path).unwrap(), [0, 255, b'A']);
-        std::fs::remove_file(output_path).unwrap();
+        assert_eq!(stderr_lines, vec!["stderr note"]);
+        let _ = std::fs::remove_file(output_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_to_file_returns_cancelled_when_cancelled() {
+        let output_path =
+            std::env::temp_dir().join(format!("toolchain-cancel-{}.bin", std::process::id()));
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 10"]);
+
+        let result = run_to_file(
+            &mut command,
+            &output_path,
+            &AtomicBool::new(true),
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_file(output_path);
+        assert!(matches!(result, Err(ProcessError::Cancelled)));
     }
 
     #[cfg(unix)]

@@ -49,74 +49,81 @@ impl ProjectSummaryPanel {
         let Some(session) = session.as_ref() else {
             return Vec::new();
         };
-        let root = session.info.path.parent().map(Path::to_path_buf);
         let documents = self.shared.documents.borrow();
-        let mut diagnostics: Vec<Diagnostic> = session.analysis.diagnostics();
-        diagnostics.sort_by_key(|diagnostic| {
-            let path = documents
-                .get(diagnostic.file)
-                .map(|document| document.path.clone())
-                .or_else(|| {
-                    session
-                        .info
-                        .ip_cores
-                        .iter()
-                        .find(|core| core.xci_file == Some(diagnostic.file))
-                        .and_then(|core| core.xci.clone())
-                });
-            (
-                severity_rank(diagnostic.severity),
-                path,
-                diagnostic.range.start(),
-            )
-        });
-        diagnostics
-            .into_iter()
-            .map(|diagnostic| {
-                let offset = u32::from(diagnostic.range.start()) as usize;
-                let ip_core = session
+        collect_summary_problems(session, &documents)
+    }
+}
+
+fn collect_summary_problems(
+    session: &crate::services::project::ProjectSession,
+    documents: &crate::services::document::DocumentStore,
+) -> Vec<SummaryProblem> {
+    let root = session.info.path.parent().map(Path::to_path_buf);
+    let mut diagnostics: Vec<Diagnostic> = session.analysis.diagnostics();
+    diagnostics.sort_by_key(|diagnostic| {
+        let path = documents
+            .get(diagnostic.file)
+            .map(|document| document.path.clone())
+            .or_else(|| {
+                session
                     .info
                     .ip_cores
                     .iter()
-                    .find(|core| core.xci_file == Some(diagnostic.file));
-                let location = match documents.get(diagnostic.file) {
-                    Some(document) => {
-                        let path = root
-                            .as_deref()
-                            .and_then(|root| document.path.strip_prefix(root).ok())
-                            .unwrap_or(&document.path);
-                        let (line, column) = line_column(&document.text, offset);
-                        format!("{}:{line}:{column}", path.display())
-                    }
-                    None => match ip_core {
-                        Some(core) => core
-                            .xci
-                            .as_deref()
-                            .map(|xci| {
-                                root.as_deref()
-                                    .and_then(|root| xci.strip_prefix(root).ok())
-                                    .unwrap_or(xci)
-                                    .display()
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| core.name.clone()),
-                        None => "Unknown file".to_owned(),
-                    },
-                };
-                let regenerate_ip_core = (diagnostic.code == alchitry_project::IP_PART_MISMATCH)
-                    .then(|| ip_core.map(|core| core.name.clone()))
-                    .flatten();
-                SummaryProblem {
-                    file: diagnostic.file,
-                    offset,
-                    severity: diagnostic.severity,
-                    message: diagnostic.message,
-                    location,
-                    regenerate_ip_core,
+                    .find(|core| core.xci_file == Some(diagnostic.file))
+                    .and_then(|core| core.xci.clone())
+            });
+        (
+            severity_rank(diagnostic.severity),
+            path,
+            diagnostic.range.start(),
+        )
+    });
+    diagnostics
+        .into_iter()
+        .map(|diagnostic| {
+            let offset = u32::from(diagnostic.range.start()) as usize;
+            let ip_core = session
+                .info
+                .ip_cores
+                .iter()
+                .find(|core| core.xci_file == Some(diagnostic.file));
+            let location = match documents.get(diagnostic.file) {
+                Some(document) => {
+                    let path = root
+                        .as_deref()
+                        .and_then(|root| document.path.strip_prefix(root).ok())
+                        .unwrap_or(&document.path);
+                    let (line, column) = line_column(&document.text, offset);
+                    format!("{}:{line}:{column}", path.display())
                 }
-            })
-            .collect()
-    }
+                None => match ip_core {
+                    Some(core) => core
+                        .xci
+                        .as_deref()
+                        .map(|xci| {
+                            root.as_deref()
+                                .and_then(|root| xci.strip_prefix(root).ok())
+                                .unwrap_or(xci)
+                                .display()
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| core.name.clone()),
+                    None => "Unknown file".to_owned(),
+                },
+            };
+            let regenerate_ip_core = (diagnostic.code == alchitry_project::IP_PART_MISMATCH)
+                .then(|| ip_core.map(|core| core.name.clone()))
+                .flatten();
+            SummaryProblem {
+                file: diagnostic.file,
+                offset,
+                severity: diagnostic.severity,
+                message: diagnostic.message,
+                location,
+                regenerate_ip_core,
+            }
+        })
+        .collect()
 }
 
 fn line_column(text: &str, offset: usize) -> (usize, usize) {
@@ -533,5 +540,187 @@ impl Render for ProjectSummaryPanel {
             // scrolling and paints on top of the rows, including hover backgrounds.
             .vertical_scrollbar(self.scroll.scroll_handle())
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use alchitry_diagnostics::{Diagnostic, FileId, Origin, Severity};
+    use alchitry_library::ComponentLibrary;
+    use alchitry_project::{
+        FileRole, IP_PART_MISMATCH, IpCoreInfo, Language, ProjectFileInfo, ProjectInfo, Workspace,
+    };
+    use text_size::{TextRange, TextSize};
+
+    use super::{collect_summary_problems, line_column};
+    use crate::services::{
+        analysis::AnalysisController, document::DocumentStore, project::ProjectSession,
+    };
+
+    fn make_diag(
+        file: FileId,
+        start: u32,
+        severity: Severity,
+        code: &'static str,
+        message: &str,
+    ) -> Diagnostic {
+        Diagnostic {
+            origin: Origin::Project,
+            severity,
+            code,
+            message: message.to_owned(),
+            file,
+            range: TextRange::new(TextSize::from(start), TextSize::from(start + 1)),
+            labels: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn line_column_handles_empty_oob_multibyte_mid_utf8_and_multiline() {
+        assert_eq!(line_column("", 0), (1, 1));
+        assert_eq!(line_column("", 99), (1, 1));
+
+        let text = "ab\nc😀d\nef";
+        assert_eq!(line_column(text, 0), (1, 1));
+        assert_eq!(line_column(text, 2), (1, 3));
+        assert_eq!(line_column(text, 3), (2, 1));
+        let emoji_start = text.find('😀').unwrap();
+        assert_eq!(line_column(text, emoji_start), (2, 2));
+        // Mid-UTF-8 byte offset snaps back to the start of the scalar value.
+        assert_eq!(line_column(text, emoji_start + 2), (2, 2));
+        let after_emoji = emoji_start + '😀'.len_utf8();
+        assert_eq!(line_column(text, after_emoji), (2, 3));
+        assert_eq!(line_column(text, text.len() + 50), (3, 3));
+    }
+
+    #[test]
+    fn problems_sort_strip_root_resolve_ip_and_unknown_locations_and_gate_regenerate() {
+        let root = PathBuf::from("/tmp/demo_proj");
+        let a_path = root.join("source/a.luc");
+        let b_path = root.join("source/b.luc");
+        let xci_path = root.join("cores/clk_wiz/clk_wiz.xci");
+
+        let mut workspace = Workspace::new();
+        let a_id = workspace
+            .upsert_file(a_path.clone(), "line1\nline2", FileRole::Source)
+            .unwrap();
+        let b_id = workspace
+            .upsert_file(b_path.clone(), "abc\ndef", FileRole::Source)
+            .unwrap();
+        let ip_xci_id = FileId(100);
+        let ip_no_xci_id = FileId(101);
+        let unknown_id = FileId(200);
+
+        let info = ProjectInfo {
+            path: root.join("demo.alp"),
+            name: "demo".to_owned(),
+            board: None,
+            top: None,
+            top_file: None,
+            files: vec![
+                ProjectFileInfo {
+                    id: a_id,
+                    path: a_path.clone(),
+                    language: Language::Lucid,
+                    role: FileRole::Source,
+                },
+                ProjectFileInfo {
+                    id: b_id,
+                    path: b_path.clone(),
+                    language: Language::Lucid,
+                    role: FileRole::Source,
+                },
+            ],
+            ip_cores: vec![
+                IpCoreInfo {
+                    name: "clk_wiz".to_owned(),
+                    stub: None,
+                    xci: Some(xci_path.clone()),
+                    xci_file: Some(ip_xci_id),
+                    files: Vec::new(),
+                    vlnv: None,
+                    part: None,
+                    sim_sources: Vec::new(),
+                    generated: true,
+                },
+                IpCoreInfo {
+                    name: "mig_core".to_owned(),
+                    stub: None,
+                    xci: None,
+                    xci_file: Some(ip_no_xci_id),
+                    files: Vec::new(),
+                    vlnv: None,
+                    part: None,
+                    sim_sources: Vec::new(),
+                    generated: false,
+                },
+            ],
+            candidates: Vec::new(),
+            bitstream_xdc: None,
+        };
+        let documents = DocumentStore::from_project(&workspace, &info);
+        let diagnostics = vec![
+            make_diag(b_id, 0, Severity::Info, "I001", "info b"),
+            make_diag(a_id, 6, Severity::Warning, "W001", "warn a later"),
+            make_diag(a_id, 0, Severity::Warning, "W002", "warn a earlier"),
+            make_diag(b_id, 4, Severity::Error, "E001", "err b"),
+            make_diag(
+                ip_xci_id,
+                0,
+                Severity::Error,
+                IP_PART_MISMATCH,
+                "part mismatch",
+            ),
+            make_diag(ip_xci_id, 2, Severity::Error, "OTHER", "other ip err"),
+            make_diag(
+                ip_no_xci_id,
+                0,
+                Severity::Warning,
+                IP_PART_MISMATCH,
+                "mig mismatch",
+            ),
+            make_diag(unknown_id, 0, Severity::Info, "I002", "orphan"),
+        ];
+        let analysis = AnalysisController::new(workspace, [a_id, b_id], diagnostics);
+        let session = ProjectSession {
+            analysis,
+            documents: DocumentStore::default(),
+            info,
+            component_library: ComponentLibrary::default(),
+            diagnostic_count: 8,
+        };
+
+        let problems = collect_summary_problems(&session, &documents);
+        let summary: Vec<(&str, &str, Option<&str>)> = problems
+            .iter()
+            .map(|p| {
+                (
+                    p.message.as_str(),
+                    p.location.as_str(),
+                    p.regenerate_ip_core.as_deref(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "part mismatch",
+                    "cores/clk_wiz/clk_wiz.xci",
+                    Some("clk_wiz")
+                ),
+                ("other ip err", "cores/clk_wiz/clk_wiz.xci", None),
+                ("err b", "source/b.luc:2:1", None),
+                ("mig mismatch", "mig_core", Some("mig_core")),
+                ("warn a earlier", "source/a.luc:1:1", None),
+                ("warn a later", "source/a.luc:2:1", None),
+                ("orphan", "Unknown file", None),
+                ("info b", "source/b.luc:1:1", None),
+            ]
+        );
     }
 }

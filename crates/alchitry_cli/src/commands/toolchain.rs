@@ -515,7 +515,21 @@ impl Progress for LineProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::{TyAction, parse_ty_action, paths_match};
+    use alchitry_toolchain::Profile;
+
+    use super::{TyAction, parse_profiles, parse_ty_action, paths_match};
+
+    #[test]
+    fn parse_profiles_deduplicates_trims_and_rejects_empty_or_unknown() {
+        assert_eq!(
+            parse_profiles(" sim , ice40, sim , artix7 ").unwrap(),
+            vec![Profile::Sim, Profile::Ice40, Profile::Artix7]
+        );
+        assert_eq!(parse_profiles("ice40,").unwrap(), vec![Profile::Ice40]);
+        assert!(parse_profiles("").is_err());
+        assert!(parse_profiles(" , , ").is_err());
+        assert!(parse_profiles("sim,bogus").is_err());
+    }
 
     #[test]
     fn ty_command_accepts_only_status_and_install() {

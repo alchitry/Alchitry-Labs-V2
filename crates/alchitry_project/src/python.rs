@@ -1443,4 +1443,110 @@ mod tests {
         workspace.diagnostics();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn target_accepts_module_keyword_and_valid_integer_and_simulator_forms() {
+        let diags = diagnostics(
+            "import alchitry\nimport cocotb\n\
+@cocotb.test()\n@alchitry.target(module='top', width=0x10, simulator='icarus')\nasync def t1(dut): pass\n\
+@cocotb.test()\n@alchitry.target(module='top', width=0b1010, simulator='iverilog')\nasync def t2(dut): pass\n\
+@cocotb.test()\n@alchitry.target(module='top', width=0o77, simulator='Verilator')\nasync def t3(dut): pass\n\
+@cocotb.test()\n@alchitry.target(module='top', width=1_000)\nasync def t4(dut): pass\n\
+@cocotb.test()\n@alchitry.target(module='top', width=-4)\nasync def t5(dut): pass\n",
+            FileRole::Test,
+        );
+        assert!(diags.is_empty(), "{diags:#?}");
+    }
+
+    #[test]
+    fn rejects_bool_none_and_collection_parameter_literals() {
+        let diags = diagnostics(
+            "import alchitry\nimport cocotb\n\
+@cocotb.test()\n@alchitry.target('top', width=True)\nasync def t1(dut): pass\n\
+@cocotb.test()\n@alchitry.target('top', width=None)\nasync def t2(dut): pass\n\
+@cocotb.test()\n@alchitry.target('top', width=[1, 2])\nasync def t3(dut): pass\n",
+            FileRole::Test,
+        );
+        assert_eq!(
+            diags.iter().filter(|d| d.code == "PY0003").count(),
+            3,
+            "{diags:#?}"
+        );
+    }
+
+    #[test]
+    fn ignores_triple_quoted_strings_and_scopes_multi_function_targets() {
+        let diags = diagnostics(
+            "import alchitry\nimport cocotb\n\
+DOC = \"\"\"\n@alchitry.target('missing')\ndut.bogus = 1\n\"\"\"\n\
+@cocotb.test()\n@alchitry.target('child')\nasync def t_child(dut):\n    dut.data.value = 1\n    dut.internal.value = 0\n\
+@cocotb.test()\n@alchitry.target('top')\nasync def t_top(dut):\n    dut.internal.value = 1\n",
+            FileRole::Test,
+        );
+        // Only t_child accessing `internal` (which belongs to `top`, not `child`) triggers PY0007.
+        assert!(!has_code(&diags, "PY0001"), "{diags:#?}");
+        let py0007: Vec<_> = diags.iter().filter(|d| d.code == "PY0007").collect();
+        assert_eq!(py0007.len(), 1, "{py0007:#?}");
+        assert!(py0007[0].message.contains("child"));
+    }
+
+    #[test]
+    fn validates_external_sv_targets_and_lucid_dff_signals() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "rtl/ext.sv",
+                "module ext_mod #(parameter DEPTH = 4) (input logic clk, output logic valid); endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "src/reg.luc",
+                "module reg_mod (input clk) {\n    dff state[4] (.clk(clk))\n    always { state.d = state.q }\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "tests/test_ext.py",
+                "import alchitry\nimport cocotb\n\
+@cocotb.test()\n@alchitry.target('ext_mod', DEPTH=8, NOPE=1)\nasync def test_sv(dut):\n    dut.clk.value = 0\n    dut.valid.value = 0\n    dut.missing_sig.value = 0\n\
+@cocotb.test()\n@alchitry.target('reg_mod')\nasync def test_dff(dut):\n    dut.state.value = 0\n",
+                FileRole::Test,
+            )
+            .unwrap();
+
+        let py_diags: Vec<_> = workspace
+            .diagnostics()
+            .into_iter()
+            .filter(|d| d.code.starts_with("PY"))
+            .collect();
+        assert!(has_code(&py_diags, "PY0002"), "{py_diags:#?}");
+        let unknown_sigs: Vec<_> = py_diags.iter().filter(|d| d.code == "PY0007").collect();
+        assert_eq!(unknown_sigs.len(), 1, "{unknown_sigs:#?}");
+        assert!(unknown_sigs[0].message.contains("missing_sig"));
+    }
+
+    #[test]
+    fn python_completion_edge_cases_omit_used_params_skip_values_and_support_custom_dut_name() {
+        // Module keyword form completes module names.
+        let mod_kw = completions("import alchitry\n@alchitry.target(module='|')\n");
+        assert!(mod_kw.iter().any(|c| c.label == "top"));
+
+        // Already-specified `width` is omitted from subsequent keyword suggestions.
+        let after_used = completions("import alchitry\n@alchitry.target('top', width=8, |)\n");
+        assert!(!after_used.iter().any(|c| c.label == "width"));
+        assert!(after_used.iter().any(|c| c.label == "simulator"));
+
+        // After `=` (value position), neither parameter names nor `simulator` are suggested.
+        let after_eq = completions("import alchitry\n@alchitry.target('top', width=|)\n");
+        assert!(after_eq.is_empty(), "{after_eq:?}");
+
+        // Custom DUT parameter name still gets DUT completions.
+        let custom_dut = completions(
+            "import alchitry\nimport cocotb\n@cocotb.test()\n@alchitry.target('top')\nasync def test_it(my_dut):\n    my_dut.|\n",
+        );
+        assert!(custom_dut.iter().any(|c| c.label == "internal"));
+    }
 }

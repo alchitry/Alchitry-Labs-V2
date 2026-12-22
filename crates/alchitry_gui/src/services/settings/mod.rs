@@ -28,9 +28,11 @@ mod tests {
     };
 
     #[test]
-    fn settings_store_round_trips_and_validates_paths() {
-        let root =
-            std::env::temp_dir().join(format!("alchitry-gui-settings-{}", std::process::id()));
+    fn settings_store_round_trips_all_fields_and_builds_config() {
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-gui-settings-roundtrip-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&root);
         let vivado_dir = root.join("Vivado");
         let vivado_exe = vivado_dir.join("bin").join(if cfg!(windows) {
@@ -129,13 +131,22 @@ mod tests {
         assert_eq!(build_config.ice40_backend, Ice40Backend::OpenSource);
         assert_eq!(build_config.artix7_backend, Artix7Backend::OpenSource);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_store_rejects_invalid_vivado_path() {
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-gui-settings-invalid-vivado-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut store = SettingsStore::in_memory(ToolSettings::default());
         let invalid = ToolSettings {
             vivado_path: Some(root.join("does-not-exist")),
             ..Default::default()
         };
         assert!(store.update(invalid).is_err());
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

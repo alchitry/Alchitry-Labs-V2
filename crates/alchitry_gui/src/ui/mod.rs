@@ -36,8 +36,6 @@ pub(crate) use dock_skin::{AlchitryDockRenderer, TabHoverHandler, sash_handle_ap
 pub(crate) use drag_reorder::{
     ActiveReorderDrag, BoundsObserver, DragSessionListener, ReorderBoundsRegistry,
 };
-#[cfg(test)]
-pub(crate) use editor::band_side_strips;
 pub(crate) use editor::{
     EditorChrome, EditorSearchBar, MarkdownHoverPopover, Minimap, MinimapState,
     horizontal_only_scrollbar_renderer,

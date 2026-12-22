@@ -70,8 +70,12 @@ pub fn require(simulator: Simulator, toolchain: &Toolchain, cocotb: bool) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_simulator, resolve_simulator};
-    use crate::Simulator;
+    use std::path::PathBuf;
+
+    use alchitry_toolchain::{CxxStatus, Platform, Profile};
+
+    use super::{parse_simulator, require, resolve_simulator};
+    use crate::{Simulator, test_toolchain};
 
     #[test]
     fn simulator_resolution_respects_priority() {
@@ -100,7 +104,60 @@ mod tests {
     #[test]
     fn parse_simulator_validates_names() {
         assert_eq!(parse_simulator("icarus"), Ok(Simulator::Icarus));
+        assert_eq!(parse_simulator("iverilog"), Ok(Simulator::Icarus));
+        assert_eq!(parse_simulator("  IVeriLog "), Ok(Simulator::Icarus));
         assert_eq!(parse_simulator("Verilator"), Ok(Simulator::Verilator));
+        assert_eq!(parse_simulator("\tverilator\n"), Ok(Simulator::Verilator));
         assert!(parse_simulator("modelsim").is_err());
+        assert!(parse_simulator("").is_err());
+    }
+
+    #[test]
+    fn require_rejects_verilator_cocotb_on_windows() {
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Sim];
+        tc.platform.platform = Platform::WindowsX64;
+        tc.cxx = CxxStatus::Available {
+            cxx: PathBuf::from("g++"),
+            make: PathBuf::from("make"),
+            version: "g++ 14".to_owned(),
+        };
+
+        let err = require(Simulator::Verilator, &tc, true).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("windows"),
+            "unexpected error: {err}"
+        );
+
+        // Non-cocotb Verilator (SV benches / interactive harness) is allowed on Windows when CXX exists.
+        assert!(require(Simulator::Verilator, &tc, false).is_ok());
+    }
+
+    #[test]
+    fn require_checks_sim_profile_and_cxx_availability() {
+        let mut tc = test_toolchain();
+        tc.platform.platform = Platform::LinuxX64;
+        tc.installed.profiles = vec![Profile::Ice40];
+        let missing_sim = require(Simulator::Icarus, &tc, true).unwrap_err();
+        assert!(missing_sim.contains("sim"));
+
+        tc.installed.profiles = vec![Profile::Sim];
+        tc.cxx = CxxStatus::Missing {
+            reason: "no compiler".to_owned(),
+        };
+        // Icarus does not require a C++ compiler.
+        assert!(require(Simulator::Icarus, &tc, true).is_ok());
+        assert!(require(Simulator::Icarus, &tc, false).is_ok());
+
+        // Verilator requires a C++ compiler for both cocotb and SV benches.
+        let no_cxx = require(Simulator::Verilator, &tc, false).unwrap_err();
+        assert!(no_cxx.contains("ALCHITRY_CXX"), "{no_cxx}");
+
+        tc.cxx = CxxStatus::Available {
+            cxx: PathBuf::from("g++"),
+            make: PathBuf::from("make"),
+            version: "g++ 14".to_owned(),
+        };
+        assert!(require(Simulator::Verilator, &tc, true).is_ok());
     }
 }

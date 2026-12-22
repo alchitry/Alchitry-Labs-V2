@@ -394,17 +394,18 @@ fn dependency_names(bytes: &[u8], format: crate::BinaryFormat) -> Vec<String> {
 }
 
 fn is_system_library(name: &str, platform: Platform) -> bool {
-    let name = Path::new(name)
+    let full = name.to_ascii_lowercase();
+    let basename = Path::new(name)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(name)
         .to_ascii_lowercase();
     match platform {
         Platform::WindowsX64 => {
-            name.starts_with("api-ms-win-")
-                || name.starts_with("ext-ms-win-")
+            basename.starts_with("api-ms-win-")
+                || basename.starts_with("ext-ms-win-")
                 || matches!(
-                    name.as_str(),
+                    basename.as_str(),
                     "kernel32.dll"
                         | "user32.dll"
                         | "advapi32.dll"
@@ -423,7 +424,7 @@ fn is_system_library(name: &str, platform: Platform) -> bool {
                 )
         }
         Platform::LinuxX64 | Platform::LinuxArm64 => {
-            name.starts_with("ld-linux")
+            basename.starts_with("ld-linux")
                 || [
                     "libc.so",
                     "libm.so",
@@ -434,12 +435,12 @@ fn is_system_library(name: &str, platform: Platform) -> bool {
                     "libutil.so",
                 ]
                 .iter()
-                .any(|prefix| name.starts_with(prefix))
+                .any(|prefix| basename.starts_with(prefix))
         }
         Platform::DarwinArm64 => {
-            name.starts_with("/usr/lib/")
-                || name.starts_with("/system/library/")
-                || name.starts_with("libsystem")
+            full.starts_with("/usr/lib/")
+                || full.starts_with("/system/library/")
+                || basename.starts_with("libsystem")
         }
     }
 }
@@ -467,13 +468,44 @@ fn remove_empty_dirs(root: &Path) -> Result<(), ToolchainError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{build_globs, dependency_names, is_pruned_python, is_system_library};
-    use crate::{
-        BinaryFormat, Platform, Profile,
-        platform::{PythonSource, platform_spec},
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
     };
+
+    use super::{
+        build_globs, check_size, dependency_names, is_allowed_python_path, is_pruned_python,
+        is_system_library, resolve_macho_dependency, trim_tree,
+    };
+    use crate::{
+        BinaryFormat, Platform, Profile, ToolchainError,
+        platform::{PythonSource, platform_spec, profile_specs},
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("alchitry-trim-{label}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn windows_system_imports_are_not_treated_as_missing() {
@@ -485,6 +517,30 @@ mod tests {
         assert!(!is_system_library(
             "libcocotbvpi_icarus.dll",
             Platform::WindowsX64
+        ));
+    }
+
+    #[test]
+    fn darwin_system_libraries_recognize_system_paths_and_libsystem() {
+        assert!(is_system_library(
+            "/usr/lib/libz.1.dylib",
+            Platform::DarwinArm64
+        ));
+        assert!(is_system_library(
+            "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+            Platform::DarwinArm64
+        ));
+        assert!(is_system_library(
+            "libSystem.B.dylib",
+            Platform::DarwinArm64
+        ));
+        assert!(!is_system_library(
+            "@rpath/libpython3.11.dylib",
+            Platform::DarwinArm64
+        ));
+        assert!(!is_system_library(
+            "/opt/homebrew/lib/libfoo.dylib",
+            Platform::DarwinArm64
         ));
     }
 
@@ -509,6 +565,65 @@ mod tests {
     }
 
     #[test]
+    fn is_pruned_python_drops_unneeded_stdlib_dirs_on_oss_cad_platforms() {
+        let spec = platform_spec(Platform::LinuxX64).unwrap();
+        assert!(is_pruned_python(
+            Path::new("lib/python3.11/test/test_os.py"),
+            &spec
+        ));
+        assert!(is_pruned_python(
+            Path::new("lib/python3.11/tkinter/__init__.py"),
+            &spec
+        ));
+        assert!(is_pruned_python(
+            Path::new("lib/python3.11/idlelib/idle.py"),
+            &spec
+        ));
+        assert!(is_pruned_python(
+            Path::new("lib/python3.11/ensurepip/__init__.py"),
+            &spec
+        ));
+        assert!(is_pruned_python(
+            Path::new("lib/python3.11/lib2to3/refactor.py"),
+            &spec
+        ));
+        assert!(!is_pruned_python(Path::new("libexec/python3.11"), &spec));
+        assert!(!is_pruned_python(
+            Path::new("lib/python3.11/site-packages/cocotb/__init__.py"),
+            &spec
+        ));
+    }
+
+    #[test]
+    fn is_allowed_python_path_filters_site_packages_by_platform_and_allowlist() {
+        let linux = platform_spec(Platform::LinuxX64).unwrap();
+        let windows = platform_spec(Platform::WindowsX64).unwrap();
+
+        assert!(is_allowed_python_path("bin/yosys", &linux));
+        assert!(is_allowed_python_path("bin/yosys.exe", &windows));
+        assert!(is_allowed_python_path(
+            "lib/python3.11/site-packages/cocotb/__init__.py",
+            &linux
+        ));
+        assert!(is_allowed_python_path(
+            "lib/python3.11/site-packages/pytest-8.0.0.dist-info/METADATA",
+            &linux
+        ));
+        assert!(is_allowed_python_path(
+            "lib/python3.11/site-packages/find_libpython.py",
+            &linux
+        ));
+        assert!(!is_allowed_python_path(
+            "lib/python3.11/site-packages/pip/__init__.py",
+            &linux
+        ));
+        assert!(!is_allowed_python_path(
+            "lib/python3.11/site-packages/cocotb/__init__.py",
+            &windows
+        ));
+    }
+
+    #[test]
     fn elf_runtime_libraries_are_classified_as_system_libraries() {
         assert!(is_system_library("libc.so.6", Platform::LinuxX64));
         assert!(!is_system_library("libpython3.11.so", Platform::LinuxX64));
@@ -517,7 +632,7 @@ mod tests {
 
     #[test]
     fn sim_keep_list_includes_verilator_build_files_and_elf_loader() {
-        let sim = crate::platform::profile_specs()
+        let sim = profile_specs()
             .unwrap()
             .into_iter()
             .filter(|spec| spec.profile == Profile::Sim)
@@ -532,7 +647,7 @@ mod tests {
     #[test]
     fn yosys_keep_lists_include_lib_yosys_abc() {
         for profile in [Profile::Ice40, Profile::Artix7] {
-            let specs = crate::platform::profile_specs()
+            let specs = profile_specs()
                 .unwrap()
                 .into_iter()
                 .filter(|spec| spec.profile == profile)
@@ -547,24 +662,137 @@ mod tests {
 
     #[test]
     fn macho_rpath_resolves_bundled_frameworks() {
-        let root =
-            std::env::temp_dir().join(format!("alchitry-trim-macho-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let temp = TempDir::new("macho-rpath");
+        let root = temp.path();
         let fw_binary =
             root.join("Frameworks/QtOpenGLWidgets.framework/Versions/A/QtOpenGLWidgets");
-        std::fs::create_dir_all(fw_binary.parent().unwrap()).unwrap();
-        std::fs::write(&fw_binary, b"macho").unwrap();
+        fs::create_dir_all(fw_binary.parent().unwrap()).unwrap();
+        fs::write(&fw_binary, b"macho").unwrap();
         let loader = root.join("libexec/nextpnr-ice40");
-        std::fs::create_dir_all(loader.parent().unwrap()).unwrap();
-        std::fs::write(&loader, b"macho").unwrap();
+        fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        fs::write(&loader, b"macho").unwrap();
 
-        let resolved = super::resolve_macho_dependency(
-            &root,
+        let resolved = resolve_macho_dependency(
+            root,
             &loader,
             "@rpath/QtOpenGLWidgets.framework/Versions/A/QtOpenGLWidgets",
         );
         assert_eq!(resolved.as_deref(), Some(fw_binary.as_path()));
+    }
 
-        let _ = std::fs::remove_dir_all(&root);
+    #[test]
+    fn macho_loader_and_executable_paths_resolve_inside_root_and_reject_traversal() {
+        let temp = TempDir::new("macho-loader");
+        let root = temp.path().join("tree");
+        let sibling = root.join("lib/libhelper.dylib");
+        let loader = root.join("lib/libmain.dylib");
+        let exec_dep = root.join("libexec/helper.dylib");
+        let outside = temp.path().join("outside.dylib");
+        for path in [&sibling, &loader, &exec_dep, &outside] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"macho").unwrap();
+        }
+
+        assert_eq!(
+            resolve_macho_dependency(&root, &loader, "@loader_path/libhelper.dylib").as_deref(),
+            Some(sibling.as_path())
+        );
+        assert_eq!(
+            resolve_macho_dependency(&root, &loader, "@executable_path/helper.dylib").as_deref(),
+            Some(exec_dep.as_path())
+        );
+        assert_eq!(
+            resolve_macho_dependency(&root, &loader, "@loader_path/../../outside.dylib"),
+            None
+        );
+        assert_eq!(
+            resolve_macho_dependency(&root, &loader, "/usr/lib/libz.1.dylib"),
+            None
+        );
+    }
+
+    #[test]
+    fn trim_tree_keeps_matching_files_prunes_debug_and_unused_codegens_and_removes_empty_dirs() {
+        let temp = TempDir::new("e2e");
+        let root = temp.path();
+        let write_file = |rel: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"data").unwrap();
+        };
+
+        write_file("libexec/iverilog");
+        write_file("libexec/verilator_bin_dbg");
+        write_file("lib/ivl/vvp.tgt");
+        write_file("lib/ivl/vhdl.tgt");
+        write_file("lib/ivl/pcb.tgt");
+        write_file("lib/ivl/vlog95.tgt");
+        write_file("share/unused/garbage.txt");
+        write_file("lib/python3.11/test/test_drop.py");
+
+        #[cfg(unix)]
+        {
+            let target = root.join("lib/ivl/real_target");
+            fs::write(&target, b"real").unwrap();
+            std::os::unix::fs::symlink(&target, root.join("libexec/vvp")).unwrap();
+        }
+
+        let spec = platform_spec(Platform::LinuxX64).unwrap();
+        trim_tree(root, &[Profile::Sim], &spec).unwrap();
+
+        assert!(root.join("libexec/iverilog").is_file());
+        assert!(root.join("lib/ivl/vvp.tgt").is_file());
+        assert!(!root.join("libexec/verilator_bin_dbg").exists());
+        assert!(!root.join("lib/ivl/vhdl.tgt").exists());
+        assert!(!root.join("lib/ivl/pcb.tgt").exists());
+        assert!(!root.join("lib/ivl/vlog95.tgt").exists());
+        assert!(!root.join("share/unused").exists());
+        assert!(!root.join("lib/python3.11/test").exists());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(root.join("libexec/vvp")).is_ok());
+            assert!(root.join("lib/ivl/real_target").is_file());
+        }
+    }
+
+    #[test]
+    fn check_size_enforces_single_and_combined_profile_budgets() {
+        let temp = TempDir::new("budget");
+        let spec = platform_spec(Platform::LinuxX64).unwrap();
+        let specs = profile_specs().unwrap();
+        let sim_budget = specs
+            .iter()
+            .find(|s| s.profile == Profile::Sim)
+            .unwrap()
+            .budget_bytes[spec.platform.key()];
+        let ice40_budget = specs
+            .iter()
+            .find(|s| s.profile == Profile::Ice40)
+            .unwrap()
+            .budget_bytes[spec.platform.key()];
+
+        assert!(check_size(temp.path(), &[Profile::Sim], &spec, sim_budget).is_ok());
+        assert!(matches!(
+            check_size(temp.path(), &[Profile::Sim], &spec, sim_budget + 1),
+            Err(ToolchainError::InvalidConfig(_))
+        ));
+        assert!(
+            check_size(
+                temp.path(),
+                &[Profile::Sim, Profile::Ice40],
+                &spec,
+                sim_budget + ice40_budget
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_size(
+                temp.path(),
+                &[Profile::Sim, Profile::Ice40],
+                &spec,
+                sim_budget + ice40_budget + 1
+            ),
+            Err(ToolchainError::InvalidConfig(_))
+        ));
     }
 }

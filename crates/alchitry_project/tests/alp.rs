@@ -10,12 +10,17 @@ fn clean_project_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/clean/clean.alp")
 }
 
-#[test]
-fn v2_project_loads_disk_component_constraint_and_ip_files() {
+fn load_clean_project() -> (Workspace, alchitry_project::ProjectInfo, PathBuf) {
     let path = clean_project_path();
     let text = std::fs::read_to_string(&path).unwrap();
     let mut workspace = Workspace::new();
     let info = workspace.load_project(path.clone(), text, &ComponentLibrary::default());
+    (workspace, info, path)
+}
+
+#[test]
+fn v2_project_loads_metadata_files_and_ip_core_details() {
+    let (mut workspace, info, path) = load_clean_project();
 
     assert_eq!(info.name, "Clean Project");
     assert_eq!(info.board, Some(Board::Au));
@@ -39,7 +44,7 @@ fn v2_project_loads_disk_component_constraint_and_ip_files() {
         info.ip_cores[0]
             .sim_sources
             .iter()
-            .any(|source| { source.ends_with("clk_wiz_0_sim_netlist.v") })
+            .any(|source| source.ends_with("clk_wiz_0_sim_netlist.v"))
     );
     assert!(
         info.ip_cores[0]
@@ -53,17 +58,7 @@ fn v2_project_loads_disk_component_constraint_and_ip_files() {
     assert!(
         info.files
             .iter()
-            .any(|file| { file.path.ends_with("clk_wiz_0.luc") && file.role == FileRole::IpStub })
-    );
-    let build_inputs = workspace.build_inputs();
-    assert_eq!(build_inputs.board, Some(Board::Au));
-    assert_eq!(build_inputs.top.as_deref(), Some("alchitry_top"));
-    assert_eq!(build_inputs.ip_cores.len(), 1);
-    assert!(
-        build_inputs
-            .source_files
-            .iter()
-            .all(|file| file.role != FileRole::IpStub)
+            .any(|file| file.path.ends_with("clk_wiz_0.luc") && file.role == FileRole::IpStub)
     );
 
     let diagnostics = workspace.diagnostics();
@@ -78,7 +73,26 @@ fn v2_project_loads_disk_component_constraint_and_ip_files() {
             .iter()
             .all(|diagnostic| diagnostic.code != "C0501")
     );
+}
 
+#[test]
+fn build_inputs_excludes_ip_stubs_and_preserves_board_top_and_ip_cores() {
+    let (workspace, _, _) = load_clean_project();
+    let build_inputs = workspace.build_inputs();
+    assert_eq!(build_inputs.board, Some(Board::Au));
+    assert_eq!(build_inputs.top.as_deref(), Some("alchitry_top"));
+    assert_eq!(build_inputs.ip_cores.len(), 1);
+    assert!(
+        build_inputs
+            .source_files
+            .iter()
+            .all(|file| file.role != FileRole::IpStub)
+    );
+}
+
+#[test]
+fn changing_board_reports_ip_part_mismatch_on_xci_file() {
+    let (mut workspace, info, path) = load_clean_project();
     workspace.set_board(Some(Board::Cu));
     let mismatch = workspace
         .diagnostics()
@@ -251,6 +265,10 @@ fn project_components_can_be_resolved_from_user_directories() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let user_components = root.join("../alchitry_library/test_data/user_components");
     let library = ComponentLibrary::new([user_components.clone()]);
+    let dir = std::env::temp_dir().join(format!("alchitry-user-comp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("user_top.luc"), "module user_top () {}").unwrap();
     let text = r#"{
       "project": {
         "type": "V1.3",
@@ -258,12 +276,12 @@ fn project_components_can_be_resolved_from_user_directories() {
         "board": "Au",
         "top": "user_top",
         "sourceFiles": [
-          { "file": { "type": "StringFile", "path": "user_top.luc", "content": "module user_top () {}" } },
+          { "file": { "type": "DiskFile", "path": "user_top.luc" } },
           { "file": { "type": "Component", "path": "customComponent.luc" } }
         ]
       }
     }"#;
-    let path = root.join("test_data/projects/user_project.alp");
+    let path = dir.join("user_project.alp");
     let mut workspace = Workspace::new();
     let info = workspace.load_project(path, text, &library);
     assert_eq!(info.top.as_deref(), Some("user_top"));
@@ -274,6 +292,7 @@ fn project_components_can_be_resolved_from_user_directories() {
         "{info:#?}"
     );
     assert!(workspace.component_source("customComponent.luc").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -300,17 +319,23 @@ fn native_constraint_formats_join_the_diagnostic_stream_as_info() {
     assert!(workspace.format(file).unwrap_err().contains("no formatter"));
 }
 
-#[test]
-fn native_constraints_validate_board_family_and_pin_coverage() {
-    // Pure XDC on Xilinx (Au): no missing-port coverage errors.
-    let mut xilinx = Workspace::new();
-    xilinx
+fn native_constraint_workspace(board: Board) -> Workspace {
+    let mut workspace = Workspace::new();
+    workspace
         .upsert_file(
             "source/top.luc",
             "module top (input clk, output led) { always { led = clk } }\n",
             FileRole::Source,
         )
         .unwrap();
+    workspace.set_top(Some("top".to_owned()));
+    workspace.set_board(Some(board));
+    workspace
+}
+
+#[test]
+fn xilinx_board_accepts_xdc_and_rejects_pcf_and_sdc() {
+    let mut xilinx = native_constraint_workspace(Board::Au);
     let xdc = xilinx
         .upsert_file(
             "constraints/pins.xdc",
@@ -318,8 +343,6 @@ fn native_constraints_validate_board_family_and_pin_coverage() {
             FileRole::Source,
         )
         .unwrap();
-    xilinx.set_top(Some("top".to_owned()));
-    xilinx.set_board(Some(Board::Au));
     let diags = xilinx.diagnostics();
     assert!(
         diags.iter().all(|d| d.severity != Severity::Error),
@@ -327,7 +350,6 @@ fn native_constraints_validate_board_family_and_pin_coverage() {
     );
     assert!(diags.iter().any(|d| d.file == xdc && d.code == "C0999"));
 
-    // Adding PCF or SDC to a Xilinx project emits C0998 error.
     let bad_pcf = xilinx
         .upsert_file("constraints/wrong.pcf", "set_io clk P7\n", FileRole::Source)
         .unwrap();
@@ -349,16 +371,11 @@ fn native_constraints_validate_board_family_and_pin_coverage() {
             .iter()
             .any(|d| d.file == bad_sdc && d.code == "C0998" && d.severity == Severity::Error)
     );
+}
 
-    // Pure PCF + SDC on Lattice (Cu): no missing-port coverage errors.
-    let mut lattice = Workspace::new();
-    lattice
-        .upsert_file(
-            "source/top.luc",
-            "module top (input clk, output led) { always { led = clk } }\n",
-            FileRole::Source,
-        )
-        .unwrap();
+#[test]
+fn lattice_board_accepts_pcf_and_sdc_and_rejects_xdc() {
+    let mut lattice = native_constraint_workspace(Board::Cu);
     let pcf = lattice
         .upsert_file(
             "constraints/pins.pcf",
@@ -373,8 +390,6 @@ fn native_constraints_validate_board_family_and_pin_coverage() {
             FileRole::Source,
         )
         .unwrap();
-    lattice.set_top(Some("top".to_owned()));
-    lattice.set_board(Some(Board::Cu));
     let diags = lattice.diagnostics();
     assert!(
         diags.iter().all(|d| d.severity != Severity::Error),
@@ -383,17 +398,6 @@ fn native_constraints_validate_board_family_and_pin_coverage() {
     assert!(diags.iter().any(|d| d.file == pcf && d.code == "C0999"));
     assert!(diags.iter().any(|d| d.file == sdc && d.code == "C0999"));
 
-    // Removing PCF and leaving only SDC still checks pin coverage (SDC is timing-only).
-    lattice.remove_file("constraints/pins.pcf");
-    let diags = lattice.diagnostics();
-    assert!(
-        diags
-            .iter()
-            .any(|d| d.code == "C0501" && d.severity == Severity::Error),
-        "SDC alone should still require pin constraints: {diags:#?}"
-    );
-
-    // Adding XDC to a Lattice project emits C0998 error.
     let bad_xdc = lattice
         .upsert_file(
             "constraints/wrong.xdc",
@@ -410,11 +414,27 @@ fn native_constraints_validate_board_family_and_pin_coverage() {
 }
 
 #[test]
-fn acf_ports_join_lucid_symbols_for_rename_and_definition() {
-    let path = clean_project_path();
-    let text = std::fs::read_to_string(&path).unwrap();
-    let mut workspace = Workspace::new();
-    let info = workspace.load_project(path, text, &ComponentLibrary::default());
+fn sdc_alone_does_not_satisfy_pin_coverage() {
+    let mut lattice = native_constraint_workspace(Board::Cu);
+    lattice
+        .upsert_file(
+            "constraints/timing.sdc",
+            "create_clock -name clk -period 10 [get_ports clk]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let diags = lattice.diagnostics();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "C0501" && d.severity == Severity::Error),
+        "SDC alone should still require pin constraints: {diags:#?}"
+    );
+}
+
+#[test]
+fn acf_port_resolves_to_lucid_definition_and_references() {
+    let (mut workspace, info, _) = load_clean_project();
     let acf = workspace
         .files()
         .find(|file| file.language == Language::Acf)
@@ -428,17 +448,18 @@ fn acf_ports_join_lucid_symbols_for_rename_and_definition() {
     assert_eq!(definition.file, info.top_file.unwrap());
     let references = workspace.references(acf, offset);
     assert_eq!(references.len(), 3);
-    assert!(
-        references
-            .iter()
-            .any(|reference| reference.language == Language::Acf)
-    );
-    assert!(
-        references
-            .iter()
-            .any(|reference| reference.language == Language::Lucid)
-    );
+    assert!(references.iter().any(|r| r.language == Language::Acf));
+    assert!(references.iter().any(|r| r.language == Language::Lucid));
+}
 
+#[test]
+fn acf_board_pin_is_not_a_definition_or_rename_target() {
+    let (mut workspace, _, _) = load_clean_project();
+    let acf = workspace
+        .files()
+        .find(|file| file.language == Language::Acf)
+        .unwrap()
+        .id;
     let pin_offset = workspace
         .file(acf)
         .unwrap()
@@ -447,9 +468,10 @@ fn acf_ports_join_lucid_symbols_for_rename_and_definition() {
         .unwrap()
         + "pin clk ".len()
         + 1;
-    let pin_definition = workspace.definition(acf, TextSize::from(pin_offset as u32));
     assert!(
-        pin_definition.is_none(),
+        workspace
+            .definition(acf, TextSize::from(pin_offset as u32))
+            .is_none(),
         "ACF pin name must not resolve to a definition"
     );
     assert!(
@@ -457,6 +479,18 @@ fn acf_ports_join_lucid_symbols_for_rename_and_definition() {
             .rename(acf, TextSize::from(pin_offset as u32), "A3")
             .is_err()
     );
+}
+
+#[test]
+fn acf_port_rename_updates_both_acf_and_lucid_files() {
+    let (mut workspace, info, _) = load_clean_project();
+    let acf = workspace
+        .files()
+        .find(|file| file.language == Language::Acf)
+        .unwrap()
+        .id;
+    let port_offset = workspace.file(acf).unwrap().text.find("clk").unwrap();
+    let offset = TextSize::from((port_offset + 1) as u32);
 
     let edits = workspace.rename(acf, offset, "clock").unwrap();
     assert_eq!(edits.len(), 3);
@@ -466,6 +500,16 @@ fn acf_ports_join_lucid_symbols_for_rename_and_definition() {
             .iter()
             .any(|(file, _, _)| *file == info.top_file.unwrap())
     );
+}
+
+#[test]
+fn workspace_formats_acf_file() {
+    let (workspace, _, _) = load_clean_project();
+    let acf = workspace
+        .files()
+        .find(|file| file.language == Language::Acf)
+        .unwrap()
+        .id;
     assert!(workspace.format(acf).unwrap().contains("pin clk A2"));
 }
 
@@ -552,7 +596,7 @@ fn project_load_diagnostics_locate_json_board_file_and_top_errors() {
 }
 
 #[test]
-fn bare_project_data_and_systemverilog_top_files_are_supported() {
+fn systemverilog_top_file_is_supported() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/sv_top");
     let project_path = root.join("sv_top.alp");
     let text = std::fs::read_to_string(&project_path).unwrap();
@@ -570,26 +614,34 @@ fn bare_project_data_and_systemverilog_top_files_are_supported() {
             .iter()
             .all(|diagnostic| diagnostic.code != "P0008")
     );
+}
 
+#[test]
+fn bare_project_data_without_envelope_is_supported() {
+    let dir = std::env::temp_dir().join(format!("alchitry-bare-alp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("bare_top.luc"), "module bare_top () {}").unwrap();
     let bare = r#"{
       "type": "V1.3",
       "projectName": "Bare ProjectData",
       "board": "Cu",
       "top": "bare_top",
       "sourceFiles": [{
-        "file": { "type": "StringFile", "path": "bare_top.luc", "content": "module bare_top () {}" }
+        "file": { "type": "DiskFile", "path": "bare_top.luc" }
       }]
     }"#;
-    let path = root.join("bare.alp");
-    let info = workspace.load_project(path, bare, &ComponentLibrary::default());
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(dir.join("bare.alp"), bare, &ComponentLibrary::default());
     assert_eq!(info.name, "Bare ProjectData");
     assert_eq!(info.board, Some(Board::Cu));
     assert_eq!(info.top.as_deref(), Some("bare_top"));
     assert!(
         workspace
             .files()
-            .any(|file| file.path.to_string_lossy().starts_with("alchitry-string:/"))
+            .any(|file| file.path.ends_with("bare_top.luc"))
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -609,18 +661,35 @@ fn malformed_project_json_reports_a_positioned_diagnostic() {
     assert_eq!(workspace.file(diagnostic.file).unwrap().path, path);
     assert_eq!(diagnostic.range.start(), TextSize::from(17));
     assert!(diagnostic.range.is_empty());
+
+    // Mid-file syntax error points to the offending byte offset rather than EOF.
+    let mid = "{\n  \"project\": {\n    bad_token\n  }\n}";
+    workspace.load_project(path.clone(), mid, &ComponentLibrary::default());
+    let mid_diag = workspace
+        .diagnostics()
+        .into_iter()
+        .find(|d| d.code == "P0001")
+        .unwrap();
+    let expected_offset = mid.find("bad_token").unwrap() as u32;
+    assert_eq!(mid_diag.range.start(), TextSize::from(expected_offset));
+    assert!(mid_diag.range.is_empty());
 }
 
 #[test]
-fn multiple_top_files_and_top_files_without_modules_are_reported() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/multiple.alp");
+fn multiple_top_files_report_p0007_with_first_top_label() {
+    let dir = std::env::temp_dir().join(format!("alchitry-multi-top-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("first.luc"), "module first () {}").unwrap();
+    std::fs::write(dir.join("second.luc"), "module second () {}").unwrap();
+    let path = dir.join("multiple.alp");
     let text = r#"{
       "type": "V1.3",
       "projectName": "Multiple Tops",
       "board": "Au",
       "sourceFiles": [
-        { "file": { "type": "StringFile", "path": "first.luc", "content": "module first () {}" }, "top": true },
-        { "file": { "type": "StringFile", "path": "second.luc", "content": "module second () {}" }, "top": true }
+        { "file": { "type": "DiskFile", "path": "first.luc" }, "top": true },
+        { "file": { "type": "DiskFile", "path": "second.luc" }, "top": true }
       ]
     }"#;
     let mut workspace = Workspace::new();
@@ -631,7 +700,11 @@ fn multiple_top_files_and_top_files_without_modules_are_reported() {
         .find(|diagnostic| diagnostic.code == "P0007")
         .unwrap();
     assert_eq!(multiple.labels.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+#[test]
+fn top_file_without_module_reports_p0008() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/no_module.alp");
     let text = r#"{
       "project": {
@@ -656,7 +729,17 @@ fn multiple_top_files_and_top_files_without_modules_are_reported() {
 
 #[test]
 fn alp_test_files_are_tracked_and_excluded_from_build_inputs() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data/projects/python_tests.alp");
+    let dir = std::env::temp_dir().join(format!("alchitry-test-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("top.luc"), "module top (input led) {}").unwrap();
+    std::fs::write(dir.join("tests/test_top.py"), "import alchitry\n").unwrap();
+    std::fs::write(
+        dir.join("tests/top_tb.sv"),
+        "module top_tb; initial $finish; endmodule",
+    )
+    .unwrap();
+    let path = dir.join("python_tests.alp");
     let text = r#"{
       "project": {
         "type": "V1.3",
@@ -664,11 +747,11 @@ fn alp_test_files_are_tracked_and_excluded_from_build_inputs() {
         "board": "Au",
         "top": "top",
         "sourceFiles": [{
-          "file": { "type": "StringFile", "path": "top.luc", "content": "module top (input led) {}" }
+          "file": { "type": "DiskFile", "path": "top.luc" }
         }],
         "testFiles": [
-          { "file": { "type": "StringFile", "path": "tests/test_top.py", "content": "import alchitry\\n" } },
-          { "file": { "type": "StringFile", "path": "tests/top_tb.sv", "content": "module top_tb; initial $finish; endmodule" } }
+          { "file": { "type": "DiskFile", "path": "tests/test_top.py" } },
+          { "file": { "type": "DiskFile", "path": "tests/top_tb.sv" } }
         ]
       }
     }"#;
@@ -700,18 +783,17 @@ fn alp_test_files_are_tracked_and_excluded_from_build_inputs() {
             .all(|diagnostic| diagnostic.severity != Severity::Error),
         "{diagnostics:#?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn bitstream_xdc_is_saved_only_when_deviating_from_defaults_and_bumps_version_to_v1_4() {
-    use alchitry_project::{default_board_bitstream_xdc, set_project_bitstream_xdc};
-
+fn create_temp_bitstream_project(tag: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
-        "alchitry-bitstream-alp-test-{}",
+        "alchitry-bitstream-alp-{tag}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("top.luc"), "module top () {}\n").unwrap();
     let alp_path = dir.join("bitstream.alp");
     std::fs::write(
         &alp_path,
@@ -722,21 +804,33 @@ fn bitstream_xdc_is_saved_only_when_deviating_from_defaults_and_bumps_version_to
     "projectName": "Bitstream Test",
     "board": "Alchitry Au",
     "sourceFiles": [
-      { "file": { "type": "StringFile", "path": "top.luc", "content": "module top () {}\n" }, "top": true }
+      { "file": { "type": "DiskFile", "path": "top.luc" }, "top": true }
     ]
   }
 }"#,
     )
     .unwrap();
+    (dir, alp_path)
+}
 
-    // Saving defaults keeps V1.3 and omits bitstreamXdc.
+#[test]
+fn bitstream_xdc_matching_defaults_is_omitted_and_keeps_v1_3() {
+    use alchitry_project::{default_board_bitstream_xdc, set_project_bitstream_xdc};
+
+    let (dir, alp_path) = create_temp_bitstream_project("defaults");
     let defaults = default_board_bitstream_xdc(Board::Au);
     set_project_bitstream_xdc(&alp_path, Board::Au, &defaults).unwrap();
     let saved_default = std::fs::read_to_string(&alp_path).unwrap();
     assert!(!saved_default.contains("bitstreamXdc"), "{saved_default}");
     assert!(saved_default.contains("\"V1.3\""), "{saved_default}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    // Saving custom XDC writes bitstreamXdc and bumps to V1.4.
+#[test]
+fn custom_bitstream_xdc_bumps_version_to_v1_4_and_reloads_cleanly() {
+    use alchitry_project::set_project_bitstream_xdc;
+
+    let (dir, alp_path) = create_temp_bitstream_project("custom");
     let custom = "set_property BITSTREAM.GENERAL.COMPRESS FALSE [current_design]\n";
     set_project_bitstream_xdc(&alp_path, Board::Au, custom).unwrap();
     let saved_custom = std::fs::read_to_string(&alp_path).unwrap();
@@ -747,7 +841,6 @@ fn bitstream_xdc_is_saved_only_when_deviating_from_defaults_and_bumps_version_to
         "{saved_custom}"
     );
 
-    // Loading V1.4 restores the custom XDC with zero project errors.
     let mut workspace = Workspace::new();
     let info = workspace.load_project(&alp_path, &saved_custom, &ComponentLibrary::default());
     assert_eq!(info.bitstream_xdc.as_deref(), Some(custom));
@@ -759,18 +852,186 @@ fn bitstream_xdc_is_saved_only_when_deviating_from_defaults_and_bumps_version_to
             .all(|diagnostic| diagnostic.severity != Severity::Error),
         "{diagnostics:#?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-    // Clearing to empty string is also persisted so users can remove all injected constraints.
+#[test]
+fn empty_bitstream_xdc_persists_and_resetting_to_defaults_removes_it() {
+    use alchitry_project::{default_board_bitstream_xdc, set_project_bitstream_xdc};
+
+    let (dir, alp_path) = create_temp_bitstream_project("reset");
     set_project_bitstream_xdc(&alp_path, Board::Au, "").unwrap();
     let saved_empty = std::fs::read_to_string(&alp_path).unwrap();
-    assert!(saved_empty.contains("\"bitstreamXdc\": \"\""), "{saved_empty}");
+    assert!(
+        saved_empty.contains("\"bitstreamXdc\": \"\""),
+        "{saved_empty}"
+    );
 
-    // Resetting back to defaults removes bitstreamXdc.
+    let defaults = default_board_bitstream_xdc(Board::Au);
     set_project_bitstream_xdc(&alp_path, Board::Au, &defaults).unwrap();
     let saved_reset = std::fs::read_to_string(&alp_path).unwrap();
     assert!(!saved_reset.contains("bitstreamXdc"), "{saved_reset}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_load_reports_p0002_p0003_p0005_p0009_and_p0013_diagnostics() {
+    let dir = std::env::temp_dir().join(format!("alchitry-alp-diags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("ip")).unwrap();
+    std::fs::write(dir.join("ip/bad.xci"), "not valid xci content").unwrap();
+    std::fs::write(dir.join("ip/bad_stub.luc"), "module bad () {}\n").unwrap();
+    let alp = dir.join("errors.alp");
+    let lib = ComponentLibrary::default();
+
+    // P0002: non-object root
+    let mut ws = Workspace::new();
+    ws.load_project(&alp, "[]", &lib);
+    assert!(ws.diagnostics().iter().any(|d| d.code == "P0002"));
+
+    // P0003 (unsupported version), P0009 (unknown explicit top), P0002 (missing DiskFile path,
+    // unsupported file type), P0005 (missing component + missing XCI), P0013 (invalid XCI).
+    let text = r#"{
+      "project": {
+        "type": "V9.9",
+        "projectName": "Bad Project",
+        "board": "Au",
+        "top": "nonexistent_top",
+        "sourceFiles": [
+          { "file": { "type": "DiskFile" } },
+          { "file": { "type": "MysteryType", "path": "foo.luc" } },
+          { "file": { "type": "Component", "path": "NoSuch/component.luc" } }
+        ],
+        "ipCores": [
+          {
+            "name": "bad_xci_core",
+            "stub": { "type": "DiskFile", "path": "ip/bad_stub.luc" },
+            "files": [{ "path": "ip/bad.xci" }]
+          },
+          {
+            "name": "missing_xci_core",
+            "stub": { "type": "DiskFile", "path": "ip/bad_stub.luc" },
+            "files": [{ "path": "ip/does_not_exist.xci" }]
+          }
+        ]
+      }
+    }"#;
+    ws.load_project(&alp, text, &lib);
+    let diags = ws.diagnostics();
+    for code in ["P0002", "P0003", "P0005", "P0009", "P0013"] {
+        assert!(
+            diags.iter().any(|d| d.code == code),
+            "expected diagnostic {code} in {diags:#?}"
+        );
+    }
+    let missing_component = diags
+        .iter()
+        .any(|d| d.code == "P0005" && d.message.contains("Component"));
+    let missing_xci = diags
+        .iter()
+        .any(|d| d.code == "P0005" && d.message.contains("XCI"));
+    assert!(missing_component, "{diags:#?}");
+    assert!(missing_xci, "{diags:#?}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bare_string_refs_and_project_file_pruning_work() {
+    let dir = std::env::temp_dir().join(format!("alchitry-bare-refs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    std::fs::write(dir.join("source/top.luc"), "module top () {}\n").unwrap();
+    std::fs::write(dir.join("source/extra.luc"), "module extra () {}\n").unwrap();
+    let alp = dir.join("alt_refs.alp");
+    let lib = ComponentLibrary::default();
+    let text = r#"{
+      "project": {
+        "type": "V1.3",
+        "projectName": "Alt Refs",
+        "board": "Au",
+        "sourceFiles": [
+          "source/top.luc",
+          { "file": { "type": "DiskFile", "path": "source/extra.luc" } }
+        ],
+        "top": "top"
+      }
+    }"#;
+    let mut workspace = Workspace::new();
+    let first = workspace.load_project(&alp, text, &lib);
+    assert_eq!(first.files.len(), 2, "{first:#?}");
+    assert!(
+        workspace
+            .files()
+            .any(|f| f.path.ends_with("source/extra.luc"))
+    );
+
+    // Reloading without extra.luc prunes it while preserving primitive stubs.
+    let smaller = r#"{
+      "project": {
+        "type": "V1.3",
+        "projectName": "Alt Refs",
+        "board": "Au",
+        "sourceFiles": ["source/top.luc"],
+        "top": "top"
+      }
+    }"#;
+    workspace.load_project(&alp, smaller, &lib);
+    assert!(
+        !workspace
+            .files()
+            .any(|f| f.path.ends_with("source/extra.luc"))
+    );
+    assert!(workspace.files().any(|f| f.role == FileRole::Primitive));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn constraint_set_top_ports_mig_present_and_cache_invalidation_work() {
+    use alchitry_constraints::{PortDirection, PortType};
+
+    let mut workspace = Workspace::new();
+    workspace.set_board(Some(Board::Au));
+    workspace
+        .upsert_file(
+            "source/top.luc",
+            "global G { struct pair { a, b[2] } }\n\
+             module mig_7series_0 () {}\n\
+             module top (input clk, input pkt<G.pair>, input bus[2][3], inout sda) {}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    workspace
+        .upsert_file(
+            "constraints/pins.acf",
+            "pin clk A2 STANDARD(LVCMOS33)\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    workspace.set_top(Some("top".to_owned()));
+
+    let set = workspace.constraint_set();
+    assert!(!set.pins.is_empty());
+
+    let top_ports = workspace.top_ports().expect("top ports");
+    let pkt = top_ports.ports.iter().find(|p| p.name == "pkt").unwrap();
+    assert!(matches!(pkt.width, PortType::Struct(_)));
+    let bus = top_ports.ports.iter().find(|p| p.name == "bus").unwrap();
+    assert!(matches!(bus.width, PortType::Array(2, _)));
+    let sda = top_ports.ports.iter().find(|p| p.name == "sda").unwrap();
+    assert_eq!(sda.direction, PortDirection::InOut);
+
+    // Editing ACF invalidates the constraint cache and updates constraint_set().
+    let initial_pins = set.pins.len();
+    workspace
+        .upsert_file(
+            "constraints/pins.acf",
+            "pin clk A2 STANDARD(LVCMOS33)\npin sda A3 STANDARD(LVCMOS33)\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let updated_set = workspace.constraint_set();
+    assert!(updated_set.pins.len() > initial_pins);
 }
 
 #[test]

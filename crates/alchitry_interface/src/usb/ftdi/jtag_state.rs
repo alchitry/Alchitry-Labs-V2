@@ -208,3 +208,57 @@ impl JtagState {
         unreachable!("JTAG state graph is strongly connected")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{JtagState, Transitions};
+
+    #[test]
+    fn transitions_bit_string_formats_msb_first() {
+        let empty = Transitions {
+            current_state: JtagState::RunTestIdle,
+            tms: 0,
+            moves: 0,
+        };
+        assert_eq!(empty.bit_string(), "");
+
+        let trans = Transitions {
+            current_state: JtagState::ShiftDr,
+            tms: 0b001,
+            moves: 3,
+        };
+        assert_eq!(trans.bit_string(), "001");
+
+        let five_ones = Transitions {
+            current_state: JtagState::TestLogicReset,
+            tms: 0b11111,
+            moves: 5,
+        };
+        assert_eq!(five_ones.bit_string(), "11111");
+    }
+
+    #[test]
+    fn jtag_state_names_match_standard_tap_names() {
+        let expected = [
+            (JtagState::TestLogicReset, "TEST_LOGIC_RESET"),
+            (JtagState::RunTestIdle, "RUN_TEST_IDLE"),
+            (JtagState::SelectDrScan, "SELECT_DR_SCAN"),
+            (JtagState::CaptureDr, "CAPTURE_DR"),
+            (JtagState::ShiftDr, "SHIFT_DR"),
+            (JtagState::Exit1Dr, "EXIT1_DR"),
+            (JtagState::PauseDr, "PAUSE_DR"),
+            (JtagState::Exit2Dr, "EXIT2_DR"),
+            (JtagState::UpdateDr, "UPDATE_DR"),
+            (JtagState::SelectIrScan, "SELECT_IR_SCAN"),
+            (JtagState::CaptureIr, "CAPTURE_IR"),
+            (JtagState::ShiftIr, "SHIFT_IR"),
+            (JtagState::Exit1Ir, "EXIT1_IR"),
+            (JtagState::PauseIr, "PAUSE_IR"),
+            (JtagState::Exit2Ir, "EXIT2_IR"),
+            (JtagState::UpdateIr, "UPDATE_IR"),
+        ];
+        for (state, name) in expected {
+            assert_eq!(state.name(), name);
+        }
+    }
+}

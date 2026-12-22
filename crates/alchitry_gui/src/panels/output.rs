@@ -475,7 +475,9 @@ fn adjust_selection_for_edit(
 
 #[cfg(test)]
 mod tests {
-    use super::job_output_matches_text;
+    use gpui_kit::{TestAppContext, component::ActiveTheme};
+
+    use super::{adjust_selection_for_edit, job_output_matches_text, log_line_color};
 
     #[test]
     fn job_output_matches_text_checks_empty_single_and_multiline_logs() {
@@ -493,5 +495,39 @@ mod tests {
             "alpha\ngamma"
         ));
         assert!(!job_output_matches_text(&["a\nb".to_owned()], "a\nb\n"));
+    }
+
+    #[test]
+    fn adjust_selection_for_edit_shifts_clamps_and_collapses_across_edit_bounds() {
+        // Selection entirely before edit stays unchanged.
+        assert_eq!(adjust_selection_for_edit(1..4, &(5..8), 10, 30), 1..4);
+        // Selection entirely after edit shifts by (inserted - removed).
+        assert_eq!(adjust_selection_for_edit(10..15, &(2..5), 7, 30), 14..19);
+        // Selection inside edit moves to end of inserted text.
+        assert_eq!(adjust_selection_for_edit(4..6, &(2..8), 3, 20), 5..5);
+        // Selection spanning edit keeps start and shifts end.
+        assert_eq!(adjust_selection_for_edit(1..10, &(3..6), 1, 20), 1..8);
+        // Clamps to new_len when text shrinks.
+        assert_eq!(adjust_selection_for_edit(8..12, &(0..10), 2, 4), 2..4);
+    }
+
+    #[gpui_kit::test]
+    fn log_line_color_classifies_errors_warnings_and_plain_lines(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::LabsTheme::dark().apply(cx);
+            let danger = cx.theme().danger;
+            let warning = cx.theme().warning;
+
+            assert_eq!(log_line_color("ERROR: synthesis failed", cx), Some(danger));
+            assert_eq!(log_line_color("  Job failed: exit 1", cx), Some(danger));
+            assert_eq!(
+                log_line_color("CRITICAL WARNING: timing slack", cx),
+                Some(warning)
+            );
+            assert_eq!(log_line_color("  WARNING: unused net", cx), Some(warning));
+            assert_eq!(log_line_color("INFO: writing bitstream", cx), None);
+            assert_eq!(log_line_color("Normal output with ERROR inside", cx), None);
+        });
     }
 }

@@ -136,4 +136,70 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn severity_as_str_and_sort_order_cover_error_warning_and_info() {
+        assert_eq!(Severity::Error.as_str(), "error");
+        assert_eq!(Severity::Warning.as_str(), "warning");
+        assert_eq!(Severity::Info.as_str(), "info");
+
+        let mut diagnostics = vec![
+            diagnostic(FileId(1), 0, Severity::Info, "L0001"),
+            diagnostic(FileId(1), 0, Severity::Warning, "L0001"),
+            diagnostic(FileId(1), 0, Severity::Error, "L0001"),
+        ];
+        sort_and_dedup(&mut diagnostics, |_| Path::new("a.luc"));
+
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.severity)
+                .collect::<Vec<_>>(),
+            [Severity::Error, Severity::Warning, Severity::Info]
+        );
+    }
+
+    #[test]
+    fn sort_and_dedup_preserves_non_exact_duplicates() {
+        let base = diagnostic(FileId(1), 4, Severity::Error, "L0001");
+
+        let mut diff_message = base.clone();
+        diff_message.message = "different message".to_owned();
+
+        let mut diff_end = base.clone();
+        diff_end.range = TextRange::new(TextSize::from(4), TextSize::from(8));
+
+        let mut diff_labels = base.clone();
+        diff_labels.labels.push(Label {
+            file: FileId(1),
+            range: TextRange::new(TextSize::from(0), TextSize::from(1)),
+            message: "related".to_owned(),
+        });
+
+        let mut diff_notes = base.clone();
+        diff_notes.notes.push("hint".to_owned());
+
+        let mut diff_origin = base.clone();
+        diff_origin.origin = Origin::LucidSemantic;
+
+        let mut diagnostics = vec![
+            base.clone(),
+            diff_message,
+            diff_end,
+            diff_labels,
+            diff_notes,
+            diff_origin,
+            base,
+        ];
+        sort_and_dedup(&mut diagnostics, |_| Path::new("a.luc"));
+
+        assert_eq!(diagnostics.len(), 6);
+    }
+
+    #[test]
+    fn sort_and_dedup_handles_empty_slice() {
+        let mut diagnostics = Vec::new();
+        sort_and_dedup(&mut diagnostics, |_| Path::new("a.luc"));
+        assert!(diagnostics.is_empty());
+    }
 }

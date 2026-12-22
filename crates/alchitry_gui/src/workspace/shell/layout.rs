@@ -1133,3 +1133,161 @@ fn capture_saved_tab(state: &PanelState) -> Option<SavedTab> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use gpui_kit::{Axis, base::dock::PanelInfo, component::dock::PanelState, px};
+    use serde_json::json;
+
+    use super::{capture_saved_pane, capture_saved_tab};
+    use crate::services::settings::{SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab};
+
+    fn editor_tab(path: &str) -> PanelState {
+        PanelState {
+            panel_name: "EditorTabPanel".to_owned(),
+            children: Vec::new(),
+            info: PanelInfo::panel(json!({ "path": path })),
+        }
+    }
+
+    fn simple_panel(name: &str) -> PanelState {
+        PanelState {
+            panel_name: name.to_owned(),
+            children: Vec::new(),
+            info: PanelInfo::panel(json!({})),
+        }
+    }
+
+    #[test]
+    fn capture_saved_tab_maps_known_panels_and_ignores_unknown_or_empty() {
+        assert_eq!(
+            capture_saved_tab(&editor_tab("/tmp/top.luc")),
+            Some(SavedTab::File {
+                path: PathBuf::from("/tmp/top.luc"),
+            })
+        );
+        assert_eq!(capture_saved_tab(&simple_panel("EditorTabPanel")), None);
+        assert_eq!(
+            capture_saved_tab(&simple_panel("SerialTerminalPanel")),
+            Some(SavedTab::SerialTerminal)
+        );
+        assert_eq!(
+            capture_saved_tab(&simple_panel("RegisterInterfacePanel")),
+            Some(SavedTab::RegisterInterface)
+        );
+        assert_eq!(
+            capture_saved_tab(&simple_panel("SimulationPanel")),
+            Some(SavedTab::Simulation)
+        );
+        assert_eq!(capture_saved_tab(&simple_panel("EmptyEditorPanel")), None);
+    }
+
+    #[test]
+    fn capture_saved_pane_handles_empty_collapse_split_sizes_and_tab_remapping() {
+        let empty_stack = PanelState {
+            panel_name: "StackPanel".to_owned(),
+            children: Vec::new(),
+            info: PanelInfo::stack(Vec::new(), Axis::Horizontal),
+        };
+        assert_eq!(capture_saved_pane(&empty_stack), None);
+
+        // TabPanel filters EmptyEditorPanel and remaps/clamps active_index.
+        let tabs_remapped = PanelState {
+            panel_name: "TabPanel".to_owned(),
+            children: vec![
+                simple_panel("EmptyEditorPanel"),
+                editor_tab("/tmp/a.luc"),
+                simple_panel("SerialTerminalPanel"),
+            ],
+            info: PanelInfo::tabs(2),
+        };
+        assert_eq!(
+            capture_saved_pane(&tabs_remapped),
+            Some(SavedPane::Tabs {
+                tabs: vec![
+                    SavedTab::File {
+                        path: PathBuf::from("/tmp/a.luc")
+                    },
+                    SavedTab::SerialTerminal,
+                ],
+                active: 1,
+            })
+        );
+
+        let tabs_clamped = PanelState {
+            panel_name: "TabPanel".to_owned(),
+            children: vec![editor_tab("/tmp/a.luc"), simple_panel("EmptyEditorPanel")],
+            info: PanelInfo::tabs(1),
+        };
+        assert_eq!(
+            capture_saved_pane(&tabs_clamped),
+            Some(SavedPane::Tabs {
+                tabs: vec![SavedTab::File {
+                    path: PathBuf::from("/tmp/a.luc")
+                }],
+                active: 0,
+            })
+        );
+
+        // Single valid child inside a StackPanel collapses directly to that child.
+        let collapsed = PanelState {
+            panel_name: "StackPanel".to_owned(),
+            children: vec![
+                PanelState {
+                    panel_name: "TabPanel".to_owned(),
+                    children: vec![simple_panel("EmptyEditorPanel")],
+                    info: PanelInfo::tabs(0),
+                },
+                tabs_clamped.clone(),
+            ],
+            info: PanelInfo::stack(vec![px(100.), px(200.)], Axis::Vertical),
+        };
+        assert_eq!(
+            capture_saved_pane(&collapsed),
+            Some(SavedPane::Tabs {
+                tabs: vec![SavedTab::File {
+                    path: PathBuf::from("/tmp/a.luc")
+                }],
+                active: 0,
+            })
+        );
+
+        // Non-positive and non-finite split sizes are filtered to None.
+        let split = PanelState {
+            panel_name: "StackPanel".to_owned(),
+            children: vec![tabs_remapped, tabs_clamped],
+            info: PanelInfo::stack(vec![px(0.0), px(320.0)], Axis::Horizontal),
+        };
+        assert_eq!(
+            capture_saved_pane(&split),
+            Some(SavedPane::Split {
+                axis: SavedPaneAxis::Horizontal,
+                children: vec![
+                    SavedPaneChild {
+                        pane: SavedPane::Tabs {
+                            tabs: vec![
+                                SavedTab::File {
+                                    path: PathBuf::from("/tmp/a.luc")
+                                },
+                                SavedTab::SerialTerminal,
+                            ],
+                            active: 1,
+                        },
+                        size: None,
+                    },
+                    SavedPaneChild {
+                        pane: SavedPane::Tabs {
+                            tabs: vec![SavedTab::File {
+                                path: PathBuf::from("/tmp/a.luc")
+                            }],
+                            active: 0,
+                        },
+                        size: Some(320.0),
+                    },
+                ],
+            })
+        );
+    }
+}

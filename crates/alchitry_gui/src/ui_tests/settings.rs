@@ -1,72 +1,103 @@
-use std::fs;
+use std::{fs, path::PathBuf};
 
+use alchitry_boards::Board;
+use alchitry_library::list_templates;
+use alchitry_project::default_board_bitstream_xdc;
+use alchitry_toolchain::{
+    InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+    SmokeReport, Store, TyStore, supported_profiles,
+};
 use gpui_kit::{
-    AppContext, TestAppContext,
+    AnyWindowHandle, AppContext, Entity, TestAppContext, WindowHandle,
+    base::Root,
+    component::ActiveTheme,
+    px, size,
     test::{TestQueryExt, TestWindowExt},
+};
+
+use crate::{
+    services::{
+        settings::{SettingsStore, StaleBuildBehavior, ThemeMode, ToolSettings},
+        toolchain::{Stores, ToolchainManager},
+    },
+    windows::SettingsWindow,
+    workspace::WorkspaceShell,
 };
 
 use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 
-#[gpui_kit::test]
-fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAppContext) {
-    use alchitry_toolchain::{
-        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
-        SmokeReport, Store, TyStore,
-    };
+fn mod_key(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
 
-    use crate::services::{settings::SettingsStore, toolchain::Stores};
-
-    let directory = TestDirectory::new();
-    let stores = Stores {
-        oss_cad_user: Store::at(directory.0.join("oss-cad"), InstallKind::User),
-        oss_cad_dev: Store::at(directory.0.join("oss-cad-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(directory.0.join("openxc7"), InstallKind::User),
-        openxc7_dev: OpenXc7Store::at(directory.0.join("openxc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(directory.0.join("ty")),
+fn empty_stores(dir: &TestDirectory) -> Stores {
+    Stores {
+        oss_cad_user: Store::at(dir.0.join("oss-cad"), InstallKind::User),
+        oss_cad_dev: Store::at(dir.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(dir.0.join("openxc7"), InstallKind::User),
+        openxc7_dev: OpenXc7Store::at(dir.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(dir.0.join("ty")),
         use_host_env: false,
-    };
+    }
+}
+
+fn seed_oss_cad_install(
+    store: &Store,
+    id: &str,
+    date: &str,
+    kind: InstallKind,
+    profiles: Vec<Profile>,
+) {
     let host = Platform::host().unwrap();
-    let oss_root = stores.oss_cad_user.root().join("oss-test");
-    fs::create_dir_all(&oss_root).unwrap();
-    let oss_installed = Installed {
-        id: "oss-test".to_owned(),
-        root: oss_root.clone(),
-        kind: InstallKind::User,
+    let root = store.root().join(id);
+    fs::create_dir_all(&root).unwrap();
+    let installed = Installed {
+        id: id.to_owned(),
+        root: root.clone(),
+        kind,
         release: Release {
-            id: "oss-test".to_owned(),
-            date: "2026-12-08".to_owned(),
+            id: id.to_owned(),
+            date: date.to_owned(),
             platform: host.key().to_owned(),
             url: String::new(),
             sha256: String::new(),
             size: 0,
         },
-        profiles: vec![Profile::Sim, Profile::Ice40, Profile::Artix7],
-        size_bytes: 0,
+        profiles,
+        size_bytes: 256 * 1024 * 1024,
         smoke: SmokeReport::default(),
         installed_at: "0".to_owned(),
     };
     fs::write(
-        oss_root.join("toolchain.json"),
-        serde_json::to_vec(&oss_installed).unwrap(),
+        root.join("toolchain.json"),
+        serde_json::to_vec(&installed).unwrap(),
     )
     .unwrap();
-    stores.oss_cad_user.set_active("oss-test").unwrap();
+}
 
-    let openxc7_root = stores.openxc7_user.root().join("2026-12-15");
-    fs::create_dir_all(&openxc7_root).unwrap();
-    stores
-        .openxc7_user
-        .write_install(&InstalledOpenXc7 {
-            version: "2026-12-15".to_owned(),
-            root: openxc7_root,
-            kind: InstallKind::User,
-            platform: host.key().to_owned(),
-            size_bytes: 0,
-            installed_at: "0".to_owned(),
-        })
-        .unwrap();
-    stores.openxc7_user.set_active("2026-12-15").unwrap();
-    let vivado_dir = directory.0.join("Vivado");
+fn open_settings_dialog(
+    cx: &mut TestAppContext,
+    main_window: WindowHandle<Root>,
+    shell: &Entity<WorkspaceShell>,
+) -> AnyWindowHandle {
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should open")
+}
+
+fn create_fake_vivado_and_icecube(dir: &TestDirectory) -> (PathBuf, PathBuf, PathBuf) {
+    let vivado_dir = dir.0.join("Vivado");
     let vivado_exe = vivado_dir.join("bin").join(if cfg!(windows) {
         "vivado.bat"
     } else {
@@ -75,7 +106,7 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     fs::create_dir_all(vivado_exe.parent().unwrap()).unwrap();
     fs::write(&vivado_exe, "").unwrap();
 
-    let icecube_dir = directory.0.join("iCEcube2");
+    let icecube_dir = dir.0.join("iCEcube2");
     let synpwrap = if cfg!(windows) {
         icecube_dir.join("sbt_backend/bin/win32/opt/synpwrap/synpwrap.exe")
     } else {
@@ -85,30 +116,71 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     fs::write(&synpwrap, "").unwrap();
     fs::create_dir_all(icecube_dir.join("synpbase")).unwrap();
 
-    let license = directory.0.join("license.dat");
+    let license = dir.0.join("license.dat");
     fs::write(&license, "FEATURE").unwrap();
 
-    let settings_file = directory.0.join("gui_settings.json");
-    let (_proj_dir, project_path) = project();
-    let (main_window, shell) = workspace(cx);
+    (vivado_dir, icecube_dir, license)
+}
 
-    cx.update_window(main_window.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            shell.settings_store = SettingsStore::load_from(settings_file.clone());
-            shell.toolchain_stores_override = Some(stores.clone());
-            open_project_for_ui_test(shell, project_path.clone(), window, cx);
-        });
+fn create_user_library_with_pulse(dir: &TestDirectory) -> PathBuf {
+    let user_lib = dir.0.join("user_library");
+    fs::create_dir_all(user_lib.join("components/Custom")).unwrap();
+    fs::write(
+        user_lib.join("components/Custom/user_pulse.luc"),
+        "/**\n\"name\": \"User Pulse\",\n\"description\": \"Custom user library component.\"\n**/\nmodule user_pulse (input clk, input rst, output out) {\n    reset_conditioner rc (.clk(clk), .in(rst))\n    always { out = rc.out }\n}\n",
+    )
+    .unwrap();
+    user_lib
+}
+
+#[gpui_kit::test]
+fn settings_theme_section_switches_to_light_theme_and_persists(cx: &mut TestAppContext) {
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("application-menu", cx);
+        assert!(window.try_find_by_label("Light Theme").is_none());
         let item = window.find_by_label("Settings…");
         window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
-
     cx.run_until_parked();
-    let dialog_window = cx
+
+    let settings_window = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("settings dialog should open");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-theme", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-theme-dark").is_some());
+        assert!(window.try_find("settings-theme-light").is_some());
+        window.click("settings-theme-light", cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(cx.theme().background, gpui_kit::rgb(0xffffff).into());
+        assert_eq!(
+            shell.read(cx).settings_store.settings().theme,
+            ThemeMode::Light
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn settings_dialog_opens_centered_and_blocks_main_window(cx: &mut TestAppContext) {
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+    })
+    .unwrap();
+
+    let dialog_window = open_settings_dialog(cx, main_window, &shell);
     assert_ne!(dialog_window.window_id(), main_window.window_id());
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -127,16 +199,74 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
         .unwrap();
     assert_eq!(dialog_bounds.center(), main_bounds.center());
 
-    // Category selection swaps the right-hand settings section.
     cx.update_window(dialog_window, |_, window, cx| {
-        window.click("settings-section-line-wrap", cx);
+        window.click("cancel-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("settings-editor-line-wrap").is_some());
-        window.click("settings-editor-line-wrap", cx);
+        assert!(window.try_find("dialog-modal-blocker").is_none());
+    })
+    .unwrap();
+    assert!(
+        cx.update(|cx| dialog_window.update(cx, |_, _, _| ()))
+            .is_err()
+    );
+}
+
+#[gpui_kit::test]
+fn settings_validates_and_persists_vivado_icecube_and_license_paths(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new();
+    let stores = empty_stores(&directory);
+    seed_oss_cad_install(
+        &stores.oss_cad_user,
+        "oss-test",
+        "2026-12-08",
+        InstallKind::User,
+        vec![Profile::Sim, Profile::Ice40, Profile::Artix7],
+    );
+    stores.oss_cad_user.set_active("oss-test").unwrap();
+
+    let host = Platform::host().unwrap();
+    let openxc7_root = stores.openxc7_user.root().join("2026-12-15");
+    fs::create_dir_all(&openxc7_root).unwrap();
+    stores
+        .openxc7_user
+        .write_install(&InstalledOpenXc7 {
+            version: "2026-12-15".to_owned(),
+            root: openxc7_root,
+            kind: InstallKind::User,
+            platform: host.key().to_owned(),
+            size_bytes: 0,
+            installed_at: "0".to_owned(),
+        })
+        .unwrap();
+    stores.openxc7_user.set_active("2026-12-15").unwrap();
+
+    let (vivado_dir, icecube_dir, license) = create_fake_vivado_and_icecube(&directory);
+    let settings_file = directory.0.join("gui_settings.json");
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            shell.toolchain_stores_override = Some(stores);
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+    })
+    .unwrap();
+
+    let dialog_window = open_settings_dialog(cx, main_window, &shell);
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
         window.click("settings-section-vivado", cx);
         window.render_frame(cx);
 
-        // Invalid paths show a validation error and leave the dialog open.
+        // Invalid path shows a validation error and leaves the dialog open.
         window.click("settings-vivado-input", cx);
         window.input(
             directory
@@ -168,6 +298,44 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
                 .try_find("settings-au-pt-open-source-build")
                 .is_none()
         );
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    let reloaded = SettingsStore::load_from(settings_file);
+    let config = reloaded.settings().to_build_config();
+    assert_eq!(config.vivado_path.as_deref(), Some(vivado_dir.as_path()));
+    assert_eq!(config.icecube_path.as_deref(), Some(icecube_dir.as_path()));
+    assert_eq!(config.icecube_license.as_deref(), Some(license.as_path()));
+    assert_eq!(config.ice40_backend, alchitry_build::Ice40Backend::IceCube);
+    assert_eq!(config.artix7_backend, alchitry_build::Artix7Backend::Vivado);
+}
+
+#[gpui_kit::test]
+fn settings_persists_line_wrap_and_stale_build_behavior(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new();
+    let settings_file = directory.0.join("gui_settings.json");
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+    })
+    .unwrap();
+
+    let dialog_window = open_settings_dialog(cx, main_window, &shell);
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-line-wrap", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-editor-line-wrap").is_some());
+        window.click("settings-editor-line-wrap", cx);
+
         window.click("settings-section-stale-build", cx);
         window.render_frame(cx);
         assert!(window.try_find("settings-stale-build-ask").is_some());
@@ -179,52 +347,42 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
-    cx.update_window(main_window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("dialog-modal-blocker").is_none());
-    })
-    .unwrap();
-    assert!(
-        cx.update(|cx| dialog_window.update(cx, |_, _, _| ()))
-            .is_err()
-    );
-    let reloaded = SettingsStore::load_from(settings_file.clone());
-    let config = reloaded.settings().to_build_config();
-    assert_eq!(config.vivado_path.as_deref(), Some(vivado_dir.as_path()));
-    assert_eq!(config.icecube_path.as_deref(), Some(icecube_dir.as_path()));
-    assert_eq!(config.icecube_license.as_deref(), Some(license.as_path()));
-    assert_eq!(config.ice40_backend, alchitry_build::Ice40Backend::IceCube);
-    assert_eq!(config.artix7_backend, alchitry_build::Artix7Backend::Vivado);
+    let reloaded = SettingsStore::load_from(settings_file);
     assert!(reloaded.settings().editor_line_wrap);
     assert_eq!(
         reloaded.settings().stale_build_behavior,
-        crate::services::settings::StaleBuildBehavior::Rebuild
+        StaleBuildBehavior::Rebuild
     );
+}
 
-    // Reopening repopulates saved fields; Clear remains local until Save.
-    cx.update_window(main_window.into(), |_, window, cx| {
-        window.click("application-menu", cx);
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
+#[gpui_kit::test]
+fn settings_repopulates_saved_paths_and_cancel_discards_clear(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new();
+    let (vivado_dir, _, _) = create_fake_vivado_and_icecube(&directory);
+    let settings_file = directory.0.join("gui_settings.json");
+    let initial = ToolSettings {
+        vivado_path: Some(vivado_dir.clone()),
+        ..Default::default()
+    };
+    let mut store = SettingsStore::load_from(settings_file.clone());
+    store.update(initial).unwrap();
+
+    let (main_window, shell) = workspace(cx);
+    cx.update_window(main_window.into(), |_, _, cx| {
+        shell.update(cx, |shell, _| {
+            shell.settings_store = SettingsStore::load_from(settings_file);
+        });
     })
     .unwrap();
-    cx.run_until_parked();
-    let reopened_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should reopen");
+
+    let reopened_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(reopened_window, |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-vivado", cx);
         window.render_frame(cx);
         window.click("settings-vivado-input", cx);
-        let mod_key = if cfg!(target_os = "macos") {
-            "cmd"
-        } else {
-            "ctrl"
-        };
-        window.press(&format!("{mod_key}-a"), cx);
-        window.press(&format!("{mod_key}-c"), cx);
+        window.press(&mod_key("a"), cx);
+        window.press(&mod_key("c"), cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some(vivado_dir.to_string_lossy().into_owned())
@@ -234,6 +392,7 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     })
     .unwrap();
     cx.run_until_parked();
+
     assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -241,8 +400,8 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
     })
     .unwrap();
     assert_eq!(
-        cx.update(|cx| { shell.read(cx).settings_store.settings().vivado_path.clone() }),
-        Some(vivado_dir.clone())
+        cx.update(|cx| shell.read(cx).settings_store.settings().vivado_path.clone()),
+        Some(vivado_dir)
     );
 }
 
@@ -255,11 +414,10 @@ fn last_project_setting_persists_and_clears_invalid_path(cx: &mut TestAppContext
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
-            shell.settings_store =
-                crate::services::settings::SettingsStore::load_from(settings_file.clone());
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
             open_project_for_ui_test(shell, project_path.clone(), window, cx);
         });
-        let reloaded = crate::services::settings::SettingsStore::load_from(settings_file.clone());
+        let reloaded = SettingsStore::load_from(settings_file.clone());
         assert_eq!(
             reloaded.settings().last_project.as_ref(),
             Some(&project_path)
@@ -279,18 +437,8 @@ fn last_project_setting_persists_and_clears_invalid_path(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
     let (main_window, shell) = workspace(cx);
-    cx.update_window(main_window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click("application-menu", cx);
-        let settings = window.find_by_label("Settings…");
-        window.click(settings.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    let settings_window = open_settings_dialog(cx, main_window, &shell);
 
-    let settings_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should open");
     let (initial_top, target_scroll) = cx
         .update_window(settings_window, |_, window, cx| {
             window.render_frame(cx);
@@ -367,57 +515,19 @@ fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut TestAppContext) {
-    use alchitry_toolchain::{
-        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
-        SmokeReport, Store, TyStore, supported_profiles,
-    };
-    use gpui_kit::{base::Root, px, size};
-
-    use crate::{
-        services::{
-            settings::ToolSettings,
-            toolchain::{Stores, ToolchainManager},
-        },
-        windows::SettingsWindow,
-    };
-
     cx.executor().allow_parking();
     let dir = TestDirectory::new();
-    let stores = Stores {
-        oss_cad_user: Store::at(dir.0.join("oss-cad"), InstallKind::User),
-        oss_cad_dev: Store::at(dir.0.join("oss-cad-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(dir.0.join("openxc7"), InstallKind::User),
-        openxc7_dev: OpenXc7Store::at(dir.0.join("openxc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(dir.0.join("ty")),
-        use_host_env: false,
-    };
+    let stores = empty_stores(&dir);
 
     let host = Platform::host().unwrap();
     for (id, date) in [("oss-old", "2026-01-01"), ("oss-new", "2026-12-21")] {
-        let root = stores.oss_cad_user.root().join(id);
-        fs::create_dir_all(&root).unwrap();
-        let installed = Installed {
-            id: id.to_owned(),
-            root: root.clone(),
-            kind: InstallKind::User,
-            release: Release {
-                id: id.to_owned(),
-                date: date.to_owned(),
-                platform: host.key().to_owned(),
-                url: String::new(),
-                sha256: String::new(),
-                size: 0,
-            },
-            profiles: vec![Profile::Sim, Profile::Ice40],
-            size_bytes: 512 * 1024 * 1024,
-            smoke: SmokeReport::default(),
-            installed_at: "0".to_owned(),
-        };
-        fs::write(
-            root.join("toolchain.json"),
-            serde_json::to_vec(&installed).unwrap(),
-        )
-        .unwrap();
+        seed_oss_cad_install(
+            &stores.oss_cad_user,
+            id,
+            date,
+            InstallKind::User,
+            vec![Profile::Sim, Profile::Ice40],
+        );
     }
     stores.oss_cad_user.set_active("oss-old").unwrap();
 
@@ -475,14 +585,10 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
         window.click("settings-section-open-source", cx);
         window.render_frame(cx);
 
-        // All three package cards are shown with individual downloaded rows.
         assert!(window.try_find("settings-toolchain-oss-cad-card").is_some());
         assert!(window.try_find("settings-toolchain-openxc7-card").is_some());
         assert!(window.try_find("settings-toolchain-ty-card").is_some());
 
-        // OSS CAD Suite already has the pinned 2026-12-21 downloaded, so no update button
-        // and no redundant Active pill on the package title, while its inactive download can
-        // be activated or removed.
         assert!(
             window
                 .try_find("settings-toolchain-oss-cad-status")
@@ -498,20 +604,17 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
                 .try_find("settings-toolchain-oss-cad-use-oss-new")
                 .is_some()
         );
-        // Active user-installed OSS CAD Suite downloads can also be removed.
         assert!(
             window
                 .try_find("settings-toolchain-oss-cad-remove-oss-old")
                 .is_some()
         );
-        // User installs do not show a non-user origin tag.
         assert!(
             window
                 .try_find("settings-toolchain-oss-cad-source-oss-old")
                 .is_none()
         );
 
-        // Older openXC7 and Ty downloads show update buttons and Update all.
         if artix7_supported {
             assert!(
                 window
@@ -534,7 +637,6 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     .unwrap();
     cx.run_until_parked();
 
-    // Wait for the background worker thread to complete and SettingsWindow to clear busy state.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
         && std::time::Instant::now() < deadline
@@ -594,59 +696,18 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn last_user_oss_cad_can_be_removed_and_dev_install_shows_source_tag(cx: &mut TestAppContext) {
-    use alchitry_toolchain::{
-        InstallKind, Installed, OpenXc7Store, Platform, Profile, Release, SmokeReport, Store,
-        TyStore,
-    };
-    use gpui_kit::{base::Root, px, size};
-
-    use crate::{
-        services::{
-            settings::ToolSettings,
-            toolchain::{Stores, ToolchainManager},
-        },
-        windows::SettingsWindow,
-    };
-
+fn last_user_oss_cad_install_can_be_removed(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let host = Platform::host().unwrap();
     let (main_window, shell) = workspace(cx);
-
-    // 1. A single active user OSS CAD Suite install shows Remove and can be removed completely.
     let user_dir = TestDirectory::new();
-    let user_stores = Stores {
-        oss_cad_user: Store::at(user_dir.0.join("oss-cad"), InstallKind::User),
-        oss_cad_dev: Store::at(user_dir.0.join("oss-cad-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(user_dir.0.join("openxc7"), InstallKind::User),
-        openxc7_dev: OpenXc7Store::at(user_dir.0.join("openxc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(user_dir.0.join("ty")),
-        use_host_env: false,
-    };
-    let oss_root = user_stores.oss_cad_user.root().join("oss-only");
-    fs::create_dir_all(&oss_root).unwrap();
-    let installed = Installed {
-        id: "oss-only".to_owned(),
-        root: oss_root.clone(),
-        kind: InstallKind::User,
-        release: Release {
-            id: "oss-only".to_owned(),
-            date: "2026-12-08".to_owned(),
-            platform: host.key().to_owned(),
-            url: String::new(),
-            sha256: String::new(),
-            size: 0,
-        },
-        profiles: vec![Profile::Sim, Profile::Ice40],
-        size_bytes: 256 * 1024 * 1024,
-        smoke: SmokeReport::default(),
-        installed_at: "0".to_owned(),
-    };
-    fs::write(
-        oss_root.join("toolchain.json"),
-        serde_json::to_vec(&installed).unwrap(),
-    )
-    .unwrap();
+    let user_stores = empty_stores(&user_dir);
+    seed_oss_cad_install(
+        &user_stores.oss_cad_user,
+        "oss-only",
+        "2026-12-08",
+        InstallKind::User,
+        vec![Profile::Sim, Profile::Ice40],
+    );
     user_stores.oss_cad_user.set_active("oss-only").unwrap();
 
     let shell_weak = shell.downgrade();
@@ -682,6 +743,7 @@ fn last_user_oss_cad_can_be_removed_and_dev_install_shows_source_tag(cx: &mut Te
     })
     .unwrap();
     cx.run_until_parked();
+
     let confirm_dialog = cx
         .update(|cx| settings_view.read(cx).confirm_dialog)
         .expect("OSS CAD removal confirmation dialog should open");
@@ -691,6 +753,7 @@ fn last_user_oss_cad_can_be_removed_and_dev_install_shows_source_tag(cx: &mut Te
     })
     .unwrap();
     cx.run_until_parked();
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
         && std::time::Instant::now() < deadline
@@ -701,41 +764,21 @@ fn last_user_oss_cad_can_be_removed_and_dev_install_shows_source_tag(cx: &mut Te
     assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
     assert!(user_stores.oss_cad_user.list().is_empty());
     assert!(user_stores.oss_cad_user.active().is_none());
+}
 
-    // 2. A dev install shows a tag saying where it came from and cannot be removed.
+#[gpui_kit::test]
+fn dev_oss_cad_install_shows_source_tag_and_hides_remove(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (main_window, shell) = workspace(cx);
     let dev_dir = TestDirectory::new();
-    let dev_stores = Stores {
-        oss_cad_user: Store::at(dev_dir.0.join("oss-cad"), InstallKind::User),
-        oss_cad_dev: Store::at(dev_dir.0.join("oss-cad-dev"), InstallKind::Dev),
-        openxc7_user: OpenXc7Store::at(dev_dir.0.join("openxc7"), InstallKind::User),
-        openxc7_dev: OpenXc7Store::at(dev_dir.0.join("openxc7-dev"), InstallKind::Dev),
-        ty_user: TyStore::at(dev_dir.0.join("ty")),
-        use_host_env: false,
-    };
-    let dev_root = dev_stores.oss_cad_dev.root().join("oss-dev");
-    fs::create_dir_all(&dev_root).unwrap();
-    let dev_installed = Installed {
-        id: "oss-dev".to_owned(),
-        root: dev_root.clone(),
-        kind: InstallKind::Dev,
-        release: Release {
-            id: "oss-dev".to_owned(),
-            date: "2026-12-08".to_owned(),
-            platform: host.key().to_owned(),
-            url: String::new(),
-            sha256: String::new(),
-            size: 0,
-        },
-        profiles: vec![Profile::Sim, Profile::Ice40],
-        size_bytes: 256 * 1024 * 1024,
-        smoke: SmokeReport::default(),
-        installed_at: "0".to_owned(),
-    };
-    fs::write(
-        dev_root.join("toolchain.json"),
-        serde_json::to_vec(&dev_installed).unwrap(),
-    )
-    .unwrap();
+    let dev_stores = empty_stores(&dev_dir);
+    seed_oss_cad_install(
+        &dev_stores.oss_cad_dev,
+        "oss-dev",
+        "2026-12-08",
+        InstallKind::Dev,
+        vec![Profile::Sim, Profile::Ice40],
+    );
     dev_stores.oss_cad_dev.set_active("oss-dev").unwrap();
 
     let shell_weak = shell.downgrade();
@@ -775,41 +818,22 @@ fn last_user_oss_cad_can_be_removed_and_dev_install_shows_source_tag(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn user_library_setting_exposes_indicated_user_components_and_adds_them_to_project(
-    cx: &mut TestAppContext,
-) {
-    use crate::services::settings::SettingsStore;
-
+fn user_library_setting_validates_and_persists_folder_path(cx: &mut TestAppContext) {
     let directory = TestDirectory::new();
-    let user_lib = directory.0.join("user_library");
-    fs::create_dir_all(user_lib.join("components/Custom")).unwrap();
-    fs::write(
-        user_lib.join("components/Custom/user_pulse.luc"),
-        "/**\n\"name\": \"User Pulse\",\n\"description\": \"Custom user library component.\"\n**/\nmodule user_pulse (input clk, input rst, output out) {\n    reset_conditioner rc (.clk(clk), .in(rst))\n    always { out = rc.out }\n}\n",
-    )
-    .unwrap();
-
+    let user_lib = create_user_library_with_pulse(&directory);
     let settings_file = directory.0.join("gui_settings.json");
     let (_proj_dir, project_path) = project();
     let (main_window, shell) = workspace(cx);
 
-    // Open Settings -> User Library, verify validation on missing path, then save valid path.
     cx.update_window(main_window.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.settings_store = SettingsStore::load_from(settings_file.clone());
-            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            open_project_for_ui_test(shell, project_path, window, cx);
         });
-        window.render_frame(cx);
-        window.click("application-menu", cx);
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
-    cx.run_until_parked();
 
-    let settings_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should open");
+    let settings_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-user-library", cx);
@@ -845,13 +869,29 @@ fn user_library_setting_exposes_indicated_user_components_and_adds_them_to_proje
         SettingsStore::load_from(settings_file)
             .settings()
             .user_library_path,
-        Some(user_lib.clone())
+        Some(user_lib)
     );
+}
 
-    // Open Component Library dialog and verify user vs built-in indicators.
+#[gpui_kit::test]
+fn component_library_badges_user_components_and_adds_them_to_project(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new();
+    let user_lib = create_user_library_with_pulse(&directory);
+    let settings_file = directory.0.join("gui_settings.json");
+    let settings = ToolSettings {
+        user_library_path: Some(user_lib),
+        ..Default::default()
+    };
+    let mut store = SettingsStore::load_from(settings_file.clone());
+    store.update(settings).unwrap();
+
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+
     cx.update_window(main_window.into(), |_, window, cx| {
-        window.render_frame(cx);
         shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file);
+            open_project_for_ui_test(shell, project_path, window, cx);
             shell.open_component_library(window, cx);
         });
     })
@@ -946,10 +986,6 @@ fn user_library_setting_exposes_indicated_user_components_and_adds_them_to_proje
 
 #[gpui_kit::test]
 fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut TestAppContext) {
-    use gpui_kit::{component::ActiveTheme, px};
-
-    use crate::services::settings::SettingsStore;
-
     let directory = TestDirectory::new();
     let settings_file = directory.0.join("gui_settings.json");
     let (_proj_dir, project_path) = project();
@@ -958,23 +994,16 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
     cx.update_window(main_window.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.settings_store = SettingsStore::load_from(settings_file.clone());
-            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            open_project_for_ui_test(shell, project_path, window, cx);
         });
         window.render_frame(cx);
         assert_eq!(cx.theme().font_size, px(18.));
         assert_eq!(window.rem_size(), px(18.));
         assert_eq!(cx.theme().mono_font_size, px(20.));
-
-        window.click("application-menu", cx);
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
-    cx.run_until_parked();
 
-    let settings_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should open");
+    let settings_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
 
@@ -1022,18 +1051,8 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
     assert_eq!(persisted.settings().ui_scale, 1.25);
     assert_eq!(persisted.settings().editor_font_size, 16.0);
 
-    // Reopen Settings, change editor text size independently, then reset both to defaults.
-    cx.update_window(main_window.into(), |_, window, cx| {
-        window.click("application-menu", cx);
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    let settings_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should reopen");
+    // Reopen Settings, change editor text size independently, then reset UI scale to default.
+    let settings_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-ui-scale", cx);
@@ -1064,9 +1083,64 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAppContext) {
-    use crate::services::settings::SettingsStore;
+fn settings_rejects_out_of_range_ui_scale_and_editor_text_size(cx: &mut TestAppContext) {
+    let directory = TestDirectory::new();
+    let settings_file = directory.0.join("gui_settings.json");
+    let (main_window, shell) = workspace(cx);
+    cx.update_window(main_window.into(), |_, _, cx| {
+        shell.update(cx, |shell, _| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+        });
+    })
+    .unwrap();
 
+    let settings_window = open_settings_dialog(cx, main_window, &shell);
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+
+        // Out-of-range UI scale (500%) keeps the dialog open and rejects save.
+        window.click("settings-section-ui-scale", cx);
+        window.render_frame(cx);
+        let scale_input = window.find_by_label("UI scale percentage");
+        window.click(scale_input.path().last().unwrap().clone(), cx);
+        window.press(&mod_key("a"), cx);
+        window.input("500", cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-form").is_some(),
+            "out-of-range UI scale must keep settings dialog open"
+        );
+
+        // Fix UI scale back to 100%, then enter out-of-range editor text size (99 px).
+        window.click("settings-ui-scale-reset", cx);
+        window.render_frame(cx);
+        window.click("settings-section-editor-text-size", cx);
+        window.render_frame(cx);
+        let font_input = window.find_by_label("Editor text size in pixels");
+        window.click(font_input.path().last().unwrap().clone(), cx);
+        window.press(&mod_key("a"), cx);
+        window.input("99", cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("settings-form").is_some(),
+            "out-of-range editor text size must keep settings dialog open"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(cx.update(|cx| shell.read(cx).dialog_window).is_some());
+    let persisted = SettingsStore::load_from(settings_file);
+    assert_eq!(persisted.settings().ui_scale, 1.0);
+    assert_eq!(persisted.settings().editor_font_size, 20.0);
+}
+
+#[gpui_kit::test]
+fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAppContext) {
     let directory = TestDirectory::new();
     let settings_file = directory.0.join("gui_settings.json");
     let (main_window, shell) = workspace(cx);
@@ -1111,18 +1185,7 @@ fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAp
     assert_eq!(persisted.settings().send_crash_reports, Some(false));
 
     // Open Settings -> Privacy -> Analytics & Crashes and flip both toggles.
-    cx.update_window(main_window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click("application-menu", cx);
-        let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-
-    let settings_window = cx
-        .update(|cx| shell.read(cx).dialog_window)
-        .expect("settings dialog should open");
+    let settings_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-telemetry", cx);
@@ -1143,17 +1206,7 @@ fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(
-    cx: &mut TestAppContext,
-) {
-    use alchitry_project::default_board_bitstream_xdc;
-    use gpui_kit::{base::Root, px, size};
-
-    use crate::{
-        services::settings::{SettingsStore, ToolSettings},
-        windows::SettingsWindow,
-    };
-
+fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(cx: &mut TestAppContext) {
     let directory = TestDirectory::new();
     let settings_file = directory.0.join("gui_settings.json");
     let (_proj_dir, project_path) = project();
@@ -1182,7 +1235,8 @@ fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(
             .unwrap()
     });
     let default_xdc = default_board_bitstream_xdc(board);
-    let custom_xdc = "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]\n# custom xdc\n";
+    let custom_xdc =
+        "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]\n# custom xdc\n";
 
     // Open Settings -> Vivado Bitstream, verify default XDC text, edit it, and save.
     let shell_weak = shell.downgrade();
@@ -1258,4 +1312,78 @@ fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(
     let reset_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&project_path).unwrap()).unwrap();
     assert!(reset_json["project"].get("bitstreamXdc").is_none());
+}
+
+#[gpui_kit::test]
+fn vivado_bitstream_xdc_section_hides_editor_for_ice40_and_when_no_project_open(
+    cx: &mut TestAppContext,
+) {
+    let (main_window, shell) = workspace(cx);
+
+    // 1. No project open: Vivado Bitstream section hides the XDC editor and Reset button.
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let mut no_proj_view = None;
+    let no_proj_settings = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new(shell_weak, main_any, ToolSettings::default(), window, cx)
+        });
+        no_proj_view = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let no_proj_view = no_proj_view.unwrap();
+    cx.update_window(no_proj_settings.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-bitstream", cx);
+        window.render_frame(cx);
+        assert!(no_proj_view.read(cx).bitstream_editor().is_none());
+        assert!(window.try_find("settings-bitstream-xdc-editor").is_none());
+        assert!(window.try_find("settings-bitstream-reset").is_none());
+    })
+    .unwrap();
+
+    // 2. iCE40 (Cu) project open: Vivado Bitstream section also hides the XDC editor.
+    let cu_dir = TestDirectory::new();
+    let template = list_templates()
+        .unwrap()
+        .into_iter()
+        .find(|template| {
+            template.id.contains("Base Project") && template.compatible_boards.contains(&Board::Cu)
+        })
+        .unwrap();
+    let cu_path = alchitry_library::create_project(
+        &template.id,
+        "Cu Bitstream Test",
+        Board::Cu,
+        cu_dir.0.join("Cu Bitstream Test"),
+    )
+    .unwrap();
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, cu_path, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let mut cu_view = None;
+    let cu_settings = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new(shell_weak, main_any, ToolSettings::default(), window, cx)
+        });
+        cu_view = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let cu_view = cu_view.unwrap();
+    cx.update_window(cu_settings.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-bitstream", cx);
+        window.render_frame(cx);
+        assert!(cu_view.read(cx).bitstream_editor().is_none());
+        assert!(window.try_find("settings-bitstream-xdc-editor").is_none());
+        assert!(window.try_find("settings-bitstream-reset").is_none());
+    })
+    .unwrap();
 }

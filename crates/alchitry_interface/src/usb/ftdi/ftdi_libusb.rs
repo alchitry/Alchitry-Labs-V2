@@ -811,26 +811,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_status_bytes_handles_empty_and_status_only_packets() {
+    fn strip_status_bytes_handles_empty_short_and_degenerate_packet_sizes() {
         let mut empty = [];
         assert_eq!(strip_ftdi_status_bytes(&mut empty, 512), 0);
 
+        let mut one_byte = [0x01];
+        assert_eq!(strip_ftdi_status_bytes(&mut one_byte, 512), 0);
+
         let mut status_only = [0x01, 0x60];
         assert_eq!(strip_ftdi_status_bytes(&mut status_only, 512), 0);
+
+        let mut packet_too_small = [0x01, 0x60, 0xAA, 0xBB];
+        assert_eq!(strip_ftdi_status_bytes(&mut packet_too_small, 2), 0);
+        assert_eq!(strip_ftdi_status_bytes(&mut packet_too_small, 0), 0);
     }
 
     #[test]
-    fn strip_status_bytes_strips_single_and_multiple_packets() {
+    fn strip_status_bytes_strips_single_exact_multiple_and_multiple_packets() {
         // Single packet with 2 status bytes + 4 payload bytes
         let mut single = [0x01, 0x60, 0xAA, 0xBB, 0xCC, 0xDD];
         let len = strip_ftdi_status_bytes(&mut single, 512);
         assert_eq!(len, 4);
         assert_eq!(&single[..len], &[0xAA, 0xBB, 0xCC, 0xDD]);
 
+        // Exact multiple of packet_size = 6 (2 packets of 6 bytes -> 8 payload bytes)
+        let mut exact = [0x01, 0x60, 1, 2, 3, 4, 0x01, 0x60, 5, 6, 7, 8];
+        let len = strip_ftdi_status_bytes(&mut exact, 6);
+        assert_eq!(len, 8);
+        assert_eq!(&exact[..len], &[1, 2, 3, 4, 5, 6, 7, 8]);
+
         // Multi-packet with packet_size = 8:
-        // packet 0: [s0, s1, 1, 2, 3, 4, 5, 6]
-        // packet 1: [s0, s1, 7, 8, 9, 10, 11, 12]
-        // packet 2: [s0, s1, 13, 14]
         let mut multi = [
             0x01, 0x60, 1, 2, 3, 4, 5, 6, 0x01, 0x60, 7, 8, 9, 10, 11, 12, 0x01, 0x60, 13, 14,
         ];
@@ -849,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_baudrate_computes_expected_divisors() {
+    fn convert_baudrate_computes_expected_divisors_across_chips_and_edges() {
         assert!(convert_baudrate(0, ChipType::Ft2232h, PortInterfaceType::InterfaceA).is_none());
         assert!(convert_baudrate(-10, ChipType::Ft2232h, PortInterfaceType::InterfaceA).is_none());
 
@@ -857,6 +867,40 @@ mod tests {
             convert_baudrate(1_000_000, ChipType::Ft2232h, PortInterfaceType::InterfaceB).unwrap();
         assert_eq!(r1m.best_baud, 1_000_000);
         assert_eq!(r1m.index & 0x00FF, PortInterfaceType::InterfaceB.index());
+        assert_ne!(r1m.encoded_divisor & 0x20000, 0);
+
+        // Low baud on H-series falls back to C_CLK path (no 0x20000 bit).
+        let r300_h =
+            convert_baudrate(300, ChipType::Ft4232h, PortInterfaceType::InterfaceC).unwrap();
+        assert_eq!(r300_h.best_baud, 300);
+        assert_eq!(r300_h.encoded_divisor & 0x20000, 0);
+        assert_eq!(r300_h.index & 0x00FF, PortInterfaceType::InterfaceC.index());
+
+        // Top-end clamped baud on H-series (12MHz max) and C-series (3MHz max).
+        let rmax_h =
+            convert_baudrate(20_000_000, ChipType::Ft232h, PortInterfaceType::InterfaceA).unwrap();
+        assert_eq!(rmax_h.best_baud, 12_000_000);
+        let rmax_c =
+            convert_baudrate(5_000_000, ChipType::Ft2232c, PortInterfaceType::InterfaceA).unwrap();
+        assert_eq!(rmax_c.best_baud, 3_000_000);
+        let rmid_c =
+            convert_baudrate(2_000_000, ChipType::R, PortInterfaceType::InterfaceAny).unwrap();
+        assert_eq!(rmid_c.best_baud, 2_000_000);
+        let r1_5m_c =
+            convert_baudrate(1_500_000, ChipType::Ft230x, PortInterfaceType::InterfaceAny).unwrap();
+        assert_eq!(r1_5m_c.best_baud, 1_500_000);
+
+        // Extremely low baud hits max divisor clamp (0x1FFFF) without panic.
+        let rmin_c = convert_baudrate(1, ChipType::Bm, PortInterfaceType::InterfaceAny).unwrap();
+        assert!(rmin_c.best_baud > 0);
+
+        // AM chip high, mid, and very low baud edges.
+        let r_am_hi =
+            convert_baudrate(3_000_000, ChipType::Am, PortInterfaceType::InterfaceAny).unwrap();
+        assert_eq!(r_am_hi.best_baud, 3_000_000);
+        let r_am_low =
+            convert_baudrate(100, ChipType::Am, PortInterfaceType::InterfaceAny).unwrap();
+        assert!(r_am_low.best_baud > 0);
 
         let r115200 =
             convert_baudrate(115_200, ChipType::Ft2232h, PortInterfaceType::InterfaceA).unwrap();

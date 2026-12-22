@@ -357,43 +357,58 @@ fn read_installed(root: &Path, kind: InstallKind) -> Option<InstalledOpenXc7> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha256};
 
-    use super::{OpenXc7Store, install_openxc7_artifact, locate_openxc7_in};
+    use super::{OpenXc7Store, install_openxc7_artifact, locate_openxc7_in, verify_layout};
     use crate::{
-        Artifact, CancelToken, InstallKind, NoopProgress, Platform, platform::openxc7_keep_globs,
+        Artifact, CancelToken, InstallKind, NoopProgress, Platform, ToolchainError,
+        platform::openxc7_keep_globs,
     };
 
-    fn fixture_openxc7_archive(root: &std::path::Path, name: &str) -> Artifact {
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-openxc7-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_archive(root: &Path, name: &str, entries: &[(&str, &[u8])]) -> Artifact {
         let archive_path = root.join(name);
         let file = fs::File::create(&archive_path).unwrap();
         let encoder = GzEncoder::new(file, Compression::fast());
         let mut archive = tar::Builder::new(encoder);
-        for (path, contents) in [
-            ("bin/nextpnr-xilinx", b"nextpnr".as_slice()),
-            ("bin/fasm2frames", b"fasm".as_slice()),
-            ("bin/xc7frames2bit", b"frames".as_slice()),
-            (
-                "share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin",
-                b"chipdb".as_slice(),
-            ),
-            (
-                "share/nextpnr/external/prjxray-db/artix7/xc7a50t/tile.db",
-                b"tile".as_slice(),
-            ),
-            (
-                "share/nextpnr/external/prjxray-db/artix7/xc7k325t/tile.db",
-                b"unused".as_slice(),
-            ),
-        ] {
+        for (path, contents) in entries {
             let mut header = tar::Header::new_gnu();
             header.set_size(contents.len() as u64);
             header.set_mode(0o755);
             header.set_cksum();
-            archive.append_data(&mut header, path, contents).unwrap();
+            archive.append_data(&mut header, path, *contents).unwrap();
         }
         archive.into_inner().unwrap().finish().unwrap();
         let bytes = fs::read(&archive_path).unwrap();
@@ -405,77 +420,273 @@ mod tests {
         }
     }
 
+    fn fixture_openxc7_archive(root: &Path, name: &str) -> Artifact {
+        build_archive(
+            root,
+            name,
+            &[
+                ("bin/nextpnr-xilinx", b"nextpnr"),
+                ("bin/fasm2frames", b"fasm"),
+                ("bin/xc7frames2bit", b"frames"),
+                (
+                    "share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin",
+                    b"chipdb",
+                ),
+                (
+                    "share/nextpnr/external/prjxray-db/artix7/xc7a50t/tile.db",
+                    b"tile",
+                ),
+                (
+                    "share/nextpnr/external/prjxray-db/artix7/xc7k325t/tile.db",
+                    b"unused",
+                ),
+            ],
+        )
+    }
+
     #[test]
-    fn openxc7_store_installs_switches_and_removes_versions_independently() {
-        let root =
-            std::env::temp_dir().join(format!("alchitry-openxc7-store-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let store = OpenXc7Store::at(root.join("store"), InstallKind::User);
+    fn install_openxc7_artifact_extracts_trims_and_activates() {
+        let temp = TempDir::new("install");
+        let store = OpenXc7Store::at(temp.path().join("store"), InstallKind::User);
         let globs = openxc7_keep_globs().unwrap();
+        let artifact = fixture_openxc7_archive(temp.path(), "openxc7.tgz");
 
-        let old_artifact = fixture_openxc7_archive(&root, "openxc7-old.tgz");
-        let new_artifact = fixture_openxc7_archive(&root, "openxc7-new.tgz");
-
-        let first = install_openxc7_artifact(
+        let installed = install_openxc7_artifact(
             &store,
             Platform::LinuxX64,
             "2026-10-01",
-            &old_artifact,
+            &artifact,
             &globs,
             &NoopProgress,
             &CancelToken::default(),
         )
         .unwrap();
-        assert_eq!(first.version, "2026-10-01");
+        assert_eq!(installed.version, "2026-10-01");
         assert!(
-            !first
+            !installed
                 .root
                 .join("share/nextpnr/external/prjxray-db/artix7/xc7k325t/tile.db")
                 .exists()
         );
         assert_eq!(store.active().unwrap().version, "2026-10-01");
+    }
 
-        let second = install_openxc7_artifact(
+    #[test]
+    fn install_openxc7_artifact_is_idempotent_and_cleans_staging_on_failure() {
+        let temp = TempDir::new("idempotent");
+        let store = OpenXc7Store::at(temp.path().join("store"), InstallKind::User);
+        let globs = openxc7_keep_globs().unwrap();
+        let artifact = fixture_openxc7_archive(temp.path(), "openxc7.tgz");
+
+        let first = install_openxc7_artifact(
             &store,
             Platform::LinuxX64,
-            "2026-12-15",
-            &new_artifact,
+            "2026-10-01",
+            &artifact,
             &globs,
             &NoopProgress,
             &CancelToken::default(),
         )
         .unwrap();
-        assert_eq!(second.version, "2026-12-15");
+        store.clear_active().unwrap();
+
+        // Reinstalling the same version short-circuits and reactivates without re-fetching.
+        let broken_artifact = Artifact {
+            name: "missing.tgz".to_owned(),
+            url: "file:///does/not/exist.tgz".to_owned(),
+            sha256: "00".repeat(32),
+            size: None,
+        };
+        let second = install_openxc7_artifact(
+            &store,
+            Platform::LinuxX64,
+            "2026-10-01",
+            &broken_artifact,
+            &globs,
+            &NoopProgress,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert_eq!(second.version, first.version);
+        assert_eq!(store.active().unwrap().version, "2026-10-01");
+
+        // An incomplete archive fails layout verification and removes its staging directory.
+        let incomplete = build_archive(
+            temp.path(),
+            "incomplete.tgz",
+            &[("bin/nextpnr-xilinx", b"x")],
+        );
+        let err = install_openxc7_artifact(
+            &store,
+            Platform::LinuxX64,
+            "2026-12-31",
+            &incomplete,
+            &globs,
+            &NoopProgress,
+            &CancelToken::default(),
+        );
+        assert!(matches!(err, Err(ToolchainError::InvalidArchive(_))));
+        assert!(!store.staging_dir("2026-12-31").exists());
+    }
+
+    #[test]
+    fn openxc7_store_switches_active_version() {
+        let temp = TempDir::new("switch");
+        let store = OpenXc7Store::at(temp.path().join("store"), InstallKind::User);
+        let globs = openxc7_keep_globs().unwrap();
+        let artifact = fixture_openxc7_archive(temp.path(), "openxc7.tgz");
+
+        for version in ["2026-10-01", "2026-12-15"] {
+            install_openxc7_artifact(
+                &store,
+                Platform::LinuxX64,
+                version,
+                &artifact,
+                &globs,
+                &NoopProgress,
+                &CancelToken::default(),
+            )
+            .unwrap();
+        }
         assert_eq!(store.active().unwrap().version, "2026-12-15");
         assert_eq!(store.list().len(), 2);
 
         store.set_active("2026-10-01").unwrap();
         assert_eq!(store.active().unwrap().version, "2026-10-01");
+        assert!(matches!(
+            store.set_active("missing"),
+            Err(ToolchainError::InvalidConfig(_))
+        ));
+    }
 
-        // Removing the active version falls back to the newest remaining one.
+    #[test]
+    fn openxc7_store_remove_active_falls_back_and_clears_when_empty() {
+        let temp = TempDir::new("remove-active");
+        let store = OpenXc7Store::at(temp.path().join("store"), InstallKind::User);
+        let globs = openxc7_keep_globs().unwrap();
+        let artifact = fixture_openxc7_archive(temp.path(), "openxc7.tgz");
+
+        for version in ["2026-10-01", "2026-12-15"] {
+            install_openxc7_artifact(
+                &store,
+                Platform::LinuxX64,
+                version,
+                &artifact,
+                &globs,
+                &NoopProgress,
+                &CancelToken::default(),
+            )
+            .unwrap();
+        }
+        store.set_active("2026-10-01").unwrap();
+
         store.remove("2026-10-01").unwrap();
         assert_eq!(store.list().len(), 1);
         assert_eq!(store.active().unwrap().version, "2026-12-15");
 
-        // Removing the last version clears active cleanly.
         store.remove("2026-12-15").unwrap();
         assert!(store.list().is_empty());
         assert!(store.active().is_none());
+    }
 
-        let _ = fs::remove_dir_all(&root);
+    #[test]
+    fn openxc7_store_handles_missing_inactive_removal_and_busy_lock() {
+        let temp = TempDir::new("misc");
+        let store = OpenXc7Store::at(temp.path().join("store"), InstallKind::User);
+        let globs = openxc7_keep_globs().unwrap();
+        let artifact = fixture_openxc7_archive(temp.path(), "openxc7.tgz");
+
+        for version in ["2026-10-01", "2026-12-15"] {
+            install_openxc7_artifact(
+                &store,
+                Platform::LinuxX64,
+                version,
+                &artifact,
+                &globs,
+                &NoopProgress,
+                &CancelToken::default(),
+            )
+            .unwrap();
+        }
+        store.remove("2026-10-01").unwrap();
+        assert_eq!(store.active().unwrap().version, "2026-12-15");
+        assert!(matches!(
+            store.remove("missing"),
+            Err(ToolchainError::InvalidConfig(_))
+        ));
+
+        let lock = store.lock().unwrap();
+        assert!(matches!(store.try_lock(), Err(ToolchainError::Busy)));
+        drop(lock);
+        assert!(store.try_lock().is_ok());
+    }
+
+    #[test]
+    fn verify_layout_checks_each_required_file_and_windows_layout() {
+        let write_layout = |root: &Path, files: &[&str], with_db: bool| {
+            for rel in files {
+                let path = root.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"x").unwrap();
+            }
+            if with_db {
+                fs::create_dir_all(root.join("share/nextpnr/external/prjxray-db/artix7")).unwrap();
+            }
+        };
+
+        let linux_files = [
+            "bin/nextpnr-xilinx",
+            "bin/fasm2frames",
+            "bin/xc7frames2bit",
+            "share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin",
+        ];
+        let full = TempDir::new("layout-full");
+        write_layout(full.path(), &linux_files, true);
+        assert!(verify_layout(full.path(), Platform::LinuxX64).is_ok());
+
+        for omit in 0..linux_files.len() {
+            let sub = TempDir::new("layout-missing");
+            let subset: Vec<_> = linux_files
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &p)| (idx != omit).then_some(p))
+                .collect();
+            write_layout(sub.path(), &subset, true);
+            assert!(matches!(
+                verify_layout(sub.path(), Platform::LinuxX64),
+                Err(ToolchainError::InvalidArchive(_))
+            ));
+        }
+
+        let no_db = TempDir::new("layout-nodb");
+        write_layout(no_db.path(), &linux_files, false);
+        assert!(matches!(
+            verify_layout(no_db.path(), Platform::LinuxX64),
+            Err(ToolchainError::InvalidArchive(_))
+        ));
+
+        let win = TempDir::new("layout-win");
+        write_layout(
+            win.path(),
+            &[
+                "bin/nextpnr-xilinx.exe",
+                "libexec/fasm2frames",
+                "bin/xc7frames2bit.exe",
+                "share/nextpnr/himbaechel/xilinx/chipdb-xc7a50t.bin",
+            ],
+            true,
+        );
+        assert!(verify_layout(win.path(), Platform::WindowsX64).is_ok());
     }
 
     #[test]
     fn locate_openxc7_prefers_override_then_user_then_dev() {
-        let root =
-            std::env::temp_dir().join(format!("alchitry-openxc7-locate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
+        let temp = TempDir::new("locate");
+        let root = temp.path();
         let user = OpenXc7Store::at(root.join("user"), InstallKind::User);
         let dev = OpenXc7Store::at(root.join("dev"), InstallKind::Dev);
         let globs = openxc7_keep_globs().unwrap();
-        let artifact = fixture_openxc7_archive(&root, "openxc7.tgz");
+        let artifact = fixture_openxc7_archive(root, "openxc7.tgz");
 
         install_openxc7_artifact(
             &dev,
@@ -513,7 +724,5 @@ mod tests {
         fs::create_dir_all(&override_dir).unwrap();
         let located = locate_openxc7_in(Some(override_dir), &user, &dev).unwrap();
         assert_eq!(located.kind, InstallKind::Override);
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

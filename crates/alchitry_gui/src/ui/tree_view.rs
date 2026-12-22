@@ -314,6 +314,26 @@ impl<V: 'static> TreeItem<V> {
             _ => leaves.push(self.key.clone()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> &str {
+        self.label.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_items(&self) -> Option<&[TreeItem<V>]> {
+        self.children.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_check_locked(&self) -> bool {
+        self.check_locked
+    }
 }
 
 pub(crate) struct TreeView<V> {

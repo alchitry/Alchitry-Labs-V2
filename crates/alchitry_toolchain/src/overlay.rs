@@ -202,32 +202,234 @@ fn unpack_wheel(archive: &Path, destination: &Path) -> Result<(), ToolchainError
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
+    use std::{
+        fs,
+        io::Write,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
+    use flate2::{Compression, write::GzEncoder};
+    use sha2::{Digest, Sha256};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
-    use super::unpack_wheel;
+    use super::{fetch_artifact, install_python, trim_openxc7, unpack_wheel};
+    use crate::{Artifact, CancelToken, NoopProgress, ToolchainError};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-overlay-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
-    fn wheel_unpacking_keeps_members_inside_site_packages() {
-        let root = std::env::temp_dir().join(format!("alchitry-wheel-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let archive_path = root.join("test.whl");
+    fn wheel_unpacking_keeps_members_inside_site_packages_and_creates_dirs() {
+        let temp = TempDir::new("wheel-ok");
+        let archive_path = temp.path().join("test.whl");
         let file = fs::File::create(&archive_path).unwrap();
         let mut archive = ZipWriter::new(file);
+        archive
+            .add_directory("pkg/empty_dir/", SimpleFileOptions::default())
+            .unwrap();
         archive
             .start_file("pkg/__init__.py", SimpleFileOptions::default())
             .unwrap();
         archive.write_all(b"value = 1\n").unwrap();
         archive.finish().unwrap();
-        let output = root.join("site-packages");
+
+        let output = temp.path().join("site-packages");
         fs::create_dir_all(&output).unwrap();
         unpack_wheel(&archive_path, &output).unwrap();
+        assert!(output.join("pkg/empty_dir").is_dir());
         assert_eq!(
             fs::read(output.join("pkg/__init__.py")).unwrap(),
             b"value = 1\n"
         );
-        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wheel_unpacking_rejects_zip_slip_and_invalid_archives() {
+        let temp = TempDir::new("wheel-err");
+        let output = temp.path().join("site-packages");
+        fs::create_dir_all(&output).unwrap();
+
+        let slip_path = temp.path().join("slip.whl");
+        {
+            let file = fs::File::create(&slip_path).unwrap();
+            let mut archive = ZipWriter::new(file);
+            archive
+                .start_file("../escape.py", SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(b"bad").unwrap();
+            archive.finish().unwrap();
+        }
+        assert!(matches!(
+            unpack_wheel(&slip_path, &output),
+            Err(ToolchainError::InvalidArchive(_))
+        ));
+
+        let bad_zip = temp.path().join("not-a-zip.whl");
+        fs::write(&bad_zip, b"not zip bytes").unwrap();
+        assert!(matches!(
+            unpack_wheel(&bad_zip, &output),
+            Err(ToolchainError::InvalidArchive(_))
+        ));
+    }
+
+    #[test]
+    fn trim_openxc7_keeps_matching_files_removes_unmatched_and_rejects_bad_glob() {
+        let temp = TempDir::new("trim-openxc7");
+        let root = temp.path();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("unused/nested")).unwrap();
+        fs::write(root.join("bin/keep"), b"ok").unwrap();
+        fs::write(root.join("unused/nested/drop"), b"bye").unwrap();
+
+        assert!(matches!(
+            trim_openxc7(root, &["[unclosed".to_owned()]),
+            Err(ToolchainError::InvalidConfig(_))
+        ));
+
+        trim_openxc7(root, &["bin/*".to_owned()]).unwrap();
+        assert!(root.join("bin/keep").is_file());
+        assert!(!root.join("unused").exists());
+    }
+
+    #[test]
+    fn fetch_artifact_handles_cache_hit_corrupt_cache_checksum_cancel_and_sanitized_name() {
+        let temp = TempDir::new("fetch");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let src = temp.path().join("payload.bin");
+        let data = b"artifact-payload";
+        fs::write(&src, data).unwrap();
+        let sha = crate::digest_hex(&Sha256::digest(data)[..]);
+
+        // Traversal in artifact.name is sanitized to its file_name inside cache.
+        let artifact = Artifact {
+            name: "../../evil/payload.bin".to_owned(),
+            url: format!("file://{}", src.display()),
+            sha256: sha.clone(),
+            size: Some(data.len() as u64),
+        };
+        let fetched =
+            fetch_artifact(&artifact, &cache, &NoopProgress, &CancelToken::default()).unwrap();
+        assert_eq!(fetched, cache.join("payload.bin"));
+        assert_eq!(fs::read(&fetched).unwrap(), data);
+
+        // Cache hit: source removed, still succeeds from cache.
+        fs::remove_file(&src).unwrap();
+        let hit =
+            fetch_artifact(&artifact, &cache, &NoopProgress, &CancelToken::default()).unwrap();
+        assert_eq!(hit, fetched);
+
+        // Corrupt cache is replaced on re-fetch.
+        fs::write(&src, data).unwrap();
+        fs::write(&fetched, b"corrupted").unwrap();
+        let refreshed =
+            fetch_artifact(&artifact, &cache, &NoopProgress, &CancelToken::default()).unwrap();
+        assert_eq!(fs::read(&refreshed).unwrap(), data);
+
+        // Checksum mismatch returns Checksum error and cleans up.
+        fs::remove_file(&fetched).unwrap();
+        let bad_hash = Artifact {
+            sha256: "00".repeat(32),
+            ..artifact.clone()
+        };
+        assert!(matches!(
+            fetch_artifact(&bad_hash, &cache, &NoopProgress, &CancelToken::default()),
+            Err(ToolchainError::Checksum { .. })
+        ));
+        assert!(!fetched.exists());
+
+        // Pre-cancelled token returns Cancelled.
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        assert!(matches!(
+            fetch_artifact(&artifact, &cache, &NoopProgress, &cancel),
+            Err(ToolchainError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn install_python_extracts_runtime_and_wheels_from_local_files() {
+        let temp = TempDir::new("install-py");
+        let root = temp.path().join("install");
+        fs::create_dir_all(&root).unwrap();
+
+        let runtime_tgz = temp.path().join("python.tar.gz");
+        {
+            let file = fs::File::create(&runtime_tgz).unwrap();
+            let mut archive = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o755);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "python/python.exe", &b"py31"[..])
+                .unwrap();
+            archive.into_inner().unwrap().finish().unwrap();
+        }
+        let runtime_bytes = fs::read(&runtime_tgz).unwrap();
+        let runtime = Artifact {
+            name: "python.tar.gz".to_owned(),
+            url: format!("file://{}", runtime_tgz.display()),
+            sha256: crate::digest_hex(&Sha256::digest(&runtime_bytes)[..]),
+            size: Some(runtime_bytes.len() as u64),
+        };
+
+        let wheel_path = temp.path().join("demo.whl");
+        {
+            let file = fs::File::create(&wheel_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            zip.start_file("demo/__init__.py", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"OK = True\n").unwrap();
+            zip.finish().unwrap();
+        }
+        let wheel_bytes = fs::read(&wheel_path).unwrap();
+        let wheel = Artifact {
+            name: "demo.whl".to_owned(),
+            url: format!("file://{}", wheel_path.display()),
+            sha256: crate::digest_hex(&Sha256::digest(&wheel_bytes)[..]),
+            size: Some(wheel_bytes.len() as u64),
+        };
+
+        install_python(
+            &root,
+            &runtime,
+            &[wheel],
+            &NoopProgress,
+            &CancelToken::default(),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(root.join("python/python.exe")).unwrap(), b"py31");
+        assert_eq!(
+            fs::read(root.join("python/Lib/site-packages/demo/__init__.py")).unwrap(),
+            b"OK = True\n"
+        );
+        assert!(!root.join(".overlay-cache").exists());
     }
 }

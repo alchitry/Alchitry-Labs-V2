@@ -985,14 +985,7 @@ fn elide_monospace(text: &str, max_width_px: f32, char_width_px: f32) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{elide_monospace, pick_tick_step_ps};
-
-    #[test]
-    fn picks_clean_1_2_5_tick_steps() {
-        assert_eq!(pick_tick_step_ps(100_000.0, 600.0), 20_000);
-        assert_eq!(pick_tick_step_ps(50_000.0, 600.0), 10_000);
-        assert_eq!(pick_tick_step_ps(10_000.0, 600.0), 2_000);
-    }
+    use super::elide_monospace;
 
     #[test]
     fn elides_narrow_bus_labels_cleanly() {

@@ -565,3 +565,281 @@ fn supported_source(path: &Path) -> bool {
         .iter()
         .any(|extension| has_extension(path, extension))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use alchitry_boards::Board;
+    use alchitry_project::FileRole;
+    use lsp_types::{InitializeParams, Uri, WorkspaceFolder};
+    use serde_json::json;
+
+    use super::{ServerState, normalize_path, path_to_uri, uri_to_path};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-lsp-state-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(normalize_path(&path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn init_state(root: &Path, options: serde_json::Value) -> ServerState {
+        let uri = path_to_uri(root).unwrap();
+        let params = InitializeParams {
+            workspace_folders: Some(vec![WorkspaceFolder {
+                uri,
+                name: "test".to_owned(),
+            }]),
+            initialization_options: Some(options),
+            ..InitializeParams::default()
+        };
+        ServerState::new(params)
+    }
+
+    #[test]
+    fn apply_options_parses_initial_and_incremental_settings() {
+        let dir = TempDir::new("opts");
+        let mut state = init_state(
+            dir.path(),
+            json!({
+                "alchitry": {
+                    "top": "custom_top",
+                    "lint": false,
+                    "board": "Alchitry Au",
+                    "project": "sub/demo.alp",
+                    "vivadoPath": "tools/vivado",
+                    "iceCubePath": "tools/icecube",
+                    "iceCubeLicense": "tools/license.dat",
+                    "jobs": 0,
+                    "componentPaths": ["libs"],
+                    "externs": ["ext/stubs.sv"]
+                }
+            }),
+        );
+
+        assert_eq!(state.top_override.as_deref(), Some("custom_top"));
+        assert!(!state.lint_enabled);
+        assert_eq!(state.board_override, Board::from_name("Alchitry Au"));
+        assert!(state.board_override.is_some());
+        assert_eq!(
+            state.project_setting,
+            Some(normalize_path(&dir.path().join("sub/demo.alp")))
+        );
+        assert_eq!(
+            state.build_config.vivado_path,
+            Some(normalize_path(&dir.path().join("tools/vivado")))
+        );
+        assert_eq!(
+            state.build_config.icecube_path,
+            Some(normalize_path(&dir.path().join("tools/icecube")))
+        );
+        assert_eq!(
+            state.build_config.icecube_license,
+            Some(normalize_path(&dir.path().join("tools/license.dat")))
+        );
+        assert_eq!(state.build_config.jobs, 1);
+        assert_eq!(
+            state.component_paths,
+            vec![normalize_path(&dir.path().join("libs"))]
+        );
+        assert!(
+            state
+                .extern_paths
+                .contains(&normalize_path(&dir.path().join("ext/stubs.sv")))
+        );
+
+        // Incremental update leaves omitted settings intact and updates supplied ones.
+        state.apply_options(
+            &json!({
+                "lint": true,
+                "jobs": 4,
+                "top": "   ",
+                "vivadoPath": ""
+            }),
+            false,
+        );
+        assert!(state.lint_enabled);
+        assert_eq!(state.build_config.jobs, 4);
+        assert_eq!(state.top_override, None);
+        assert_eq!(state.build_config.vivado_path, None);
+        assert_eq!(state.board_override, Board::from_name("Alchitry Au"));
+        assert!(state.board_override.is_some());
+    }
+
+    #[test]
+    fn update_external_roles_downgrades_in_root_and_removes_out_of_root_externs() {
+        let root = TempDir::new("ext-root");
+        let outside = TempDir::new("ext-out");
+        let in_root_file = root.path().join("stub_in.sv");
+        let out_file = outside.path().join("stub_out.sv");
+        fs::write(&in_root_file, "module stub_in; endmodule\n").unwrap();
+        fs::write(&out_file, "module stub_out; endmodule\n").unwrap();
+
+        let mut state = init_state(
+            root.path(),
+            json!({
+                "externs": [
+                    in_root_file.to_string_lossy(),
+                    out_file.to_string_lossy()
+                ]
+            }),
+        );
+        let in_id = state.file_ids[&in_root_file];
+        let out_id = state.file_ids[&out_file];
+        assert_eq!(state.workspace.file(in_id).unwrap().role, FileRole::Extern);
+        assert_eq!(state.workspace.file(out_id).unwrap().role, FileRole::Extern);
+
+        let out_uri = path_to_uri(&out_file).unwrap();
+        state.open_documents.insert(
+            out_uri.as_str().to_owned(),
+            (out_uri, out_file.clone(), out_id),
+        );
+
+        // Clear externs: in-root file reverts to Source; out-of-root file is removed.
+        state.apply_options(&json!({ "externs": [] }), false);
+        let new_in_id = state.file_ids[&in_root_file];
+        assert_eq!(
+            state.workspace.file(new_in_id).unwrap().role,
+            FileRole::Source
+        );
+        assert!(!state.file_ids.contains_key(&out_file));
+        assert!(state.open_documents.is_empty());
+    }
+
+    #[test]
+    fn scan_roots_excludes_hidden_target_and_node_modules_and_transitions_from_alp_to_folder() {
+        let dir = TempDir::new("scan");
+        fs::create_dir_all(dir.path().join("source")).unwrap();
+        fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        fs::create_dir_all(dir.path().join("target")).unwrap();
+        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+
+        let top_path = dir.path().join("source/top.luc");
+        let alp_path = dir.path().join("demo.alp");
+        fs::write(&top_path, "module top () {}\n").unwrap();
+        fs::write(dir.path().join(".hidden/ignored.luc"), "module h () {}\n").unwrap();
+        fs::write(dir.path().join("target/ignored.luc"), "module t () {}\n").unwrap();
+        fs::write(
+            dir.path().join("node_modules/ignored.luc"),
+            "module n () {}\n",
+        )
+        .unwrap();
+        fs::write(
+            &alp_path,
+            r#"{
+                "project": {
+                    "type": "V1.3",
+                    "projectName": "demo",
+                    "board": "Alchitry Au",
+                    "sourceFiles": [
+                        { "file": { "type": "DiskFile", "path": "source/top.luc" }, "top": true }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut state = init_state(dir.path(), json!({}));
+        assert_eq!(state.project_path.as_deref(), Some(alp_path.as_path()));
+        assert!(state.file_ids.contains_key(&top_path));
+
+        // Keep an unsaved edit open in top.luc, delete the .alp file, and rescan into folder mode.
+        let edited = "module top () {\n    sig unsaved\n}\n".to_owned();
+        let top_uri = path_to_uri(&top_path).unwrap();
+        let (_, open_id) = state.upsert_text(&top_path, edited.clone()).unwrap();
+        state.open_documents.insert(
+            top_uri.as_str().to_owned(),
+            (top_uri, top_path.clone(), open_id),
+        );
+        fs::remove_file(&alp_path).unwrap();
+
+        state.scan_roots();
+        assert_eq!(state.project_path, None);
+        // Folder scan loaded source/top.luc and ignored excluded directories.
+        assert!(state.file_ids.contains_key(&top_path));
+        assert!(!state.file_ids.keys().any(|p| {
+            let s = p.to_string_lossy();
+            s.contains(".hidden") || s.contains("target") || s.contains("node_modules")
+        }));
+        // Rescan refreshed open_documents file_id to match workspace.
+        let (_, _, tracked_id) = state.open_documents.values().next().unwrap();
+        assert_eq!(*tracked_id, state.file_ids[&top_path]);
+    }
+
+    #[test]
+    fn ensure_uri_lazy_loads_disk_files_and_components_and_errors_on_missing() {
+        let dir = TempDir::new("ensure");
+        let mut state = init_state(dir.path(), json!({}));
+
+        // Create a file after initial scan and lazy-load it via ensure_uri.
+        let late = dir.path().join("late.luc");
+        fs::write(&late, "module late () {}\n").unwrap();
+        let late_uri = path_to_uri(&late).unwrap();
+        let (path, id) = state.ensure_uri(&late_uri).unwrap();
+        assert_eq!(path, late);
+        assert_eq!(state.ensure_uri(&late_uri).unwrap().1, id);
+
+        // Component URI loads from built-in component library as Library role.
+        let comp_uri: Uri = "alchitry-component:/Conditioning/reset_conditioner.luc"
+            .parse()
+            .unwrap();
+        let (_, comp_id) = state.ensure_uri(&comp_uri).unwrap();
+        assert_eq!(
+            state.workspace.file(comp_id).unwrap().role,
+            FileRole::Library
+        );
+
+        // Missing file and missing component return Err.
+        let missing_uri = path_to_uri(&dir.path().join("missing.luc")).unwrap();
+        assert!(state.ensure_uri(&missing_uri).is_err());
+        let bad_comp: Uri = "alchitry-component:/DoesNotExist/foo.luc".parse().unwrap();
+        assert!(state.ensure_uri(&bad_comp).is_err());
+    }
+
+    #[test]
+    fn uri_and_path_helpers_handle_files_components_and_errors() {
+        let dir = TempDir::new("uri");
+        let file = dir.path().join("test.luc");
+        fs::write(&file, "").unwrap();
+
+        let uri = path_to_uri(&file).unwrap();
+        assert_eq!(uri_to_path(&uri).unwrap(), file);
+
+        let comp_path = Path::new("alchitry-component:/Conditioning/reset_conditioner.luc");
+        assert_eq!(normalize_path(comp_path), comp_path);
+        let comp_uri = path_to_uri(comp_path).unwrap();
+        assert_eq!(uri_to_path(&comp_uri).unwrap(), comp_path);
+
+        let http_uri: Uri = "https://example.com/file.luc".parse().unwrap();
+        assert!(uri_to_path(&http_uri).is_err());
+
+        assert!(path_to_uri(Path::new("relative/file.luc")).is_err());
+
+        let normalized_rel = normalize_path(Path::new("Cargo.toml"));
+        assert!(normalized_rel.is_absolute());
+    }
+}

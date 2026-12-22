@@ -511,33 +511,77 @@ pub(crate) fn timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
 
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha256};
 
     use super::{
-        CancelToken, Installer, NoopProgress, archive_relative_path, extract_tgz_strip, install_id,
+        CancelToken, InstallStage, Installer, NoopProgress, Progress, archive_relative_path,
+        cached_archive_valid, directory_size, download, extract_tgz_strip, install_id,
     };
-    use crate::{InstallKind, Installed, Platform, Profile, Release, SmokeReport, Store};
+    use crate::{
+        InstallKind, Installed, Platform, Profile, Release, SmokeReport, Store, ToolchainError,
+    };
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "alchitry-install-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingProgress {
+        bytes: Mutex<Vec<(u64, Option<u64>)>>,
+    }
+
+    impl Progress for RecordingProgress {
+        fn stage(&self, _: InstallStage) {}
+        fn bytes(&self, done: u64, total: Option<u64>) {
+            self.bytes.lock().unwrap().push((done, total));
+        }
+        fn log(&self, _: &str) {}
+    }
 
     #[test]
     fn archive_paths_strip_the_suite_root_and_reject_traversal() {
         assert_eq!(
-            archive_relative_path(
-                std::path::Path::new("oss-cad-suite/bin/iverilog"),
-                "oss-cad-suite"
-            )
-            .unwrap(),
-            std::path::Path::new("bin/iverilog")
+            archive_relative_path(Path::new("oss-cad-suite/bin/iverilog"), "oss-cad-suite")
+                .unwrap(),
+            Path::new("bin/iverilog")
         );
         assert!(
-            archive_relative_path(
-                std::path::Path::new("oss-cad-suite/../../outside"),
-                "oss-cad-suite"
-            )
-            .is_err()
+            archive_relative_path(Path::new("oss-cad-suite/../../outside"), "oss-cad-suite")
+                .is_err()
         );
+        assert!(archive_relative_path(Path::new("/etc/passwd"), "oss-cad-suite").is_err());
     }
 
     #[test]
@@ -558,10 +602,8 @@ mod tests {
 
     #[test]
     fn extracts_small_fixture_tarball() {
-        let base = std::env::temp_dir().join(format!("alchitry-tar-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let archive_path = base.join("fixture.tgz");
+        let temp = TempDir::new("tar");
+        let archive_path = temp.path().join("fixture.tgz");
         let file = fs::File::create(&archive_path).unwrap();
         let encoder = GzEncoder::new(file, Compression::fast());
         let mut archive = tar::Builder::new(encoder);
@@ -572,9 +614,9 @@ mod tests {
         archive
             .append_data(&mut header, "oss-cad-suite/bin/tool", &b"test"[..])
             .unwrap();
-        let encoder = archive.into_inner().unwrap();
-        encoder.finish().unwrap();
-        let output = base.join("output");
+        archive.into_inner().unwrap().finish().unwrap();
+
+        let output = temp.path().join("output");
         fs::create_dir_all(&output).unwrap();
         extract_tgz_strip(
             &archive_path,
@@ -584,15 +626,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(output.join("bin/tool")).unwrap(), b"test");
-        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
     fn extracts_hard_links_relative_to_destination() {
-        let base = std::env::temp_dir().join(format!("alchitry-hardlink-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let archive_path = base.join("fixture.tgz");
+        let temp = TempDir::new("hardlink");
+        let archive_path = temp.path().join("fixture.tgz");
         let file = fs::File::create(&archive_path).unwrap();
         let encoder = GzEncoder::new(file, Compression::fast());
         let mut archive = tar::Builder::new(encoder);
@@ -616,7 +655,7 @@ mod tests {
 
         archive.into_inner().unwrap().finish().unwrap();
 
-        let output = base.join("output");
+        let output = temp.path().join("output");
         fs::create_dir_all(&output).unwrap();
         extract_tgz_strip(&archive_path, &output, "", &CancelToken::default()).unwrap();
         assert_eq!(
@@ -627,15 +666,247 @@ mod tests {
             fs::read(output.join("b/tileconn.json")).unwrap(),
             b"payload"
         );
-        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn extract_tgz_strip_rejects_missing_and_escaping_hard_links_absolute_entries_and_cancellation()
+    {
+        let temp = TempDir::new("tar-errors");
+
+        // 1. Missing hard-link target
+        let missing_hl = temp.path().join("missing-hl.tgz");
+        {
+            let file = fs::File::create(&missing_hl).unwrap();
+            let mut archive = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+            let mut link_header = tar::Header::new_gnu();
+            link_header.set_entry_type(tar::EntryType::Link);
+            link_header.set_size(0);
+            link_header.set_mode(0o644);
+            link_header.set_cksum();
+            archive
+                .append_link(&mut link_header, "b/link", "a/does-not-exist")
+                .unwrap();
+            archive.into_inner().unwrap().finish().unwrap();
+        }
+        let out_missing = temp.path().join("out-missing");
+        fs::create_dir_all(&out_missing).unwrap();
+        assert!(matches!(
+            extract_tgz_strip(&missing_hl, &out_missing, "", &CancelToken::default()),
+            Err(ToolchainError::InvalidArchive(_))
+        ));
+
+        // 2. Escaping hard-link target
+        let escaping_hl = temp.path().join("escaping-hl.tgz");
+        {
+            let file = fs::File::create(&escaping_hl).unwrap();
+            let mut archive = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+            let mut header = tar::Header::new_old();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.as_old_mut().name[..6].copy_from_slice(b"b/link");
+            header.as_old_mut().linkname[..10].copy_from_slice(b"../../evil");
+            header.set_cksum();
+            archive.append(&header, &[][..]).unwrap();
+            archive.into_inner().unwrap().finish().unwrap();
+        }
+        let out_escape = temp.path().join("out-escape");
+        fs::create_dir_all(&out_escape).unwrap();
+        assert!(matches!(
+            extract_tgz_strip(&escaping_hl, &out_escape, "", &CancelToken::default()),
+            Err(ToolchainError::InvalidArchive(_))
+        ));
+
+        // 3. Absolute entry path
+        let abs_tar = temp.path().join("abs.tgz");
+        {
+            let file = fs::File::create(&abs_tar).unwrap();
+            let mut archive = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+            let mut header = tar::Header::new_old();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.as_old_mut().name[..9].copy_from_slice(b"/abs/file");
+            header.set_cksum();
+            archive.append(&header, &b"x"[..]).unwrap();
+            archive.into_inner().unwrap().finish().unwrap();
+        }
+        let out_abs = temp.path().join("out-abs");
+        fs::create_dir_all(&out_abs).unwrap();
+        assert!(matches!(
+            extract_tgz_strip(&abs_tar, &out_abs, "", &CancelToken::default()),
+            Err(ToolchainError::InvalidArchive(_))
+        ));
+
+        // 4. Cancelled during extraction
+        let normal = fixture_archive(temp.path());
+        let out_cancel = temp.path().join("out-cancel");
+        fs::create_dir_all(&out_cancel).unwrap();
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        assert!(matches!(
+            extract_tgz_strip(&normal, &out_cancel, "oss-cad-suite", &cancel),
+            Err(ToolchainError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn installer_rejects_empty_profiles_and_unsupported_platform() {
+        let temp = TempDir::new("validate");
+        let store = Store::at(temp.path().join("store"), InstallKind::User);
+        let installer = Installer {
+            store: &store,
+            activate: true,
+            force: false,
+        };
+        let release = Release {
+            id: "fixture".to_owned(),
+            date: "2026-01-01".to_owned(),
+            platform: Platform::host().unwrap().key().to_owned(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        };
+        assert!(matches!(
+            installer.install(&release, &[], &NoopProgress, &CancelToken::default()),
+            Err(ToolchainError::InvalidConfig(_))
+        ));
+
+        let bad_platform = Release {
+            platform: "plan9-mips".to_owned(),
+            ..release
+        };
+        assert!(matches!(
+            installer.install(
+                &bad_platform,
+                &[Profile::Sim],
+                &NoopProgress,
+                &CancelToken::default()
+            ),
+            Err(ToolchainError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn installer_short_circuits_when_already_installed_and_not_forced() {
+        let temp = TempDir::new("short-circuit");
+        let store = Store::at(temp.path().join("store"), InstallKind::User);
+        let release = Release {
+            id: "fixture".to_owned(),
+            date: "2026-05-01".to_owned(),
+            platform: Platform::host().unwrap().key().to_owned(),
+            url: "file:///does/not/exist.tgz".to_owned(),
+            sha256: "00".repeat(32),
+            size: 0,
+        };
+        let profiles = [Profile::Sim];
+        let id = install_id(&release, &profiles);
+        let install_root = store.install_dir(&id);
+        fs::create_dir_all(&install_root).unwrap();
+        store
+            .write_install(&Installed {
+                id: id.clone(),
+                root: install_root,
+                kind: InstallKind::User,
+                release: release.clone(),
+                profiles: profiles.to_vec(),
+                size_bytes: 99,
+                smoke: SmokeReport::default(),
+                installed_at: "1".to_owned(),
+            })
+            .unwrap();
+
+        let existing = Installer {
+            store: &store,
+            activate: true,
+            force: false,
+        }
+        .install(&release, &profiles, &NoopProgress, &CancelToken::default())
+        .unwrap();
+        assert_eq!(existing.id, id);
+        assert_eq!(existing.size_bytes, 99);
+        assert_eq!(store.active().unwrap().id, id);
+    }
+
+    #[test]
+    fn cached_archive_valid_removes_corrupt_cache_and_accepts_valid_hash() {
+        let temp = TempDir::new("cache-valid");
+        let path = temp.path().join("archive.tgz");
+        assert!(!cached_archive_valid(&path, &"00".repeat(32)).unwrap());
+
+        fs::write(&path, b"corrupt bytes").unwrap();
+        assert!(!cached_archive_valid(&path, &"00".repeat(32)).unwrap());
+        assert!(!path.exists(), "corrupt cached file should be deleted");
+
+        fs::write(&path, b"good bytes").unwrap();
+        let hash = crate::digest_hex(&Sha256::digest(b"good bytes")[..]);
+        assert!(cached_archive_valid(&path, &hash).unwrap());
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn download_file_url_supports_resume_progress_and_cancellation() {
+        let temp = TempDir::new("download");
+        let source = temp.path().join("source.tgz");
+        let payload = b"0123456789abcdef-rest-of-payload";
+        fs::write(&source, payload).unwrap();
+        let sha = crate::digest_hex(&Sha256::digest(payload)[..]);
+        let release = Release {
+            id: "fixture".to_owned(),
+            date: "2026-01-01".to_owned(),
+            platform: Platform::LinuxX64.key().to_owned(),
+            url: format!("file://{}", source.display()),
+            sha256: sha,
+            size: payload.len() as u64,
+        };
+
+        // Pre-populate a partial file to exercise resume.
+        let dest = temp.path().join("dest.tgz");
+        let partial = dest.with_extension("partial");
+        fs::write(&partial, &payload[..10]).unwrap();
+        let progress = RecordingProgress::default();
+        download(&release, &dest, &progress, &CancelToken::default()).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(!partial.exists());
+        let recorded = progress.bytes.lock().unwrap();
+        assert_eq!(
+            recorded.first().copied(),
+            Some((10, Some(payload.len() as u64)))
+        );
+        assert_eq!(
+            recorded.last().copied(),
+            Some((payload.len() as u64, Some(payload.len() as u64)))
+        );
+
+        // Pre-cancelled token aborts before writing destination.
+        let dest2 = temp.path().join("dest2.tgz");
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        assert!(matches!(
+            download(&release, &dest2, &NoopProgress, &cancel),
+            Err(ToolchainError::Cancelled)
+        ));
+        assert!(!dest2.exists());
+    }
+
+    #[test]
+    fn directory_size_sums_nested_files_only() {
+        let temp = TempDir::new("dirsize");
+        fs::create_dir_all(temp.path().join("a/b")).unwrap();
+        fs::write(temp.path().join("one.bin"), [0u8; 10]).unwrap();
+        fs::write(temp.path().join("a/two.bin"), [0u8; 25]).unwrap();
+        fs::write(temp.path().join("a/b/three.bin"), [0u8; 7]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join("one.bin"), temp.path().join("link.bin"))
+            .unwrap();
+
+        assert_eq!(directory_size(temp.path()).unwrap(), 42);
     }
 
     #[test]
     fn checksum_mismatch_is_rejected_before_extraction() {
-        let root = std::env::temp_dir().join(format!("alchitry-bad-hash-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let archive = fixture_archive(&root);
+        let temp = TempDir::new("bad-hash");
+        let archive = fixture_archive(temp.path());
         let release = Release {
             id: "fixture".to_owned(),
             date: "2026-01-01".to_owned(),
@@ -644,7 +915,7 @@ mod tests {
             sha256: "00".repeat(32),
             size: 0,
         };
-        let store = Store::at(root.join("store"), InstallKind::User);
+        let store = Store::at(temp.path().join("store"), InstallKind::User);
         let result = Installer {
             store: &store,
             activate: true,
@@ -656,10 +927,7 @@ mod tests {
             &NoopProgress,
             &CancelToken::default(),
         );
-        assert!(matches!(
-            result,
-            Err(crate::ToolchainError::Checksum { .. })
-        ));
+        assert!(matches!(result, Err(ToolchainError::Checksum { .. })));
         assert!(store.active().is_none());
         assert!(
             fs::read_dir(store.root().join("cache"))
@@ -667,16 +935,12 @@ mod tests {
                 .next()
                 .is_none()
         );
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn smoke_failure_keeps_the_current_active_install() {
-        let root =
-            std::env::temp_dir().join(format!("alchitry-failed-smoke-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let store = Store::at(root.join("store"), InstallKind::User);
+        let temp = TempDir::new("failed-smoke");
+        let store = Store::at(temp.path().join("store"), InstallKind::User);
         let old_root = store.install_dir("old-install");
         fs::create_dir_all(&old_root).unwrap();
         let old = Installed {
@@ -700,7 +964,7 @@ mod tests {
         store.set_active(&old.id).unwrap();
         let state_before = fs::read(store.root().join("state.json")).unwrap();
 
-        let archive = fixture_archive(&root);
+        let archive = fixture_archive(temp.path());
         let bytes = fs::read(&archive).unwrap();
         let release = Release {
             id: "fixture".to_owned(),
@@ -721,23 +985,20 @@ mod tests {
             &NoopProgress,
             &CancelToken::default(),
         );
-        assert!(matches!(result, Err(crate::ToolchainError::Smoke(_))));
+        assert!(matches!(result, Err(ToolchainError::Smoke(_))));
         assert_eq!(store.active().unwrap().id, old.id);
         assert_eq!(
             fs::read(store.root().join("state.json")).unwrap(),
             state_before
         );
-        let id = super::install_id(&release, &[Profile::Ice40]);
+        let id = install_id(&release, &[Profile::Ice40]);
         assert!(!store.staging_dir(&id).exists());
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn cancellation_before_download_leaves_store_untouched() {
-        let root = std::env::temp_dir().join(format!("alchitry-cancel-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let store = Store::at(root.join("store"), InstallKind::User);
+        let temp = TempDir::new("cancel");
+        let store = Store::at(temp.path().join("store"), InstallKind::User);
         let release = Release {
             id: "fixture".to_owned(),
             date: "2026-01-03".to_owned(),
@@ -754,12 +1015,11 @@ mod tests {
             force: false,
         }
         .install(&release, &[Profile::Sim], &NoopProgress, &cancel);
-        assert!(matches!(result, Err(crate::ToolchainError::Cancelled)));
+        assert!(matches!(result, Err(ToolchainError::Cancelled)));
         assert!(store.active().is_none());
-        let _ = fs::remove_dir_all(root);
     }
 
-    fn fixture_archive(root: &std::path::Path) -> std::path::PathBuf {
+    fn fixture_archive(root: &Path) -> PathBuf {
         let archive_path = root.join("fixture.tgz");
         let file = fs::File::create(&archive_path).unwrap();
         let encoder = GzEncoder::new(file, Compression::fast());

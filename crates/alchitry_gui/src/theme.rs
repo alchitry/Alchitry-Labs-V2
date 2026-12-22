@@ -498,4 +498,41 @@ mod tests {
             assert_eq!(cx.theme().tokens.slider_bar.color, light_accent);
         });
     }
+
+    #[gpui_kit::test]
+    fn dark_and_light_themes_unify_panel_backgrounds_and_keep_interactive_tokens_distinct(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::ActiveTheme;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for labs_theme in [LabsTheme::dark(), LabsTheme::light()] {
+                labs_theme.apply(cx);
+                let colors = &cx.theme().colors;
+                let bg: Hsla = rgb(labs_theme.background).into();
+                let accent: Hsla = rgb(labs_theme.accent).into();
+
+                assert_eq!(colors.background, bg);
+                assert_eq!(colors.sidebar, bg);
+                assert_eq!(colors.tab, bg);
+                assert_eq!(colors.tab_bar, bg);
+                assert_eq!(colors.tab_active, bg);
+                assert_eq!(cx.theme().highlight_theme.style.editor_background, Some(bg));
+                assert_eq!(
+                    cx.theme().highlight_theme.style.editor_gutter_background,
+                    Some(bg)
+                );
+
+                assert_eq!(colors.primary, accent);
+                assert_eq!(colors.drag_border, accent);
+                assert_ne!(colors.accent, colors.popover);
+                assert_ne!(colors.list_hover, bg);
+                assert_ne!(colors.drop_target, bg);
+                assert!(colors.drop_target.a > 0.0 && colors.drop_target.a < 1.0);
+                assert_ne!(colors.button_primary_hover, colors.button_primary);
+                assert_ne!(colors.button_primary_active, colors.button_primary);
+            }
+        });
+    }
 }

@@ -77,7 +77,13 @@ pub fn init_crash_reporting(config: CrashConfig) -> CrashGuard {
         return CrashGuard { _guard: None };
     };
 
+    let Ok(Some(parsed_dsn)) = sentry::IntoDsn::into_dsn(dsn) else {
+        CRASH_REPORTING_CONFIGURED.store(false, Ordering::Relaxed);
+        return CrashGuard { _guard: None };
+    };
+
     let mut options = sentry::ClientOptions::default();
+    options.dsn = Some(parsed_dsn);
     options.release = config.release.map(Cow::Owned);
     options.environment = config.environment.map(Cow::Owned);
     options.send_default_pii = false;
@@ -91,7 +97,7 @@ pub fn init_crash_reporting(config: CrashConfig) -> CrashGuard {
         }
     }));
 
-    let guard = sentry::init((dsn, options));
+    let guard = sentry::init(options);
     let configured = guard.is_enabled();
     CRASH_REPORTING_CONFIGURED.store(configured, Ordering::Relaxed);
 
@@ -147,46 +153,24 @@ pub fn add_breadcrumb(category: &str, message: impl Into<String>) {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        sync::{Mutex, mpsc},
+        io::{self, BufRead, BufReader, Read, Write},
+        net::{SocketAddr, TcpListener},
+        sync::mpsc,
         thread,
         time::Duration,
     };
 
     use super::{
-        CrashConfig, Level, add_breadcrumb, capture_message, init_crash_reporting, is_configured,
-        is_crash_reporting_enabled, set_crash_reporting_enabled,
+        CrashConfig, Level, add_breadcrumb, capture_error, capture_message, init_crash_reporting,
+        is_configured, is_crash_reporting_enabled, set_crash_reporting_enabled,
     };
+    use crate::GLOBAL_TEST_LOCK;
 
-    // Sentry state is process-global; serialize crash tests so they don't race.
-    static SENTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn blank_dsn_does_not_configure_sentry_and_toggle_updates_state() {
-        let _lock = SENTRY_TEST_LOCK.lock().unwrap();
-        let guard = init_crash_reporting(CrashConfig {
-            dsn: Some("   ".to_owned()),
-            release: Some("alchitry-labs@2.1.0".to_owned()),
-            environment: Some("test".to_owned()),
-            enabled: false,
-        });
-        assert!(!is_configured());
-        assert!(!is_crash_reporting_enabled());
-
-        set_crash_reporting_enabled(true);
-        assert!(is_crash_reporting_enabled());
-        add_breadcrumb("test", "noop breadcrumb without client");
-        capture_message("noop message without client", Level::Info);
-
-        set_crash_reporting_enabled(false);
-        assert!(!is_crash_reporting_enabled());
-        drop(guard);
-    }
-
-    #[test]
-    fn sentry_gates_delivery_on_dynamic_enabled_toggle() {
-        let _lock = SENTRY_TEST_LOCK.lock().unwrap();
+    fn spawn_sentry_server() -> (
+        SocketAddr,
+        mpsc::Receiver<(String, String)>,
+        thread::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (req_tx, req_rx) = mpsc::channel();
@@ -219,6 +203,53 @@ mod tests {
                 .unwrap();
         });
 
+        (addr, req_rx, server)
+    }
+
+    #[test]
+    fn level_converts_all_variants_to_sentry_level() {
+        assert_eq!(sentry::Level::from(Level::Debug), sentry::Level::Debug);
+        assert_eq!(sentry::Level::from(Level::Info), sentry::Level::Info);
+        assert_eq!(sentry::Level::from(Level::Warning), sentry::Level::Warning);
+        assert_eq!(sentry::Level::from(Level::Error), sentry::Level::Error);
+        assert_eq!(sentry::Level::from(Level::Fatal), sentry::Level::Fatal);
+    }
+
+    #[test]
+    fn none_blank_and_invalid_dsn_do_not_configure_sentry() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+
+        for dsn in [
+            None,
+            Some("   ".to_owned()),
+            Some("not-a-valid-dsn".to_owned()),
+        ] {
+            let guard = init_crash_reporting(CrashConfig {
+                dsn,
+                release: Some("alchitry-labs@2.1.0".to_owned()),
+                environment: Some("test".to_owned()),
+                enabled: false,
+            });
+            assert!(!is_configured());
+            assert!(!is_crash_reporting_enabled());
+
+            set_crash_reporting_enabled(true);
+            assert!(is_crash_reporting_enabled());
+            add_breadcrumb("test", "noop breadcrumb without client");
+            capture_message("noop message without client", Level::Info);
+            capture_error(&io::Error::other("noop error without client"));
+
+            set_crash_reporting_enabled(false);
+            assert!(!is_crash_reporting_enabled());
+            drop(guard);
+        }
+    }
+
+    #[test]
+    fn sentry_gates_delivery_on_dynamic_enabled_toggle_and_resets_configured_on_drop() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let (addr, req_rx, server) = spawn_sentry_server();
+
         let guard = init_crash_reporting(CrashConfig {
             dsn: Some(format!("http://public@{addr}/1")),
             release: Some("alchitry-labs@2.1.0".to_owned()),
@@ -237,6 +268,7 @@ mod tests {
         capture_message("delivered test error", Level::Error);
 
         drop(guard);
+        assert!(!is_configured());
         server.join().unwrap();
 
         let (request_line, body) = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -244,5 +276,34 @@ mod tests {
         assert!(body.contains("delivered test error"));
         assert!(!body.contains("should not be sent"));
         assert!(body.contains("opened project"));
+    }
+
+    #[test]
+    fn capture_error_respects_enabled_flag_and_delivers_error_payload() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let (addr, req_rx, server) = spawn_sentry_server();
+
+        let guard = init_crash_reporting(CrashConfig {
+            dsn: Some(format!("http://public@{addr}/1")),
+            release: Some("alchitry-labs@2.1.0".to_owned()),
+            environment: Some("test".to_owned()),
+            enabled: false,
+        });
+        assert!(is_configured());
+
+        // Disabled -> dropped.
+        capture_error(&io::Error::other("suppressed error"));
+
+        // Enabled -> delivered.
+        set_crash_reporting_enabled(true);
+        capture_error(&io::Error::other("delivered io failure"));
+
+        drop(guard);
+        assert!(!is_configured());
+        server.join().unwrap();
+
+        let (_request_line, body) = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(body.contains("delivered io failure"));
+        assert!(!body.contains("suppressed error"));
     }
 }

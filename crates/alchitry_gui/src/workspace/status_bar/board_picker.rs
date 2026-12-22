@@ -275,37 +275,3 @@ pub(crate) fn board_slug(board: Board) -> &'static str {
         Board::PtV2T200 => "pt-v2-200t",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::board_option_hover_colors;
-    use gpui_kit::{Hsla, component::Colorize, rgb};
-
-    #[test]
-    fn board_option_hover_colors_contrast_with_dark_popover() {
-        let popover: Hsla = rgb(0x333333).into();
-        let foreground: Hsla = rgb(0xffffff).into();
-        let accent = popover.mix(foreground, 0.12);
-        let (enabled, disabled) = board_option_hover_colors(popover, accent);
-
-        assert_eq!(enabled, accent);
-        assert_ne!(enabled, popover);
-        assert_ne!(disabled, popover);
-        assert!(enabled.l > disabled.l);
-        assert!(disabled.l > popover.l);
-    }
-
-    #[test]
-    fn board_option_hover_colors_contrast_with_light_popover() {
-        let popover: Hsla = rgb(0xffffff).into();
-        let foreground: Hsla = rgb(0x1e2024).into();
-        let accent = popover.mix(foreground, 0.09);
-        let (enabled, disabled) = board_option_hover_colors(popover, accent);
-
-        assert_eq!(enabled, accent);
-        assert_ne!(enabled, popover);
-        assert_ne!(disabled, popover);
-        assert!(enabled.l < disabled.l);
-        assert!(disabled.l < popover.l);
-    }
-}

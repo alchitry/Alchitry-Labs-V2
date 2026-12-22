@@ -361,10 +361,16 @@ fn build_id(
 
 #[cfg(test)]
 mod tests {
-    use lucid_analysis::value::{StructMember, StructType};
+    use std::collections::BTreeMap;
 
-    use super::{Layout, layout_for_width};
-    use lucid_analysis::value::Width;
+    use alchitry_project::{FileRole, Workspace};
+    use alchitry_toolchain::Profile;
+    use lucid_analysis::value::{StructMember, StructType, Width};
+
+    use super::{
+        Layout, ManifestBuilder, Simulator, Trace, build_id, integer_literal, layout_for_width,
+    };
+    use crate::{SimError, stage, test_toolchain};
 
     #[test]
     fn packed_array_and_struct_layouts_preserve_lucid_bit_order() {
@@ -419,5 +425,164 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn layout_for_width_rejects_zero_unknown_missing_struct_and_overflow() {
+        assert!(matches!(
+            layout_for_width(&Width::Bits(0), &[]),
+            Err(SimError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            layout_for_width(&Width::UnknownBits, &[]),
+            Err(SimError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            layout_for_width(&Width::UnknownArray(Box::new(Width::Bits(4))), &[]),
+            Err(SimError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            layout_for_width(&Width::Unknown, &[]),
+            Err(SimError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            layout_for_width(&Width::Struct(99), &[]),
+            Err(SimError::InvalidManifest(msg)) if msg.contains("missing Lucid struct type 99")
+        ));
+        assert!(matches!(
+            layout_for_width(&Width::Array(u32::MAX, Box::new(Width::Bits(2))), &[]),
+            Err(SimError::InvalidManifest(msg)) if msg.contains("overflows")
+        ));
+
+        let huge_struct = StructType {
+            id: 1,
+            name: "huge".to_owned(),
+            members: vec![
+                StructMember {
+                    name: "a".to_owned(),
+                    width: Width::Bits(u32::MAX),
+                    signed: false,
+                },
+                StructMember {
+                    name: "b".to_owned(),
+                    width: Width::Bits(1),
+                    signed: false,
+                },
+            ],
+        };
+        assert!(matches!(
+            layout_for_width(&Width::Struct(1), &[huge_struct]),
+            Err(SimError::InvalidManifest(msg)) if msg.contains("overflows")
+        ));
+    }
+
+    #[test]
+    fn integer_literal_formats_32_and_64_bit_signed_and_unsigned_boundaries() {
+        assert_eq!(integer_literal(0), "32'd0");
+        assert_eq!(integer_literal(42), "32'd42");
+        assert_eq!(integer_literal(i128::from(u32::MAX)), "32'd4294967295");
+        assert_eq!(integer_literal(i128::from(u32::MAX) + 1), "64'd4294967296");
+        assert_eq!(integer_literal(-1), "-32'sd1");
+        assert_eq!(integer_literal(i128::from(i32::MIN)), "-32'sd2147483648");
+        assert_eq!(
+            integer_literal(i128::from(i32::MIN) - 1),
+            "-64'sd2147483649"
+        );
+    }
+
+    #[test]
+    fn build_id_is_deterministic_and_sensitive_to_every_input() {
+        let p1 = BTreeMap::from([("N".to_owned(), "32'd4".to_owned())]);
+        let p2 = BTreeMap::from([("N".to_owned(), "32'd8".to_owned())]);
+
+        let base = build_id("hashA", "counter", &p1, Simulator::Icarus, Trace::Fst);
+        assert_eq!(
+            base,
+            build_id("hashA", "counter", &p1, Simulator::Icarus, Trace::Fst)
+        );
+        assert_ne!(
+            base,
+            build_id("hashB", "counter", &p1, Simulator::Icarus, Trace::Fst)
+        );
+        assert_ne!(
+            base,
+            build_id("hashA", "other", &p1, Simulator::Icarus, Trace::Fst)
+        );
+        assert_ne!(
+            base,
+            build_id("hashA", "counter", &p2, Simulator::Icarus, Trace::Fst)
+        );
+        assert_ne!(
+            base,
+            build_id("hashA", "counter", &p1, Simulator::Verilator, Trace::Fst)
+        );
+        assert_ne!(
+            base,
+            build_id("hashA", "counter", &p1, Simulator::Icarus, Trace::Vcd)
+        );
+    }
+
+    #[test]
+    fn manifest_builder_rejects_missing_sim_profile_unknown_module_and_inout_ports() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "top.luc",
+                "module top (input a, output b) {\n    always {\n        b = a\n    }\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+
+        let out =
+            std::env::temp_dir().join(format!("alchitry-sim-manifest-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let staged = stage(&mut workspace, out.join("staged")).unwrap();
+
+        workspace
+            .upsert_file(
+                "has_inout.luc",
+                "module has_inout (inout io) {}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+
+        let mut no_sim_tc = test_toolchain();
+        no_sim_tc.installed.profiles = vec![Profile::Ice40];
+        assert!(matches!(
+            ManifestBuilder::new(&staged, &no_sim_tc, out.join("run")),
+            Err(SimError::MissingProfile("sim"))
+        ));
+
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Sim];
+        let mut builder = ManifestBuilder::new(&staged, &tc, out.join("run")).unwrap();
+
+        let unknown_err = builder
+            .target(
+                &mut workspace,
+                "does_not_exist",
+                &BTreeMap::new(),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(matches!(unknown_err, SimError::InvalidTarget(_)));
+
+        let inout_err = builder
+            .target(
+                &mut workspace,
+                "has_inout",
+                &BTreeMap::new(),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(inout_err, SimError::InvalidTarget(ref errs) if errs.iter().any(|e| e.contains("inout"))),
+            "{inout_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(out);
     }
 }

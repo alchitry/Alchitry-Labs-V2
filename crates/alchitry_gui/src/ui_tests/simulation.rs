@@ -1,20 +1,37 @@
-use std::fs;
+use std::{cell::RefCell, fs, path::PathBuf, rc::Rc};
 
+use alchitry_boards::{Board, ConverterVersion};
 use alchitry_project::{NewFileKind, create_project_file};
-use alchitry_sim::{Layout, PortShape, TestKind, TestReport, TestStatus};
+use alchitry_sim::{
+    BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, Layout, PortShape, SimCommand, TestKind,
+    TestReport, TestStatus,
+};
 use gpui_kit::{
-    AppContext, Focusable, TestAppContext,
+    AppContext, Entity, Focusable, TestAppContext, WindowHandle,
+    base::Root,
     test::{TestQueryExt, TestWindowExt},
 };
 
 use crate::{
-    panels::simulation::SignalScopeFilter,
+    panels::{
+        board_simulation::{BoardSimulationPanel, geometry::fit_board_rect},
+        simulation::SignalScopeFilter,
+    },
     services::jobs::{JobEvent, JobHandle, SimulationJobConfig},
+    workspace::WorkspaceShell,
 };
 
 use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
 
-fn write_sample_vcd(dir: &TestDirectory, name: &str) -> std::path::PathBuf {
+fn mod_key(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
+
+fn write_sample_vcd(dir: &TestDirectory, name: &str) -> PathBuf {
     let path = dir.0.join(name);
     fs::write(
         &path,
@@ -60,11 +77,15 @@ b0011 %
     path
 }
 
-#[gpui_kit::test]
-fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
+fn stream_two_test_simulation_run(
     cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    TestDirectory,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
 ) {
-    let (_directory, project_path) = project();
+    let (directory, project_path) = project();
     let wave_dir = TestDirectory::new();
     let py_vcd = write_sample_vcd(&wave_dir, "counts_and_wraps.vcd");
     let sv_vcd = write_sample_vcd(&wave_dir, "counter_tb.vcd");
@@ -80,20 +101,9 @@ fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
     let (window_handle, shell) = workspace(cx);
     let (sender, job) = JobHandle::for_test();
 
-    let has_simulate_btn = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path.clone(), window, cx);
-            });
-            window.render_frame(cx);
-            window.try_find("run-simulation").is_some()
-        })
-        .unwrap();
-    assert!(has_simulate_btn);
-
-    // Start a simulated job and open the SimulationPanel center tab.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
             shell
                 .shared
                 .simulation
@@ -104,12 +114,9 @@ fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
             shell.launch_job(job, "Running simulations", window, cx);
         });
         window.render_frame(cx);
-        assert!(window.try_find("simulation-panel").is_some());
-        assert!(window.try_find("sim-status-summary").is_some());
     })
     .unwrap();
 
-    // Stream a passing Python test report and a failing SystemVerilog test report.
     sender
         .send_blocking(JobEvent::TestReport(TestReport {
             file: py_file,
@@ -180,8 +187,82 @@ fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
         .unwrap();
     cx.run_until_parked();
 
+    (directory, wave_dir, window_handle, shell)
+}
+
+fn au_v2_io_binding() -> BoardBinding {
+    BoardBinding {
+        board: Some(Board::AuV2T35),
+        top_module: "alchitry_top".to_owned(),
+        sv_top_module: "alchitry_top".to_owned(),
+        ports: Vec::new(),
+        clock: "clk".to_owned(),
+        reset: Some(("rst_n".to_owned(), true)),
+        leds: Default::default(),
+        io: Some(IoBinding {
+            version: ConverterVersion::V2,
+            ..Default::default()
+        }),
+    }
+}
+
+fn running_io_snapshot() -> BoardSnapshot {
+    BoardSnapshot {
+        running: true,
+        rate_hz: 1_000.0,
+        total_cycles: 500,
+        leds: [1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, f32::NAN],
+        io: Some(IoSnapshot {
+            leds: [[1.0; 8], [0.5; 8], [0.0; 8]],
+            segments: [[0.25; 8]; 4],
+        }),
+        crashed: None,
+    }
+}
+
+fn mount_board_sim_panel(
+    cx: &mut TestAppContext,
+    binding: BoardBinding,
+    snapshot: BoardSnapshot,
+) -> (
+    TestDirectory,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    Entity<BoardSimulationPanel>,
+) {
+    let (directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    let panel = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            let weak_shell = shell.downgrade();
+            let panel = cx.new(|cx| {
+                BoardSimulationPanel::for_test(binding, snapshot, weak_shell, window, cx)
+            });
+            shell.update(cx, |shell, cx| {
+                shell.attach_board_simulation_panel(panel.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            panel
+        })
+        .unwrap();
+    (directory, window_handle, shell, panel)
+}
+
+#[gpui_kit::test]
+fn simulation_panel_streams_reports_auto_selects_failure_and_switches_tests(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, _wave_dir, window_handle, shell) = stream_two_test_simulation_run(cx);
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        assert!(window.try_find("run-simulation").is_some());
+        assert!(window.try_find("simulation-panel").is_some());
+        assert!(window.try_find("sim-status-summary").is_some());
+
         // Multi-test run shows the test list and auto-selects the failing test.
         assert!(window.try_find("sim-test-list").is_some());
         assert!(window.try_find("sim-failure-banner").is_some());
@@ -190,11 +271,24 @@ fn simulate_toolbar_button_is_visible_and_simulation_panel_renders_results(
         assert!(window.try_find("sim-cursor-readout").is_some());
         assert!(window.try_find("summary-simulation-status").is_some());
 
-        // Switch to the first (passing Python) test and expand internal signals.
+        // Switch to the first (passing Python) test and verify failure banner clears.
         let panel = shell.read(cx).simulation_panels[0].clone();
         panel.update(cx, |panel, cx| panel.select_test(0, cx));
         window.render_frame(cx);
         assert!(window.try_find("sim-failure-banner").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn simulation_panel_scope_filter_and_console_timestamp_jump_cursor(cx: &mut TestAppContext) {
+    let (_directory, _wave_dir, window_handle, shell) = stream_two_test_simulation_run(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        panel.update(cx, |panel, cx| panel.select_test(0, cx));
+        window.render_frame(cx);
 
         window.click("sim-scope-internal", cx);
         window.render_frame(cx);
@@ -487,8 +581,6 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
 
 #[gpui_kit::test]
 fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAppContext) {
-    use std::{cell::RefCell, rc::Rc};
-
     let (_directory, project_path) = project();
     let (window_handle, shell) = workspace(cx);
     let sim_senders: Rc<RefCell<Vec<async_channel::Sender<JobEvent>>>> =
@@ -552,89 +644,34 @@ fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn interactive_simulator_toolbar_button_board_detection_and_controls(cx: &mut TestAppContext) {
-    use alchitry_boards::{Board, ConverterVersion};
-    use alchitry_sim::{BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, SimCommand};
+fn interactive_simulator_mounts_board_and_rasterizes_main_and_io_svgs(cx: &mut TestAppContext) {
+    let (_directory, window_handle, _shell, panel) =
+        mount_board_sim_panel(cx, au_v2_io_binding(), running_io_snapshot());
 
-    use crate::panels::board_simulation::{BoardSimulationPanel, geometry::fit_board_rect};
-
-    let (_directory, project_path) = project();
-    let (window_handle, shell) = workspace(cx);
-
-    // 1. Verify the interactive simulator toolbar icon sits directly next to "Run Testbenches".
     cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            open_project_for_ui_test(shell, project_path, window, cx);
-        });
-        window.render_frame(cx);
         let run_tb = window.find("run-simulation").bounds();
         let interactive_btn = window.find("interactive-simulation").bounds();
         assert!(
             interactive_btn.left() >= run_tb.right() - gpui_kit::px(1.0),
             "expected interactive simulator icon immediately after Run Testbenches"
         );
+
+        assert!(window.try_find("board-simulation-panel").is_some());
+        assert!(window.try_find("board-sim-controller-bar").is_some());
+        assert!(window.try_find("board-sim-stage").is_some());
+        assert!(window.try_find("board-sim-rate-readout").is_some());
+        assert!(window.try_find("board-sim-board-badge").is_some());
+        assert_eq!(
+            panel.read(cx).visual_spec().asset_path,
+            "alchitry/boards/au_v2.svg"
+        );
+        assert_eq!(
+            panel.read(cx).visual_spec().io_spec.asset_path,
+            "alchitry/boards/io_v2.svg"
+        );
+        assert!(panel.read(cx).has_io_board());
     })
     .unwrap();
-
-    // 2. Attach a BoardSimulationPanel with an Au V2 + Io V2 binding and verify controls & SVG loading.
-    let binding = BoardBinding {
-        board: Some(Board::AuV2T35),
-        top_module: "alchitry_top".to_owned(),
-        sv_top_module: "alchitry_top".to_owned(),
-        ports: Vec::new(),
-        clock: "clk".to_owned(),
-        reset: Some(("rst_n".to_owned(), true)),
-        leds: Default::default(),
-        io: Some(IoBinding {
-            version: ConverterVersion::V2,
-            ..Default::default()
-        }),
-    };
-    let initial_snapshot = BoardSnapshot {
-        running: true,
-        rate_hz: 1_000.0,
-        total_cycles: 500,
-        leds: [1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, f32::NAN],
-        io: Some(IoSnapshot {
-            leds: [[1.0; 8], [0.5; 8], [0.0; 8]],
-            segments: [[0.25; 8]; 4],
-        }),
-        crashed: None,
-    };
-
-    let panel = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            let weak_shell = shell.downgrade();
-            let panel = cx.new(|cx| {
-                BoardSimulationPanel::for_test(
-                    binding.clone(),
-                    initial_snapshot.clone(),
-                    weak_shell,
-                    window,
-                    cx,
-                )
-            });
-            shell.update(cx, |shell, cx| {
-                shell.attach_board_simulation_panel(panel.clone(), window, cx);
-            });
-            window.render_frame(cx);
-            assert!(window.try_find("board-simulation-panel").is_some());
-            assert!(window.try_find("board-sim-controller-bar").is_some());
-            assert!(window.try_find("board-sim-stage").is_some());
-            assert!(window.try_find("board-sim-rate-readout").is_some());
-            assert!(window.try_find("board-sim-board-badge").is_some());
-            assert_eq!(
-                panel.read(cx).visual_spec().asset_path,
-                "alchitry/boards/au_v2.svg"
-            );
-            assert_eq!(
-                panel.read(cx).visual_spec().io_spec.asset_path,
-                "alchitry/boards/io_v2.svg"
-            );
-            assert!(panel.read(cx).has_io_board());
-            panel
-        })
-        .unwrap();
 
     // Wait for async SVG loading & initial background rasterization to complete.
     cx.run_until_parked();
@@ -657,6 +694,20 @@ fn interactive_simulator_toolbar_button_board_detection_and_controls(cx: &mut Te
             "stacked Io V2 SVG should rasterize at the exact same device-pixel size as the main board"
         );
         assert!(panel.read(cx).main_svg_layer().generation() >= 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_dispatches_reset_button_dip_and_transport_commands(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, window_handle, _shell, panel) =
+        mount_board_sim_panel(cx, au_v2_io_binding(), running_io_snapshot());
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
 
         // Compute screen coordinates of Reset button, Io button 0 (Up), and Io DIP[0][0].
         let stage_bounds = window.find("board-sim-stage").bounds();
@@ -776,6 +827,145 @@ fn interactive_simulator_toolbar_button_board_detection_and_controls(cx: &mut Te
                 SimCommand::Resume,
                 SimCommand::Restart,
             ]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_renders_non_io_board_without_io_overlay(cx: &mut TestAppContext) {
+    let binding = BoardBinding {
+        board: Some(Board::CuV2),
+        top_module: "alchitry_top".to_owned(),
+        sv_top_module: "alchitry_top".to_owned(),
+        ports: Vec::new(),
+        clock: "clk".to_owned(),
+        reset: Some(("rst_n".to_owned(), true)),
+        leds: Default::default(),
+        io: None,
+    };
+    let snapshot = BoardSnapshot {
+        running: true,
+        rate_hz: 1_000.0,
+        total_cycles: 100,
+        leds: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        io: None,
+        crashed: None,
+    };
+
+    let (_directory, window_handle, _shell, panel) = mount_board_sim_panel(cx, binding, snapshot);
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!panel.read(cx).has_io_board());
+        assert_eq!(
+            panel.read(cx).visual_spec().asset_path,
+            "alchitry/boards/cu_v2.svg"
+        );
+        assert!(
+            panel
+                .read(cx)
+                .main_svg_layer()
+                .current_device_size()
+                .is_some(),
+            "expected main Cu V2 board SVG to rasterize"
+        );
+        assert!(
+            panel
+                .read(cx)
+                .io_svg_layer()
+                .current_device_size()
+                .is_none(),
+            "Io overlay SVG must not rasterize when no Io element is attached"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_displays_crashed_overlay_and_recovers_on_restart(cx: &mut TestAppContext) {
+    let crashed_snapshot = BoardSnapshot {
+        running: false,
+        rate_hz: 0.0,
+        total_cycles: 42,
+        leds: [0.0; 8],
+        io: None,
+        crashed: Some("Simulation worker exited unexpectedly".to_owned()),
+    };
+
+    let (_directory, window_handle, _shell, panel) =
+        mount_board_sim_panel(cx, au_v2_io_binding(), crashed_snapshot);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(!panel.read(cx).is_running());
+        assert!(window.try_find("board-sim-crashed-overlay").is_some());
+        assert!(window.try_find("board-sim-paused-overlay").is_none());
+        assert!(window.try_find("board-sim-rate-readout").is_none());
+        assert_eq!(window.find("board-sim-play").disabled(), Some(true));
+
+        window.click("board-sim-crash-restart", cx);
+        window.render_frame(cx);
+
+        assert!(panel.read(cx).is_running());
+        assert!(window.try_find("board-sim-crashed-overlay").is_none());
+        assert_eq!(
+            *panel.read(cx).sent_commands.borrow(),
+            vec![SimCommand::Restart]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_clock_rate_input_dispatches_set_rate_and_validates(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, window_handle, _shell, panel) =
+        mount_board_sim_panel(cx, au_v2_io_binding(), running_io_snapshot());
+
+    // Enter a new valid clock rate (25000 Hz) and verify SetRate is dispatched.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(window.try_find("board-sim-rate-input").is_some());
+        window.click("board-sim-rate-input", cx);
+        window.press(&mod_key("a"), cx);
+        window.input("25000", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            panel.read(cx).sent_commands.borrow().last(),
+            Some(&SimCommand::SetRate(25_000))
+        );
+        assert_ne!(window.find("board-sim-restart").disabled(), Some(true));
+
+        // Enter an invalid rate ("0") and verify restart button becomes disabled without sending SetRate(0).
+        window.click("board-sim-rate-input", cx);
+        window.press(&mod_key("a"), cx);
+        window.input("0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("board-sim-restart").disabled(), Some(true));
+        assert!(
+            !panel
+                .read(cx)
+                .sent_commands
+                .borrow()
+                .contains(&SimCommand::SetRate(0))
         );
     })
     .unwrap();

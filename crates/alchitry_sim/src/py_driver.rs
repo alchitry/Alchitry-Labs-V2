@@ -149,19 +149,7 @@ pub fn run_python_tests_with_cancel(
     let filtered: Vec<CollectedTest> = collected
         .tests
         .into_iter()
-        .filter(|test| match &filter {
-            None => true,
-            Some(pattern) => {
-                test.name.to_ascii_lowercase().contains(pattern)
-                    || test.base_name.to_ascii_lowercase().contains(pattern)
-                    || test.py_module.to_ascii_lowercase().contains(pattern)
-                    || test
-                        .file
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains(pattern)
-            }
-        })
+        .filter(|test| matches_filter(test, filter.as_deref()))
         .collect();
 
     if filtered.is_empty() {
@@ -218,38 +206,16 @@ pub fn run_python_tests_with_cancel(
     let mut expected_order = Vec::<(PathBuf, String)>::new();
 
     for test in filtered {
-        let per_test_sim = match test.simulator.as_deref() {
-            Some(name) => match parse_simulator(name) {
-                Ok(sim) => Some(sim),
+        let (module, simulator) =
+            match resolve_collected_test(&test, default_top.as_deref(), options, toolchain) {
+                Ok(resolved) => resolved,
                 Err(error) => {
                     let report = errored_report(&test.file, &test.name, error, None, String::new());
                     on_event(&PyDriverEvent::TestResult(report.clone()));
                     reports.push(report);
                     continue;
                 }
-            },
-            None => None,
-        };
-        let simulator =
-            resolve_simulator(options.simulator, per_test_sim, options.default_simulator);
-        if let Err(reason) = require(simulator, toolchain, true) {
-            let report = errored_report(&test.file, &test.name, reason, None, String::new());
-            on_event(&PyDriverEvent::TestResult(report.clone()));
-            reports.push(report);
-            continue;
-        }
-        let Some(module) = test.target_module.or_else(|| default_top.clone()) else {
-            let report = errored_report(
-                &test.file,
-                &test.name,
-                "no @alchitry.target(...) specified and the project has no top module".to_owned(),
-                None,
-                String::new(),
-            );
-            on_event(&PyDriverEvent::TestResult(report.clone()));
-            reports.push(report);
-            continue;
-        };
+            };
 
         let params_json = serde_json::to_string(&test.params).unwrap_or_default();
         let key = GroupKey {
@@ -487,10 +453,135 @@ fn errored_report(
     }
 }
 
+fn matches_filter(test: &CollectedTest, lower_pattern: Option<&str>) -> bool {
+    let Some(pattern) = lower_pattern else {
+        return true;
+    };
+    test.name.to_ascii_lowercase().contains(pattern)
+        || test.base_name.to_ascii_lowercase().contains(pattern)
+        || test.py_module.to_ascii_lowercase().contains(pattern)
+        || test
+            .file
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains(pattern)
+}
+
+fn resolve_collected_test(
+    test: &CollectedTest,
+    default_top: Option<&str>,
+    options: &SimOptions,
+    toolchain: &Toolchain,
+) -> Result<(String, Simulator), String> {
+    let per_test_sim = test.simulator.as_deref().map(parse_simulator).transpose()?;
+    let simulator = resolve_simulator(options.simulator, per_test_sim, options.default_simulator);
+    require(simulator, toolchain, true)?;
+    let module = test
+        .target_module
+        .clone()
+        .or_else(|| default_top.map(str::to_owned))
+        .ok_or_else(|| {
+            "no @alchitry.target(...) specified and the project has no top module".to_owned()
+        })?;
+    Ok((module, simulator))
+}
+
 fn trace_str(trace: Trace) -> &'static str {
     match trace {
         Trace::Fst => "fst",
         Trace::Vcd => "vcd",
         Trace::None => "none",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    use alchitry_project::Workspace;
+    use alchitry_toolchain::Profile;
+    use lucid_sv::{NameMap, Translation};
+
+    use crate::{SimOptions, Simulator, StagedDesign, TestStatus, test_toolchain};
+
+    use super::{CollectedTest, matches_filter, resolve_collected_test, run_python_tests};
+
+    fn dummy_staged() -> StagedDesign {
+        StagedDesign {
+            source_directory: PathBuf::from("staged"),
+            sources: Vec::new(),
+            includes: Vec::new(),
+            extra_toplevels: Vec::new(),
+            translation: Translation {
+                files: Vec::new(),
+                diagnostics: Vec::new(),
+                name_map: NameMap::default(),
+            },
+        }
+    }
+
+    fn collected_test(
+        name: &str,
+        target_module: Option<&str>,
+        simulator: Option<&str>,
+    ) -> CollectedTest {
+        CollectedTest {
+            file: PathBuf::from("tests/test_counter.py"),
+            py_module: "test_counter".to_owned(),
+            name: name.to_owned(),
+            base_name: name.split('/').next().unwrap_or(name).to_owned(),
+            target_module: target_module.map(str::to_owned),
+            params: BTreeMap::new(),
+            simulator: simulator.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn run_python_tests_returns_empty_for_no_files_and_errors_without_sim_profile() {
+        let staged = dummy_staged();
+        let mut ws = Workspace::new();
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Ice40];
+        let opts = SimOptions::default();
+
+        assert!(run_python_tests(&staged, &[], &tc, &opts, &mut ws).is_empty());
+
+        let reports =
+            run_python_tests(&staged, &[PathBuf::from("tests/a.py")], &tc, &opts, &mut ws);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, TestStatus::Errored);
+        assert_eq!(reports[0].name, "<toolchain>");
+    }
+
+    #[test]
+    fn matches_filter_checks_name_base_module_and_file_case_insensitively() {
+        let test = collected_test("button_lights_led/button=2", Some("top"), None);
+        assert!(matches_filter(&test, None));
+        assert!(matches_filter(&test, Some("button=2")));
+        assert!(matches_filter(&test, Some("button_lights")));
+        assert!(matches_filter(&test, Some("test_counter")));
+        assert!(matches_filter(&test, Some("tests/test_counter.py")));
+        assert!(!matches_filter(&test, Some("nonexistent")));
+    }
+
+    #[test]
+    fn resolve_collected_test_rejects_invalid_simulator_and_missing_target_without_top() {
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Sim];
+        let opts = SimOptions::default();
+
+        let bad_sim = collected_test("t1", Some("counter"), Some("modelsim"));
+        let err = resolve_collected_test(&bad_sim, Some("top"), &opts, &tc).unwrap_err();
+        assert!(err.contains("unknown simulator"), "{err}");
+
+        let no_target = collected_test("t2", None, None);
+        let err = resolve_collected_test(&no_target, None, &opts, &tc).unwrap_err();
+        assert!(err.contains("@alchitry.target"), "{err}");
+
+        // Falls back to workspace top when target_module is None.
+        let (module, sim) = resolve_collected_test(&no_target, Some("alchitry_top"), &opts, &tc)
+            .expect("should fall back to workspace top");
+        assert_eq!(module, "alchitry_top");
+        assert_eq!(sim, Simulator::Icarus);
     }
 }

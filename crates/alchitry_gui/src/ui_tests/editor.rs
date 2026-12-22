@@ -1,31 +1,94 @@
-use std::fs;
+use std::{fs, path::PathBuf};
 
 use gpui_kit::{
-    AppContext, Focusable, TestAppContext,
-    component::ActiveTheme,
-    px,
+    AppContext, Context, Entity, Focusable, TestAppContext, WindowHandle,
+    base::Root,
+    component::{
+        ActiveTheme,
+        input::{Editor, EditorState},
+    },
+    px, size,
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::panels::code_gutter_style;
+use crate::{ui::EditorSearchBar, workspace::WorkspaceShell};
 
-use super::support::{open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+
+fn mod_key(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
+    }
+}
+
+fn open_top_editor_with_source(
+    cx: &mut TestAppContext,
+    source: &str,
+) -> (
+    TestDirectory,
+    PathBuf,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+    Entity<EditorState>,
+) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(&top_path, source).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let editor = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .editor
+                .clone()
+        })
+        .unwrap();
+    (directory, top_path, window_handle, shell, editor)
+}
+
+fn open_search_bar_with_source(
+    cx: &mut TestAppContext,
+    source: &str,
+) -> (
+    TestDirectory,
+    WindowHandle<Root>,
+    Entity<EditorState>,
+    Entity<EditorSearchBar>,
+) {
+    let (directory, _top_path, window_handle, shell, editor) =
+        open_top_editor_with_source(cx, source);
+    let search_bar = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let search_bar = shell.read(cx).editor_panels[0]
+                .panel
+                .read(cx)
+                .search_bar
+                .clone();
+            window.focus(&editor.focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.press(&mod_key("f"), cx);
+            window.render_frame(cx);
+            search_bar
+        })
+        .unwrap();
+    (directory, window_handle, editor, search_bar)
+}
 
 #[gpui_kit::test]
 fn editor_fold_icon_is_larger_centered_and_spaced_from_line_numbers(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    fs::write(
-        &top_path,
+    let (_directory, top_path, window_handle, shell, _) = open_top_editor_with_source(
+        cx,
         "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8b0\n    }\n}\n",
-    )
-    .unwrap();
-    let (window_handle, shell) = workspace(cx);
+    );
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            open_project_for_ui_test(shell, project_path, window, cx);
-        });
         let top_id = shell
             .read(cx)
             .shared
@@ -69,107 +132,74 @@ fn editor_fold_icon_is_larger_centered_and_spaced_from_line_numbers(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn editor_gutter_uses_theme_line_number_colors(cx: &mut TestAppContext) {
-    let _ = workspace(cx);
+fn editor_gutter_adds_extra_margin_over_default_gutter_style(cx: &mut TestAppContext) {
+    let (_directory, _top_path, window_handle, _shell, editor) =
+        open_top_editor_with_source(cx, "module x() {}\n");
 
-    cx.update(|cx| {
-        let style = code_gutter_style(cx);
-        let highlight = &cx.theme().highlight_theme.style;
-        assert_eq!(
-            style.line_number_color(),
-            highlight.editor_line_number,
-            "inactive line number color should use the configured theme color"
-        );
-        assert_eq!(
-            style.active_line_number_color(),
-            highlight.editor_active_line_number,
-            "active line number color should use the configured theme color"
-        );
-    });
-}
-
-#[gpui_kit::test]
-fn editor_line_bands_extend_to_the_right_edge(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    fs::write(
-        &top_path,
-        "module alchitry_top () {\n    always {\n        unknown_sig = 1\n    }\n}\n",
-    )
-    .unwrap();
-    let (window_handle, shell) = workspace(cx);
-
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            open_project_for_ui_test(shell, project_path, window, cx);
-        });
-        window.render_frame(cx);
-
-        let panel = shell.read(cx).editor_panels[0].panel.clone();
-        let editor = panel.read(cx).editor.clone();
-        let outer = window
-            .find(("smooth-scroll-editor", panel.entity_id().as_u64()))
-            .bounds();
-        let state = editor.read(cx);
-        let first_row = state
-            .row_bounds(0)
-            .expect("first editor row should be visible");
-        let diagnostic_row = state
-            .row_bounds(2)
-            .expect("diagnostic editor row should be visible");
-
-        let first_strips = crate::ui::band_side_strips(outer, first_row);
-        assert!(
-            first_strips
-                .iter()
-                .all(|bounds| bounds.top() >= first_row.top())
-        );
-        assert!(
-            first_strips
-                .iter()
-                .any(|bounds| bounds.right() == outer.right())
-        );
-
-        let diagnostic_strips = crate::ui::band_side_strips(outer, diagnostic_row);
-        assert!(
-            diagnostic_strips
-                .iter()
-                .any(|bounds| bounds.right() == outer.right())
-        );
-        assert!(
-            !diagnostic_strips
-                .iter()
-                .any(|bounds| bounds.top() == outer.top())
-        );
-
-        assert!(cx.theme().highlight_theme.style.editor_background.is_some());
-    })
-    .unwrap();
-}
-
-#[gpui_kit::test]
-fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    fs::write(
-        &top_path,
-        "module alchitry_top (input clk) {\n    always {\n        sig x\n        x = clk\n    }\n}\n",
-    )
-    .unwrap();
-    let (window_handle, shell) = workspace(cx);
-    let (_panel, editor) = cx
+    let actual_offset = cx
         .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path, window, cx);
-            });
             window.render_frame(cx);
-            let panel = shell.read(cx).editor_panels[0].panel.clone();
-            let editor = panel.read(cx).editor.clone();
-            (panel, editor)
+            let state = editor.read(cx);
+            let char_bounds = state.range_to_bounds(&(0..1)).unwrap();
+            char_bounds.left() - state.input_bounds().left()
         })
         .unwrap();
 
-    // Folding candidates exist and folding hides interior lines.
+    struct DefaultGutterProbe(Entity<EditorState>);
+    impl gpui_kit::Render for DefaultGutterProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            cx: &mut Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{ParentElement as _, Styled as _};
+            gpui_kit::div()
+                .size_full()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(cx.theme().mono_font_size)
+                .child(Editor::new(&self.0).size_full())
+        }
+    }
+
+    let mut default_state = None;
+    let probe_window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .line_number(true)
+                .folding(true)
+                .indent_guides(false)
+                .default_value("module x() {}\n");
+            state.create_gutter_decorations_collection(Vec::new(), cx);
+            state
+        });
+        default_state = Some(state.clone());
+        let view = cx.new(|_| DefaultGutterProbe(state));
+        Root::new(view, window, cx)
+    });
+    let default_state = default_state.unwrap();
+    let default_offset = cx
+        .update_window(probe_window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let state = default_state.read(cx);
+            let char_bounds = state.range_to_bounds(&(0..1)).unwrap();
+            char_bounds.left() - state.input_bounds().left()
+        })
+        .unwrap();
+
+    let delta = actual_offset - default_offset;
+    assert!(
+        (delta - px(5.)).abs() <= px(0.5),
+        "expected ~5px extra gutter margin (11px vs 6px default), got delta={delta:?} (actual={actual_offset:?}, default={default_offset:?})"
+    );
+}
+
+#[gpui_kit::test]
+fn editor_code_folding_hides_and_restores_interior_lines(cx: &mut TestAppContext) {
+    let (_directory, _top_path, window_handle, _shell, editor) = open_top_editor_with_source(
+        cx,
+        "module alchitry_top (input clk) {\n    always {\n        sig x\n        x = clk\n    }\n}\n",
+    );
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         let candidates = editor.read(cx).fold_candidates();
         assert!(candidates.iter().any(|range| range.start_line == 0));
@@ -186,6 +216,7 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
                 .range_to_bounds(&(inner_start..inner_start + 5))
                 .is_some()
         );
+
         editor.update(cx, |state, cx| {
             assert!(state.set_folded(0, true, cx));
         });
@@ -205,6 +236,7 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
                 .is_none(),
             "expected interior folded line to be hidden"
         );
+
         editor.update(cx, |state, cx| {
             assert!(state.set_folded(0, false, cx));
         });
@@ -221,18 +253,21 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
             state.set_selected_range(open_paren..open_paren, cx);
         });
         window.render_frame(cx);
+    })
+    .unwrap();
+}
 
-        // Replace text with unformatted Lucid via user paste, then format via Ctrl+Shift+F and undo.
+#[gpui_kit::test]
+fn editor_format_document_shortcut_formats_and_supports_undo(cx: &mut TestAppContext) {
+    let (_directory, _top_path, window_handle, _shell, editor) = open_top_editor_with_source(
+        cx,
+        "module alchitry_top (input clk) {\n    always {\n        sig x\n        x = clk\n    }\n}\n",
+    );
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        let mod_key = |key: &str| {
-            if cfg!(target_os = "macos") {
-                format!("cmd-{key}")
-            } else {
-                format!("ctrl-{key}")
-            }
-        };
         window.press(&mod_key("a"), cx);
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
             "module alchitry_top (input clk) {\nalways {\nsig x\nx=clk\n}\n}\n".to_owned(),
@@ -253,16 +288,10 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        window.press(
-            if cfg!(target_os = "macos") {
-                "cmd-alt-l"
-            } else {
-                "ctrl-alt-l"
-            },
-            cx,
-        );
+        window.press(&mod_key("alt-l"), cx);
     })
     .unwrap();
+
     for _ in 0..30 {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(10));
@@ -292,10 +321,7 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        #[cfg(target_os = "macos")]
-        window.press("cmd-z", cx);
-        #[cfg(not(target_os = "macos"))]
-        window.press("ctrl-z", cx);
+        window.press(&mod_key("z"), cx);
         window.render_frame(cx);
         let undone = editor.read(cx).value().to_string();
         assert!(
@@ -308,8 +334,6 @@ fn code_folding_bracket_matching_and_formatting_work_in_editor(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn formatting_preserves_caret_and_scroll_position(cx: &mut TestAppContext) {
-    let (directory, project_path) = project();
-    let source_path = directory.0.join("project/source/alchitry_top.luc");
     let mut source = String::from("module alchitry_top (input clk) {\nalways {\nsig target = 0\n");
     for line in 0..80 {
         source.push_str(&format!("// before {line}\n"));
@@ -319,20 +343,10 @@ fn formatting_preserves_caret_and_scroll_position(cx: &mut TestAppContext) {
         source.push_str(&format!("// after {line}\n"));
     }
     source.push_str("}\n}\n");
-    fs::write(&source_path, &source).unwrap();
 
-    let (window_handle, shell) = workspace(cx);
-    let (panel, editor) = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path, window, cx);
-            });
-            window.render_frame(cx);
-            let panel = shell.read(cx).editor_panels[0].panel.clone();
-            let editor = panel.read(cx).editor.clone();
-            (panel, editor)
-        })
-        .unwrap();
+    let (_directory, _top_path, window_handle, shell, editor) =
+        open_top_editor_with_source(cx, &source);
+    let panel = cx.update(|cx| shell.read(cx).editor_panels[0].panel.clone());
 
     let target_offset = source.find("target=clk").unwrap() + 3;
     let (scroll_before, caret_y_before) = cx
@@ -412,40 +426,12 @@ fn formatting_preserves_caret_and_scroll_position(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-#[gpui_kit::test]
-fn editor_search_bar_supports_case_whole_word_and_regex_toggles(cx: &mut TestAppContext) {
-    let mod_key = |key: &str| -> String {
-        if cfg!(target_os = "macos") {
-            format!("cmd-{key}")
-        } else {
-            format!("ctrl-{key}")
-        }
-    };
-    let (directory, project_path) = project();
-    let top_path = directory.0.join("project/source/alchitry_top.luc");
-    fs::write(
-        &top_path,
-        "module alchitry_top () {\n    sig foo = 8h01;\n    sig FOO = 8h02;\n    sig foo_bar = 8hFF;\n}\n",
-    )
-    .unwrap();
+const SEARCH_FIXTURE: &str = "module alchitry_top () {\n    sig foo = 8h01;\n    sig FOO = 8h02;\n    sig foo_bar = 8hFF;\n}\n";
 
-    let (window_handle, shell) = workspace(cx);
-    let (editor, search_bar) = cx
-        .update_window(window_handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                open_project_for_ui_test(shell, project_path, window, cx);
-            });
-            window.render_frame(cx);
-            let panel = shell.read(cx).editor_panels[0].panel.clone();
-            let editor = panel.read(cx).editor.clone();
-            let search_bar = panel.read(cx).search_bar.clone();
-            window.focus(&editor.focus_handle(cx), cx);
-            window.render_frame(cx);
-            window.press(&mod_key("f"), cx);
-            window.render_frame(cx);
-            (editor, search_bar)
-        })
-        .unwrap();
+#[gpui_kit::test]
+fn editor_search_bar_filters_with_case_whole_word_and_regex_toggles(cx: &mut TestAppContext) {
+    let (_directory, window_handle, _editor, search_bar) =
+        open_search_bar_with_source(cx, SEARCH_FIXTURE);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         assert!(search_bar.read(cx).is_open());
@@ -497,11 +483,30 @@ fn editor_search_bar_supports_case_whole_word_and_regex_toggles(cx: &mut TestApp
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window_handle.into(), |_, window, cx| {
+    cx.update_window(window_handle.into(), |_, _window, cx| {
         assert_eq!(search_bar.read(cx).match_count(), 3);
         assert!(search_bar.read(cx).regex_error().is_none());
+    })
+    .unwrap();
+}
 
-        // Replace All expands regex capture groups.
+#[gpui_kit::test]
+fn editor_search_bar_replace_all_expands_regex_capture_groups(cx: &mut TestAppContext) {
+    let (_directory, window_handle, editor, search_bar) =
+        open_search_bar_with_source(cx, SEARCH_FIXTURE);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("search-regex", cx);
+        window.render_frame(cx);
+        window.press(&mod_key("f"), cx);
+        window.input(r"8h([0-9A-F]{2})", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(search_bar.read(cx).match_count(), 3);
         window.click("search-replace-mode", cx);
         window.render_frame(cx);
         window.input("16h00$1", cx);
@@ -517,8 +522,20 @@ fn editor_search_bar_supports_case_whole_word_and_regex_toggles(cx: &mut TestApp
         assert!(updated.contains("sig foo = 16h0001;"));
         assert!(updated.contains("sig FOO = 16h0002;"));
         assert!(updated.contains("sig foo_bar = 16h00FF;"));
+    })
+    .unwrap();
+}
 
-        // Invalid regex reports an error without panicking.
+#[gpui_kit::test]
+fn editor_search_bar_reports_invalid_regex_and_escape_restores_editor_focus(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, window_handle, editor, search_bar) =
+        open_search_bar_with_source(cx, SEARCH_FIXTURE);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("search-regex", cx);
+        window.render_frame(cx);
         window.press(&mod_key("f"), cx);
         window.input("[unclosed", cx);
         window.render_frame(cx);

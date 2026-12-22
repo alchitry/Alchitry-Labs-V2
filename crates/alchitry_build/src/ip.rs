@@ -522,18 +522,49 @@ fn tcl_path_contents(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    };
 
     use alchitry_boards::Board;
 
     use super::{
-        create_ip_project_script, create_ip_project_script_with_xci, ip_project_file,
-        ip_regeneration_script, mig_core_script, partition_mig_xci_files, render_initial_ip_script,
+        create_ip_project_script, create_ip_project_script_with_xci, existing_core_xci_files,
+        extract_xpr_xci_paths, generate_mig_core, initialize_template_ip_cores, ip_project_file,
+        ip_regeneration_script, mig_core_script, open_ip_catalog, partition_mig_xci_files,
+        regenerate_ip_cores, render_initial_ip_script, resolve_xpr_path,
         xpr_references_missing_xci,
     };
+    use crate::BuildError;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("alchitry-ip-{label}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
-    fn managed_ip_project_creation_and_mig_scripts_include_expected_paths_and_runs() {
+    fn create_ip_project_script_and_project_file_use_board_part_and_managed_dir() {
         let cores_dir = Path::new("/project/cores");
         let create_script = create_ip_project_script(Board::AuV2T50, cores_dir);
         assert!(create_script.contains("create_project managed_ip_project"));
@@ -544,7 +575,11 @@ mod tests {
             ip_project_file(cores_dir),
             Path::new("/project/cores/managed_ip_project/managed_ip_project.xpr")
         );
+    }
 
+    #[test]
+    fn mig_core_script_includes_expected_paths_and_synth_run() {
+        let cores_dir = Path::new("/project/cores");
         let script = mig_core_script(Board::AuV2T50, cores_dir);
         assert!(script.contains("xc7a50tftg256-2"));
         assert!(script.contains("create_ip -name mig_7series"));
@@ -622,26 +657,29 @@ mod tests {
         assert_eq!(others, vec![clk_xci]);
 
         let (has_mig_only, others_empty) =
-            partition_mig_xci_files(Board::AuV2T50, &cores_dir, &[mig_xci]).unwrap();
+            partition_mig_xci_files(Board::AuV2T50, &cores_dir, std::slice::from_ref(&mig_xci))
+                .unwrap();
         assert!(has_mig_only);
         assert!(others_empty.is_empty());
+
+        // Boards without MIG leave all XCI files untouched.
+        let (cu_has_mig, cu_others) =
+            partition_mig_xci_files(Board::Cu, &cores_dir, std::slice::from_ref(&mig_xci)).unwrap();
+        assert!(!cu_has_mig);
+        assert_eq!(cu_others, vec![mig_xci]);
     }
 
     #[test]
-    fn xpr_missing_xci_detection_triggers_clean_project_rebuild() {
-        let dir = std::env::temp_dir().join(format!(
-            "alchitry-xpr-missing-xci-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cores = dir.join("Hello RAM Test").join("cores");
+    fn xpr_references_missing_xci_detects_missing_and_present_targets() {
+        let temp = TempDir::new("xpr-missing");
+        let cores = temp.path().join("Hello RAM Test").join("cores");
         let managed = cores.join("managed_ip_project");
-        std::fs::create_dir_all(cores.join("clk_wiz_0")).unwrap();
-        std::fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(cores.join("clk_wiz_0")).unwrap();
+        fs::create_dir_all(&managed).unwrap();
         let clk_xci = cores.join("clk_wiz_0").join("clk_wiz_0.xci");
-        std::fs::write(&clk_xci, "{}").unwrap();
+        fs::write(&clk_xci, "{}").unwrap();
         let xpr = managed.join("managed_ip_project.xpr");
-        std::fs::write(
+        fs::write(
             &xpr,
             r#"<Project><FileSet><File Path="$PPRDIR/../clk_wiz_0/clk_wiz_0.xci"/><File Path="$PPRDIR/../mig_7series_0/mig_7series_0.xci"/></FileSet></Project>"#,
         )
@@ -649,34 +687,140 @@ mod tests {
 
         assert!(xpr_references_missing_xci(&xpr));
 
+        fs::create_dir_all(cores.join("mig_7series_0")).unwrap();
+        fs::write(cores.join("mig_7series_0").join("mig_7series_0.xci"), "{}").unwrap();
+        assert!(!xpr_references_missing_xci(&xpr));
+    }
+
+    #[test]
+    fn create_ip_project_script_with_xci_adds_only_provided_xci_files() {
+        let cores = Path::new("/project/Hello RAM Test/cores");
+        let clk_xci = cores.join("clk_wiz_0").join("clk_wiz_0.xci");
         let rebuild_script = create_ip_project_script_with_xci(
             Board::AuV2T50,
-            &cores,
+            cores,
             std::slice::from_ref(&clk_xci),
         );
         assert!(rebuild_script.contains("create_project managed_ip_project"));
         assert!(rebuild_script.contains("add_files -norecurse [list {"));
         assert!(rebuild_script.contains("clk_wiz_0.xci"));
         assert!(!rebuild_script.contains("mig_7series_0.xci"));
-
-        std::fs::create_dir_all(cores.join("mig_7series_0")).unwrap();
-        std::fs::write(cores.join("mig_7series_0").join("mig_7series_0.xci"), "{}").unwrap();
-        assert!(!xpr_references_missing_xci(&xpr));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rebuild_script.ends_with("close_project\n"));
     }
 
     #[test]
-    fn initial_ip_script_substitutes_core_dir_and_escaped_spaces_and_closes_project() {
-        let cores = Path::new("/tmp/Hd GPU Demo/cores");
+    fn extract_and_resolve_xpr_xci_paths_handle_variables_and_relative_paths() {
+        let xml = r#"
+            <File Path="$PPRDIR/../clk_wiz_0/clk_wiz_0.xci"/>
+            <File Path="$PSRCDIR/sources_1/ip/fifo.XCI"/>
+            <File Path="$OTHER/ignored.xci"/>
+            <File Path="plain.v"/>
+            <File Path="sub/local.xci"/>
+        "#;
+        let extracted = extract_xpr_xci_paths(xml);
+        assert_eq!(
+            extracted,
+            [
+                "$PPRDIR/../clk_wiz_0/clk_wiz_0.xci",
+                "$PSRCDIR/sources_1/ip/fifo.XCI",
+                "$OTHER/ignored.xci",
+                "sub/local.xci",
+            ]
+        );
+
+        let project_dir = Path::new("/proj/cores/managed_ip_project");
+        assert_eq!(
+            resolve_xpr_path(project_dir, "$PPRDIR/../clk/clk.xci"),
+            Some(project_dir.join("../clk/clk.xci"))
+        );
+        assert_eq!(
+            resolve_xpr_path(project_dir, "$PSRCDIR/ip/fifo.xci"),
+            Some(project_dir.join("managed_ip_project.srcs/ip/fifo.xci"))
+        );
+        assert_eq!(resolve_xpr_path(project_dir, "$UNKNOWN/foo.xci"), None);
+        assert_eq!(
+            resolve_xpr_path(project_dir, "/abs/core.xci"),
+            Some(PathBuf::from("/abs/core.xci"))
+        );
+        assert_eq!(
+            resolve_xpr_path(project_dir, "rel/core.xci"),
+            Some(project_dir.join("rel/core.xci"))
+        );
+    }
+
+    #[test]
+    fn existing_core_xci_files_collects_nested_xci_and_skips_managed_and_hidden_dirs() {
+        let temp = TempDir::new("collect-xci");
+        let missing = temp.path().join("nope");
+        assert!(existing_core_xci_files(&missing).unwrap().is_empty());
+
+        let cores = temp.path().join("cores");
+        for rel in [
+            "clk_wiz_0/clk_wiz_0.xci",
+            "nested/sub/fifo.XCI",
+            "nested/not_xci.v",
+            ".hidden/skip.xci",
+            "managed_ip_project/skip.xci",
+            "ip_user_files/skip.xci",
+        ] {
+            let path = cores.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}").unwrap();
+        }
+        fs::write(cores.join("top_level.xci"), "{}").unwrap();
+
+        let found = existing_core_xci_files(&cores).unwrap();
+        assert_eq!(
+            found,
+            vec![
+                cores.join("clk_wiz_0/clk_wiz_0.xci"),
+                cores.join("nested/sub/fifo.XCI"),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_artix7_boards_and_empty_template_init_return_unsupported() {
+        let temp = TempDir::new("unsupported");
+        let cancel = AtomicBool::new(false);
+
+        assert!(matches!(
+            open_ip_catalog(Board::Cu, temp.path(), None, &cancel, |_| {}),
+            Err(BuildError::Unsupported(_))
+        ));
+        assert!(matches!(
+            generate_mig_core(Board::Cu, temp.path(), None, &cancel, |_| {}),
+            Err(BuildError::Unsupported(_))
+        ));
+        assert!(matches!(
+            regenerate_ip_cores(Board::Cu, temp.path(), &[], None, &cancel, |_| {}),
+            Err(BuildError::Unsupported(_))
+        ));
+        assert!(matches!(
+            initialize_template_ip_cores(Board::Cu, temp.path(), false, None, &cancel, |_| {}),
+            Err(BuildError::Unsupported(_))
+        ));
+        assert!(matches!(
+            initialize_template_ip_cores(Board::Au, temp.path(), false, None, &cancel, |_| {}),
+            Err(BuildError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn initial_ip_script_substitutes_core_dir_escapes_braces_and_avoids_duplicate_close() {
+        let cores = Path::new("/tmp/Hd GPU} Demo/cores");
         let raw = "open_project {$CORE_DIR/managed_ip_project/managed_ip_project.xpr}\ngenerate_target all [get_files {$CORE_DIR_ESC/clk_wiz_0/clk_wiz_0.xci}]";
         let rendered = render_initial_ip_script(raw, cores);
         assert!(rendered.contains(
-            "open_project {/tmp/Hd GPU Demo/cores/managed_ip_project/managed_ip_project.xpr}"
+            "open_project {/tmp/Hd GPU\\} Demo/cores/managed_ip_project/managed_ip_project.xpr}"
         ));
         assert!(rendered.contains(
-            "generate_target all [get_files {/tmp/Hd\\ GPU\\ Demo/cores/clk_wiz_0/clk_wiz_0.xci}]"
+            "generate_target all [get_files {/tmp/Hd\\ GPU\\}\\ Demo/cores/clk_wiz_0/clk_wiz_0.xci}]"
         ));
         assert!(rendered.ends_with("close_project\n"));
+
+        let already_closed = "open_project {$CORE_DIR/a.xpr}\nclose_project\n";
+        let rendered_closed = render_initial_ip_script(already_closed, Path::new("/tmp/cores"));
+        assert_eq!(rendered_closed.matches("close_project").count(), 1);
     }
 }

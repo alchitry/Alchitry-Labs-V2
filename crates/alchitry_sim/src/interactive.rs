@@ -957,12 +957,21 @@ fn parse_snapshot_line(line: &str, has_io: bool) -> Option<ParsedSnapshot> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use alchitry_boards::{Board, ConverterVersion};
+    use alchitry_constraints::{
+        PinConstraint, PortDirection, PortPath, PortType, Selector, TopPort, TopPorts,
+    };
+    use alchitry_library::ComponentLibrary;
+    use alchitry_project::{FileRole, Workspace};
+
     use super::*;
 
     #[test]
-    fn parse_snapshot_line_supports_optional_x_masks() {
-        // Without Io: total=100, batch=10, 8 leds, x_led=0x81 (bits 0 and 7 unknown)
-        let line = "S 100 10 0 5 a 0 0 0 0 0 81";
+    fn parse_snapshot_line_supports_optional_x_masks_clamping_and_zero_batch() {
+        // Without Io: total=100, batch=10, 8 leds, x_led=0x81 (bits 0 and 7 unknown), count > batch clamps to 1.0
+        let line = "S 100 10 0 5 f 0 0 0 0 0 81";
         let parsed = parse_snapshot_line(line, false).expect("valid snapshot");
         assert_eq!(parsed.total_cycles, 100);
         assert_eq!(parsed.batch_cycles, 10);
@@ -972,10 +981,320 @@ mod tests {
         assert!(parsed.leds[7].is_nan());
         assert!(parsed.io.is_none());
 
+        // batch_cycles == 0 must not divide by zero.
+        let zero_batch = "S 0 0 0 0 0 0 0 0 0 0";
+        let parsed_zero = parse_snapshot_line(zero_batch, false).expect("zero batch snapshot");
+        assert_eq!(parsed_zero.batch_cycles, 0);
+        assert_eq!(parsed_zero.leds, [0.0; 8]);
+
         // Legacy format without trailing X mask still parses cleanly.
         let legacy = "S 50 10 a 0 0 0 0 0 0 5";
         let parsed = parse_snapshot_line(legacy, false).expect("valid legacy snapshot");
         assert!((parsed.leds[0] - 1.0).abs() < 1e-5);
         assert!((parsed.leds[7] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parse_snapshot_line_handles_io_fields_x_masks_and_malformed_lines() {
+        // Malformed lines return None.
+        assert!(parse_snapshot_line("", false).is_none());
+        assert!(parse_snapshot_line("X 10 10 0 0 0 0 0 0 0 0", false).is_none());
+        assert!(parse_snapshot_line("S notanumber 10 0 0 0 0 0 0 0 0", false).is_none());
+        assert!(parse_snapshot_line("S 10 10 0 0 0", false).is_none());
+        assert!(parse_snapshot_line("S 10 10 zz 0 0 0 0 0 0 0", false).is_none());
+        assert!(parse_snapshot_line("S 10 10 0 0 0 0 0 0 0 0", true).is_none());
+
+        // Full has_io = true line: 8 base LEDs + 24 io LEDs + 32 segments + 3 X masks.
+        let mut tokens = vec!["S", "200", "10"];
+        // 8 base LEDs
+        tokens.extend(["a", "0", "0", "0", "0", "0", "0", "0"]);
+        // 24 io LEDs: bank 0 bit 1 = 5 (0.5), bank 2 bit 7 = a (1.0), rest 0
+        let mut io_leds = vec!["0"; 24];
+        io_leds[1] = "5";
+        io_leds[23] = "a";
+        tokens.extend(io_leds);
+        // 32 segments: digit 1 seg 2 = 5 (0.5), rest 0
+        let mut segs = vec!["0"; 32];
+        segs[10] = "5";
+        tokens.extend(segs);
+        // x_led = 0x02 (led 1), x_io_led = 0x01 (bank 0 bit 0), x_io_seg = 0x100 (digit 1 seg 0)
+        tokens.extend(["2", "1", "100"]);
+
+        let line = tokens.join(" ");
+        let parsed = parse_snapshot_line(&line, true).expect("valid io snapshot");
+        assert!((parsed.leds[0] - 1.0).abs() < 1e-5);
+        assert!(parsed.leds[1].is_nan());
+        let io = parsed.io.expect("io snapshot present");
+        assert!(io.leds[0][0].is_nan());
+        assert!((io.leds[0][1] - 0.5).abs() < 1e-5);
+        assert!((io.leds[2][7] - 1.0).abs() < 1e-5);
+        assert!(io.segments[1][0].is_nan());
+        assert!((io.segments[1][2] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resolve_pin_bit_supports_scalar_bits_arrays_structs_and_rejects_invalid() {
+        let mut top = TopPorts::default();
+        let make_port = |name: &str, direction: PortDirection, width: PortType| TopPort {
+            name: name.to_owned(),
+            direction,
+            width,
+            file: alchitry_diagnostics::FileId(0),
+            range: Default::default(),
+        };
+        top.ports
+            .push(make_port("clk", PortDirection::Input, PortType::Bits(1)));
+        top.ports
+            .push(make_port("led", PortDirection::Output, PortType::Bits(8)));
+        top.ports.push(make_port(
+            "io_led",
+            PortDirection::Output,
+            PortType::Array(3, Box::new(PortType::Bits(8))),
+        ));
+        top.ports.push(make_port(
+            "pkt",
+            PortDirection::Output,
+            PortType::Struct(vec![
+                ("hi".to_owned(), PortType::Bits(4)),
+                ("lo".to_owned(), PortType::Bits(2)),
+            ]),
+        ));
+
+        let sv_names = HashMap::from([("led".to_owned(), "sv_led".to_owned())]);
+        let pin = |name: &str, selectors: Vec<Selector>| PinConstraint {
+            port: PortPath {
+                name: name.to_owned(),
+                selectors,
+            },
+            resolved_port: None,
+            pin: "P0".to_owned(),
+            fpga_pin: None,
+            bank: None,
+            attributes: Default::default(),
+            range: Default::default(),
+            file: alchitry_diagnostics::FileId(0),
+        };
+
+        // Scalar without selector.
+        assert_eq!(
+            resolve_pin_bit(&pin("clk", vec![]), &top, &sv_names),
+            Some(BitRef {
+                port: "clk".to_owned(),
+                bit: 0
+            })
+        );
+        // Multi-bit without selector -> None.
+        assert_eq!(resolve_pin_bit(&pin("led", vec![]), &top, &sv_names), None);
+        // Bits selector with SV rename.
+        assert_eq!(
+            resolve_pin_bit(&pin("led", vec![Selector::Index(3)]), &top, &sv_names),
+            Some(BitRef {
+                port: "sv_led".to_owned(),
+                bit: 3
+            })
+        );
+        // Out-of-bounds bit selector -> None.
+        assert_eq!(
+            resolve_pin_bit(&pin("led", vec![Selector::Index(8)]), &top, &sv_names),
+            None
+        );
+        // 2D Array + Bits selector: io_led[2][5] = 2*8 + 5 = 21.
+        assert_eq!(
+            resolve_pin_bit(
+                &pin("io_led", vec![Selector::Index(2), Selector::Index(5)]),
+                &top,
+                &sv_names
+            ),
+            Some(BitRef {
+                port: "io_led".to_owned(),
+                bit: 21
+            })
+        );
+        // Struct member + bit selector: hi is bits [5:2] (lsb=2), hi[1] -> bit 3; lo[0] -> bit 0.
+        assert_eq!(
+            resolve_pin_bit(
+                &pin(
+                    "pkt",
+                    vec![Selector::Member("hi".to_owned()), Selector::Index(1)]
+                ),
+                &top,
+                &sv_names
+            ),
+            Some(BitRef {
+                port: "pkt".to_owned(),
+                bit: 3
+            })
+        );
+        assert_eq!(
+            resolve_pin_bit(
+                &pin(
+                    "pkt",
+                    vec![Selector::Member("lo".to_owned()), Selector::Index(0)]
+                ),
+                &top,
+                &sv_names
+            ),
+            Some(BitRef {
+                port: "pkt".to_owned(),
+                bit: 0
+            })
+        );
+        // Missing struct member -> None.
+        assert_eq!(
+            resolve_pin_bit(
+                &pin(
+                    "pkt",
+                    vec![Selector::Member("missing".to_owned()), Selector::Index(0)]
+                ),
+                &top,
+                &sv_names
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn board_binding_from_project_handles_errors_clk_fallback_au_leds_and_io_versions() {
+        // 1. No top module -> error.
+        let mut empty_ws = Workspace::new();
+        assert!(BoardBinding::from_project(&mut empty_ws).is_err());
+
+        // 2. Top module with no CLOCK constraint and no `clk` port -> error.
+        let mut no_clk_ws = Workspace::new();
+        no_clk_ws
+            .upsert_file(
+                "top.luc",
+                "module top (input a, output b) { always { b = a } }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        no_clk_ws.set_top(Some("top".to_owned()));
+        assert!(BoardBinding::from_project(&mut no_clk_ws).is_err());
+
+        // 3. Top module with `clk` input port and no ACF falls back to `clk`.
+        let mut clk_ws = Workspace::new();
+        clk_ws
+            .upsert_file(
+                "top.luc",
+                "module top (input clk) { always {} }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        clk_ws.set_top(Some("top".to_owned()));
+        let clk_binding = BoardBinding::from_project(&mut clk_ws).unwrap();
+        assert_eq!(clk_binding.clock, "clk");
+        assert_eq!(clk_binding.reset, None);
+        assert!(clk_binding.io.is_none());
+
+        // 4. Standard Au V2 project with alchitry.acf resolves clock, active-low reset, 8 LEDs, and no Io.
+        let library = ComponentLibrary::default();
+        let alchitry_acf = library.find("Constraints/alchitry.acf").unwrap();
+        let mut au_ws = Workspace::new();
+        au_ws.set_board(Some(Board::AuV2T35));
+        au_ws
+            .upsert_file(
+                "alchitry_top.luc",
+                "module alchitry_top (input clk, input rst_n, output led[8], input usb_rx, output usb_tx) { always { led = 8b0; usb_tx = usb_rx } }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        au_ws
+            .upsert_file("alchitry.acf", alchitry_acf.text.clone(), FileRole::Library)
+            .unwrap();
+        au_ws.set_top(Some("alchitry_top".to_owned()));
+        let au_binding = BoardBinding::from_project(&mut au_ws).unwrap();
+        assert_eq!(au_binding.clock, "clk");
+        assert_eq!(au_binding.reset, Some(("rst_n".to_owned(), true)));
+        assert!(au_binding.leds.iter().all(Option::is_some));
+        assert!(au_binding.io.is_none());
+
+        // 5. Io V2 Demo resolves full Io V2 binding; Io V1 on Au resolves Io V1.
+        let io_v2_acf = library.find("Constraints/io_v2.acf").unwrap();
+        let mut io_v2_ws = Workspace::new();
+        io_v2_ws.set_board(Some(Board::AuV2T35));
+        io_v2_ws
+            .upsert_file(
+                "alchitry_top.luc",
+                r#"module alchitry_top (
+    input clk,
+    input rst_n,
+    output led[8],
+    input usb_rx,
+    output usb_tx,
+    output io_led[3][8],
+    output io_segment[8],
+    output io_select[4],
+    input io_button[5],
+    input io_dip[3][8]
+) {
+    always {
+        led = 8b0
+        usb_tx = usb_rx
+        io_led = 3x{{8b0}}
+        io_segment = 8hFF
+        io_select = 4hF
+    }
+}
+"#,
+                FileRole::Source,
+            )
+            .unwrap();
+        io_v2_ws
+            .upsert_file("alchitry.acf", alchitry_acf.text.clone(), FileRole::Library)
+            .unwrap();
+        io_v2_ws
+            .upsert_file("io_v2.acf", io_v2_acf.text, FileRole::Library)
+            .unwrap();
+        io_v2_ws.set_top(Some("alchitry_top".to_owned()));
+        let v2_binding = BoardBinding::from_project(&mut io_v2_ws).unwrap();
+        let io_v2 = v2_binding.io.expect("Io V2 binding should be detected");
+        assert_eq!(io_v2.version, ConverterVersion::V2);
+        assert!(io_v2.buttons.iter().all(Option::is_some));
+        assert!(io_v2.leds.iter().flatten().all(Option::is_some));
+        assert!(io_v2.dips.iter().flatten().all(Option::is_some));
+        assert!(io_v2.segments.iter().all(Option::is_some));
+        assert!(io_v2.selects.iter().all(Option::is_some));
+
+        let io_v1_acf = library.find("Constraints/io_v1.acf").unwrap();
+        let mut io_v1_ws = Workspace::new();
+        io_v1_ws.set_board(Some(Board::Au));
+        io_v1_ws
+            .upsert_file(
+                "alchitry_top.luc",
+                r#"module alchitry_top (
+    input clk,
+    input rst_n,
+    output led[8],
+    input usb_rx,
+    output usb_tx,
+    output io_led[3][8],
+    output io_segment[8],
+    output io_select[4],
+    input io_button[5],
+    input io_dip[3][8]
+) {
+    always {
+        led = 8b0
+        usb_tx = usb_rx
+        io_led = 3x{{8b0}}
+        io_segment = 8hFF
+        io_select = 4hF
+    }
+}
+"#,
+                FileRole::Source,
+            )
+            .unwrap();
+        io_v1_ws
+            .upsert_file("alchitry.acf", alchitry_acf.text, FileRole::Library)
+            .unwrap();
+        io_v1_ws
+            .upsert_file("io_v1.acf", io_v1_acf.text, FileRole::Library)
+            .unwrap();
+        io_v1_ws.set_top(Some("alchitry_top".to_owned()));
+        let v1_binding = BoardBinding::from_project(&mut io_v1_ws).unwrap();
+        let io_v1 = v1_binding.io.expect("Io V1 binding should be detected");
+        assert_eq!(io_v1.version, ConverterVersion::V1);
+        assert!(io_v1.buttons.iter().all(Option::is_some));
     }
 }

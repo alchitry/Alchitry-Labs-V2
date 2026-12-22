@@ -586,3 +586,25 @@ fn locate<T>(attribute: &RawAttribute, value: T) -> Located<T> {
 fn board_is_ice40(board: Option<Board>) -> bool {
     board.is_some_and(|board| board.family() == alchitry_boards::FpgaFamily::Ice40)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_frequency;
+
+    #[test]
+    fn parse_frequency_handles_units_decimals_spaces_and_rejects_invalid_strings() {
+        assert_eq!(parse_frequency("0Hz"), Some(0));
+        assert_eq!(parse_frequency("50Hz"), Some(50));
+        assert_eq!(parse_frequency("100hz"), Some(100));
+        assert_eq!(parse_frequency("1kHz"), Some(1_000));
+        assert_eq!(parse_frequency("2.5KHz"), Some(2_500));
+        assert_eq!(parse_frequency("12.5MHz"), Some(12_500_000));
+        assert_eq!(parse_frequency("100 MHz"), Some(100_000_000));
+        assert_eq!(parse_frequency("1.25GHz"), Some(1_250_000_000));
+
+        assert_eq!(parse_frequency("100"), None);
+        assert_eq!(parse_frequency("-5MHz"), None);
+        assert_eq!(parse_frequency("abcMHz"), None);
+        assert_eq!(parse_frequency("100THz"), None);
+    }
+}
