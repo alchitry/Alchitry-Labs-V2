@@ -8,7 +8,9 @@ use gpui_kit::{
 
 use crate::ui::svg_image::{SvgSource, device_size_for_test, raster_cache_contains};
 
-use super::support::{open_project_for_ui_test, project, workspace, workspace_with_width};
+use super::support::{
+    open_project_for_ui_test, project, workspace, workspace_at_width, workspace_with_width,
+};
 
 #[gpui_kit::test]
 fn frame_rate_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
@@ -175,7 +177,9 @@ fn titlebar_logo_fills_the_titlebar_height_as_a_square(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn titlebar_title_shows_version_and_avoids_buttons(cx: &mut TestAppContext) {
-    let (wide_window, _) = workspace(cx);
+    // Use 1600px so the title has room to center even on macOS where the
+    // traffic-light spacer widens the left toolbar.
+    let (wide_window, _) = workspace_at_width(cx, 1600.);
     cx.update_window(wide_window.into(), |_, window, cx| {
         window.render_frame(cx);
         let title = window.find("titlebar-title").bounds();
@@ -189,7 +193,9 @@ fn titlebar_title_shows_version_and_avoids_buttons(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    let (narrow_window, _) = workspace_with_width(cx, 700.);
+    // Narrow enough to constrain the title, while still fitting the fixed
+    // left toolbar (including the macOS traffic-light spacer) and right window controls.
+    let (narrow_window, _) = workspace_with_width(cx, 780.);
     cx.update_window(narrow_window.into(), |_, window, cx| {
         window.render_frame(cx);
         let title = window.find("titlebar-title").bounds();

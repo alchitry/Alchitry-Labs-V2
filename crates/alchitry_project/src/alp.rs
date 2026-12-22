@@ -140,9 +140,9 @@ impl Workspace {
         }
 
         let version = project.get("type").and_then(Value::as_str);
-        if version.is_some_and(|version| {
-            !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3" | "V1.4")
-        }) {
+        if version
+            .is_some_and(|version| !matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3" | "V1.4"))
+        {
             let version = version.unwrap_or_default();
             self.project_load_diagnostics.push(project_diagnostic(
                 Severity::Error,

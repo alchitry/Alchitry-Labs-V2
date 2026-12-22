@@ -1143,9 +1143,7 @@ fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(
-    cx: &mut TestAppContext,
-) {
+fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(cx: &mut TestAppContext) {
     use alchitry_project::default_board_bitstream_xdc;
     use gpui_kit::{base::Root, px, size};
 
@@ -1182,7 +1180,8 @@ fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(
             .unwrap()
     });
     let default_xdc = default_board_bitstream_xdc(board);
-    let custom_xdc = "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]\n# custom xdc\n";
+    let custom_xdc =
+        "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]\n# custom xdc\n";
 
     // Open Settings -> Vivado Bitstream, verify default XDC text, edit it, and save.
     let shell_weak = shell.downgrade();

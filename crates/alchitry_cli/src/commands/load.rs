@@ -261,16 +261,14 @@ pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let parsed = parse_load_args(args)?;
     let (board, bin_path) = if has_extension(&parsed.target, "alp") {
         let mut workspace = Workspace::new();
-        let info = load_project_workspace(&mut workspace, &parsed.target, &ComponentLibrary::default())?;
-        let board = parsed
-            .board
-            .or(info.board)
-            .ok_or_else(|| {
-                IoError::new(
-                    ErrorKind::InvalidInput,
-                    "project has no board selected; pass --board",
-                )
-            })?;
+        let info =
+            load_project_workspace(&mut workspace, &parsed.target, &ComponentLibrary::default())?;
+        let board = parsed.board.or(info.board).ok_or_else(|| {
+            IoError::new(
+                ErrorKind::InvalidInput,
+                "project has no board selected; pass --board",
+            )
+        })?;
         let build_dir = info
             .path
             .parent()
@@ -299,15 +297,14 @@ pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
 
     set_log_listener(Some(Arc::new(StdoutLogger)));
     let loaded = match parsed.backend {
-        Some(backend) => load_file_with_backend(board, parsed.index, &bin_path, parsed.flash, backend)?,
+        Some(backend) => {
+            load_file_with_backend(board, parsed.index, &bin_path, parsed.flash, backend)?
+        }
         None => load_file(board, parsed.index, &bin_path, parsed.flash)?,
     };
     set_log_listener(None);
     if !loaded {
-        eprintln!(
-            "No {board} found at index {}.",
-            parsed.index
-        );
+        eprintln!("No {board} found at index {}.", parsed.index);
         return Ok(1);
     }
     Ok(0)

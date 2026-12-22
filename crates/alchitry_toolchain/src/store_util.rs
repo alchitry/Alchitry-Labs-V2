@@ -82,7 +82,10 @@ pub(crate) fn clear_active_id(root: &Path) -> Result<(), ToolchainError> {
     }
 }
 
-pub(crate) fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<(), ToolchainError> {
+pub(crate) fn write_json_pretty<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), ToolchainError> {
     let file = File::create(path)?;
     serde_json::to_writer_pretty(file, value)
         .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;

@@ -25,6 +25,7 @@ impl TestDirectory {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
+        let path = alchitry_toolchain::canonicalize_path(&path).unwrap();
         Self(path)
     }
 }
@@ -36,12 +37,19 @@ impl Drop for TestDirectory {
 }
 
 pub(super) fn workspace(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<WorkspaceShell>) {
+    workspace_at_width(cx, 1400.)
+}
+
+pub(super) fn workspace_at_width(
+    cx: &mut TestAppContext,
+    width: f32,
+) -> (WindowHandle<Root>, Entity<WorkspaceShell>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::theme::LabsTheme::dark().apply(cx);
         crate::workspace::register_keybindings(cx);
     });
-    workspace_with_width(cx, 1400.)
+    workspace_with_width(cx, width)
 }
 
 pub(super) fn workspace_with_width(

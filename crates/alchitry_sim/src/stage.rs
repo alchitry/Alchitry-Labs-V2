@@ -213,10 +213,7 @@ fn select_ip_simulation_sources(core_name: &str, candidates: &[PathBuf]) -> Vec<
             path.extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| {
-                    matches!(
-                        ext.to_ascii_lowercase().as_str(),
-                        "v" | "sv" | "vh" | "svh"
-                    )
+                    matches!(ext.to_ascii_lowercase().as_str(), "v" | "sv" | "vh" | "svh")
                 })
         })
         .cloned()
@@ -255,7 +252,8 @@ fn is_header_extension(extension: &str) -> bool {
 /// Lattice `SB_*` primitive referenced inside an IP simulation netlist/RTL is discovered
 /// and closed over by `ComponentLibrary::primitive_models`.
 fn collect_identifier_candidates(text: &str, out: &mut HashSet<String>) {
-    for token in text.split(|character: char| !(character == '_' || character.is_ascii_alphanumeric()))
+    for token in
+        text.split(|character: char| !(character == '_' || character.is_ascii_alphanumeric()))
     {
         if token.len() >= 2
             && token
@@ -463,11 +461,7 @@ mod tests {
             r#"{"vlnv":"xilinx.com:ip:mig_7series:4.2"}"#,
         )
         .unwrap();
-        std::fs::write(
-            mig_rtl_dir.join("mig_defs.vh"),
-            "`define MIG_READY 1'b1\n",
-        )
-        .unwrap();
+        std::fs::write(mig_rtl_dir.join("mig_defs.vh"), "`define MIG_READY 1'b1\n").unwrap();
         std::fs::write(
             mig_rtl_dir.join("mig_7series_0.v"),
             "`include \"mig_defs.vh\"\nmodule mig_7series_0(input sys_clk_i, output init_calib_complete); PLLE2_ADV pll(); assign init_calib_complete = `MIG_READY; endmodule\n",

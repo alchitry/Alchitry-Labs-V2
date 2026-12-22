@@ -24,6 +24,22 @@ impl TestDirectory {
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
+        let path = path.canonicalize().unwrap();
+        let path = if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{rest}"))
+            } else if let Some(rest) = text.strip_prefix(r"\\?\")
+                && rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+            {
+                PathBuf::from(rest)
+            } else {
+                path
+            }
+        } else {
+            path
+        };
         Self(path)
     }
 }

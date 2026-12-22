@@ -161,9 +161,7 @@ impl Store {
 
     pub fn active(&self) -> Option<Installed> {
         let active = store_util::read_active_id(&self.root)?;
-        self.list()
-            .into_iter()
-            .find(|install| install.id == active)
+        self.list().into_iter().find(|install| install.id == active)
     }
 
     pub fn set_active(&self, id: &str) -> Result<(), ToolchainError> {

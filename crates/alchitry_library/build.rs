@@ -28,7 +28,8 @@ fn main() {
         files.push(root.join("library/primitives/xilinx_7series/glbl.v"));
         files.sort();
 
-        let mut generated = String::from("pub(crate) static XILINX_MODELS: &[(&str, &[u8])] = &[\n");
+        let mut generated =
+            String::from("pub(crate) static XILINX_MODELS: &[(&str, &[u8])] = &[\n");
         for path in files {
             println!("cargo:rerun-if-changed={}", path.display());
             let name = path

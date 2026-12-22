@@ -763,7 +763,10 @@ fn bitstream_xdc_is_saved_only_when_deviating_from_defaults_and_bumps_version_to
     // Clearing to empty string is also persisted so users can remove all injected constraints.
     set_project_bitstream_xdc(&alp_path, Board::Au, "").unwrap();
     let saved_empty = std::fs::read_to_string(&alp_path).unwrap();
-    assert!(saved_empty.contains("\"bitstreamXdc\": \"\""), "{saved_empty}");
+    assert!(
+        saved_empty.contains("\"bitstreamXdc\": \"\""),
+        "{saved_empty}"
+    );
 
     // Resetting back to defaults removes bitstreamXdc.
     set_project_bitstream_xdc(&alp_path, Board::Au, &defaults).unwrap();

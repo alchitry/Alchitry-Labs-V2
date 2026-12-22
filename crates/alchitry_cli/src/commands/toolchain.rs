@@ -515,7 +515,9 @@ impl Progress for LineProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::{TyAction, parse_ty_action, paths_match};
+    #[cfg(unix)]
+    use super::paths_match;
+    use super::{TyAction, parse_ty_action};
 
     #[test]
     fn ty_command_accepts_only_status_and_install() {
