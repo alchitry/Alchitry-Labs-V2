@@ -180,12 +180,15 @@ impl WorkspaceShell {
                     .begin_run(config.clone());
                 shell.open_simulation_panel(window, cx);
                 shell.active_job_is_simulation = true;
-                shell.launch_job(
-                    JobHandle::simulation(project, config, library),
-                    &title,
-                    window,
-                    cx,
-                );
+                #[cfg(test)]
+                let job = if let Some(hook) = shell.test_simulation_hook.clone() {
+                    (hook.borrow_mut())(config)
+                } else {
+                    JobHandle::simulation(project, config, library)
+                };
+                #[cfg(not(test))]
+                let job = JobHandle::simulation(project, config, library);
+                shell.launch_job(job, &title, window, cx);
             },
         );
     }

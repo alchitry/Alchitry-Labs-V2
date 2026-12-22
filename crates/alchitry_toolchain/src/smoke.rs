@@ -287,9 +287,16 @@ fn run_ice40_smoke(
     if !synthesized {
         return Ok(());
     }
+    let mut nextpnr_cmd = command(root, platform, &nextpnr);
+    if platform.platform == Platform::WindowsX64 {
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        nextpnr_cmd
+            .env("PYTHONHOME", &canonical_root)
+            .env_remove("PYTHONPATH");
+    }
     let place = run_check(
         "nextpnr-ice40-hx8k-cb132",
-        command(root, platform, &nextpnr)
+        nextpnr_cmd
             .args(["--hx8k", "--package", "cb132", "--json"])
             .arg(&json)
             .arg("--pcf")

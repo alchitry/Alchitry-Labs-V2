@@ -487,11 +487,21 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
 
 #[gpui_kit::test]
 fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAppContext) {
+    use std::{cell::RefCell, rc::Rc};
+
     let (_directory, project_path) = project();
     let (window_handle, shell) = workspace(cx);
+    let sim_senders: Rc<RefCell<Vec<async_channel::Sender<JobEvent>>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let sim_senders_hook = sim_senders.clone();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
+            shell.test_simulation_hook = Some(Rc::new(RefCell::new(move |_| {
+                let (tx, job) = JobHandle::for_test();
+                sim_senders_hook.borrow_mut().push(tx);
+                job
+            })));
             open_project_for_ui_test(shell, project_path, window, cx);
             let mut sim = shell.shared.simulation.borrow_mut();
             sim.last_config = Some(SimulationJobConfig::all());
@@ -506,31 +516,38 @@ fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAp
     })
     .unwrap();
     cx.run_until_parked();
+    assert_eq!(sim_senders.borrow().len(), 1);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        if window.try_find("sim-panel-cancel").is_some() {
-            window.click("sim-panel-cancel", cx);
-        }
+        assert!(window.try_find("sim-panel-cancel").is_some());
+        window.click("sim-panel-cancel", cx);
     })
     .unwrap();
+    // Complete the cancelled job so the panel returns to idle before clicking Run All.
+    sim_senders.borrow()[0]
+        .send_blocking(JobEvent::Cancelled)
+        .unwrap();
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        if window.try_find("sim-panel-run-all").is_some() {
-            window.click("sim-panel-run-all", cx);
-        }
+        assert!(window.try_find("sim-panel-run-all").is_some());
+        window.click("sim-panel-run-all", cx);
     })
     .unwrap();
     cx.run_until_parked();
+    assert_eq!(sim_senders.borrow().len(), 2);
 
-    // Cleanly cancel any spawned simulation job so the test exits promptly.
+    // Cleanly cancel the second stubbed simulation job.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| shell.cancel_job(cx));
         window.render_frame(cx);
     })
     .unwrap();
+    sim_senders.borrow()[1]
+        .send_blocking(JobEvent::Cancelled)
+        .unwrap();
     cx.run_until_parked();
 }
 
