@@ -33,7 +33,35 @@ pub use ty::{
 };
 pub use update::check_updates;
 
-use std::{error::Error, fmt};
+use std::{
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+};
+
+/// Strips the Windows verbatim (`\\?\`) prefix produced by [`std::fs::canonicalize`]
+/// so paths remain compatible with external MinGW/MSYS2/Python tools (`vvp`,
+/// `iverilog`, `cocotb`, `yosys`, `verilator`, `ty`, etc.).
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+pub fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
+        .map(|canonical| strip_verbatim_prefix(&canonical))
+}
 
 pub(crate) fn digest_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -89,3 +117,30 @@ impl From<std::io::Error> for ToolchainError {
 }
 
 pub(crate) const TOOLCHAIN_TOML: &str = include_str!("../toolchain.toml");
+
+#[cfg(test)]
+mod path_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::strip_verbatim_prefix;
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\D:\a\Alchitry-Labs-V2")),
+            PathBuf::from(r"D:\a\Alchitry-Labs-V2")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\project")),
+            PathBuf::from(r"\\server\share\project")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\Volume{1234}\foo")),
+            PathBuf::from(r"\\?\Volume{1234}\foo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/home/user/project")),
+            PathBuf::from("/home/user/project")
+        );
+    }
+}

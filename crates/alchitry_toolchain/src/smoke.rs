@@ -289,7 +289,7 @@ fn run_ice40_smoke(
     }
     let mut nextpnr_cmd = command(root, platform, &nextpnr);
     if platform.platform == Platform::WindowsX64 {
-        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical_root = crate::canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
         nextpnr_cmd
             .env("PYTHONHOME", &canonical_root)
             .env_remove("PYTHONPATH");
@@ -335,7 +335,7 @@ fn run_artix7_smoke(
     temp: &Path,
     report: &mut SmokeReport,
 ) -> Result<(), ToolchainError> {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     let source = temp.join("blinky.sv");
     fs::write(
         &source,
@@ -360,7 +360,7 @@ fn run_artix7_smoke(
 }
 
 fn tool_path(root: &Path, platform: &PlatformSpec, tool: &str) -> PathBuf {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     let directory = platform
         .tool_dirs
         .get(tool)
@@ -387,7 +387,7 @@ fn tool_path(root: &Path, platform: &PlatformSpec, tool: &str) -> PathBuf {
 }
 
 fn python_path(root: &Path, platform: &PlatformSpec) -> PathBuf {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     if platform.platform == Platform::WindowsX64 {
         root.join("python/python.exe")
     } else {
@@ -399,14 +399,14 @@ fn make_for_verilator(root: &Path, platform: &PlatformSpec, system_make: &Path) 
     if platform.platform == Platform::WindowsX64 {
         system_make.to_path_buf()
     } else {
-        root.canonicalize()
+        crate::canonicalize_path(root)
             .unwrap_or_else(|_| root.to_path_buf())
             .join("bin/make")
     }
 }
 
 fn command(root: &Path, platform: &PlatformSpec, executable: &Path) -> Command {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     let executable = if executable.is_absolute() {
         executable.to_path_buf()
     } else {
@@ -594,7 +594,7 @@ impl Drop for TempDir {
 
 #[cfg(test)]
 mod tests {
-    use super::{SmokeReport, SmokeResult, run_check};
+    use super::{SmokeReport, SmokeResult};
 
     #[test]
     fn skipped_checks_do_not_fail_a_smoke_report() {
@@ -612,7 +612,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_output_is_captured() {
-        let result = run_check(
+        let result = super::run_check(
             "stdout",
             std::process::Command::new("printf").arg("ok"),
             None,

@@ -245,7 +245,7 @@ pub(crate) fn has_extension(path: &Path, extension: &str) -> bool {
 }
 
 pub(crate) fn canonical_or_clone(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    alchitry_toolchain::canonicalize_path(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]

@@ -311,7 +311,7 @@ impl Toolchain {
     }
 
     fn from_installed(mut installed: Installed) -> Result<Self, ToolchainError> {
-        installed.root = installed.root.canonicalize()?;
+        installed.root = crate::canonicalize_path(&installed.root)?;
         let platform = Platform::host()?;
         let spec = platform_spec(platform)?;
         if installed.release.platform != platform.key() {

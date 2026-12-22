@@ -284,8 +284,10 @@ impl Drop for WindowsJob {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::{process::Command, sync::atomic::AtomicBool};
 
+    #[cfg(unix)]
     use super::{run, run_to_file};
 
     #[test]

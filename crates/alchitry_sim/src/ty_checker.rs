@@ -198,6 +198,7 @@ struct TyProcess {
     documents: HashMap<String, OpenDocument>,
     workspace_uri: Option<String>,
     configuration: Value,
+    warmed_up: bool,
 }
 
 impl TyProcess {
@@ -252,12 +253,16 @@ impl TyProcess {
                     "extra-paths": extra_paths,
                 }
             }),
+            warmed_up: false,
         };
         let root_path = workspace
             .as_deref()
             .map(|path| path.to_string_lossy().into_owned());
         let initialization_options = json!({
             "configuration": process.configuration,
+            "completions": {
+                "autoImport": false,
+            },
             "logLevel": "error",
         });
         let workspace_folders = process
@@ -308,6 +313,7 @@ impl TyProcess {
                 "textDocument/diagnostic",
                 json!({"textDocument": {"uri": uri}}),
             )?;
+            self.warmed_up = true;
             let Some(items) = response
                 .get("result")
                 .and_then(|result| result.get("items"))
@@ -396,14 +402,20 @@ impl TyProcess {
     ) -> Result<Vec<PythonCompletion>, String> {
         let uri = path_uri(&file.path)
             .ok_or_else(|| format!("could not create a file URI for {}", file.path.display()))?;
+        let timeout = if self.warmed_up {
+            COMPLETION_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
         let response = self.request_with_timeout(
             "textDocument/completion",
             json!({
                 "textDocument": {"uri": uri},
                 "position": offset_to_position(&file.text, offset),
             }),
-            COMPLETION_TIMEOUT,
+            timeout,
         )?;
+        self.warmed_up = true;
         let Some(result) = response.get("result") else {
             return Ok(Vec::new());
         };
