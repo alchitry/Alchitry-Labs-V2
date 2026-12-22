@@ -108,7 +108,9 @@ pub(crate) enum SimCompileError {
 }
 
 pub(crate) fn posix_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    alchitry_toolchain::strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 pub(crate) fn sanitize_slug(text: &str) -> String {
@@ -388,6 +390,10 @@ mod tests {
         assert_eq!(
             posix_path(PathBuf::from("a\\b\\c.sv").as_path()),
             "a/b/c.sv"
+        );
+        assert_eq!(
+            posix_path(PathBuf::from(r"\\?\D:\a\b\c.sv").as_path()),
+            "D:/a/b/c.sv"
         );
     }
 

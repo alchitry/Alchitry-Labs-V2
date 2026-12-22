@@ -191,10 +191,8 @@ fn load_saved_workspace_without_python_checker(
     path: impl AsRef<Path>,
     component_library: &ComponentLibrary,
 ) -> Result<(Workspace, ProjectInfo), String> {
-    let path = path
-        .as_ref()
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
+    let path =
+        alchitry_toolchain::canonicalize_path(path.as_ref()).map_err(|error| error.to_string())?;
     let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let mut workspace = Workspace::new();
     let info = workspace.load_project(path, text, component_library);

@@ -99,7 +99,7 @@ jobs:
         run: cargo run -p alchitry_cli -- toolchain ty install
       - name: Build GPUI IDE
         run: cargo build -p alchitry_gui
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
       - name: Run ty Python type-checker tests
         if: matrix.platform != 'windows-x64'
         shell: bash

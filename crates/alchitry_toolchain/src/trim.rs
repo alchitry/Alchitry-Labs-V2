@@ -129,17 +129,16 @@ fn is_unused_iverilog_codegen(path: &Path) -> bool {
 }
 
 fn is_pruned_python(path: &Path, platform: &PlatformSpec) -> bool {
-    if matches!(platform.python, PythonSource::Standalone { .. }) {
-        let text = path.to_string_lossy().replace('\\', "/");
-        if text.contains("lib/python3.")
-            || text.contains("libexec/python3.")
-            || text.contains("bin/python3.")
-            || text.ends_with("/libpython3.11.dll")
-        {
-            return !text.ends_with("/libpython3.11.dll");
-        }
-    }
     let text = path.to_string_lossy().replace('\\', "/");
+    if matches!(platform.python, PythonSource::Standalone { .. })
+        && (text.contains("libexec/python3.")
+            || text.contains("bin/python3.")
+            || text.contains("lib/python3.11/site-packages/")
+            || (text.contains("lib/python3.")
+                && (text.contains("/__pycache__/") || text.contains("/_tkinter"))))
+    {
+        return true;
+    }
     for directory in [
         "/test/",
         "/idlelib/",
@@ -497,7 +496,15 @@ mod tests {
             Path::new("lib/python3.11/site-packages/pip/__init__.py"),
             &spec
         ));
+        assert!(is_pruned_python(
+            Path::new("lib/python3.11/__pycache__/site.cpython-311.pyc"),
+            &spec
+        ));
         assert!(is_pruned_python(Path::new("libexec/python3.11"), &spec));
+        assert!(!is_pruned_python(
+            Path::new("lib/python3.11/encodings/__init__.py"),
+            &spec
+        ));
         assert!(!is_pruned_python(Path::new("python/python.exe"), &spec));
     }
 

@@ -186,7 +186,7 @@ fn synplify_quote(path: &Path) -> String {
 }
 
 fn tcl(path: &Path) -> String {
-    tcl_text(&path.display().to_string())
+    tcl_text(&sanitize_path(path))
 }
 
 fn tcl_list(path: &Path) -> String {
@@ -400,7 +400,8 @@ mod tests {
         let icecube_prj = icecube_project(Board::Cu, "M_top", &[], &constraint_directory);
         let icecube_pcf = icecube_pcf_list(&directory, &constraint_directory);
 
-        assert!(vivado.contains("read_xdc [list {/"));
+        let expected_xdc = xdc.to_string_lossy().replace('\\', "/");
+        assert!(vivado.contains(&format!("read_xdc [list {{{expected_xdc}}}]")));
         assert!(vivado.contains("user.xdc"));
         assert!(icecube_prj.contains("constraint/user.sdc"));
         assert_eq!(icecube_pcf.as_deref(), Some("constraint/user.pcf"));

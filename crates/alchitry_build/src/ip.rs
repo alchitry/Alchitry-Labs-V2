@@ -482,7 +482,8 @@ fn partition_mig_xci_files(
     if mig_project(board).is_none() {
         return Ok((false, xci_files.to_vec()));
     }
-    let expected_mig_xci = cores_dir.join("mig_7series_0").join("mig_7series_0.xci");
+    let expected_mig_xci =
+        absolute_path(&cores_dir.join("mig_7series_0").join("mig_7series_0.xci"))?;
     let expected_canonical = expected_mig_xci.canonicalize().ok();
     let mut regenerate_mig = false;
     let mut other_xci_files = Vec::new();
@@ -514,9 +515,8 @@ fn tcl(path: &Path) -> String {
 }
 
 fn tcl_path_contents(path: &Path) -> String {
-    path.display()
-        .to_string()
-        .replace('\\', "\\\\")
+    path.to_string_lossy()
+        .replace('\\', "/")
         .replace('}', "\\}")
 }
 
@@ -609,12 +609,12 @@ mod tests {
 
     #[test]
     fn regeneration_partitions_mig_core_for_board_specific_recreation() {
-        let cores_dir = Path::new("/home/justin/alchitry/Hello RAM Test/cores");
-        let mig_xci = cores_dir.join("mig_7series_0/mig_7series_0.xci");
-        let clk_xci = cores_dir.join("clk_wiz_0/clk_wiz_0.xci");
+        let cores_dir = std::env::temp_dir().join("Hello RAM Test").join("cores");
+        let mig_xci = cores_dir.join("mig_7series_0").join("mig_7series_0.xci");
+        let clk_xci = cores_dir.join("clk_wiz_0").join("clk_wiz_0.xci");
         let (has_mig, others) = partition_mig_xci_files(
             Board::PtV2T100,
-            cores_dir,
+            &cores_dir,
             &[clk_xci.clone(), mig_xci.clone()],
         )
         .unwrap();
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(others, vec![clk_xci]);
 
         let (has_mig_only, others_empty) =
-            partition_mig_xci_files(Board::AuV2T50, cores_dir, &[mig_xci]).unwrap();
+            partition_mig_xci_files(Board::AuV2T50, &cores_dir, &[mig_xci]).unwrap();
         assert!(has_mig_only);
         assert!(others_empty.is_empty());
     }

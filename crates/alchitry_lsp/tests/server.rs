@@ -57,11 +57,20 @@ fn published_diagnostics(client: &Connection) -> Value {
     }
 }
 
+fn temp_uri(name: &str) -> Uri {
+    url::Url::from_file_path(std::env::temp_dir().join(name))
+        .unwrap()
+        .as_str()
+        .parse()
+        .unwrap()
+}
+
 #[test]
 fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection() {
     let (client, server) = Connection::memory();
     let server_thread = thread::spawn(move || alchitry_lsp::run(server));
-    let uri: Uri = "file:///tmp/alchitry-lsp-smoke.luc".parse().unwrap();
+    let uri = temp_uri("alchitry-lsp-smoke.luc");
+    let root_uri = temp_uri("alchitry-lsp-test-root");
     let text = "module top () {\nsig total=unknown_signal\n}\n";
 
     send_request(
@@ -70,9 +79,9 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
         "initialize",
         json!({
             "processId": null,
-            "rootUri": "file:///tmp/alchitry-lsp-test-root",
+            "rootUri": root_uri,
             "workspaceFolders": [{
-                "uri": "file:///tmp/alchitry-lsp-test-root",
+                "uri": root_uri,
                 "name": "test"
             }],
             "capabilities": {},
@@ -202,7 +211,8 @@ fn initialize_open_diagnostics_formatting_and_rename_work_over_memory_connection
 fn completion_and_hover_use_shared_workspace_results() {
     let (client, server) = Connection::memory();
     let server_thread = thread::spawn(move || alchitry_lsp::run(server));
-    let uri: Uri = "file:///tmp/alchitry-lsp-completion.luc".parse().unwrap();
+    let uri = temp_uri("alchitry-lsp-completion.luc");
+    let root_uri = temp_uri("alchitry-lsp-completion-root");
     let text = "module top () {\n    const WIDTH = $clog2(16)\n    sig ready\n    always { ready = ready + 1 }\n}\n";
 
     send_request(
@@ -211,9 +221,9 @@ fn completion_and_hover_use_shared_workspace_results() {
         "initialize",
         json!({
             "processId": null,
-            "rootUri": "file:///tmp/alchitry-lsp-completion-root",
+            "rootUri": root_uri,
             "workspaceFolders": [{
-                "uri": "file:///tmp/alchitry-lsp-completion-root",
+                "uri": root_uri,
                 "name": "test"
             }],
             "capabilities": {},

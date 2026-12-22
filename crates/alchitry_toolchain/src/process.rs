@@ -314,9 +314,13 @@ impl Drop for WindowsJob {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
     use std::{process::Command, sync::atomic::AtomicBool};
 
-    use super::{ProcessError, run, run_to_file};
+    #[cfg(unix)]
+    use super::run_to_file;
+    #[cfg(any(unix, windows))]
+    use super::{ProcessError, run};
 
     #[test]
     fn windows_and_unix_line_reading_normalizes_crlf() {

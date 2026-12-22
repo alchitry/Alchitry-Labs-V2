@@ -359,6 +359,7 @@ pub(crate) fn extract_tgz_strip(
 ) -> Result<(), ToolchainError> {
     let archive_file = File::open(archive_path)?;
     let mut archive = tar::Archive::new(GzDecoder::new(archive_file));
+    let mut hard_links = Vec::new();
     #[cfg(windows)]
     let mut symlinks = Vec::new();
     let entries = archive
@@ -385,6 +386,25 @@ pub(crate) fn extract_tgz_strip(
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
+        if entry.header().entry_type().is_hard_link() {
+            let target = entry
+                .link_name()
+                .map_err(|error| ToolchainError::InvalidArchive(error.to_string()))?
+                .ok_or_else(|| {
+                    ToolchainError::InvalidArchive("hard link has no target".to_owned())
+                })?
+                .into_owned();
+            let relative_target = archive_relative_path(&target, strip_root)?;
+            let target_path = destination.join(&relative_target);
+            if !target_path.starts_with(destination) {
+                return Err(ToolchainError::InvalidArchive(format!(
+                    "hard link target escapes its install root: {}",
+                    target.display()
+                )));
+            }
+            hard_links.push((output, target_path));
+            continue;
+        }
         if entry.header().entry_type().is_symlink() {
             #[cfg(windows)]
             {
@@ -402,6 +422,20 @@ pub(crate) fn extract_tgz_strip(
         entry
             .unpack(&output)
             .map_err(|error| ToolchainError::InvalidArchive(error.to_string()))?;
+    }
+    for (link, target) in hard_links {
+        if !target.is_file() {
+            return Err(ToolchainError::InvalidArchive(format!(
+                "hard link target is missing: {}",
+                target.display()
+            )));
+        }
+        if link.exists() {
+            fs::remove_file(&link)?;
+        }
+        if fs::hard_link(&target, &link).is_err() {
+            fs::copy(&target, &link)?;
+        }
     }
     #[cfg(windows)]
     for (link, target) in symlinks {
@@ -550,6 +584,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(output.join("bin/tool")).unwrap(), b"test");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn extracts_hard_links_relative_to_destination() {
+        let base = std::env::temp_dir().join(format!("alchitry-hardlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let archive_path = base.join("fixture.tgz");
+        let file = fs::File::create(&archive_path).unwrap();
+        let encoder = GzEncoder::new(file, Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_size(7);
+        file_header.set_mode(0o644);
+        file_header.set_cksum();
+        archive
+            .append_data(&mut file_header, "./a/tileconn.json", &b"payload"[..])
+            .unwrap();
+
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Link);
+        link_header.set_size(0);
+        link_header.set_mode(0o644);
+        link_header.set_cksum();
+        archive
+            .append_link(&mut link_header, "./b/tileconn.json", "./a/tileconn.json")
+            .unwrap();
+
+        archive.into_inner().unwrap().finish().unwrap();
+
+        let output = base.join("output");
+        fs::create_dir_all(&output).unwrap();
+        extract_tgz_strip(&archive_path, &output, "", &CancelToken::default()).unwrap();
+        assert_eq!(
+            fs::read(output.join("a/tileconn.json")).unwrap(),
+            b"payload"
+        );
+        assert_eq!(
+            fs::read(output.join("b/tileconn.json")).unwrap(),
+            b"payload"
+        );
         let _ = fs::remove_dir_all(base);
     }
 

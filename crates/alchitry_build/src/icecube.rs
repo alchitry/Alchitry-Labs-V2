@@ -86,9 +86,11 @@ pub(super) fn run_backend(
     let lib_file = lib_file(&device).ok_or_else(|| unsupported_device(&device))?;
     let package = package_name(&device).ok_or_else(|| unsupported_device(&device))?;
     let market = market_name(&device).ok_or_else(|| unsupported_device(&device))?;
-    let sbt_dir = icecube.sbt_dir.canonicalize()?;
-    let synplify_path = icecube.synplify_path.canonicalize()?;
-    let license = license.map(Path::canonicalize).transpose()?;
+    let sbt_dir = alchitry_toolchain::canonicalize_path(&icecube.sbt_dir)?;
+    let synplify_path = alchitry_toolchain::canonicalize_path(&icecube.synplify_path)?;
+    let license = license
+        .map(alchitry_toolchain::canonicalize_path)
+        .transpose()?;
     let device_file = sbt_dir.join("devices").join(device_file);
     let lib_file = sbt_dir.join("devices").join(lib_file);
     let tool_dir = sbt_dir.join(if cfg!(windows) {

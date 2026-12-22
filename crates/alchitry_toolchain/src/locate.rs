@@ -222,6 +222,11 @@ impl Toolchain {
         for (key, value) in self.env() {
             command.env(key, value);
         }
+        if tool == Tool::NextpnrIce40 && self.platform.platform == Platform::WindowsX64 {
+            command
+                .env("PYTHONHOME", &self.installed.root)
+                .env_remove("PYTHONPATH");
+        }
         command
     }
 
@@ -306,7 +311,7 @@ impl Toolchain {
     }
 
     fn from_installed(mut installed: Installed) -> Result<Self, ToolchainError> {
-        installed.root = installed.root.canonicalize()?;
+        installed.root = crate::canonicalize_path(&installed.root)?;
         let platform = Platform::host()?;
         let spec = platform_spec(platform)?;
         if installed.release.platform != platform.key() {
@@ -480,6 +485,18 @@ mod tests {
         assert!(parts.contains(&root.join("bin")));
         assert!(parts.contains(&root.join("lib")));
         assert!(parts.contains(&root.join("python")));
+
+        let nextpnr_cmd = toolchain.command(Tool::NextpnrIce40);
+        assert!(
+            nextpnr_cmd
+                .get_envs()
+                .any(|(k, v)| k == "PYTHONHOME" && v == Some(root.as_os_str()))
+        );
+        assert!(
+            nextpnr_cmd
+                .get_envs()
+                .any(|(k, v)| k == "PYTHONPATH" && v.is_none())
+        );
     }
 
     #[test]

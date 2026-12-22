@@ -439,7 +439,19 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    fs::canonicalize(&absolute).unwrap_or(absolute)
+    let canonical = fs::canonicalize(&absolute).unwrap_or(absolute);
+    if let Some(text) = canonical.to_str() {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    canonical
 }
 
 fn option_path(options: &Value, key: &str, root: &Path) -> Option<PathBuf> {
