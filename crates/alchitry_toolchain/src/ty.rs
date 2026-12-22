@@ -9,7 +9,6 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
-use serde::{Deserialize, Serialize};
 use tar::Archive;
 use zip::ZipArchive;
 
@@ -17,6 +16,7 @@ use crate::{
     CancelToken, InstallStage, Platform, Progress, Release, ToolchainError,
     install::{cached_archive_valid, download, hash_file},
     platform::{ty_artifact, ty_version},
+    store_util,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,23 +45,11 @@ pub struct TyStore {
     root: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
-struct State {
-    active: String,
-}
-
 impl TyStore {
     pub fn user() -> Self {
-        let root = std::env::var_os("ALCHITRY_TY_STORE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_local_dir()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("alchitry")
-                    .join("tools")
-                    .join("ty")
-            });
-        Self { root }
+        Self {
+            root: store_util::user_store_root("ALCHITRY_TY_STORE", &["tools", "ty"]),
+        }
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
@@ -114,11 +102,8 @@ impl TyStore {
 
     pub fn active(&self) -> Option<InstalledTy> {
         let installs = self.list();
-        if let Ok(bytes) = fs::read(self.root.join("state.json"))
-            && let Ok(state) = serde_json::from_slice::<State>(&bytes)
-            && let Some(found) = installs
-                .iter()
-                .find(|install| install.version == state.active)
+        if let Some(active) = store_util::read_active_id(&self.root)
+            && let Some(found) = installs.iter().find(|install| install.version == active)
         {
             return Some(found.clone());
         }
@@ -133,23 +118,11 @@ impl TyStore {
             .ok_or_else(|| {
                 ToolchainError::InvalidConfig(format!("ty `{version}` is not installed"))
             })?;
-        fs::create_dir_all(&self.root)?;
-        let state_path = self.root.join("state.json");
-        let temp_path = self.root.join(format!(".state-{}.tmp", std::process::id()));
-        let data = serde_json::to_vec(&State {
-            active: install.version,
-        })
-        .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
-        fs::write(&temp_path, data)?;
-        fs::rename(temp_path, state_path)?;
-        Ok(())
+        store_util::write_active_id(&self.root, install.version)
     }
 
     pub fn clear_active(&self) -> Result<(), ToolchainError> {
-        match fs::remove_file(self.root.join("state.json")) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
+        store_util::clear_active_id(&self.root)
     }
 
     /// Removes a downloaded Ty version. If it was active, switches to the newest

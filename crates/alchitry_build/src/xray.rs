@@ -7,9 +7,11 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_project::SOURCE_DIR;
-use alchitry_toolchain::{Platform, Profile, Tool, Toolchain, require, supported_profiles};
+use alchitry_toolchain::{
+    Platform, Profile, Tool, Toolchain, process, require, supported_profiles,
+};
 
-use crate::{BuildError, PreparedBuild, board_bin_path, freshness::build_meta_path, process};
+use crate::{BuildError, PreparedBuild, board_bin_path, freshness::build_meta_path};
 
 const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
 
@@ -208,9 +210,9 @@ fn run_tool_to_file(
         .map_err(|error| map_tool_error(error, tool, executable))
 }
 
-fn map_tool_error(error: BuildError, tool: &str, executable: &Path) -> BuildError {
+fn map_tool_error(error: process::ProcessError, tool: &str, executable: &Path) -> BuildError {
     match error {
-        BuildError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
+        process::ProcessError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
             BuildError::MissingTool {
                 tool: tool.to_owned(),
                 detail: format!(
@@ -219,7 +221,7 @@ fn map_tool_error(error: BuildError, tool: &str, executable: &Path) -> BuildErro
                 ),
             }
         }
-        other => other,
+        other => BuildError::from(other),
     }
 }
 

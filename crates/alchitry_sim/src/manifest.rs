@@ -5,6 +5,7 @@ use std::{
 };
 
 use alchitry_toolchain::{Profile, Tool, Toolchain};
+use alchitry_waveform::{Layout, PortShape};
 use lucid_analysis::value::{BitList, StructType, Value, Width};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -76,30 +77,6 @@ pub struct SimTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PortShape {
-    pub lucid_name: String,
-    pub sv_name: String,
-    pub direction: String,
-    pub signed: bool,
-    pub bits: u32,
-    pub layout: Layout,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Layout {
-    Bits,
-    Array {
-        len: u32,
-        stride: u32,
-        elem: Box<Layout>,
-    },
-    Struct {
-        members: Vec<(String, u32, u32, bool, Layout)>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestRef {
     pub file: PathBuf,
     pub module: String,
@@ -142,7 +119,7 @@ impl ManifestBuilder {
             version: 1,
             trace: Trace::Fst,
             sources: staged.sources.clone(),
-            includes: Vec::new(),
+            includes: staged.includes.clone(),
             defines: BTreeMap::new(),
             extra_toplevels: staged.extra_toplevels.clone(),
             toolchain: ToolchainPaths::from(toolchain),

@@ -6,11 +6,10 @@ use std::{
     time::Instant,
 };
 
-use alchitry_build::{
-    BuildError,
-    process::{OutputStream, run_split},
+use alchitry_toolchain::{
+    Tool, Toolchain,
+    process::{OutputStream, ProcessError, run_split},
 };
-use alchitry_toolchain::{Tool, Toolchain};
 
 use crate::{Simulator, Trace};
 
@@ -62,6 +61,7 @@ pub(crate) struct SimCompileConfig<'a> {
     pub toolchain: &'a Toolchain,
     pub top_module: &'a str,
     pub sources: &'a [PathBuf],
+    pub includes: &'a [PathBuf],
     pub backend: SimBackend,
 }
 
@@ -79,7 +79,7 @@ pub(crate) struct SimRunOutput {
     pub simulator: Simulator,
     pub compile_lines: Vec<String>,
     pub run_lines: Vec<String>,
-    pub run_result: Result<ExitStatus, BuildError>,
+    pub run_result: Result<ExitStatus, ProcessError>,
     pub wall_ms: u64,
 }
 
@@ -97,7 +97,7 @@ pub(crate) enum SimCompileError {
     },
     ToolExec {
         simulator: Simulator,
-        error: BuildError,
+        error: ProcessError,
         output_lines: Vec<String>,
     },
     NonZeroExit {
@@ -214,6 +214,9 @@ pub(crate) fn compile_sim(
                 cmd.args(["-s", extra]);
             }
             cmd.arg("-o").arg(vvp_output);
+            for include in config.includes {
+                cmd.arg("-I").arg(posix_path(include));
+            }
             for source in config.sources {
                 cmd.arg(posix_path(source));
             }
@@ -225,7 +228,7 @@ pub(crate) fn compile_sim(
                 }
             }) {
                 Ok(status) => status,
-                Err(BuildError::Cancelled) => {
+                Err(ProcessError::Cancelled) => {
                     return Err(SimCompileError::Cancelled {
                         output_lines: compile_lines,
                     });
@@ -286,6 +289,9 @@ pub(crate) fn compile_sim(
                 .arg("--Mdir")
                 .arg(posix_path(build_dir))
                 .args(VERILATOR_WARN_FLAGS);
+            for include in config.includes {
+                cmd.arg(format!("-I{}", posix_path(include)));
+            }
             for source in &final_sources {
                 cmd.arg(posix_path(source));
             }
@@ -295,7 +301,7 @@ pub(crate) fn compile_sim(
                 compile_lines.push(line.to_owned());
             }) {
                 Ok(status) => status,
-                Err(BuildError::Cancelled) => {
+                Err(ProcessError::Cancelled) => {
                     return Err(SimCompileError::Cancelled {
                         output_lines: compile_lines,
                     });

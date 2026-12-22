@@ -223,6 +223,7 @@ fn primitive_stubs_are_family_scoped_and_separate_from_components() {
     );
 }
 
+#[cfg(feature = "sim-models")]
 #[test]
 fn primitive_models_are_compressed_embedded_and_dependency_closed() {
     let library = ComponentLibrary::default();

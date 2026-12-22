@@ -129,7 +129,7 @@ pub(super) fn inspect_simulation_files(
     core_name: &str,
 ) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
-    inspect_directory(directory, core_name, false, &mut files);
+    inspect_directory(directory, core_name, false, false, &mut files);
     files.sort();
     files.dedup();
     files
@@ -139,6 +139,7 @@ fn inspect_directory(
     directory: &Path,
     core_name: &str,
     in_sim_directory: bool,
+    in_rtl_directory: bool,
     files: &mut Vec<std::path::PathBuf>,
 ) {
     let Ok(entries) = fs::read_dir(directory) else {
@@ -152,12 +153,16 @@ fn inspect_directory(
             continue;
         };
         if file_type.is_dir() {
-            let is_sim_directory = in_sim_directory
-                || entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("sim"));
-            inspect_directory(&path, core_name, is_sim_directory, files);
+            let dir_name = entry.file_name();
+            let dir_name = dir_name.to_str().unwrap_or_default();
+            if dir_name.eq_ignore_ascii_case("example_design")
+                || dir_name.eq_ignore_ascii_case("synth")
+            {
+                continue;
+            }
+            let is_sim_directory = in_sim_directory || dir_name.eq_ignore_ascii_case("sim");
+            let is_rtl_directory = in_rtl_directory || dir_name.eq_ignore_ascii_case("rtl");
+            inspect_directory(&path, core_name, is_sim_directory, is_rtl_directory, files);
         } else if file_type.is_file() {
             let name = path
                 .file_name()
@@ -168,11 +173,13 @@ fn inspect_directory(
                 .and_then(|extension| extension.to_str())
                 .unwrap_or_default();
             let is_netlist = name.eq_ignore_ascii_case(&format!("{core_name}_sim_netlist.v"));
-            let is_sim_source = in_sim_directory
-                && matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "v" | "sv" | "vh" | "svh"
-                );
+            let is_stub = name.to_ascii_lowercase().ends_with("_stub.v")
+                || name.to_ascii_lowercase().ends_with("_stub.sv");
+            let is_hdl = matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "v" | "sv" | "vh" | "svh"
+            );
+            let is_sim_source = (in_sim_directory || in_rtl_directory) && is_hdl && !is_stub;
             let is_template = extension.eq_ignore_ascii_case("veo");
             if is_netlist || is_sim_source || is_template {
                 files.push(path);

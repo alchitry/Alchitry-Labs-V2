@@ -13,8 +13,9 @@ use std::{
     time::Duration,
 };
 
-use alchitry_sim::{
-    NameMap, SignalRole, Simulator, TestStatus, ValueRadix, WaveformLoadOptions, format_time_ps,
+use alchitry_sim::{NameMap, Simulator, TestKind, TestStatus};
+use alchitry_waveform::{
+    LoadedWaveform, ScopeStyle, SignalRole, ValueRadix, WaveformLoadOptions, format_time_ps,
     load_waveform,
 };
 use gpui_kit::{
@@ -344,10 +345,14 @@ impl SimulationPanel {
                 .as_deref()
                 .and_then(|path| fs::read_to_string(path).ok())
                 .and_then(|text| serde_json::from_str::<NameMap>(&text).ok());
+            let style = match kind {
+                TestKind::Python => ScopeStyle::Dut,
+                TestKind::SystemVerilog => ScopeStyle::Testbench,
+            };
             load_waveform(
                 &wave_path,
                 &WaveformLoadOptions {
-                    kind,
+                    style,
                     target_module: target_module.as_deref(),
                     ports: &ports,
                     name_map: name_map.as_ref(),
@@ -395,7 +400,7 @@ impl SimulationPanel {
         &mut self,
         run_id: u64,
         key: &str,
-        result: Result<Arc<alchitry_sim::LoadedWaveform>, String>,
+        result: Result<Arc<LoadedWaveform>, String>,
     ) {
         let mut sim = self.shared.simulation.borrow_mut();
         if sim.run_id != run_id {

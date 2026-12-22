@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use alchitry_boards::{FpgaFamily, IoStandard};
-use alchitry_diagnostics::{Diagnostic, FileId};
+use alchitry_diagnostics::FileId;
 use text_size::TextRange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,11 +58,6 @@ pub struct ConstraintFile {
     pub path: PathBuf,
     pub text: String,
     pub library: bool,
-}
-
-pub trait ConstraintSource {
-    fn format(&self) -> ConstraintFormat;
-    fn parse(&self, source: &ConstraintFile) -> (ConstraintSet, Vec<Diagnostic>);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

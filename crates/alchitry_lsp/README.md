@@ -1,11 +1,12 @@
 # alchitry_lsp
 
-Language Server Protocol (LSP) server for Lucid, SystemVerilog, ACF constraint files, and Alchitry projects.
+Language Server Protocol (LSP) server and `lsp-types` conversion layer for Lucid, SystemVerilog, ACF constraint files, Python testbenches, and Alchitry projects.
 
 ## Responsibilities
 
 - **LSP transport & lifecycle (`server`, `state`):** Runs the JSON-RPC LSP event loop over stdio or an arbitrary `lsp_server::Connection` (`run_stdio`, `run`), tracking open text documents, disk-backed workspace files, watched `.alp`/source changes, configuration updates, and virtual `alchitry-component:/` URIs.
-- **Live diagnostics publishing (`diagnostics`):** Recomputes workspace diagnostics (Lucid syntax/semantics, SystemVerilog analysis/linting, ACF constraints, project checks, and Python testbench diagnostics via `TyChecker`) and publishes them via `textDocument/publishDiagnostics`.
+- **LSP type conversions (`lsp_convert`):** Converts between `alchitry_diagnostics` / `alchitry_project` coordinates, diagnostics, completions, and hovers and `lsp-types` (`to_lsp_position`, `from_lsp_position`, `to_lsp_range`, `from_lsp_range`, `to_lsp_completion`, `to_lsp_hover`, `to_lsp_diagnostic`). Shared by the LSP server and `alchitry_gui`.
+- **Live diagnostics publishing (`diagnostics`):** Recomputes workspace diagnostics (Lucid syntax/semantics, SystemVerilog analysis/linting, ACF constraints, project checks, and Python testbench diagnostics via `alchitry_python::TyChecker`) and publishes them via `textDocument/publishDiagnostics`.
 - **Standard LSP language features (`handlers`):**
   - `textDocument/completion` (with `.` and `:` triggers)
   - `textDocument/hover`
@@ -25,7 +26,8 @@ Language Server Protocol (LSP) server for Lucid, SystemVerilog, ACF constraint f
 - `src/state.rs` — `ServerState`, workspace scanning, URI/path normalization, and active build handle.
 - `src/handlers.rs` — Standard LSP request handlers and `alchitry/*` custom requests.
 - `src/diagnostics.rs` — Converting and publishing diagnostics per document URI.
+- `src/lsp_convert.rs` — Public conversion helpers between workspace types and `lsp-types`.
 
 ## Workspace Role
 
-Depends on `alchitry_boards`, `alchitry_build`, `alchitry_diagnostics`, `alchitry_library`, `alchitry_project` (with `features = ["lsp"]`), and `alchitry_sim`. Exposed through the `alchitry lsp` subcommand in `alchitry_cli` and used by editor integrations like `editors/vscode`.
+Depends on `alchitry_boards`, `alchitry_build`, `alchitry_constraints`, `alchitry_diagnostics`, `alchitry_library` (without `sim-models`), `alchitry_project`, and `alchitry_python` (no dependency on `alchitry_sim`). Exposed through `alchitry lsp` in `alchitry_cli` and reused by `alchitry_gui` for `lsp_convert`.

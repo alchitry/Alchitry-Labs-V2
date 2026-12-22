@@ -18,9 +18,12 @@ alchitry_build = { path = "../alchitry_build" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_interface = { path = "../alchitry_interface" }
 alchitry_library = { path = "../alchitry_library" }
-alchitry_project = { path = "../alchitry_project", features = ["lsp"] }
+alchitry_lsp = { path = "../alchitry_lsp" }
+alchitry_project = { path = "../alchitry_project" }
+alchitry_python = { path = "../alchitry_python" }
 alchitry_sim = { path = "../alchitry_sim" }
 alchitry_toolchain = { path = "../alchitry_toolchain" }
+alchitry_waveform = { path = "../alchitry_waveform" }
 dirs.workspace = true
 gpui-kit = { version = "1.0.0", features = ["profiler"] }
 gpui-base = "1.0.0"

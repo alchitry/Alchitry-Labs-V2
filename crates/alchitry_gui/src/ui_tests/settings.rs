@@ -215,6 +215,8 @@ fn toolchain_settings_configure_validate_persist_and_drive_build(cx: &mut TestAp
         .expect("settings dialog should reopen");
     cx.update_window(reopened_window, |_, window, cx| {
         window.render_frame(cx);
+        window.click("settings-section-vivado", cx);
+        window.render_frame(cx);
         window.click("settings-vivado-input", cx);
         let mod_key = if cfg!(target_os = "macos") {
             "cmd"
@@ -1138,4 +1140,122 @@ fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAp
     let persisted = SettingsStore::load_from(settings_file);
     assert_eq!(persisted.settings().send_analytics, Some(false));
     assert_eq!(persisted.settings().send_crash_reports, Some(true));
+}
+
+#[gpui_kit::test]
+fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(
+    cx: &mut TestAppContext,
+) {
+    use alchitry_project::default_board_bitstream_xdc;
+    use gpui_kit::{base::Root, px, size};
+
+    use crate::{
+        services::settings::{SettingsStore, ToolSettings},
+        windows::SettingsWindow,
+    };
+
+    let directory = TestDirectory::new();
+    let settings_file = directory.0.join("gui_settings.json");
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_store = SettingsStore::load_from(settings_file.clone());
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let board = cx.update(|cx| {
+        shell
+            .read(cx)
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .info
+            .board
+            .unwrap()
+    });
+    let default_xdc = default_board_bitstream_xdc(board);
+    let custom_xdc = "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]\n# custom xdc\n";
+
+    // Open Settings -> Vivado Bitstream, verify default XDC text, edit it, and save.
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let mut settings_view = None;
+    let settings_window = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new(shell_weak, main_any, ToolSettings::default(), window, cx)
+        });
+        settings_view = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let settings_view = settings_view.unwrap();
+
+    cx.update_window(settings_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-bitstream", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-bitstream-xdc-editor").is_some());
+        assert!(window.try_find("settings-bitstream-reset").is_some());
+
+        let editor = settings_view
+            .read(cx)
+            .bitstream_editor()
+            .expect("Au project should initialize bitstream XDC editor");
+        assert_eq!(editor.read(cx).value().as_ref(), default_xdc);
+
+        editor.update(cx, |state, cx| state.set_value(custom_xdc, window, cx));
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let saved_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&project_path).unwrap()).unwrap();
+    assert_eq!(saved_json["project"]["type"], "V1.4");
+    assert_eq!(saved_json["project"]["bitstreamXdc"], custom_xdc);
+
+    // Reopen Settings, confirm custom XDC is loaded, click Reset to Default, and save.
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let mut settings_view = None;
+    let settings_window = cx.open_window(size(px(1000.), px(750.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new(shell_weak, main_any, ToolSettings::default(), window, cx)
+        });
+        settings_view = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let settings_view = settings_view.unwrap();
+
+    cx.update_window(settings_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-bitstream", cx);
+        window.render_frame(cx);
+
+        let editor = settings_view
+            .read(cx)
+            .bitstream_editor()
+            .expect("Au project should reload bitstream XDC editor");
+        assert_eq!(editor.read(cx).value().as_ref(), custom_xdc);
+
+        window.click("settings-bitstream-reset", cx);
+        window.render_frame(cx);
+        assert_eq!(editor.read(cx).value().as_ref(), default_xdc);
+
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let reset_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&project_path).unwrap()).unwrap();
+    assert!(reset_json["project"].get("bitstreamXdc").is_none());
 }

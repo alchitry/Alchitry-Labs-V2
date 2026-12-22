@@ -703,32 +703,6 @@ fn hover_skips_declaration_sites_and_formats_clean_declarations() {
     );
 }
 
-#[cfg(feature = "lsp")]
-#[test]
-fn hover_prioritizes_highest_severity_diagnostic_and_formats_markdown() {
-    use alchitry_project::lsp_convert::{LineIndex, to_lsp_hover};
-    use lsp_types::{HoverContents, MarkupKind};
-
-    let text = "module top (input clk, output led) {\n    sig err_sig[4]\n    always {\n        err_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
-    let mut workspace = Workspace::new();
-    let file = add_lucid(&mut workspace, "top.luc", text);
-    let err_offset = TextSize::from(text.rfind("err_sig =").unwrap() as u32 + 2);
-    let hover = workspace
-        .hover(file, err_offset)
-        .expect("diagnostic hover on err_sig");
-    assert!(hover.declaration.is_none());
-    assert!(hover.text.starts_with("error: "), "{}", hover.text);
-    let lsp_hover = to_lsp_hover(&LineIndex::new(text), &hover);
-    match lsp_hover.contents {
-        HoverContents::Markup(markup) => {
-            assert_eq!(markup.kind, MarkupKind::Markdown);
-            assert!(markup.value.starts_with("**Error:** "));
-            assert!(markup.value.contains("err\\_sig"));
-        }
-        other => panic!("expected markdown diagnostic hover, got {other:?}"),
-    }
-}
-
 #[test]
 fn hover_shows_parameter_constraints() {
     let text = "module top #(\n    DIV = 4 : DIV > 1,\n    WIDTH : WIDTH >= 2 && WIDTH <= 16\n)(\n    input clk,\n    output led[WIDTH]\n) {\n    always {\n        led = DIV\n    }\n}\n";
@@ -821,31 +795,4 @@ fn struct_member_hover_and_definition_cover_local_and_global_structs() {
         .expect("definition for local struct member");
     assert_eq!(ready_def.file, top_file);
     assert_eq!(ready_def.range.start(), at(top, "ready\n"));
-}
-
-#[cfg(feature = "lsp")]
-#[test]
-fn struct_member_hover_formats_without_width_detail() {
-    use alchitry_project::lsp_convert::{LineIndex, to_lsp_hover};
-    use lsp_types::{HoverContents, MarkupKind};
-
-    let globals = "global Types {\n    struct packet {\n        data[8]\n    }\n}\n";
-    let top = "module top (\n    input in_pkt<Types.packet>,\n    output out_data[8]\n) {\n    always {\n        out_data = in_pkt.data\n    }\n}\n";
-    let mut workspace = Workspace::new();
-    add_lucid(&mut workspace, "globals.luc", globals);
-    let top_file = add_lucid(&mut workspace, "top.luc", top);
-    let hover = workspace
-        .hover(top_file, at(top, "in_pkt.data") + TextSize::from(7))
-        .expect("hover on struct member");
-
-    let lsp_hover = to_lsp_hover(&LineIndex::new(top), &hover);
-    match lsp_hover.contents {
-        HoverContents::Markup(markup) => {
-            assert_eq!(markup.kind, MarkupKind::Markdown);
-            assert!(markup.value.contains("struct Types.packet"));
-            assert!(markup.value.contains("data[8]"));
-            assert!(!markup.value.contains("Width:"));
-        }
-        other => panic!("expected markdown hover, got {other:?}"),
-    }
 }

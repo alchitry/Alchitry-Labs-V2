@@ -6,7 +6,7 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_constraints::{ConstraintFormat, TopPorts};
+use alchitry_constraints::{ConstraintFormat, TopPorts, default_board_bitstream_xdc};
 use alchitry_diagnostics::{Diagnostic, FileId};
 use alchitry_library::{Component, ComponentLibrary};
 use lucid_analysis::value::{Bit, BitList, Value, Width};
@@ -96,6 +96,7 @@ pub struct SimInterface {
 struct SvInputSnapshot {
     sources: Vec<(FileId, PathBuf, String)>,
     headers: Vec<(FileId, PathBuf, String)>,
+    testbench_files: Vec<FileId>,
     lint: bool,
 }
 
@@ -111,6 +112,7 @@ pub struct Workspace {
     cached_acf_parses: HashMap<FileId, acf_syntax::Parse>,
     lint: bool,
     pub(crate) board: Option<Board>,
+    pub(crate) bitstream_xdc: Option<String>,
     pub(crate) project_default_top: Option<String>,
     pub(crate) top_override: Option<String>,
     pub(crate) project_info: Option<ProjectInfo>,
@@ -144,6 +146,7 @@ impl Workspace {
             cached_acf_parses: HashMap::new(),
             lint: true,
             board: None,
+            bitstream_xdc: None,
             project_default_top: None,
             top_override: None,
             project_info: None,
@@ -249,9 +252,24 @@ impl Workspace {
         self.board
     }
 
-    pub fn primitive_models(&self, modules: &[String]) -> Vec<(String, String)> {
-        self.component_library
-            .primitive_models(self.board.map(Board::family), modules)
+    pub fn bitstream_xdc(&self) -> Option<&str> {
+        self.bitstream_xdc.as_deref()
+    }
+
+    pub fn set_bitstream_xdc(&mut self, xdc: Option<String>) {
+        self.bitstream_xdc = xdc.clone();
+        if let Some(info) = self.project_info.as_mut() {
+            info.bitstream_xdc = xdc;
+        }
+    }
+
+    pub fn effective_bitstream_xdc(&self) -> Option<String> {
+        let board = self.board?;
+        Some(
+            self.bitstream_xdc
+                .clone()
+                .unwrap_or_else(|| default_board_bitstream_xdc(board)),
+        )
     }
 
     pub fn sv_module_names(&mut self, file: FileId) -> Vec<String> {
@@ -520,12 +538,21 @@ impl Workspace {
     pub(crate) fn refresh_sv_analysis(&mut self) {
         let sources = self.sv_sources(Language::SystemVerilog);
         let headers = self.sv_sources(Language::SystemVerilogHeader);
+        let mut testbench_list: Vec<FileId> = self
+            .files
+            .values()
+            .filter(|file| file.role == FileRole::Test)
+            .map(|file| file.id)
+            .collect();
+        testbench_list.sort();
         let snapshot = SvInputSnapshot {
             sources: snapshot_sources(&sources),
             headers: snapshot_sources(&headers),
+            testbench_files: testbench_list.clone(),
             lint: self.lint,
         };
         if self.cached_sv_snapshot.as_ref() != Some(&snapshot) {
+            let testbench_ids: HashSet<FileId> = testbench_list.into_iter().collect();
             let primitive_ids: HashSet<FileId> = self
                 .files
                 .values()
@@ -542,6 +569,7 @@ impl Workspace {
                     &headers,
                     &SvOptions {
                         lint: self.lint,
+                        testbench_files: testbench_ids,
                         ..SvOptions::default()
                     },
                 )
@@ -554,6 +582,7 @@ impl Workspace {
                     &headers,
                     &SvOptions {
                         lint: self.lint,
+                        testbench_files: testbench_ids.clone(),
                         ..SvOptions::default()
                     },
                 );
@@ -576,6 +605,7 @@ impl Workspace {
                             lint: self.lint,
                             known_modules: Vec::new(),
                             skip_diagnostics_files: primitive_ids,
+                            testbench_files: testbench_ids,
                         },
                     )
                 } else {
@@ -950,6 +980,7 @@ fn cached_primitive_sv_analysis(primitive_sources: &[SvSource]) -> SvAnalysis {
                     lint: false,
                     known_modules: Vec::new(),
                     skip_diagnostics_files: skip_ids,
+                    testbench_files: HashSet::new(),
                 },
             );
             let mut guard = CACHE

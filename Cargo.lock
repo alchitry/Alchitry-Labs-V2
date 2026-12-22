@@ -249,11 +249,8 @@ dependencies = [
  "alchitry_project",
  "alchitry_toolchain",
  "dirs 7.0.0",
- "libc",
- "lucid_analysis",
  "lucid_sv",
  "serde_json",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -264,9 +261,11 @@ dependencies = [
  "alchitry_boards",
  "alchitry_build",
  "alchitry_diagnostics",
+ "alchitry_interface",
  "alchitry_library",
  "alchitry_lsp",
  "alchitry_project",
+ "alchitry_python",
  "alchitry_sim",
  "alchitry_toolchain",
  "ctrlc",
@@ -305,9 +304,12 @@ dependencies = [
  "alchitry_diagnostics",
  "alchitry_interface",
  "alchitry_library",
+ "alchitry_lsp",
  "alchitry_project",
+ "alchitry_python",
  "alchitry_sim",
  "alchitry_toolchain",
+ "alchitry_waveform",
  "anyhow",
  "async-channel",
  "dirs 7.0.0",
@@ -357,10 +359,11 @@ version = "2.1.0"
 dependencies = [
  "alchitry_boards",
  "alchitry_build",
+ "alchitry_constraints",
  "alchitry_diagnostics",
  "alchitry_library",
  "alchitry_project",
- "alchitry_sim",
+ "alchitry_python",
  "lsp-server",
  "lsp-types",
  "serde",
@@ -378,7 +381,6 @@ dependencies = [
  "alchitry_constraints",
  "alchitry_diagnostics",
  "alchitry_library",
- "lsp-types",
  "lucid_analysis",
  "lucid_sv",
  "lucid_syntax",
@@ -390,16 +392,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "alchitry_python"
+version = "2.1.0"
+dependencies = [
+ "alchitry_diagnostics",
+ "alchitry_project",
+ "alchitry_toolchain",
+ "serde_json",
+ "sha2",
+ "text-size",
+ "url",
+]
+
+[[package]]
 name = "alchitry_sim"
 version = "2.1.0"
 dependencies = [
  "alchitry_boards",
- "alchitry_build",
  "alchitry_constraints",
  "alchitry_diagnostics",
  "alchitry_library",
  "alchitry_project",
+ "alchitry_python",
  "alchitry_toolchain",
+ "alchitry_waveform",
  "lucid_analysis",
  "lucid_sv",
  "num-bigint 0.5.1",
@@ -409,7 +425,6 @@ dependencies = [
  "sv_adapter",
  "text-size",
  "url",
- "wellen",
 ]
 
 [[package]]
@@ -430,6 +445,16 @@ dependencies = [
  "ureq",
  "windows-sys 0.101.0",
  "zip",
+]
+
+[[package]]
+name = "alchitry_waveform"
+version = "2.1.0"
+dependencies = [
+ "lucid_sv",
+ "num-bigint 0.5.1",
+ "serde",
+ "wellen",
 ]
 
 [[package]]

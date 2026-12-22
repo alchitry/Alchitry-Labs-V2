@@ -179,7 +179,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         PathBuf::from(".")
     };
 
-    if !has_alp_arg && let Some(checker) = alchitry_sim::TyChecker::from_environment() {
+    if !has_alp_arg && let Some(checker) = alchitry_python::TyChecker::from_environment() {
         workspace.set_python_checker(checker);
     }
     for path in &explicit_py_tests {

@@ -7,7 +7,9 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-use crate::{BuildError, PreparedBuild, process, scripts::icecube_pcf_list, tools::IceCubePaths};
+use alchitry_toolchain::process;
+
+use crate::{BuildError, PreparedBuild, scripts::icecube_pcf_list, tools::IceCubePaths};
 
 struct DeviceInfo {
     prefix: &'static str,
@@ -615,7 +617,7 @@ fn run_backend_tool(
         );
     }
     process::run(&mut command, cancelled, output).map_err(|error| match error {
-        BuildError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
+        process::ProcessError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
             BuildError::MissingTool {
                 tool: format!("iCEcube2 {tool}"),
                 detail: format!(
@@ -624,7 +626,7 @@ fn run_backend_tool(
                 ),
             }
         }
-        other => other,
+        other => BuildError::from(other),
     })
 }
 

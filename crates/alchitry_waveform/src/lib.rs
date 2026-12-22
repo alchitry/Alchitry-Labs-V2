@@ -5,12 +5,47 @@ use std::{
 
 use lucid_sv::{NameMap, SignalName};
 use num_bigint::{BigInt, BigUint, Sign};
+use serde::{Deserialize, Serialize};
 use wellen::{
     Hierarchy, Scope, ScopeRef, Signal, SignalRef, SignalValueRef, TimescaleUnit, VarDirection,
     VarRef,
 };
 
-use crate::{Layout, PortShape, TestKind};
+/// Structural shape of a top-level or captured port, used to expand packed arrays and structs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortShape {
+    pub lucid_name: String,
+    pub sv_name: String,
+    pub direction: String,
+    pub signed: bool,
+    pub bits: u32,
+    pub layout: Layout,
+}
+
+/// Recursive bit-slice layout for packed arrays and structs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Layout {
+    Bits,
+    Array {
+        len: u32,
+        stride: u32,
+        elem: Box<Layout>,
+    },
+    Struct {
+        members: Vec<(String, u32, u32, bool, Layout)>,
+    },
+}
+
+/// Controls how top-level scopes are grouped when loading a waveform trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScopeStyle {
+    /// Target DUT with structured `Ports` / `Internal` / `Submodules` groups.
+    #[default]
+    Dut,
+    /// Top-level HDL testbench with top signals and direct child DUT groups.
+    Testbench,
+}
 
 /// Semantic role of a waveform signal, used for grouping and subtle color coding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,7 +273,7 @@ pub struct WaveGroup {
     pub subgroups: Vec<WaveGroup>,
 }
 
-/// Parsed, Lucid-mapped waveform ready for GUI rendering.
+/// Parsed, Lucid-mapped waveform ready for GUI rendering (from simulation traces or hardware captures).
 #[derive(Clone, Debug)]
 pub struct LoadedWaveform {
     pub duration_ps: u64,
@@ -247,10 +282,30 @@ pub struct LoadedWaveform {
     pub groups: Vec<WaveGroup>,
 }
 
-/// Options for loading and mapping a simulation waveform.
+impl LoadedWaveform {
+    /// Builds a [`LoadedWaveform`] directly from pre-populated signal groups
+    /// (for example, live samples captured by an on-chip debugger).
+    pub fn from_groups(duration_ps: u64, mut groups: Vec<WaveGroup>) -> Self {
+        let mut clock_period_ps = None;
+        let mut clock_rising_edges_ps = Vec::new();
+        if let Some(primary) = find_primary_clock(&groups) {
+            clock_period_ps = detect_clock_period_ps(&primary.transitions);
+            clock_rising_edges_ps = extract_rising_edges(&primary.transitions);
+        }
+        groups.retain(|group| !group_is_empty(group));
+        Self {
+            duration_ps: duration_ps.max(1),
+            clock_period_ps,
+            clock_rising_edges_ps,
+            groups,
+        }
+    }
+}
+
+/// Options for loading and mapping a waveform file.
 #[derive(Clone, Debug, Default)]
 pub struct WaveformLoadOptions<'a> {
-    pub kind: TestKind,
+    pub style: ScopeStyle,
     pub target_module: Option<&'a str>,
     pub ports: &'a [PortShape],
     pub name_map: Option<&'a NameMap>,
@@ -292,7 +347,7 @@ pub fn load_waveform(
 
     let name_lookup = options.name_map.map(build_name_lookup);
 
-    let mut groups = build_root_groups(
+    let groups = build_root_groups(
         &wave,
         root_scope,
         &time_table_ps,
@@ -300,23 +355,7 @@ pub fn load_waveform(
         name_lookup.as_ref(),
     );
 
-    // Detect primary clock across top-level group first, then fallback to any group.
-    let mut clock_period_ps = None;
-    let mut clock_rising_edges_ps = Vec::new();
-    if let Some(primary) = find_primary_clock(&groups) {
-        clock_period_ps = detect_clock_period_ps(&primary.transitions);
-        clock_rising_edges_ps = extract_rising_edges(&primary.transitions);
-    }
-
-    // Drop empty subgroups/groups so the tree stays concise.
-    groups.retain(|group| !group_is_empty(group));
-
-    Ok(LoadedWaveform {
-        duration_ps,
-        clock_period_ps,
-        clock_rising_edges_ps,
-        groups,
-    })
+    Ok(LoadedWaveform::from_groups(duration_ps, groups))
 }
 
 /// Formats a timestamp in picoseconds into concise, readable engineering units.
@@ -516,7 +555,7 @@ fn build_root_groups(
     let mut groups = Vec::new();
     let mut consumed_vars: HashSet<VarRef> = HashSet::new();
 
-    if options.kind == TestKind::Python && !options.ports.is_empty() {
+    if options.style == ScopeStyle::Dut && !options.ports.is_empty() {
         let mut port_signals = Vec::new();
         for port in options.ports {
             let var_ref = var_by_name
@@ -608,7 +647,7 @@ fn build_root_groups(
             module_lookup,
             false,
         );
-        let top_label = if options.kind == TestKind::SystemVerilog {
+        let top_label = if options.style == ScopeStyle::Testbench {
             format!("Testbench ({root_name})")
         } else {
             format!("Signals ({root_name})")
@@ -640,7 +679,7 @@ fn build_root_groups(
     if !submodules.is_empty() {
         // For SV testbenches that have a single DUT child and few top signals, show the DUT group
         // right at top level (collapsed unless top has no signals) for super clean navigation.
-        if options.kind == TestKind::SystemVerilog {
+        if options.style == ScopeStyle::Testbench {
             let expand_first = groups.first().is_none_or(|g| g.signals.is_empty());
             for (idx, mut sub) in submodules.into_iter().enumerate() {
                 if idx == 0 && expand_first {
@@ -1383,7 +1422,7 @@ b0011 %
         let loaded = load_waveform(
             &vcd_path,
             &WaveformLoadOptions {
-                kind: TestKind::Python,
+                style: ScopeStyle::Dut,
                 target_module: Some("counter"),
                 ports: &ports,
                 name_map: Some(&name_map),
@@ -1472,7 +1511,7 @@ b0001 #
         let loaded = load_waveform(
             &vcd_path,
             &WaveformLoadOptions {
-                kind: TestKind::SystemVerilog,
+                style: ScopeStyle::Testbench,
                 target_module: Some("counter_tb"),
                 ports: &[],
                 name_map: None,

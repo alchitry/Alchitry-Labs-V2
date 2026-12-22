@@ -1,3 +1,7 @@
+use std::path::Path;
+
+use alchitry_boards::Board;
+use alchitry_project::set_project_bitstream_xdc;
 use gpui_kit::{Context, Render, Window, *};
 
 use crate::services::settings::{LineWrapTarget, clean_path};
@@ -129,6 +133,22 @@ impl WorkspaceShell {
         self.apply_line_wrap(target, wrap, window, cx);
         self.notify_panels(cx);
         cx.notify();
+    }
+
+    pub(crate) fn apply_project_bitstream_xdc(
+        &mut self,
+        project_path: &Path,
+        board: Board,
+        xdc: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        set_project_bitstream_xdc(project_path, board, &xdc)
+            .map_err(|error| format!("Could not save project bitstream XDC: {error}"))?;
+        if self.shared.session.borrow().is_some() {
+            self.refresh_project_preserving_overlays(window, cx, None);
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_settings(

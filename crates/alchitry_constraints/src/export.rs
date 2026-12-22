@@ -1,8 +1,38 @@
 use std::fmt::Write as _;
 
+use alchitry_boards::Board;
+
 use crate::{ConstraintSet, PinConstraint, PinPull, PortPath, PortType, Selector, TopPorts};
 
+/// Default Vivado bitstream and configuration XDC snippet injected into `alchitry.xdc`
+/// for a given SPI flash bus width.
+pub fn default_bitstream_xdc(spi_bus_width: u8) -> String {
+    format!(
+        "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]\n\
+set_property BITSTREAM.CONFIG.CONFIGRATE 66 [current_design]\n\
+set_property CONFIG_VOLTAGE 3.3 [current_design]\n\
+set_property CFGBVS VCCO [current_design]\n\
+set_property BITSTREAM.CONFIG.SPI_32BIT_ADDR NO [current_design]\n\
+set_property BITSTREAM.CONFIG.SPI_BUSWIDTH {spi_bus_width} [current_design]\n\
+set_property BITSTREAM.CONFIG.SPI_FALL_EDGE YES [current_design]\n"
+    )
+}
+
+/// Default Vivado bitstream and configuration XDC snippet injected into `alchitry.xdc`
+/// for a specific Alchitry board.
+pub fn default_board_bitstream_xdc(board: Board) -> String {
+    default_bitstream_xdc(board.spi_bus_width())
+}
+
 pub fn to_xdc(set: &ConstraintSet, top: &TopPorts, spi_bus_width: u8) -> String {
+    to_xdc_with_bitstream_xdc(set, top, &default_bitstream_xdc(spi_bus_width))
+}
+
+pub fn to_xdc_with_bitstream_xdc(
+    set: &ConstraintSet,
+    top: &TopPorts,
+    bitstream_xdc: &str,
+) -> String {
     let mut output = String::new();
     let mut clocks = Vec::new();
     for pin in &set.pins {
@@ -90,35 +120,14 @@ pub fn to_xdc(set: &ConstraintSet, top: &TopPorts, spi_bus_width: u8) -> String 
             .join(" ");
         writeln!(output, "set_clock_groups -asynchronous {groups}").unwrap();
     }
-    // Bitstream and configuration properties applied by Alchitry Labs so the
-    // generated bitstream stays compact and configures the boards correctly.
-    writeln!(
-        output,
-        "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]"
-    )
-    .unwrap();
-    writeln!(
-        output,
-        "set_property BITSTREAM.CONFIG.CONFIGRATE 66 [current_design]"
-    )
-    .unwrap();
-    writeln!(output, "set_property CONFIG_VOLTAGE 3.3 [current_design]").unwrap();
-    writeln!(output, "set_property CFGBVS VCCO [current_design]").unwrap();
-    writeln!(
-        output,
-        "set_property BITSTREAM.CONFIG.SPI_32BIT_ADDR NO [current_design]"
-    )
-    .unwrap();
-    writeln!(
-        output,
-        "set_property BITSTREAM.CONFIG.SPI_BUSWIDTH {spi_bus_width} [current_design]"
-    )
-    .unwrap();
-    writeln!(
-        output,
-        "set_property BITSTREAM.CONFIG.SPI_FALL_EDGE YES [current_design]"
-    )
-    .unwrap();
+    // Bitstream and configuration XDC snippet injected for `[current_design]`.
+    if !bitstream_xdc.trim().is_empty() {
+        let normalized = bitstream_xdc.replace("\r\n", "\n");
+        output.push_str(&normalized);
+        if !normalized.ends_with('\n') {
+            output.push('\n');
+        }
+    }
     append_native(&mut output, set);
     output
 }

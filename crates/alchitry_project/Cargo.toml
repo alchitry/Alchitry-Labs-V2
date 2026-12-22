@@ -4,17 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
-[features]
-default = []
-lsp = ["dep:lsp-types"]
-
 [dependencies]
 acf_syntax = { path = "../acf_syntax" }
 alchitry_boards = { path = "../alchitry_boards" }
 alchitry_constraints = { path = "../alchitry_constraints" }
 alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_library = { path = "../alchitry_library" }
-lsp-types = { workspace = true, optional = true }
 lucid_analysis = { path = "../lucid_analysis" }
 lucid_sv = { path = "../lucid_sv" }
 lucid_syntax = { path = "../lucid_syntax" }

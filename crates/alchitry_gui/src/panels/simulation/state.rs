@@ -4,10 +4,8 @@ use std::{
     sync::Arc,
 };
 
-use alchitry_sim::{
-    LoadedWaveform, Simulator, TestReport, TestStatus, ValueRadix, WaveGroup, WaveSignal,
-    format_time_ps,
-};
+use alchitry_sim::{Simulator, TestReport, TestStatus};
+use alchitry_waveform::{LoadedWaveform, ValueRadix, WaveGroup, WaveSignal, format_time_ps};
 use regex::Regex;
 use std::sync::LazyLock;
 

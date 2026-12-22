@@ -3,10 +3,14 @@ name = "alchitry_library"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+sim-models = ["dep:flate2"]
+
 [dependencies]
 alchitry_boards = { path = "../alchitry_boards" }
 lucid_syntax = { path = "../lucid_syntax" }
-flate2.workspace = true
+flate2 = { workspace = true, optional = true }
 include_dir.workspace = true
 serde.workspace = true
 serde_json.workspace = true

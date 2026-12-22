@@ -9,9 +9,9 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
-use alchitry_sim::TyChecker;
+use alchitry_python::TyChecker;
 
-pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--jobs n] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove|ty";
+pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--jobs n] | alchitry load <file.bin | project.alp> [--board <board>] [--index <n>] [--ram | --flash] [--backend d2xx|libusb] | alchitry erase [--board <board>] [--index <n>] [--backend d2xx|libusb] | alchitry boards [--backend d2xx|libusb] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove|ty";
 
 pub(crate) const SIM_USAGE: &str = "usage: alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>]";
 
@@ -264,6 +264,7 @@ mod tests {
     use crate::commands::{
         build::{parse_build_args, parse_translate_args},
         check::{parse_check_args, parse_parse_args},
+        load::{parse_boards_args, parse_erase_args, parse_load_args},
         project::parse_project_args,
         sim::parse_sim_args,
         toolchain::{parse_install_args, parse_status_flag, parse_update_flag},
@@ -487,5 +488,52 @@ mod tests {
         assert!(!parse_update_flag(&[]).unwrap());
         assert!(parse_update_flag(&string_args(&["--check"])).unwrap());
         assert!(parse_update_flag(&string_args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn load_erase_and_boards_flags() {
+        use alchitry_interface::UsbBackend;
+
+        let load = parse_load_args(&os_args(&[
+            "project.alp",
+            "--board",
+            "AuV2-35T",
+            "--index",
+            "1",
+            "--ram",
+            "--backend",
+            "libusb",
+        ]))
+        .unwrap();
+        assert_eq!(load.target, PathBuf::from("project.alp"));
+        assert_eq!(load.board, Some(Board::AuV2T35));
+        assert_eq!(load.index, 1);
+        assert!(!load.flash);
+        assert_eq!(load.backend, Some(UsbBackend::LibUsb));
+
+        let default_flash = parse_load_args(&os_args(&["alchitry_au.bin"])).unwrap();
+        assert!(default_flash.flash);
+        assert_eq!(default_flash.index, 0);
+        assert_eq!(default_flash.board, None);
+
+        assert!(parse_load_args(&os_args(&["a.bin", "--ram", "--flash"])).is_err());
+        assert!(parse_load_args(&[]).is_err());
+
+        let erase = parse_erase_args(&os_args(&[
+            "--board",
+            "Cu",
+            "--index",
+            "2",
+            "--backend",
+            "d2xx",
+        ]))
+        .unwrap();
+        assert_eq!(erase.board, Some(Board::Cu));
+        assert_eq!(erase.index, 2);
+        assert_eq!(erase.backend, Some(UsbBackend::D2xx));
+
+        let boards = parse_boards_args(&os_args(&["--backend", "libusb"])).unwrap();
+        assert_eq!(boards.backend, Some(UsbBackend::LibUsb));
+        assert!(parse_boards_args(&os_args(&["--bogus"])).is_err());
     }
 }

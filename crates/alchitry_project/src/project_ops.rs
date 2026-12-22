@@ -7,6 +7,7 @@ use std::{
 };
 
 use alchitry_boards::Board;
+use alchitry_constraints::default_board_bitstream_xdc;
 use serde_json::{Map, Value};
 
 pub const SOURCE_DIR: &str = "source";
@@ -193,6 +194,39 @@ pub fn set_project_board(project_path: impl AsRef<Path>, board: Board) -> io::Re
     let project_path = project_file_path(project_path.as_ref())?;
     let mut json = read_project_json(&project_path)?;
     project_data_mut(&mut json)?.insert("board".to_owned(), Value::String(board.name().to_owned()));
+    write_project_json(&project_path, &json)
+}
+
+/// Persists project-level Vivado bitstream XDC overrides in the `.alp` file.
+///
+/// `"bitstreamXdc"` is only written when the normalized XDC text differs from
+/// [`default_board_bitstream_xdc`]; when it matches the board default, `"bitstreamXdc"`
+/// is removed from the project JSON. When overrides are written, the project `"type"`
+/// version is bumped to `"V1.4"` so older Alchitry Labs releases do not trip over it.
+pub fn set_project_bitstream_xdc(
+    project_path: impl AsRef<Path>,
+    board: Board,
+    xdc: &str,
+) -> io::Result<()> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let mut json = read_project_json(&project_path)?;
+    let project = project_data_mut(&mut json)?;
+    let normalized = xdc.replace("\r\n", "\n");
+    let default_xdc = default_board_bitstream_xdc(board);
+    let matches_default = normalized.trim_end_matches('\n') == default_xdc.trim_end_matches('\n');
+
+    if matches_default {
+        project.remove("bitstreamXdc");
+    } else {
+        project.insert("bitstreamXdc".to_owned(), Value::String(normalized));
+        let should_bump = project
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|version| matches!(version, "V1.0" | "V1.1" | "V1.2" | "V1.3"));
+        if should_bump {
+            project.insert("type".to_owned(), Value::String("V1.4".to_owned()));
+        }
+    }
     write_project_json(&project_path, &json)
 }
 

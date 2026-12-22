@@ -19,9 +19,7 @@ pub fn target_interface(
 ) -> Result<(ModuleInterface, Vec<StructType>), Vec<String>> {
     let index = project_index(db, project);
     let Some((_, module)) = index.modules.iter().find(|(name, _)| name == module_name) else {
-        return Err(vec![format!(
-            "Unknown simulation target module '{module_name}'"
-        )]);
+        return Err(vec![format!("Unknown target module '{module_name}'")]);
     };
 
     let mut errors = Vec::new();
@@ -108,7 +106,7 @@ pub fn target_interface(
     for name in override_map.keys() {
         if !parameters.iter().any(|parameter| parameter.name == *name) {
             errors.push(format!(
-                "Unknown parameter '{name}' on simulation target '{module_name}'"
+                "Unknown parameter '{name}' on target module '{module_name}'"
             ));
         }
     }
@@ -139,7 +137,7 @@ pub fn target_interface(
         };
         let Some(value) = value else {
             errors.push(format!(
-                "Missing required parameter '{}' on simulation target '{module_name}'",
+                "Missing required parameter '{}' on target module '{module_name}'",
                 parameter.name
             ));
             continue;

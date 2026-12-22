@@ -1,5 +1,6 @@
 mod diagnostics;
 mod handlers;
+pub mod lsp_convert;
 mod server;
 mod state;
 

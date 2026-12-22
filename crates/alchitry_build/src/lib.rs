@@ -2,7 +2,6 @@ mod freshness;
 mod icecube;
 mod icestorm;
 mod ip;
-pub mod process;
 mod runner;
 mod scripts;
 mod stage;
@@ -94,17 +93,10 @@ pub struct PreparedBuild {
     pub started_at: SystemTime,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StageTarget {
-    Build,
-    Simulation,
-}
-
 #[derive(Clone, Debug)]
 pub struct StagedSources {
     pub source_directory: PathBuf,
     pub sources: Vec<PathBuf>,
-    pub extra_toplevels: Vec<String>,
     pub translation: Translation,
 }
 
@@ -153,11 +145,7 @@ impl fmt::Display for BuildError {
                 formatter.write_str("a top module must be selected before building")
             }
             Self::InvalidTop(top) => write!(formatter, "top module `{top}` was not found"),
-            Self::Unsupported(items) => write!(
-                formatter,
-                "unsupported for simulation: {}",
-                items.join("; ")
-            ),
+            Self::Unsupported(items) => write!(formatter, "unsupported: {}", items.join("; ")),
             Self::MissingTool { detail, .. } => formatter.write_str(detail),
             Self::Cancelled => formatter.write_str("build was cancelled"),
             Self::ToolFailed { tool, status } => write!(formatter, "{tool} exited with {status}"),
@@ -171,6 +159,15 @@ impl Error for BuildError {}
 impl From<std::io::Error> for BuildError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<alchitry_toolchain::ProcessError> for BuildError {
+    fn from(error: alchitry_toolchain::ProcessError) -> Self {
+        match error {
+            alchitry_toolchain::ProcessError::Cancelled => Self::Cancelled,
+            alchitry_toolchain::ProcessError::Io(io) => Self::Io(io),
+        }
     }
 }
 

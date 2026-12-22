@@ -51,21 +51,6 @@ pub fn completion_match_score(candidate: &str, key: &str) -> Option<u32> {
     u32::try_from(score).ok()
 }
 
-pub fn completion_match_positions(candidate: &str, key: &str) -> Option<Vec<usize>> {
-    let candidate_chars = candidate.chars().collect::<Vec<_>>();
-    let key_chars = key.chars().collect::<Vec<_>>();
-    let positions = completion_match_indices(&candidate_chars, &key_chars)?;
-    Some(
-        candidate
-            .char_indices()
-            .enumerate()
-            .filter_map(|(index, (byte_offset, _))| {
-                positions.contains(&index).then_some(byte_offset)
-            })
-            .collect(),
-    )
-}
-
 fn completion_match_indices(candidate: &[char], key: &[char]) -> Option<Vec<usize>> {
     let mut next = 0;
     key.iter()
@@ -1317,7 +1302,7 @@ fn is_identifier_continue(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_match_positions, completion_match_score};
+    use super::completion_match_score;
 
     #[test]
     fn completion_match_scores_rank_prefixes_and_subsequences() {
@@ -1341,12 +1326,5 @@ mod tests {
     fn completion_match_rejects_non_subsequences_and_supports_empty_keys() {
         assert_eq!(completion_match_score("counter", "crt"), None);
         assert_eq!(completion_match_score("counter", ""), Some(7));
-    }
-
-    #[test]
-    fn completion_match_positions_are_utf8_byte_offsets() {
-        assert_eq!(completion_match_positions("éclair", "cl"), Some(vec![2, 3]));
-        assert_eq!(completion_match_positions("éclair", "cz"), None);
-        assert_eq!(completion_match_positions("éclair", ""), Some(Vec::new()));
     }
 }

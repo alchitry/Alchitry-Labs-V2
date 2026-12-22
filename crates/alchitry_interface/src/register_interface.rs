@@ -1,13 +1,13 @@
-//! Wire protocol helpers for Alchitry's UART Register Interface (`reg_interface.luc`).
+//! Wire protocol and client helpers for Alchitry's UART Register Interface (`reg_interface.luc`).
 
 use std::{thread, time::Duration};
 
-use alchitry_interface::SerialDevice;
+use crate::{InterfaceError, Result, SerialDevice};
 
-pub(crate) const MAX_BURST_COUNT: usize = 64;
+pub const MAX_BURST_COUNT: usize = 64;
 
 /// Groups a list of register addresses into sorted, deduplicated contiguous inclusive ranges.
-pub(crate) fn group_contiguous_ranges(addresses: &[u32]) -> Vec<(u32, u32)> {
+pub fn group_contiguous_ranges(addresses: &[u32]) -> Vec<(u32, u32)> {
     if addresses.is_empty() {
         return Vec::new();
     }
@@ -32,7 +32,7 @@ pub(crate) fn group_contiguous_ranges(addresses: &[u32]) -> Vec<(u32, u32)> {
 }
 
 /// Splits an inclusive `[start, end]` address range into chunks of at most `max_len` registers.
-pub(crate) fn chunk_range(start: u32, end: u32, max_len: usize) -> Vec<(u32, usize)> {
+pub fn chunk_range(start: u32, end: u32, max_len: usize) -> Vec<(u32, usize)> {
     assert!(max_len > 0, "max_len must be positive");
     if start > end {
         return Vec::new();
@@ -49,7 +49,7 @@ pub(crate) fn chunk_range(start: u32, end: u32, max_len: usize) -> Vec<(u32, usi
     chunks
 }
 
-pub(crate) fn encode_write_request(address: u32, data: i32) -> [u8; 9] {
+pub fn encode_write_request(address: u32, data: i32) -> [u8; 9] {
     let mut buf = [0u8; 9];
     buf[0] = 1 << 7;
     buf[1..5].copy_from_slice(&address.to_le_bytes());
@@ -57,14 +57,14 @@ pub(crate) fn encode_write_request(address: u32, data: i32) -> [u8; 9] {
     buf
 }
 
-pub(crate) fn encode_read_request(address: u32) -> [u8; 5] {
+pub fn encode_read_request(address: u32) -> [u8; 5] {
     let mut buf = [0u8; 5];
     buf[0] = 0;
     buf[1..5].copy_from_slice(&address.to_le_bytes());
     buf
 }
 
-pub(crate) fn encode_burst_read_request(address: u32, count: usize) -> [u8; 5] {
+pub fn encode_burst_read_request(address: u32, count: usize) -> [u8; 5] {
     debug_assert!((1..=MAX_BURST_COUNT).contains(&count));
     let mut buf = [0u8; 5];
     buf[0] = (1 << 6) | ((count - 1) as u8);
@@ -72,17 +72,17 @@ pub(crate) fn encode_burst_read_request(address: u32, count: usize) -> [u8; 5] {
     buf
 }
 
-fn write_all(device: &mut dyn SerialDevice, data: &[u8]) -> Result<(), String> {
+fn write_all(device: &mut dyn SerialDevice, data: &[u8]) -> Result<()> {
     let mut offset = 0;
     let mut zero_retries = 0usize;
     while offset < data.len() {
-        let written = device
-            .write_data(&data[offset..])
-            .map_err(|error| error.to_string())?;
+        let written = device.write_data(&data[offset..])?;
         if written == 0 {
             zero_retries += 1;
             if zero_retries >= 50 {
-                return Err("Failed to send register request (write stalled).".to_owned());
+                return Err(InterfaceError::Timeout(
+                    "Failed to send register request (write stalled).".to_owned(),
+                ));
             }
             thread::sleep(Duration::from_millis(2));
         } else {
@@ -93,60 +93,49 @@ fn write_all(device: &mut dyn SerialDevice, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn write_register(
-    device: &mut dyn SerialDevice,
-    address: u32,
-    data: i32,
-) -> Result<(), String> {
+pub fn write_register(device: &mut dyn SerialDevice, address: u32, data: i32) -> Result<()> {
     let buf = encode_write_request(address, data);
     write_all(device, &buf)
 }
 
-pub(crate) fn read_register(device: &mut dyn SerialDevice, address: u32) -> Result<i32, String> {
-    device
-        .flush_read_buffer()
-        .map_err(|error| error.to_string())?;
+pub fn read_register(device: &mut dyn SerialDevice, address: u32) -> Result<i32> {
+    device.flush_read_buffer()?;
     let request = encode_read_request(address);
     write_all(device, &request)?;
     let mut response = [0u8; 4];
-    let bytes_read = device
-        .read_data_with_timeout(&mut response)
-        .map_err(|error| error.to_string())?;
+    let bytes_read = device.read_data_with_timeout(&mut response)?;
     if bytes_read != response.len() {
-        return Err(if bytes_read == 0 {
+        return Err(InterfaceError::Timeout(if bytes_read == 0 {
             format!("Reading register 0x{address:08X} timed out.")
         } else {
             format!(
                 "Read {bytes_read} bytes but expected {} bytes from register 0x{address:08X}.",
                 response.len()
             )
-        });
+        }));
     }
     Ok(i32::from_le_bytes(response))
 }
 
-pub(crate) fn read_registers(
-    device: &mut dyn SerialDevice,
-    start: u32,
-    end: u32,
-) -> Result<Vec<i32>, String> {
+pub fn read_registers(device: &mut dyn SerialDevice, start: u32, end: u32) -> Result<Vec<i32>> {
+    if start > end {
+        return Ok(Vec::new());
+    }
     let mut values = Vec::with_capacity((u64::from(end) - u64::from(start) + 1) as usize);
     for (chunk_start, count) in chunk_range(start, end, MAX_BURST_COUNT) {
         let request = encode_burst_read_request(chunk_start, count);
         write_all(device, &request)?;
         let mut response = vec![0u8; 4 * count];
-        let bytes_read = device
-            .read_data_with_timeout(&mut response)
-            .map_err(|error| error.to_string())?;
+        let bytes_read = device.read_data_with_timeout(&mut response)?;
         if bytes_read != response.len() {
-            return Err(if bytes_read == 0 {
+            return Err(InterfaceError::Timeout(if bytes_read == 0 {
                 format!("Reading {} bytes timed out.", response.len())
             } else {
                 format!(
                     "Read {bytes_read} bytes but expected {} bytes.",
                     response.len()
                 )
-            });
+            }));
         }
         for word in response.as_chunks::<4>().0 {
             values.push(i32::from_le_bytes(*word));
@@ -159,7 +148,7 @@ pub(crate) fn read_registers(
 mod tests {
     use std::collections::HashMap;
 
-    use alchitry_interface::{Result as InterfaceResult, SerialDevice};
+    use crate::{Result as InterfaceResult, SerialDevice};
 
     use super::{
         MAX_BURST_COUNT, chunk_range, encode_burst_read_request, encode_read_request,

@@ -73,6 +73,60 @@ pub struct PinConverter {
     pub bank_vcco: &'static [BankVoltage],
 }
 
+/// Logical board pin assignments for the Alchitry Io element (V1 or V2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoPinout {
+    pub version: ConverterVersion,
+    pub leds: [[&'static str; 8]; 3],
+    pub dips: [[&'static str; 8]; 3],
+    pub buttons: [&'static str; 5],
+    pub selects: [&'static str; 4],
+    pub segments: [&'static str; 8],
+}
+
+pub const IO_V1_PINOUT: IoPinout = IoPinout {
+    version: ConverterVersion::V1,
+    leds: [
+        ["B21", "B20", "B18", "B17", "B15", "B14", "B12", "B11"],
+        ["B9", "B8", "B6", "B5", "B3", "B2", "A24", "A23"],
+        ["A21", "A20", "A18", "A17", "A15", "A14", "A12", "A11"],
+    ],
+    dips: [
+        ["B30", "B31", "B33", "B34", "B36", "B37", "B39", "B40"],
+        ["B42", "B43", "B45", "B46", "B48", "B49", "A27", "A28"],
+        ["A30", "A31", "A33", "A34", "A36", "A37", "A39", "A40"],
+    ],
+    buttons: ["B28", "B27", "B23", "B24", "C49"],
+    selects: ["A9", "A8", "A42", "A43"],
+    segments: ["A5", "A6", "A48", "A46", "A45", "A3", "A2", "A49"],
+};
+
+pub const IO_V2_PINOUT: IoPinout = IoPinout {
+    version: ConverterVersion::V2,
+    leds: [
+        ["A70", "A72", "A76", "A78", "A77", "A75", "A71", "A69"],
+        ["A65", "A63", "A59", "A57", "A53", "A51", "A47", "A45"],
+        ["A41", "A39", "A35", "A33", "A29", "A27", "A30", "A34"],
+    ],
+    dips: [
+        ["A66", "A64", "A60", "A58", "A54", "A52", "A48", "A46"],
+        ["A42", "A40", "A36", "B18", "B16", "B12", "B10", "B6"],
+        ["B4", "B3", "B5", "B9", "B11", "B15", "B17", "B21"],
+    ],
+    buttons: ["A24", "A22", "A18", "A16", "A28"],
+    selects: ["A4", "A6", "A12", "A10"],
+    segments: ["A9", "A3", "A21", "A15", "A11", "A5", "A23", "A17"],
+};
+
+impl IoPinout {
+    pub const fn for_version(version: ConverterVersion) -> &'static Self {
+        match version {
+            ConverterVersion::V1 => &IO_V1_PINOUT,
+            ConverterVersion::V2 | ConverterVersion::PtAlpha => &IO_V2_PINOUT,
+        }
+    }
+}
+
 impl PinConverter {
     pub fn pin(&self, name: &str) -> Option<&'static Pin> {
         self.pins.iter().find(|pin| pin.name == name)

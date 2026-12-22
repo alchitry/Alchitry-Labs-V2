@@ -1,6 +1,5 @@
 use std::{fs, io};
 
-use alchitry_project::FileRole;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::{
     CompletionOptions, FileChangeType, HoverProviderCapability, InitializeParams, OneOf,
@@ -176,11 +175,7 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
                 if let Ok(path) = uri_to_path(&uri) {
                     let path = normalize_path(&path);
                     if state.file_ids.contains_key(&path) {
-                        let role = if state.extern_paths.contains(&path) {
-                            FileRole::Extern
-                        } else {
-                            FileRole::Source
-                        };
+                        let role = state.role_for_path(&path);
                         if let Ok(text) = fs::read_to_string(&path) {
                             let _ = state.workspace.upsert_file(path, text, role);
                         } else {
@@ -211,11 +206,7 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
                             }
                         }
                         FileChangeType::CREATED | FileChangeType::CHANGED if !is_open => {
-                            let role = if state.extern_paths.contains(&path) {
-                                FileRole::Extern
-                            } else {
-                                FileRole::Source
-                            };
+                            let role = state.role_for_path(&path);
                             changed |= state.load_from_disk(&path, role).is_ok();
                         }
                         _ => {}

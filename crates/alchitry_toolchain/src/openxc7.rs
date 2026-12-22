@@ -1,9 +1,8 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
-use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -13,6 +12,7 @@ use crate::{
     overlay::{fetch_artifact, trim_openxc7},
     platform::{openxc7_keep_globs, openxc7_release, platform_spec},
     store::dev_target_dir,
+    store_util,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,25 +31,11 @@ pub struct OpenXc7Store {
     kind: InstallKind,
 }
 
-#[derive(Serialize, Deserialize)]
-struct State {
-    active: String,
-}
-
 impl OpenXc7Store {
     /// The per-user openXC7 store. `ALCHITRY_OPENXC7_STORE` relocates it (used by tests and CI).
     pub fn user() -> Self {
-        let root = std::env::var_os("ALCHITRY_OPENXC7_STORE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::data_local_dir()
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("alchitry")
-                    .join("tools")
-                    .join("openxc7")
-            });
         Self {
-            root,
+            root: store_util::user_store_root("ALCHITRY_OPENXC7_STORE", &["tools", "openxc7"]),
             kind: InstallKind::User,
         }
     }
@@ -77,30 +63,11 @@ impl OpenXc7Store {
     }
 
     pub fn lock(&self) -> Result<InstallLock, ToolchainError> {
-        fs::create_dir_all(&self.root)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join(".install.lock"))?;
-        FileExt::lock(&file)?;
-        Ok(InstallLock::new(file))
+        store_util::lock_dir(&self.root)
     }
 
     pub fn try_lock(&self) -> Result<InstallLock, ToolchainError> {
-        fs::create_dir_all(&self.root)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join(".install.lock"))?;
-        match FileExt::try_lock(&file) {
-            Ok(()) => Ok(InstallLock::new(file)),
-            Err(TryLockError::WouldBlock) => Err(ToolchainError::Busy),
-            Err(TryLockError::Error(error)) => Err(error.into()),
-        }
+        store_util::try_lock_dir(&self.root)
     }
 
     pub fn list(&self) -> Vec<InstalledOpenXc7> {
@@ -128,11 +95,10 @@ impl OpenXc7Store {
     }
 
     pub fn active(&self) -> Option<InstalledOpenXc7> {
-        let state: State =
-            serde_json::from_slice(&fs::read(self.root.join("state.json")).ok()?).ok()?;
+        let active = store_util::read_active_id(&self.root)?;
         self.list()
             .into_iter()
-            .find(|install| install.version == state.active)
+            .find(|install| install.version == active)
     }
 
     pub fn set_active(&self, version: &str) -> Result<(), ToolchainError> {
@@ -143,22 +109,11 @@ impl OpenXc7Store {
             .ok_or_else(|| {
                 ToolchainError::InvalidConfig(format!("openXC7 `{version}` is not installed"))
             })?;
-        let state_path = self.root.join("state.json");
-        let temp_path = self.root.join(format!(".state-{}.tmp", std::process::id()));
-        let data = serde_json::to_vec(&State {
-            active: install.version,
-        })
-        .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
-        fs::write(&temp_path, data)?;
-        fs::rename(temp_path, state_path)?;
-        Ok(())
+        store_util::write_active_id(&self.root, install.version)
     }
 
     pub fn clear_active(&self) -> Result<(), ToolchainError> {
-        match fs::remove_file(self.root.join("state.json")) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
+        store_util::clear_active_id(&self.root)
     }
 
     /// Removes a downloaded openXC7 version. If it was active, switches to the newest
@@ -176,12 +131,7 @@ impl OpenXc7Store {
             .is_some_and(|active| active.version == version);
         let _lock = self.lock()?;
         let doomed = self.staging_dir(&format!("{version}.removing"));
-        if doomed.exists() {
-            fs::remove_dir_all(&doomed)?;
-        }
-        fs::create_dir_all(doomed.parent().unwrap_or(&self.root))?;
-        fs::rename(&install.root, &doomed)?;
-        fs::remove_dir_all(&doomed)?;
+        store_util::remove_dir_via_staging(&self.root, &install.root, &doomed)?;
         if was_active {
             if let Some(next) = self.list().into_iter().next() {
                 self.set_active(&next.version)?;
@@ -201,10 +151,7 @@ impl OpenXc7Store {
     }
 
     pub fn write_install(&self, install: &InstalledOpenXc7) -> Result<(), ToolchainError> {
-        let file = File::create(install.root.join("openxc7.json"))?;
-        serde_json::to_writer_pretty(file, install)
-            .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
-        Ok(())
+        store_util::write_json_pretty(&install.root.join("openxc7.json"), install)
     }
 }
 

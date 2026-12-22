@@ -1,5 +1,6 @@
 pub(crate) mod build;
 pub(crate) mod check;
+pub(crate) mod load;
 pub(crate) mod project;
 pub(crate) mod sim;
 pub(crate) mod toolchain;
@@ -27,6 +28,9 @@ pub(crate) fn run_with_args(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         Some(command) if command == OsStr::new("project") => project::run_project(&args[1..]),
         Some(command) if command == OsStr::new("translate") => build::run_translate(&args[1..]),
         Some(command) if command == OsStr::new("build") => build::run_build(&args[1..]),
+        Some(command) if command == OsStr::new("load") => load::run_load(&args[1..]),
+        Some(command) if command == OsStr::new("erase") => load::run_erase(&args[1..]),
+        Some(command) if command == OsStr::new("boards") => load::run_boards(&args[1..]),
         Some(command) if command == OsStr::new("sim") => sim::run(&args[1..]),
         Some(command) if command == OsStr::new("toolchain") => toolchain::run(&args[1..]),
         _ => Err(usage_error().into()),

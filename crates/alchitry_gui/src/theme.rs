@@ -267,6 +267,8 @@ impl LabsTheme {
             };
             colors.button_primary_foreground = primary_foreground;
             colors.ring = accent;
+            colors.slider_bar = accent;
+            colors.slider_thumb = rgb(0xffffff).into();
             colors.drag_border = accent;
             colors.drop_target = accent.alpha(if is_dark { 0.25 } else { 0.22 });
             colors.selection = rgb(self.selection).into();
@@ -475,5 +477,25 @@ mod tests {
         let built_in = gpui_kit::assets::Assets.list("icons/").unwrap();
         assert!(!built_in.is_empty());
         assert!(assets.load(built_in[0].as_ref()).unwrap().is_some());
+    }
+
+    #[gpui_kit::test]
+    fn slider_bar_uses_labs_accent_color(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::ActiveTheme;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let dark = LabsTheme::dark();
+            dark.apply(cx);
+            let dark_accent: Hsla = rgb(dark.accent).into();
+            assert_eq!(cx.theme().slider_bar, dark_accent);
+            assert_eq!(cx.theme().tokens.slider_bar.color, dark_accent);
+
+            let light = LabsTheme::light();
+            light.apply(cx);
+            let light_accent: Hsla = rgb(light.accent).into();
+            assert_eq!(cx.theme().slider_bar, light_accent);
+            assert_eq!(cx.theme().tokens.slider_bar.color, light_accent);
+        });
     }
 }

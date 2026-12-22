@@ -1,17 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
 use alchitry_diagnostics::{Diagnostic as CoreDiagnostic, FileId};
-use alchitry_project::{
-    Workspace,
-    lsp_convert::{LineIndex, to_lsp_diagnostic_with_related, to_lsp_range},
-};
+use alchitry_project::Workspace;
 use lsp_server::{Connection, Message, Notification};
 use lsp_types::{
     Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, Location, PublishDiagnosticsParams,
     Uri,
 };
 
-use crate::state::{ServerState, path_to_uri};
+use crate::{
+    lsp_convert::{LineIndex, to_lsp_diagnostic_with_related, to_lsp_range},
+    state::{ServerState, path_to_uri},
+};
 
 pub(crate) fn publish_diagnostics(
     state: &mut ServerState,

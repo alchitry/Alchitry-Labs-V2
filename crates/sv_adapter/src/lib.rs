@@ -33,6 +33,7 @@ pub struct SvOptions {
     pub lint: bool,
     pub known_modules: Vec<String>,
     pub skip_diagnostics_files: HashSet<FileId>,
+    pub testbench_files: HashSet<FileId>,
 }
 
 impl Default for SvOptions {
@@ -41,6 +42,7 @@ impl Default for SvOptions {
             lint: true,
             known_modules: Vec::new(),
             skip_diagnostics_files: HashSet::new(),
+            testbench_files: HashSet::new(),
         }
     }
 }
@@ -273,6 +275,8 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
     if options.lint {
         let mut config = Config::default();
         let _ = config.set("lowrisc", Level::Allow);
+        let mut testbench_config = config.clone();
+        let _ = testbench_config.set("variable-initializer", Level::Allow);
         for source in sources {
             if options.skip_diagnostics_files.contains(&source.file) {
                 continue;
@@ -296,7 +300,12 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
                     source.file,
                 ));
             }
-            for diagnostic in lint(&tree, &waivers, &config) {
+            let active_config = if options.testbench_files.contains(&source.file) {
+                &testbench_config
+            } else {
+                &config
+            };
+            for diagnostic in lint(&tree, &waivers, active_config) {
                 diagnostics.push(convert_diagnostic(
                     diagnostic,
                     origins,
