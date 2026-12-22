@@ -755,8 +755,9 @@ mod tests {
             "{source_names:?}"
         );
         let script = std::fs::read_to_string(&prepared.script).unwrap();
+        let expected_xci = staged_xci.to_string_lossy().replace('\\', "/");
         assert!(
-            script.contains(&format!("read_ip [list {{{}}}]", staged_xci.display())),
+            script.contains(&format!("read_ip [list {{{expected_xci}}}]")),
             "{script}"
         );
         assert!(script.contains("synth_ip $ip_cores"));
@@ -869,13 +870,13 @@ mod tests {
 
         let staged_value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&staged_xci).unwrap()).unwrap();
+        let rewritten = staged_value["parameters"]["XML_INPUT_FILE"][0]["value"]
+            .as_str()
+            .expect("rewritten XCI reference should be a string");
+        assert!(Path::new(rewritten).is_absolute(), "{rewritten}");
         assert_eq!(
-            staged_value["parameters"]["XML_INPUT_FILE"][0]["value"],
-            referenced_file
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
+            Path::new(rewritten).canonicalize().unwrap(),
+            referenced_file.canonicalize().unwrap()
         );
         std::fs::remove_dir_all(project_root).unwrap();
     }
