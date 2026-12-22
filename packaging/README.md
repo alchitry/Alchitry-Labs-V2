@@ -33,6 +33,9 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 | `WINDOWS_CERTIFICATE` | Optional | Windows code-signing certificate (alternative to `CONVEYOR_LOCAL_CONF`). |
 | `MS_STORE_IDENTITY_NAME`, `MS_STORE_PUBLISHER`, `MS_STORE_PUBLISHER_DISPLAY_NAME`, `MS_STORE_STORE_ID`, `MS_STORE_CLIENT_ID`, `MS_STORE_CLIENT_SECRET`, `MS_STORE_TENANT_ID` | Optional | Microsoft Store publishing credentials (alternative to `CONVEYOR_LOCAL_CONF`). |
 | `AUR_SSH_PRIVATE_KEY` | Optional | SSH key for pushing `alchitry-labs-bin` / `alchitry-labs-beta-bin` to AUR when `action=publish`. |
+| `ALCHITRY_APTABASE_KEY` | Optional | Aptabase app key (`A-US-...`, `A-EU-...`, etc.) embedded at compile time for opt-in usage analytics. |
+| `ALCHITRY_APTABASE_HOST` | Optional | Custom Aptabase host URL override (only needed for self-hosted Aptabase instances). |
+| `ALCHITRY_SENTRY_DSN` | Optional | Sentry DSN embedded at compile time for opt-in crash and error reporting. |
 
 ## Local Commands (`cargo xtask`)
 
@@ -59,5 +62,5 @@ cargo xtask publish --beta
 ```
 
 Local secrets follow the same gitignored files as `master`:
-- `secrets.properties`: `conveyorRootKey=YOUR_ROOT_KEY` (or set `CONVEYOR_SIGNING_KEY` env var)
+- `secrets.properties`: `conveyorRootKey=YOUR_ROOT_KEY` (or set `CONVEYOR_SIGNING_KEY` env var), plus optional telemetry fallbacks (`ALCHITRY_APTABASE_KEY`, `ALCHITRY_APTABASE_HOST`, `ALCHITRY_SENTRY_DSN`, `ALCHITRY_RELEASE_CHANNEL`) read by `crates/alchitry_analytics/build.rs` when the corresponding env vars are unset
 - `conveyor-local.conf` / `conveyor-local-beta.conf`: `app.site.github.oauth-token`, `app.windows.store`, etc.

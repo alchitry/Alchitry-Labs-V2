@@ -17,6 +17,7 @@ use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary};
 use alchitry_interface::LoadStage;
 use alchitry_library::ComponentLibrary;
 
+pub(crate) use build::{BUILD_FAILED, build_completed_status};
 use build::run_build;
 use ip::{
     run_ip_regeneration, run_mig_generation, run_template_ip_initialization, run_vivado_ip_catalog,

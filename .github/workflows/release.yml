@@ -59,6 +59,7 @@ jobs:
             platform: windows-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    environment: ${{ inputs.channel || 'beta' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -71,6 +72,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake pkg-config gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libudev-dev libvulkan1 vulkan-validationlayers
       - name: Build and stage release binaries
+        env:
+          ALCHITRY_APTABASE_KEY: ${{ secrets.ALCHITRY_APTABASE_KEY }}
+          ALCHITRY_APTABASE_HOST: ${{ secrets.ALCHITRY_APTABASE_HOST }}
+          ALCHITRY_SENTRY_DSN: ${{ secrets.ALCHITRY_SENTRY_DSN }}
+          ALCHITRY_RELEASE_CHANNEL: ${{ inputs.channel || 'beta' }}
         run: cargo xtask stage --platform ${{ matrix.platform }}
       - name: Upload staged binaries
         uses: actions/upload-artifact@v7

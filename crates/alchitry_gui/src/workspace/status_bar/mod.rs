@@ -64,6 +64,8 @@ impl WorkspaceShell {
             .board_picker_open
             .then(|| self.render_board_picker_popover(window, cx));
 
+        let status_text = self.shared.status.borrow().replace(['\n', '\r'], " ");
+
         div()
             .id("workspace-status-bar")
             .flex()
@@ -84,11 +86,12 @@ impl WorkspaceShell {
                 div()
                     .id("status-bar-message")
                     .test_support()
+                    .aria_label(status_text.clone())
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(self.shared.status.borrow().replace(['\n', '\r'], " ")),
+                    .child(status_text),
             )
             .children(load_pill)
             .child(

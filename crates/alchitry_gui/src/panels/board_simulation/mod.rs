@@ -35,7 +35,7 @@ use crate::{
 use canvas::{BoardCanvas, BoardInteractionState};
 use geometry::BoardVisualSpec;
 
-const DEFAULT_TARGET_RATE_HZ: u64 = 1_000;
+const DEFAULT_TARGET_RATE_HZ: u64 = 10_000;
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[allow(clippy::large_enum_variant)]
@@ -707,7 +707,7 @@ impl BoardSimulationPanel {
                             .ml_1()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child("Target Rate"),
                             )
@@ -724,7 +724,7 @@ impl BoardSimulationPanel {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child("Hz"),
                             ),
@@ -770,7 +770,7 @@ impl BoardSimulationPanel {
                             .py_0p5()
                             .rounded_sm()
                             .bg(theme.muted.alpha(0.5))
-                            .text_xs()
+                            .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(board_badge),
                     ),

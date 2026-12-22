@@ -11,7 +11,10 @@ use alchitry_sim::Simulator;
 use crate::{
     panels::simulation::SimulationRunState,
     services::{
-        jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget, SimulationJobConfig},
+        jobs::{
+            BUILD_FAILED, JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget,
+            SimulationJobConfig, build_completed_status,
+        },
         settings::StaleBuildBehavior,
     },
     ui::{StaleBuildChoice, StaleBuildPrompt},
@@ -616,9 +619,23 @@ impl WorkspaceShell {
                             BuildState::Failed(message.clone())
                         });
                     }
-                    *self.shared.status.borrow_mut() = message.clone();
                     self.append_job_output(&message);
-                    if !success {
+                    if is_build {
+                        let status = if success {
+                            let last_build = self.shared.last_build.borrow();
+                            let timing = match last_build.as_ref() {
+                                Some(BuildState::Succeeded { timing, .. }) => timing.as_ref(),
+                                _ => None,
+                            };
+                            build_completed_status(timing)
+                        } else {
+                            self.pending_load_after_build = None;
+                            BUILD_FAILED
+                        };
+                        *self.shared.status.borrow_mut() = status.to_owned();
+                    } else if success {
+                        *self.shared.status.borrow_mut() = message.clone();
+                    } else {
                         *self.shared.status.borrow_mut() =
                             format!("Job finished with failures: {message}");
                         self.pending_load_after_build = None;
@@ -651,6 +668,7 @@ impl WorkspaceShell {
                     self.active_job_is_load = false;
                     self.active_job_is_simulation = false;
                 } else {
+                    let is_build = self.active_job_is_build;
                     if is_simulation {
                         self.shared.simulation.borrow_mut().run_state =
                             SimulationRunState::Failed(error.clone());
@@ -662,7 +680,11 @@ impl WorkspaceShell {
                         *self.shared.last_build.borrow_mut() =
                             Some(BuildState::Failed(error.clone()));
                     }
-                    *self.shared.status.borrow_mut() = format!("Job failed: {error}");
+                    *self.shared.status.borrow_mut() = if is_build {
+                        BUILD_FAILED.to_owned()
+                    } else {
+                        format!("Job failed: {error}")
+                    };
                     self.append_job_output(&error);
                     self.pending_load_after_build = None;
                     self.active_job = None;

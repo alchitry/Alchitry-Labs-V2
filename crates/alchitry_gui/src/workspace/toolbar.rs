@@ -372,7 +372,7 @@ impl WorkspaceShell {
                             .text_ellipsis()
                             .px_2()
                             .text_base()
-                            .child(format!("Alchitry Labs - {}", env!("CARGO_PKG_VERSION"))),
+                            .child(main_window_title()),
                     )
                     .child(
                         div()
@@ -408,5 +408,76 @@ impl WorkspaceShell {
                             )),
                     ),
             )
+    }
+}
+
+fn main_window_title() -> String {
+    format_main_window_title(
+        env!("CARGO_PKG_VERSION"),
+        alchitry_analytics::release_channel().as_deref(),
+        cfg!(debug_assertions),
+    )
+}
+
+fn format_main_window_title(
+    version: &str,
+    channel: Option<&str>,
+    debug_assertions: bool,
+) -> String {
+    let suffix = match channel.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case("beta") => Some("Beta"),
+        Some(value)
+            if matches!(
+                value.to_ascii_lowercase().as_str(),
+                "stable" | "release" | "production" | "prod"
+            ) =>
+        {
+            None
+        }
+        Some(_) => Some("Dev"),
+        None if debug_assertions => Some("Dev"),
+        None => None,
+    };
+
+    match suffix {
+        Some(label) => format!("Alchitry Labs - {version} {label}"),
+        None => format!("Alchitry Labs - {version}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_main_window_title;
+
+    #[test]
+    fn main_window_title_appends_beta_or_dev_suffix() {
+        assert_eq!(
+            format_main_window_title("2.1.0", Some("stable"), false),
+            "Alchitry Labs - 2.1.0"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0", Some("beta"), false),
+            "Alchitry Labs - 2.1.0 Beta"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0", Some("BETA"), true),
+            "Alchitry Labs - 2.1.0 Beta"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0", Some("dev"), false),
+            "Alchitry Labs - 2.1.0 Dev"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0", Some("debug"), false),
+            "Alchitry Labs - 2.1.0 Dev"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0", None, true),
+            "Alchitry Labs - 2.1.0 Dev"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0", None, false),
+            "Alchitry Labs - 2.1.0"
+        );
     }
 }

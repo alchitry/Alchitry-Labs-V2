@@ -7,7 +7,7 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_build::board_bin_path;
+use alchitry_build::{TimingSummary, board_bin_path};
 use alchitry_project::set_project_board;
 use gpui_kit::{
     AppContext, TestAppContext,
@@ -236,6 +236,110 @@ fn failed_build_keeps_output_tab_focused(cx: &mut TestAppContext) {
 
     assert!(!summary_visible);
     assert!(output_visible);
+}
+
+#[gpui_kit::test]
+fn build_completion_sets_concise_status_bar_message(cx: &mut TestAppContext) {
+    let run_case = |cx: &mut TestAppContext,
+                    report: Option<Option<TimingSummary>>,
+                    terminal: JobEvent|
+     -> (String, Vec<String>) {
+        let (_directory, project_path) = project();
+        let (window_handle, shell) = workspace(cx);
+        let (sender, job) = JobHandle::for_test();
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
+                shell.launch_job(job, "Building project", window, cx);
+            });
+        })
+        .unwrap();
+        if let Some(timing) = report {
+            sender
+                .send_blocking(JobEvent::BuildReport {
+                    timing,
+                    utilization: None,
+                })
+                .unwrap();
+        }
+        sender.send_blocking(terminal).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let status = window
+                .find("status-bar-message")
+                .label()
+                .expect("status bar message label")
+                .to_owned();
+            let output = shell.read(cx).shared.job_output.borrow().clone();
+            (status, output)
+        })
+        .unwrap()
+    };
+
+    let (status, _) = run_case(
+        cx,
+        Some(Some(TimingSummary {
+            constraints_met: true,
+            wns_ns: Some(1.25),
+            tns_ns: Some(0.0),
+            ..Default::default()
+        })),
+        JobEvent::Finished {
+            message: "Build Completed Successfully".to_owned(),
+            success: true,
+        },
+    );
+    assert_eq!(status, "Build Completed Successfully");
+
+    let (status, _) = run_case(
+        cx,
+        Some(None),
+        JobEvent::Finished {
+            message: "Build Completed Successfully".to_owned(),
+            success: true,
+        },
+    );
+    assert_eq!(status, "Build Completed Successfully");
+
+    let (status, _) = run_case(
+        cx,
+        Some(Some(TimingSummary {
+            constraints_met: false,
+            wns_ns: Some(-0.42),
+            tns_ns: Some(-1.5),
+            ..Default::default()
+        })),
+        JobEvent::Finished {
+            message: "Build Completed but failed to meet timing".to_owned(),
+            success: true,
+        },
+    );
+    assert_eq!(status, "Build Completed but failed to meet timing");
+
+    let (status, output) = run_case(
+        cx,
+        None,
+        JobEvent::Failed("Vivado failed with exit code 1 (detailed error)".to_owned()),
+    );
+    assert_eq!(status, "Build Failed");
+    assert!(
+        output
+            .iter()
+            .any(|line| line.contains("Vivado failed with exit code 1")),
+        "detailed build error should remain in build output: {output:?}"
+    );
+
+    let (status, _) = run_case(
+        cx,
+        Some(None),
+        JobEvent::Finished {
+            message: "verbose failure details".to_owned(),
+            success: false,
+        },
+    );
+    assert_eq!(status, "Build Failed");
 }
 
 fn set_mtime(path: &Path, secs: u64) {

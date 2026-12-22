@@ -25,7 +25,8 @@ pub const ENV_APTABASE_KEY: &str = "ALCHITRY_APTABASE_KEY";
 pub const ENV_APTABASE_HOST: &str = "ALCHITRY_APTABASE_HOST";
 /// Environment variable (compile-time or runtime) providing the Sentry DSN.
 pub const ENV_SENTRY_DSN: &str = "ALCHITRY_SENTRY_DSN";
-/// Optional environment variable specifying the release channel / Sentry environment.
+/// Optional environment variable specifying the release channel (controls Sentry's
+/// environment and marks Aptabase events as debug traffic for non-release channels like `"dev"`).
 pub const ENV_RELEASE_CHANNEL: &str = "ALCHITRY_RELEASE_CHANNEL";
 
 /// Combined configuration for Aptabase analytics and Sentry crash reporting.
@@ -51,14 +52,20 @@ pub struct TelemetryConfig {
     pub is_debug: bool,
 }
 
+/// Returns the configured release channel from runtime or compile-time
+/// `ALCHITRY_RELEASE_CHANNEL`, if set and non-empty.
+pub fn release_channel() -> Option<String> {
+    runtime_or_compile_env(ENV_RELEASE_CHANNEL, option_env!("ALCHITRY_RELEASE_CHANNEL"))
+}
+
 impl TelemetryConfig {
     /// Builds a configuration by checking runtime environment variables first,
     /// falling back to compile-time environment variables embedded at build time.
     pub fn from_env(app_name: impl Into<String>, app_version: impl Into<String>) -> Self {
-        let is_debug = cfg!(debug_assertions);
+        let channel = release_channel();
+        let is_debug = is_debug_channel(channel.as_deref(), cfg!(debug_assertions));
         let environment =
-            runtime_or_compile_env(ENV_RELEASE_CHANNEL, option_env!("ALCHITRY_RELEASE_CHANNEL"))
-                .or_else(|| Some(if is_debug { "debug" } else { "release" }.to_owned()));
+            channel.or_else(|| Some(if is_debug { "debug" } else { "release" }.to_owned()));
 
         Self {
             app_name: app_name.into(),
@@ -89,6 +96,35 @@ impl TelemetryConfig {
     pub fn with_crash_reporting_enabled(mut self, enabled: bool) -> Self {
         self.crash_reporting_enabled = enabled;
         self
+    }
+}
+
+fn is_debug_channel(channel: Option<&str>, debug_assertions: bool) -> bool {
+    match channel.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "stable" | "beta" | "release" | "production" | "prod"
+        ),
+        None => debug_assertions,
+    }
+}
+
+fn aptabase_app_version(app_version: &str, environment: Option<&str>) -> String {
+    let Some(env) = environment.map(str::trim).filter(|value| !value.is_empty()) else {
+        return app_version.to_owned();
+    };
+    let lower_env = env.to_ascii_lowercase();
+    if matches!(
+        lower_env.as_str(),
+        "stable" | "release" | "production" | "prod"
+    ) {
+        return app_version.to_owned();
+    }
+    let suffix = format!("-{lower_env}");
+    if app_version.to_ascii_lowercase().ends_with(&suffix) {
+        app_version.to_owned()
+    } else {
+        format!("{app_version}{suffix}")
     }
 }
 
@@ -132,6 +168,7 @@ impl Drop for TelemetryGuard {
 /// Hold the returned [`TelemetryGuard`] in `main()` until exit.
 pub fn init(config: TelemetryConfig) -> TelemetryGuard {
     let release = format!("{}@{}", config.app_name, config.app_version);
+    let aptabase_version = aptabase_app_version(&config.app_version, config.environment.as_deref());
     let crash_guard = crash::init_crash_reporting(CrashConfig {
         dsn: config.sentry_dsn,
         release: Some(release),
@@ -144,7 +181,7 @@ pub fn init(config: TelemetryConfig) -> TelemetryGuard {
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty())
         .map(|app_key| {
-            let mut aptabase = AptabaseConfig::new(app_key, config.app_version)
+            let mut aptabase = AptabaseConfig::new(app_key, aptabase_version)
                 .with_enabled(config.analytics_enabled)
                 .with_debug(config.is_debug);
             if let Some(host) = config.aptabase_host {
@@ -250,4 +287,41 @@ pub fn capture_error(error: &(dyn Error + 'static)) {
 /// Records a Sentry breadcrumb to provide context if a crash occurs later.
 pub fn add_breadcrumb(category: &str, message: impl Into<String>) {
     crash::add_breadcrumb(category, message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{aptabase_app_version, is_debug_channel};
+
+    #[test]
+    fn release_channel_controls_debug_flag() {
+        assert!(!is_debug_channel(Some("stable"), true));
+        assert!(!is_debug_channel(Some("beta"), false));
+        assert!(!is_debug_channel(Some("RELEASE"), true));
+        assert!(!is_debug_channel(Some("production"), false));
+        assert!(is_debug_channel(Some("dev"), false));
+        assert!(is_debug_channel(Some("debug"), false));
+        assert!(is_debug_channel(Some("local"), false));
+        assert!(is_debug_channel(None, true));
+        assert!(!is_debug_channel(None, false));
+        assert!(is_debug_channel(Some("   "), true));
+        assert!(!is_debug_channel(Some(""), false));
+    }
+
+    #[test]
+    fn aptabase_version_appends_non_stable_environment_suffix() {
+        assert_eq!(aptabase_app_version("2.1.0", Some("beta")), "2.1.0-beta");
+        assert_eq!(aptabase_app_version("2.1.0", Some(" BETA ")), "2.1.0-beta");
+        assert_eq!(
+            aptabase_app_version("2.1.0-beta", Some("beta")),
+            "2.1.0-beta"
+        );
+        assert_eq!(aptabase_app_version("2.1.0", Some("dev")), "2.1.0-dev");
+        assert_eq!(aptabase_app_version("2.1.0", Some("debug")), "2.1.0-debug");
+        assert_eq!(aptabase_app_version("2.1.0-dev", Some("dev")), "2.1.0-dev");
+        assert_eq!(aptabase_app_version("2.1.0", Some("stable")), "2.1.0");
+        assert_eq!(aptabase_app_version("2.1.0", Some("release")), "2.1.0");
+        assert_eq!(aptabase_app_version("2.1.0", Some("production")), "2.1.0");
+        assert_eq!(aptabase_app_version("2.1.0", None), "2.1.0");
+    }
 }

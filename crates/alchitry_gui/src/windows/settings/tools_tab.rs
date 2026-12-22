@@ -246,7 +246,6 @@ impl SettingsWindow {
                     let current_xdc = state.editor.read(cx).value().replace("\r\n", "\n");
                     let is_default =
                         current_xdc.trim_end_matches('\n') == default_xdc.trim_end_matches('\n');
-                    let board_name = state.board.name();
                     let editor_view = SmoothScrollEditor::new(
                         "settings-bitstream-xdc-scroll",
                         &state.smooth_scroll,
