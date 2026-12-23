@@ -31,11 +31,18 @@ Instead:
      ```bash
      git push -f origin HEAD:refs/review/wip/<short-task-slug>
      ```
-5. **Handling rework:** If a reviewer moves your ref to `refs/review/rework/<slug>` or pushes local tweaks back to your ref, fetch it before continuing:
+5. **Handling rework:** When asked to rework `refs/review/rework/<slug>` (or to check for pending rework via `git ls-remote origin 'refs/review/rework/*'`), fetch the ref and read the reviewer's notes before editing:
    ```bash
    git fetch origin refs/review/rework/<slug> && git checkout --detach FETCH_HEAD
+   git log -n 5 --stat
    ```
-   Once updated and re-verified, push back to `refs/review/ready/<slug>` and delete `refs/review/rework/<slug>`.
+   - The RustRover Agent Review Queue plugin attaches reviewer feedback as one or more empty `Rework requested: <slug>` commits (with a `Rework-Reason:` trailer) on top of the rework ref. Read every consecutive `Rework requested:` commit at the tip before making changes.
+   - Before committing your fixes, drop those empty `Rework requested:` note commits (e.g., `git reset --soft HEAD~1` for each empty rework-note commit at the tip) so they do not pollute the final commit history.
+   - Re-run all local verification checks, commit with updated `Agent:`, `Checks-Passed:`, and `Manual-Test:` trailers, and push back to `ready/` while removing `rework/`:
+     ```bash
+     git push -f origin HEAD:refs/review/ready/<slug> :refs/review/rework/<slug>
+     ```
+6. **Approved refs (`refs/review/approved/*`):** Refs under `refs/review/approved/` have been signed off by the reviewer and are queued for batch integration. Do not modify or delete `approved/*` refs unless explicitly asked to integrate or clean them up.
 
 ## Local Verification Checks
 
