@@ -33,6 +33,7 @@ actions!(
         OpenSerialTerminal,
         OpenRegisterInterface,
         FormatDocument,
+        ToggleLineComment,
         SplitEditorRight,
         NextTab,
         PreviousTab,

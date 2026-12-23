@@ -11,7 +11,8 @@ use crate::{
         NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
         NewXdcFile, NextTab, OpenComponentLibrary, OpenProject, OpenRegisterInterface,
         OpenSerialTerminal, OpenSettings, PreviousTab, RunSimulation, SaveFiles, SaveProjectCopy,
-        SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, WORKSPACE_CONTEXT,
+        SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, ToggleLineComment,
+        WORKSPACE_CONTEXT,
     },
 };
 
@@ -584,6 +585,15 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         baseline: true,
     },
     shortcut_spec! {
+        id: "editor.toggle_line_comment",
+        label: "Toggle Line Comment",
+        category: ShortcutCategory::Editing,
+        action: ToggleLineComment,
+        contexts: &[INPUT_CONTEXT],
+        defaults: PlatformDefaults::mac_and_other(&["cmd-/"], &["ctrl-/"]),
+        baseline: false,
+    },
+    shortcut_spec! {
         id: "editor.add_cursor_above",
         label: "Add Cursor Above",
         category: ShortcutCategory::Editing,
@@ -959,6 +969,10 @@ const EMACS_OVERRIDES: &[(&str, PlatformDefaults)] = &[
     ("editor.replace", PlatformDefaults::same(&["alt-shift-5"])),
     ("editor.undo", PlatformDefaults::same(&["ctrl-/"])),
     ("editor.redo", PlatformDefaults::same(&["ctrl-shift-/"])),
+    (
+        "editor.toggle_line_comment",
+        PlatformDefaults::same(&["alt-;"]),
+    ),
     ("editor.cut", PlatformDefaults::same(&["ctrl-w"])),
     ("editor.copy", PlatformDefaults::same(&["alt-w"])),
     ("editor.paste", PlatformDefaults::same(&["ctrl-y"])),
