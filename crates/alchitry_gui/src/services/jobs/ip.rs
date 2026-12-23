@@ -207,7 +207,7 @@ mod tests {
         let alp = root.join("demo.alp");
         fs::write(
             &alp,
-            r#"{"template":{"name":"demo","board":"Alchitry Au V2","files":[]},"version":"1.3"}"#,
+            r#"{"project":{"type":"V1.4","projectName":"demo","board":"Alchitry Au V2","sourceFiles":[],"constraintFiles":[],"ipCores":[]}}"#,
         )
         .unwrap();
         (root, alp)

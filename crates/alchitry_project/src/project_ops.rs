@@ -775,7 +775,7 @@ fn validate_relative_file_path(path: &Path, kind: NewFileKind) -> io::Result<Pat
             NewFileKind::SystemVerilog | NewFileKind::SystemVerilogTest
         ) && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("v")));
     if value.is_empty()
-        || value.contains('\\')
+        || (!cfg!(windows) && value.contains('\\'))
         || value.contains(':')
         || path.is_absolute()
         || path

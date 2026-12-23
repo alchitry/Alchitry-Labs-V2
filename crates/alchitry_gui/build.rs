@@ -37,8 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut code = String::from("pub const ASSETS: &[(&str, &[u8])] = &[\n");
     for (name, path) in &assets {
         code.push_str(&format!(
-            "    (r\"{name}\", include_bytes!(r\"{}\")),\n",
-            path.display()
+            "    ({name:?}, include_bytes!({:?})),\n",
+            path.display().to_string()
         ));
     }
     code.push_str("];\n");
@@ -59,7 +59,12 @@ fn collect(
         if path.is_dir() {
             collect(root, &path, assets)?;
         } else {
-            let relative = path.strip_prefix(root)?.display();
+            let relative = path
+                .strip_prefix(root)?
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             assets.insert(format!("alchitry/{relative}"), path);
         }
     }

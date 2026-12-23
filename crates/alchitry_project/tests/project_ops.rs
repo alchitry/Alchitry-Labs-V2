@@ -172,8 +172,28 @@ fn create_project_file_rejects_traversal_wrong_extension_and_collisions_atomical
     )
     .unwrap();
 
+    let joined = create_project_file(
+        &alp,
+        Path::new("source").join("joined_module.luc"),
+        NewFileKind::Lucid,
+        "module joined_module {}\n",
+    )
+    .unwrap();
+    assert!(joined.exists());
+    let json = fs::read_to_string(&alp).unwrap();
+    assert!(json.contains("\"path\": \"source/joined_module.luc\""));
+
     let before = fs::read(&alp).unwrap();
     assert!(create_project_file(&alp, "../escape.luc", NewFileKind::Lucid, "").is_err());
+    assert!(
+        create_project_file(
+            &alp,
+            Path::new("..").join("escape.luc"),
+            NewFileKind::Lucid,
+            ""
+        )
+        .is_err()
+    );
     assert!(create_project_file(&alp, "source/wrong.sv", NewFileKind::Lucid, "").is_err());
     assert!(create_project_file(&alp, "source/new_module.luc", NewFileKind::Lucid, "").is_err());
     assert_eq!(fs::read(&alp).unwrap(), before);

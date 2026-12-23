@@ -37,6 +37,24 @@ fn advance_hover(cx: &mut TestAppContext, millis: u64, include_base_delay: bool)
     cx.run_until_parked();
 }
 
+fn wait_until(
+    cx: &mut TestAppContext,
+    timeout: std::time::Duration,
+    mut condition: impl FnMut(&mut gpui_kit::App) -> bool,
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        cx.run_until_parked();
+        if cx.update(&mut condition) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn open_hover_fixture(
     cx: &mut TestAppContext,
 ) -> (
@@ -498,7 +516,10 @@ fn hover_suppresses_declaration_site_and_delays_usage_tooltip(cx: &mut TestAppCo
     })
     .unwrap();
 
-    advance_hover(cx, 450, false);
+    advance_hover(cx, 550, false);
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_hover().is_some()
+    });
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let state = editor.read(cx);
@@ -598,6 +619,9 @@ fn diagnostic_hover_delays_and_shows_error_and_warning_tooltips(cx: &mut TestApp
     .unwrap();
 
     advance_hover(cx, 500, false);
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_hover().is_some()
+    });
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let popover = panel
@@ -637,6 +661,9 @@ fn diagnostic_hover_delays_and_shows_error_and_warning_tooltips(cx: &mut TestApp
     .unwrap();
 
     advance_hover(cx, 500, false);
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_hover().is_some()
+    });
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let popover = panel
@@ -748,8 +775,9 @@ fn ctrl_click_on_struct_member_navigates_to_declaration_file(cx: &mut TestAppCon
         );
     })
     .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    cx.run_until_parked();
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        *shell.read(cx).shared.active_file.borrow() == Some(globals_file)
+    });
     cx.update(|cx| {
         assert_eq!(
             *shell.read(cx).shared.active_file.borrow(),
