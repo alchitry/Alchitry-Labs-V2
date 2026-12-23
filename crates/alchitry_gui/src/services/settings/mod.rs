@@ -2,13 +2,13 @@ mod schema;
 mod store;
 mod validation;
 
-#[cfg(test)]
-pub(crate) use schema::WorkspaceLayout;
 pub(crate) use schema::{
-    EditorLayout, KeymapPreset, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
-    SavedWindowBounds, SavedWindowMode, ScrollbarStyle, StaleBuildBehavior, ThemeMode,
-    ToolSettings,
+    EditorLayout, KeymapPreset, LineWrapTarget, RecentProject, SavedPane, SavedPaneAxis,
+    SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle,
+    StaleBuildBehavior, ThemeMode, ToolSettings,
 };
+#[cfg(test)]
+pub(crate) use schema::{MAX_RECENT_PROJECTS, WorkspaceLayout};
 pub(crate) use store::SettingsStore;
 pub(crate) use validation::{
     clean_input_path, clean_path, icecube_license_status, icecube_status, user_library_status,
@@ -22,9 +22,10 @@ mod tests {
     use alchitry_build::{Artix7Backend, Ice40Backend};
 
     use super::{
-        EditorLayout, KeymapPreset, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild,
-        SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle, SettingsStore,
-        StaleBuildBehavior, ThemeMode, ToolSettings, WorkspaceLayout,
+        EditorLayout, KeymapPreset, LineWrapTarget, MAX_RECENT_PROJECTS, RecentProject, SavedPane,
+        SavedPaneAxis, SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode,
+        ScrollbarStyle, SettingsStore, StaleBuildBehavior, ThemeMode, ToolSettings,
+        WorkspaceLayout,
     };
 
     #[test]
@@ -70,6 +71,18 @@ mod tests {
             au_pt_open_source_build: true,
             stale_build_behavior: StaleBuildBehavior::Rebuild,
             last_project: Some(root.join("demo/demo.alp")),
+            recent_projects: vec![
+                RecentProject {
+                    path: root.join("demo/demo.alp"),
+                    name: "Demo".to_owned(),
+                    board: Some("Alchitry Au V2".to_owned()),
+                },
+                RecentProject {
+                    path: root.join("blinky/blinky.alp"),
+                    name: "Blinky".to_owned(),
+                    board: None,
+                },
+            ],
             workspace: None,
             editor_line_wrap: true,
             build_log_line_wrap: false,
@@ -549,6 +562,121 @@ mod tests {
         let reloaded = SettingsStore::load_from(settings_path);
         assert_eq!(reloaded.settings().send_analytics, Some(true));
         assert_eq!(reloaded.settings().send_crash_reports, Some(false));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recent_projects_backwards_compatible_and_persist_with_dedup_ordering_capping_and_removal() {
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-gui-recent-projects-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("gui_settings.json");
+
+        // Legacy settings JSON without `recent_projects` deserializes cleanly.
+        fs::write(
+            &settings_path,
+            r#"{"last_project":"/tmp/legacy/legacy.alp","theme":"dark"}"#,
+        )
+        .unwrap();
+        let mut store = SettingsStore::load_from(settings_path.clone());
+        assert!(store.recent_projects().is_empty());
+
+        // Entries are stored most-recent-first and capped at MAX_RECENT_PROJECTS.
+        for index in 0..(MAX_RECENT_PROJECTS + 3) {
+            let path = root.join(format!("proj_{index}/proj_{index}.alp"));
+            store.record_recent_project(
+                path,
+                format!("Project {index}"),
+                Some(format!("Board {index}")),
+            );
+        }
+        assert_eq!(store.recent_projects().len(), MAX_RECENT_PROJECTS);
+        assert_eq!(store.recent_projects()[0].name, "Project 12");
+        assert_eq!(
+            store.recent_projects().last().unwrap().name,
+            "Project 3",
+            "oldest entries beyond the cap should be evicted"
+        );
+
+        // Re-recording an existing project moves it to the top and refreshes metadata without duplicating.
+        let promoted_path = root.join("proj_5/proj_5.alp");
+        store.record_recent_project(
+            promoted_path.clone(),
+            "Project 5 Renamed".to_owned(),
+            Some("Alchitry Cu V2".to_owned()),
+        );
+        assert_eq!(store.recent_projects().len(), MAX_RECENT_PROJECTS);
+        assert_eq!(store.recent_projects()[0].path, promoted_path);
+        assert_eq!(store.recent_projects()[0].name, "Project 5 Renamed");
+        assert_eq!(
+            store.recent_projects()[0].board.as_deref(),
+            Some("Alchitry Cu V2")
+        );
+        assert_eq!(
+            store
+                .recent_projects()
+                .iter()
+                .filter(|entry| entry.path == promoted_path)
+                .count(),
+            1
+        );
+
+        // Updating metadata in-place preserves list order.
+        let second_path = store.recent_projects()[1].path.clone();
+        store.update_recent_project_metadata(
+            &second_path,
+            "Updated In Place".to_owned(),
+            Some("Alchitry Au+".to_owned()),
+        );
+        assert_eq!(store.recent_projects()[1].path, second_path);
+        assert_eq!(store.recent_projects()[1].name, "Updated In Place");
+        assert_eq!(
+            store.recent_projects()[1].board.as_deref(),
+            Some("Alchitry Au+")
+        );
+
+        // Persisted entries survive reload from disk.
+        let reloaded = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(reloaded.recent_projects(), store.recent_projects());
+
+        // Removing a single entry removes only that project.
+        store.remove_recent_project(&promoted_path);
+        assert_eq!(store.recent_projects().len(), MAX_RECENT_PROJECTS - 1);
+        assert!(
+            !store
+                .recent_projects()
+                .iter()
+                .any(|entry| entry.path == promoted_path)
+        );
+        assert_eq!(
+            SettingsStore::load_from(settings_path.clone())
+                .recent_projects()
+                .len(),
+            MAX_RECENT_PROJECTS - 1
+        );
+
+        // Blank project names fall back to the file stem; blank board strings become None.
+        let fallback_path = root.join("fallback_demo/my_blinky.alp");
+        store.record_recent_project(
+            fallback_path.clone(),
+            "   ".to_owned(),
+            Some("   ".to_owned()),
+        );
+        assert_eq!(store.recent_projects()[0].name, "my_blinky");
+        assert_eq!(store.recent_projects()[0].board, None);
+
+        // Clearing removes all entries and persists.
+        store.clear_recent_projects();
+        assert!(store.recent_projects().is_empty());
+        assert!(
+            SettingsStore::load_from(settings_path)
+                .recent_projects()
+                .is_empty()
+        );
 
         let _ = fs::remove_dir_all(root);
     }

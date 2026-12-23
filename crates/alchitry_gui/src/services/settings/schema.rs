@@ -21,6 +21,16 @@ fn default_editor_font_size() -> f32 {
     DEFAULT_EDITOR_FONT_SIZE
 }
 
+pub(crate) const MAX_RECENT_PROJECTS: usize = 10;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RecentProject {
+    pub path: PathBuf,
+    pub name: String,
+    pub board: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct ToolSettings {
@@ -41,6 +51,8 @@ pub(crate) struct ToolSettings {
     #[serde(default)]
     pub stale_build_behavior: StaleBuildBehavior,
     pub last_project: Option<PathBuf>,
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProject>,
     pub workspace: Option<PathBuf>,
     pub editor_line_wrap: bool,
     pub build_log_line_wrap: bool,
@@ -74,6 +86,7 @@ impl Default for ToolSettings {
             au_pt_open_source_build: false,
             stale_build_behavior: StaleBuildBehavior::default(),
             last_project: None,
+            recent_projects: Vec::new(),
             workspace: None,
             editor_line_wrap: false,
             build_log_line_wrap: true,

@@ -18,3 +18,4 @@ mod simulation;
 mod status_bar;
 mod support;
 mod toolbar_and_builds;
+mod welcome;
