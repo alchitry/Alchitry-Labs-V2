@@ -116,6 +116,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) pending_dialog: Option<u64>,
     pub(crate) next_dialog_id: u64,
     pub(crate) project_revision: u64,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) project_open_id: u64,
     pub(super) autosave_task: Option<Task<()>>,
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
@@ -135,11 +137,8 @@ pub(crate) struct WorkspaceShell {
 }
 
 impl WorkspaceShell {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (templates, template_error) = match list_templates() {
-            Ok(templates) => (templates, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
-        };
         let settings_store = {
             #[cfg(test)]
             {
@@ -149,6 +148,18 @@ impl WorkspaceShell {
             {
                 SettingsStore::load_default()
             }
+        };
+        Self::new_with_settings(settings_store, window, cx)
+    }
+
+    pub(crate) fn new_with_settings(
+        settings_store: SettingsStore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (templates, template_error) = match list_templates() {
+            Ok(templates) => (templates, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
         };
         crate::theme::LabsTheme::from_settings(settings_store.settings()).apply(cx);
         apply_keybindings(
@@ -355,6 +366,7 @@ impl WorkspaceShell {
             pending_dialog: None,
             next_dialog_id: 0,
             project_revision: 0,
+            project_open_id: 0,
             autosave_task: None,
             _activation_subscription: activation_subscription,
             frame_rate,
@@ -629,12 +641,11 @@ pub(super) fn saved_window_bounds(bounds: WindowBounds) -> SavedWindowBounds {
     }
 }
 
-pub(crate) fn run() {
+pub(crate) fn run(saved_settings: SettingsStore) {
     application()
         .with_assets(crate::theme::LabsAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            let saved_settings = SettingsStore::load_default();
             crate::theme::LabsTheme::from_settings(saved_settings.settings()).apply(cx);
             apply_keybindings(
                 saved_settings.settings().keymap,
@@ -660,8 +671,10 @@ pub(crate) fn run() {
                     });
                 }
             }
-            open_window(window_options, cx, |window, cx| {
-                let shell = cx.new(|cx| WorkspaceShell::new(window, cx));
+            let shell_settings = saved_settings.clone();
+            open_window(window_options, cx, move |window, cx| {
+                let shell =
+                    cx.new(|cx| WorkspaceShell::new_with_settings(shell_settings, window, cx));
                 let weak_shell = shell.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     weak_shell

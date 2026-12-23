@@ -38,6 +38,46 @@ struct SelectedBits {
     covers_full: bool,
 }
 
+struct FlowContext<'a> {
+    initialized: &'a HashSet<String>,
+    tracked_sigs: HashSet<&'a str>,
+    tracked_writes: HashSet<&'a str>,
+}
+
+struct LoopOverlayScope<'a> {
+    base: &'a crate::scope::Scope,
+    loop_values: &'a HashMap<String, BigInt>,
+}
+
+impl EvalScope for LoopOverlayScope<'_> {
+    fn resolve_signal(&self, path: &[String]) -> Option<ExprInfo> {
+        if path.len() == 1
+            && let Some(value) = self.loop_values.get(&path[0])
+        {
+            return Some(ExprInfo::new(
+                Value::Bits(BitList::from_bigint(value, 32, false)),
+                Constness::Known,
+            ));
+        }
+        self.base.resolve_signal(path)
+    }
+
+    fn resolve_struct(&self, path: &[String]) -> Option<crate::value::StructType> {
+        self.base.resolve_struct(path)
+    }
+
+    fn unresolved_signal(&self, path: &[String]) -> Option<(&'static str, String)> {
+        if path.len() == 1 && self.loop_values.contains_key(&path[0]) {
+            return None;
+        }
+        self.base.unresolved_signal(path)
+    }
+
+    fn struct_type(&self, id: u32) -> Option<crate::value::StructType> {
+        self.base.struct_type(id)
+    }
+}
+
 impl CheckContext<'_> {
     pub(crate) fn check_always_block(&mut self, always: ast::AlwaysBlock) {
         self.always_depth += 1;
@@ -51,10 +91,33 @@ impl CheckContext<'_> {
             .map(|write| write.name.clone())
             .collect();
         let flow = if let Some(block) = always.block() {
-            let checked_widths = self.check_block(block.clone());
-            let previous_widths = std::mem::replace(&mut self.widths, checked_widths);
-            let flow = self.flow_block(&block, FlowState::default(), &initialized);
-            self.widths = previous_widths;
+            let checked_widths = self.check_block_inner(block.clone(), true);
+            let previous_widths = checked_widths.map(|w| std::mem::replace(&mut self.widths, w));
+            let flow = {
+                let mut tracked_sigs = HashSet::new();
+                let mut tracked_writes = HashSet::new();
+                for signal in &self.facts.signals {
+                    match signal.kind {
+                        SignalKind::Sig => {
+                            tracked_sigs.insert(signal.name.as_str());
+                            tracked_writes.insert(signal.name.as_str());
+                        }
+                        SignalKind::Output => {
+                            tracked_writes.insert(signal.name.as_str());
+                        }
+                        _ => {}
+                    }
+                }
+                let flow_ctx = FlowContext {
+                    initialized: &initialized,
+                    tracked_sigs,
+                    tracked_writes,
+                };
+                self.flow_block(&block, FlowState::default(), &flow_ctx)
+            };
+            if let Some(previous_widths) = previous_widths {
+                self.widths = previous_widths;
+            }
             flow
         } else {
             FlowState::default()
@@ -111,10 +174,10 @@ impl CheckContext<'_> {
         &self,
         block: &ast::Block,
         mut state: FlowState,
-        initialized: &HashSet<String>,
+        flow_ctx: &FlowContext<'_>,
     ) -> FlowState {
         for statement in block.statements() {
-            state = self.flow_statement(statement, state, initialized);
+            state = self.flow_statement(statement, state, flow_ctx);
         }
         state
     }
@@ -123,77 +186,79 @@ impl CheckContext<'_> {
         &self,
         statement: ast::AlwaysStat,
         mut state: FlowState,
-        initialized: &HashSet<String>,
+        flow_ctx: &FlowContext<'_>,
     ) -> FlowState {
         match statement {
             ast::AlwaysStat::Assign(assign) => {
                 if let Some(value) = assign.value() {
-                    state = self.flow_read_expr(&value, state, initialized);
+                    state = self.flow_read_expr(&value, state, flow_ctx);
                 }
                 if let Some(target) = assign.target() {
-                    state = self.flow_read_selection_indices(&target, state, initialized);
-                    state = self.flow_write_signal(&target, state);
+                    state = self.flow_read_selection_indices(&target, state, flow_ctx);
+                    state = self.flow_write_signal(&target, state, flow_ctx);
                 }
                 state
             }
             ast::AlwaysStat::If(if_stat) => {
                 if let Some(condition) = if_stat.condition() {
-                    state = self.flow_read_expr(&condition, state, initialized);
+                    state = self.flow_read_expr(&condition, state, flow_ctx);
                 }
-                let base = state.clone();
+                let base = state;
                 let then_state = if_stat
                     .then_block()
-                    .map(|block| self.flow_block(&block, base.clone(), initialized))
+                    .map(|block| self.flow_block(&block, base.clone(), flow_ctx))
                     .unwrap_or_else(|| base.clone());
                 let else_state = match if_stat.else_stat() {
                     Some(else_stat) => {
                         if let Some(nested_if) = else_stat.if_stat() {
-                            self.flow_statement(
-                                ast::AlwaysStat::If(nested_if),
-                                base.clone(),
-                                initialized,
-                            )
+                            self.flow_statement(ast::AlwaysStat::If(nested_if), base, flow_ctx)
                         } else if let Some(block) = else_stat.block() {
-                            self.flow_block(&block, base.clone(), initialized)
+                            self.flow_block(&block, base, flow_ctx)
                         } else {
-                            base.clone()
+                            base
                         }
                     }
-                    None => base.clone(),
+                    None => base,
                 };
                 merge_branches(then_state, else_state)
             }
             ast::AlwaysStat::Case(case_stat) => {
                 if let Some(expression) = case_stat.expr() {
-                    state = self.flow_read_expr(&expression, state, initialized);
+                    state = self.flow_read_expr(&expression, state, flow_ctx);
                 }
-                let base = state.clone();
-                let mut branches = Vec::new();
+                let base = state;
+                let mut merged: Option<FlowState> = None;
                 let mut has_default = false;
                 for element in case_stat.elements() {
                     has_default |= element.is_default();
                     let mut branch = base.clone();
                     if let Some(expression) = element.expr() {
-                        branch = self.flow_read_expr(&expression, branch, initialized);
+                        branch = self.flow_read_expr(&expression, branch, flow_ctx);
                     }
                     if let Some(block) = element.block() {
                         for statement in block.statements() {
-                            branch = self.flow_statement(statement, branch, initialized);
+                            branch = self.flow_statement(statement, branch, flow_ctx);
                         }
                     }
-                    branches.push(branch);
+                    merged = Some(match merged {
+                        Some(acc) => merge_branches(acc, branch),
+                        None => branch,
+                    });
                 }
                 if !has_default {
-                    branches.push(base);
+                    merged = Some(match merged {
+                        Some(acc) => merge_branches(acc, base),
+                        None => base,
+                    });
                 }
-                merge_many(branches).unwrap_or_default()
+                merged.unwrap_or_default()
             }
             ast::AlwaysStat::Repeat(repeat) => {
                 let expressions: Vec<_> = repeat.expressions().collect();
                 for expression in &expressions {
-                    state = self.flow_read_expr(expression, state, initialized);
+                    state = self.flow_read_expr(expression, state, flow_ctx);
                 }
-                let base = state.clone();
+                let base = state;
                 let has_loop_variable = expressions.len() > 1;
                 let loop_name = if has_loop_variable {
                     match &expressions[0] {
@@ -222,7 +287,8 @@ impl CheckContext<'_> {
                         && count > 0
                         && count <= 1024
                     {
-                        let mut result = base.clone();
+                        let saved_loop_values = base.loop_values.clone();
+                        let mut result = base;
                         for iteration in 0..count {
                             let Some(value) = step
                                 .checked_mul(iteration)
@@ -234,34 +300,34 @@ impl CheckContext<'_> {
                                 .to_bigint(false)
                                 .unwrap_or_default();
                             result.loop_values.insert(name.clone(), wrapped);
-                            result = self.flow_block(&block, result, initialized);
+                            result = self.flow_block(&block, result, flow_ctx);
                         }
-                        result.loop_values = base.loop_values;
+                        result.loop_values = saved_loop_values;
                         result
                     } else if !has_loop_variable && count.is_some_and(|count| count > 0) {
-                        self.flow_block(&block, base, initialized)
+                        self.flow_block(&block, base, flow_ctx)
                     } else if count.is_some_and(|count| count <= 0) {
                         base
                     } else {
-                        let body = self.flow_block(&block, base.clone(), initialized);
+                        let body = self.flow_block(&block, base.clone(), flow_ctx);
                         merge_branches(base, body)
                     }
                 } else {
-                    state
+                    base
                 }
             }
             ast::AlwaysStat::Function(function) => {
                 if let Some(call) = function.call() {
-                    self.flow_read_expr(&ast::Expr::FunctionCall(call), state, initialized)
+                    self.flow_read_expr(&ast::Expr::FunctionCall(call), state, flow_ctx)
                 } else {
                     state
                 }
             }
             ast::AlwaysStat::Sig(signal) => {
                 if let Some(expression) = signal.init() {
-                    state = self.flow_read_expr(&expression, state, initialized);
+                    state = self.flow_read_expr(&expression, state, flow_ctx);
                     if let Some(name) = signal.name().map(|name| name.text()) {
-                        state = self.flow_write_name(&name, state);
+                        state = self.flow_write_name(&name, state, flow_ctx);
                     }
                 }
                 state
@@ -273,46 +339,67 @@ impl CheckContext<'_> {
         &self,
         expression: &ast::Expr,
         mut state: FlowState,
-        initialized: &HashSet<String>,
+        flow_ctx: &FlowContext<'_>,
     ) -> FlowState {
+        if flow_ctx.tracked_sigs.is_empty() {
+            return state;
+        }
         for signal in expression
             .syntax()
             .descendants()
             .filter_map(ast::Signal::cast)
         {
-            let Some(selected) = self.selected_bits(&signal, &state.loop_values) else {
+            let Some((name, registered_path_len)) = self.signal_registered_name(&signal) else {
                 continue;
             };
-            if self
-                .facts
-                .signals
-                .iter()
-                .any(|symbol| symbol.name == selected.name && symbol.kind == SignalKind::Sig)
-                && !initialized.contains(&selected.name)
+            if !flow_ctx.tracked_sigs.contains(name.as_str())
+                || flow_ctx.initialized.contains(&name)
             {
-                let coverage = state.coverage.get(&selected.name);
-                let all_written = selected.bits.iter().all(|(index, _)| {
-                    coverage
-                        .and_then(|coverage| coverage.get(*index))
-                        .is_some_and(|bit| *bit == BitCoverage::Yes)
-                });
-                if all_written {
-                    continue;
-                }
-                let range = signal.syntax().text_range();
-                state.reads_before_write.push(SignalAccess {
-                    name: selected.name,
-                    start: u32::from(range.start()),
-                    end: u32::from(range.end()),
-                    source: self.current_source,
-                });
+                continue;
             }
+            let Some(selected) = self.selected_bits_with_name(
+                &signal,
+                name,
+                registered_path_len,
+                &state.loop_values,
+            ) else {
+                continue;
+            };
+            let coverage = state.coverage.get(&selected.name);
+            let all_written = selected.bits.iter().all(|(index, _)| {
+                coverage
+                    .and_then(|coverage| coverage.get(*index))
+                    .is_some_and(|bit| *bit == BitCoverage::Yes)
+            });
+            if all_written {
+                continue;
+            }
+            let range = signal.syntax().text_range();
+            state.reads_before_write.push(SignalAccess {
+                name: selected.name,
+                start: u32::from(range.start()),
+                end: u32::from(range.end()),
+                source: self.current_source,
+            });
         }
         state
     }
 
-    fn flow_write_signal(&self, signal: &ast::Signal, mut state: FlowState) -> FlowState {
-        let Some(selected) = self.selected_bits(signal, &state.loop_values) else {
+    fn flow_write_signal(
+        &self,
+        signal: &ast::Signal,
+        mut state: FlowState,
+        flow_ctx: &FlowContext<'_>,
+    ) -> FlowState {
+        let Some((name, registered_path_len)) = self.signal_registered_name(signal) else {
+            return state;
+        };
+        if !flow_ctx.tracked_writes.contains(name.as_str()) {
+            return state;
+        }
+        let Some(selected) =
+            self.selected_bits_with_name(signal, name, registered_path_len, &state.loop_values)
+        else {
             return state;
         };
         let coverage = state
@@ -345,7 +432,15 @@ impl CheckContext<'_> {
         state
     }
 
-    fn flow_write_name(&self, name: &str, mut state: FlowState) -> FlowState {
+    fn flow_write_name(
+        &self,
+        name: &str,
+        mut state: FlowState,
+        flow_ctx: &FlowContext<'_>,
+    ) -> FlowState {
+        if !flow_ctx.tracked_writes.contains(name) {
+            return state;
+        }
         let width = self.widths.get(name);
         let bit_count = width.and_then(|width| width_bit_count(width, &self.scope));
         let (size, coarse) = match bit_count {
@@ -367,20 +462,28 @@ impl CheckContext<'_> {
         state
     }
 
-    fn selected_bits(
+    fn signal_registered_name(&self, signal: &ast::Signal) -> Option<(String, usize)> {
+        let mut names = signal.names();
+        let first = names.next()?.text();
+        let Some(second) = names.next() else {
+            return Some((first, 1));
+        };
+        let mut all = vec![first, second.text()];
+        all.extend(names.map(|name| name.text()));
+        let registered_path_len = (1..=all.len())
+            .rev()
+            .find(|length| self.widths.contains_key(&all[..*length].join(".")))
+            .unwrap_or(1);
+        Some((all[..registered_path_len].join("."), registered_path_len))
+    }
+
+    fn selected_bits_with_name(
         &self,
         signal: &ast::Signal,
+        name: String,
+        registered_path_len: usize,
         loop_values: &HashMap<String, BigInt>,
     ) -> Option<SelectedBits> {
-        let names: Vec<_> = signal.names().map(|name| name.text()).collect();
-        if names.is_empty() {
-            return None;
-        }
-        let registered_path_len = (1..=names.len())
-            .rev()
-            .find(|length| self.widths.contains_key(&names[..*length].join(".")))
-            .unwrap_or(1);
-        let name = names[..registered_path_len].join(".");
         let mut current_width = self.widths.get(&name)?.clone();
         let bit_count = width_bit_count(&current_width, &self.scope);
         let coarse = bit_count.is_none_or(|size| size > MAX_TRACKED_BITS as u64);
@@ -651,36 +754,52 @@ impl CheckContext<'_> {
         expression: &ast::Expr,
         loop_values: &HashMap<String, BigInt>,
     ) -> Option<i64> {
-        let mut scope = self.scope.clone();
-        for (name, value) in loop_values {
-            scope.add_local(
-                vec![name.clone()],
-                ExprInfo::new(
-                    Value::Bits(BitList::from_bigint(value, 32, false)),
-                    Constness::Known,
-                ),
-            );
-        }
         let mut diagnostics = Vec::new();
-        evaluate(expression, &scope, &mut diagnostics)
-            .value
-            .integer()?
-            .to_i64()
+        let evaluated = if loop_values.is_empty() {
+            evaluate(expression, &self.scope, &mut diagnostics)
+        } else {
+            let scope = LoopOverlayScope {
+                base: &self.scope,
+                loop_values,
+            };
+            evaluate(expression, &scope, &mut diagnostics)
+        };
+        evaluated.value.integer()?.to_i64()
     }
 
     fn flow_read_selection_indices(
         &self,
         signal: &ast::Signal,
         mut state: FlowState,
-        initialized: &HashSet<String>,
+        flow_ctx: &FlowContext<'_>,
     ) -> FlowState {
+        if flow_ctx.tracked_sigs.is_empty() {
+            return state;
+        }
         for expression in crate::eval::select::signal_selection_exprs(signal) {
-            state = self.flow_read_expr(&expression, state, initialized);
+            state = self.flow_read_expr(&expression, state, flow_ctx);
         }
         state
     }
 
-    pub(crate) fn check_block(&mut self, block: ast::Block) -> HashMap<String, Width> {
+    pub(crate) fn check_block(&mut self, block: ast::Block) {
+        let _ = self.check_block_inner(block, false);
+    }
+
+    fn check_block_inner(
+        &mut self,
+        block: ast::Block,
+        capture_widths: bool,
+    ) -> Option<HashMap<String, Width>> {
+        let has_local_sig = block
+            .statements()
+            .any(|statement| matches!(statement, ast::AlwaysStat::Sig(_)));
+        if !has_local_sig {
+            for statement in block.statements() {
+                self.check_always_stat(statement);
+            }
+            return None;
+        }
         let scope = self.scope.clone();
         let widths = self.widths.clone();
         let declarations = self.declarations.clone();
@@ -688,7 +807,7 @@ impl CheckContext<'_> {
         for statement in block.statements() {
             self.check_always_stat(statement);
         }
-        let checked_widths = self.widths.clone();
+        let checked_widths = capture_widths.then(|| self.widths.clone());
         self.scope = scope;
         self.widths = widths;
         self.declarations = declarations;
@@ -697,6 +816,15 @@ impl CheckContext<'_> {
     }
 
     fn check_case_block(&mut self, block: ast::CaseBlock) {
+        let has_local_sig = block
+            .statements()
+            .any(|statement| matches!(statement, ast::AlwaysStat::Sig(_)));
+        if !has_local_sig {
+            for statement in block.statements() {
+                self.check_always_stat(statement);
+            }
+            return;
+        }
         let scope = self.scope.clone();
         let widths = self.widths.clone();
         let declarations = self.declarations.clone();
@@ -977,13 +1105,14 @@ impl CheckContext<'_> {
             return;
         }
         if let (Some(name), Some(block)) = (loop_name, repeat.block()) {
-            let old_scope = self.scope.clone();
+            let key = vec![name.clone()];
+            let previous_local = self.scope.remove_local(&key);
             let previous_width = self.widths.get(&name).cloned();
             let width = 32;
             self.widths.insert(name.clone(), Width::Bits(width));
             if self.generic {
                 self.scope.add_local(
-                    vec![name.clone()],
+                    key.clone(),
                     ExprInfo::undefined(Width::Bits(width), Constness::Fixed),
                 );
                 self.check_block(block);
@@ -1005,7 +1134,7 @@ impl CheckContext<'_> {
                         break;
                     };
                     self.scope.add_local(
-                        vec![name.clone()],
+                        key.clone(),
                         ExprInfo::new(
                             // Labs repeat variables are unsigned values of at least 32 bits.
                             Value::Bits(BitList::from_bigint(&BigInt::from(value), width, false)),
@@ -1016,12 +1145,16 @@ impl CheckContext<'_> {
                 }
             } else {
                 self.scope.add_local(
-                    vec![name.clone()],
+                    key.clone(),
                     ExprInfo::undefined(Width::Bits(width), Constness::Fixed),
                 );
                 self.check_block(block);
             }
-            self.scope = old_scope;
+            if let Some(previous_local) = previous_local {
+                self.scope.add_local(key, previous_local);
+            } else {
+                self.scope.remove_local(&key);
+            }
             if let Some(previous_width) = previous_width {
                 self.widths.insert(name, previous_width);
             } else {
@@ -1067,58 +1200,62 @@ impl CheckContext<'_> {
 }
 
 fn merge_branches(left: FlowState, right: FlowState) -> FlowState {
-    let names: HashSet<_> = left
-        .coverage
-        .keys()
-        .chain(right.coverage.keys())
-        .cloned()
-        .collect();
-    let coverage = names
-        .into_iter()
-        .map(|name| {
-            let left_bits = left
-                .coverage
-                .get(&name)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let right_bits = right
-                .coverage
-                .get(&name)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let len = left_bits.len().max(right_bits.len());
-            let merged = (0..len)
-                .map(|index| {
-                    let left = left_bits.get(index).copied().unwrap_or_default();
-                    let right = right_bits.get(index).copied().unwrap_or_default();
-                    if left == right {
-                        left
-                    } else {
-                        BitCoverage::Maybe
-                    }
-                })
-                .collect();
-            (name, merged)
-        })
-        .collect();
+    let coverage = if left.coverage.is_empty() && right.coverage.is_empty() {
+        HashMap::new()
+    } else {
+        let names: HashSet<_> = left
+            .coverage
+            .keys()
+            .chain(right.coverage.keys())
+            .cloned()
+            .collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let left_bits = left
+                    .coverage
+                    .get(&name)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let right_bits = right
+                    .coverage
+                    .get(&name)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let len = left_bits.len().max(right_bits.len());
+                let merged = (0..len)
+                    .map(|index| {
+                        let left = left_bits.get(index).copied().unwrap_or_default();
+                        let right = right_bits.get(index).copied().unwrap_or_default();
+                        if left == right {
+                            left
+                        } else {
+                            BitCoverage::Maybe
+                        }
+                    })
+                    .collect();
+                (name, merged)
+            })
+            .collect()
+    };
     let mut reads_before_write = left.reads_before_write;
-    reads_before_write.extend(right.reads_before_write);
-    deduplicate_accesses(&mut reads_before_write);
-    let loop_values = left
-        .loop_values
-        .into_iter()
-        .filter(|(name, value)| right.loop_values.get(name) == Some(value))
-        .collect();
+    if !right.reads_before_write.is_empty() {
+        reads_before_write.extend(right.reads_before_write);
+        deduplicate_accesses(&mut reads_before_write);
+    }
+    let loop_values = if left.loop_values.is_empty() || right.loop_values.is_empty() {
+        HashMap::new()
+    } else {
+        left.loop_values
+            .into_iter()
+            .filter(|(name, value)| right.loop_values.get(name) == Some(value))
+            .collect()
+    };
     FlowState {
         coverage,
         reads_before_write,
         loop_values,
     }
-}
-
-fn merge_many(mut branches: Vec<FlowState>) -> Option<FlowState> {
-    let first = branches.pop()?;
-    Some(branches.into_iter().fold(first, merge_branches))
 }
 
 fn deduplicate_accesses(accesses: &mut Vec<SignalAccess>) {

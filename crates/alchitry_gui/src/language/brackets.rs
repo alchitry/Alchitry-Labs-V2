@@ -213,11 +213,44 @@ fn collect_generic_brackets(
     out
 }
 
+fn is_bracket_byte(byte: u8, allow_angle: bool) -> bool {
+    matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}')
+        || (allow_angle && matches!(byte, b'<' | b'>'))
+}
+
+pub(crate) fn cursor_touches_bracket(language: &str, text: &str, cursor: usize) -> bool {
+    let bytes = text.as_bytes();
+    let allow_angle = language == "lucid";
+    if cursor > 0
+        && bytes
+            .get(cursor - 1)
+            .is_some_and(|&b| is_bracket_byte(b, allow_angle))
+    {
+        return true;
+    }
+    if bytes
+        .get(cursor)
+        .is_some_and(|&b| is_bracket_byte(b, allow_angle))
+    {
+        return true;
+    }
+    if allow_angle
+        && bytes.get(cursor).is_some_and(|&b| matches!(b, b'c' | b'x'))
+        && bytes.get(cursor + 1) == Some(&b'{')
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn matching_bracket_pair(
     language: &str,
     text: &str,
     cursor: usize,
 ) -> Option<(ByteRange<usize>, ByteRange<usize>)> {
+    if !cursor_touches_bracket(language, text, cursor) {
+        return None;
+    }
     let tokens = collect_brackets(language, text);
     if tokens.is_empty() {
         return None;

@@ -40,8 +40,19 @@ impl WorkspaceShell {
 
     pub(crate) fn set_session_with_initial(
         &mut self,
+        session: ProjectSession,
+        open_initial_file: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_session_with_preloaded_build(session, open_initial_file, None, window, cx);
+    }
+
+    pub(crate) fn set_session_with_preloaded_build(
+        &mut self,
         mut session: ProjectSession,
         open_initial_file: bool,
+        preloaded_build: Option<Option<BuildState>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -49,6 +60,8 @@ impl WorkspaceShell {
             self.save_workspace_state(window, cx);
         }
         self.project_revision = self.project_revision.wrapping_add(1);
+        self.project_open_id = self.project_open_id.wrapping_add(1);
+        let project_revision = self.project_revision;
         self.pending_dialog = None;
         self.board_picker_open = false;
         self.backend_picker_open = false;
@@ -67,7 +80,12 @@ impl WorkspaceShell {
         #[cfg(test)]
         let generation = 0;
         #[cfg(not(test))]
-        if session
+        if session.diagnostics_pending {
+            session.diagnostics_pending = false;
+            let _ = session
+                .analysis
+                .refresh_initial(Some(Box::new(alchitry_python::TyChecker::new())));
+        } else if session
             .info
             .files
             .iter()
@@ -84,22 +102,66 @@ impl WorkspaceShell {
         *self.shared.active_file.borrow_mut() = active_file;
         *self.shared.diagnostics.borrow_mut() = initial_diagnostics;
         self.shared.generation.set(generation);
-        let last_build = session.info.board.and_then(|board| {
-            let project_directory = session
-                .info
-                .path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let build_directory = project_directory.join("build");
-            build_directory.is_dir().then(|| {
-                let reports = read_build_reports(&build_directory, board, None);
-                BuildState::Previous {
-                    timing: reports.timing,
-                    utilization: reports.utilization,
+        let async_build_lookup = match preloaded_build {
+            Some(last_build) => {
+                *self.shared.last_build.borrow_mut() = last_build;
+                None
+            }
+            None => {
+                let candidate = session.info.board.and_then(|board| {
+                    let project_directory = session
+                        .info
+                        .path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let build_directory = project_directory.join("build");
+                    build_directory.is_dir().then_some((build_directory, board))
+                });
+                #[cfg(test)]
+                {
+                    let last_build = candidate.map(|(build_directory, board)| {
+                        let reports = read_build_reports(&build_directory, board, None);
+                        BuildState::Previous {
+                            timing: reports.timing,
+                            utilization: reports.utilization,
+                        }
+                    });
+                    *self.shared.last_build.borrow_mut() = last_build;
+                    None::<(std::path::PathBuf, alchitry_boards::Board)>
                 }
+                #[cfg(not(test))]
+                {
+                    *self.shared.last_build.borrow_mut() = None;
+                    candidate
+                }
+            }
+        };
+        #[cfg(not(test))]
+        if let Some((build_directory, board)) = async_build_lookup {
+            let shell = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let reports = cx
+                    .background_executor()
+                    .spawn(async move { read_build_reports(&build_directory, board, None) })
+                    .await;
+                let _ = shell.update(cx, |shell, cx| {
+                    if shell.project_revision != project_revision
+                        || shell.shared.last_build.borrow().is_some()
+                    {
+                        return;
+                    }
+                    *shell.shared.last_build.borrow_mut() = Some(BuildState::Previous {
+                        timing: reports.timing,
+                        utilization: reports.utilization,
+                    });
+                    shell.summary_panel.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                });
             })
-        });
-        *self.shared.last_build.borrow_mut() = last_build;
+            .detach();
+        }
+        #[cfg(test)]
+        let _ = (async_build_lookup, project_revision);
         *self.shared.simulation.borrow_mut() = SimulationModel::default();
         let project_path = session.info.path.clone();
         *self.shared.session.borrow_mut() = Some(session);

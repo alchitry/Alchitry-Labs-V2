@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
@@ -36,7 +37,8 @@ pub fn read_build_reports(
             };
         }
     }
-    let timing = find_timing_report(directory)
+    let (timing_path, utilization_path) = find_report_paths(directory);
+    let timing = timing_path
         .and_then(|path| fs::read_to_string(path).ok())
         .map(|text| {
             if board.family() == FpgaFamily::Artix7 {
@@ -45,7 +47,7 @@ pub fn read_build_reports(
                 parse_icecube_timing(&text)
             }
         });
-    let utilization_report = find_utilization_report(directory)
+    let utilization_report = utilization_path
         .and_then(|path| fs::read_to_string(path).ok())
         .map(|text| {
             if board.family() == FpgaFamily::Artix7 {
@@ -240,15 +242,74 @@ fn remove_stale_open_source_outputs(directory: &Path, board: Board) -> Result<()
     Ok(())
 }
 
-fn find_timing_report(directory: &Path) -> Option<PathBuf> {
-    find_file(directory, |name| {
-        name == "timing_summary_routed.rpt"
-            || name.ends_with("_timing_summary_routed.rpt")
-            || name.ends_with(".srr")
-    })
+fn is_timing_report_name(name: &str) -> bool {
+    name == "timing_summary_routed.rpt"
+        || name.ends_with("_timing_summary_routed.rpt")
+        || name.ends_with(".srr")
 }
 
+fn find_report_paths(directory: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let direct_timing = directory.join("timing_summary_routed.rpt");
+    let mut timing = direct_timing.is_file().then_some(direct_timing);
+    let direct_utilization = directory.join("utilization_routed.rpt");
+    let mut utilization_routed = direct_utilization.is_file().then_some(direct_utilization);
+    if timing.is_some() && utilization_routed.is_some() {
+        return (timing, utilization_routed);
+    }
+
+    let mut placer_log: Option<PathBuf> = None;
+    let mut pending = VecDeque::from([directory.to_path_buf()]);
+    while let Some(dir) = pending.pop_front() {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries = read_dir.filter_map(Result::ok).collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                if let Some(name) = entry.file_name().to_str()
+                    && matches!(name, ".Xil" | "source" | "constraint")
+                {
+                    continue;
+                }
+                pending.push_back(path);
+            } else if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                if timing.is_none() && is_timing_report_name(name) {
+                    timing = Some(path.clone());
+                }
+                if utilization_routed.is_none() && name == "utilization_routed.rpt" {
+                    utilization_routed = Some(path.clone());
+                } else if placer_log.is_none() && name == "placer.log" {
+                    placer_log = Some(path);
+                }
+                if timing.is_some() && utilization_routed.is_some() {
+                    return (timing, utilization_routed);
+                }
+            }
+        }
+    }
+    (timing, utilization_routed.or(placer_log))
+}
+
+#[cfg(test)]
+fn find_timing_report(directory: &Path) -> Option<PathBuf> {
+    let direct = directory.join("timing_summary_routed.rpt");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    find_file(directory, is_timing_report_name)
+}
+
+#[cfg(test)]
 fn find_utilization_report(directory: &Path) -> Option<PathBuf> {
+    let direct = directory.join("utilization_routed.rpt");
+    if direct.is_file() {
+        return Some(direct);
+    }
     find_file(directory, |name| name == "utilization_routed.rpt")
         .or_else(|| find_file(directory, |name| name == "placer.log"))
 }
@@ -291,6 +352,7 @@ fn find_bitstream(
     })
 }
 
+#[cfg(test)]
 fn find_file(directory: &Path, predicate: impl Fn(&str) -> bool) -> Option<PathBuf> {
     find_file_path(directory, |path| {
         path.file_name()
@@ -300,17 +362,17 @@ fn find_file(directory: &Path, predicate: impl Fn(&str) -> bool) -> Option<PathB
 }
 
 fn find_file_path(directory: &Path, predicate: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let mut entries = fs::read_dir(directory)
-            .ok()?
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
+    let mut pending = VecDeque::from([directory.to_path_buf()]);
+    while let Some(directory) = pending.pop_front() {
+        let Ok(read_dir) = fs::read_dir(directory) else {
+            continue;
+        };
+        let mut entries = read_dir.filter_map(Result::ok).collect::<Vec<_>>();
         entries.sort_by_key(|entry| entry.path());
         for entry in entries {
             let path = entry.path();
-            if entry.file_type().ok()?.is_dir() {
-                pending.push(path);
+            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                pending.push_back(path);
             } else if predicate(&path) {
                 return Some(path);
             }

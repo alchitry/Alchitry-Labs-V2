@@ -173,9 +173,8 @@ impl ComponentLibrary {
             return Some(component);
         }
         for (path, bytes) in builtin_files() {
-            if matches_component_path(&path, &requested)
-                && let Some(component) =
-                    component_from_bytes(&path, bytes, ComponentOrigin::Builtin)
+            if matches_component_path(path, &requested)
+                && let Some(component) = component_from_bytes(path, bytes, ComponentOrigin::Builtin)
             {
                 return Some(component);
             }
@@ -186,6 +185,22 @@ impl ComponentLibrary {
                 continue;
             };
             let root = effective_component_directory(directory);
+            if requested.contains('/') {
+                let direct = root.join(&requested);
+                if direct.is_file()
+                    && is_component_file(&direct)
+                    && let Ok(bytes) = fs::read(&direct)
+                {
+                    let virtual_path = direct.to_string_lossy().into_owned();
+                    if let Some(component) = component_from_bytes(
+                        &virtual_path,
+                        &bytes,
+                        ComponentOrigin::Directory(root.clone()),
+                    ) {
+                        return Some(component);
+                    }
+                }
+            }
             let mut candidates = Vec::new();
             collect_directory(&root, &root, &mut candidates);
             candidates.sort_by(|left, right| left.0.cmp(&right.0));
@@ -214,8 +229,8 @@ impl ComponentLibrary {
         for source in &self.sources {
             match source {
                 ComponentSource::Builtin => {
-                    components.extend(builtin_files().into_iter().filter_map(|(path, bytes)| {
-                        component_from_bytes(&path, bytes, ComponentOrigin::Builtin)
+                    components.extend(builtin_files().iter().filter_map(|(path, bytes)| {
+                        component_from_bytes(path, bytes, ComponentOrigin::Builtin)
                     }));
                 }
                 ComponentSource::Directory(directory) => {
@@ -684,11 +699,15 @@ fn primitive_component(path: &str) -> Option<Component> {
     component_from_bytes(path, text.as_bytes(), ComponentOrigin::Builtin)
 }
 
-fn builtin_files() -> Vec<(String, &'static [u8])> {
-    let mut files = Vec::new();
-    collect_embedded(&COMPONENTS, "", &mut files);
-    files.sort_by(|left, right| left.0.cmp(&right.0));
-    files
+fn builtin_files() -> &'static [(String, &'static [u8])] {
+    static FILES: std::sync::LazyLock<Vec<(String, &'static [u8])>> =
+        std::sync::LazyLock::new(|| {
+            let mut files = Vec::new();
+            collect_embedded(&COMPONENTS, "", &mut files);
+            files.sort_by(|left, right| left.0.cmp(&right.0));
+            files
+        });
+    &FILES
 }
 
 fn collect_embedded(

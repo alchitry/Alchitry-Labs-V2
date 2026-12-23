@@ -22,7 +22,11 @@ fn main() {
     let _telemetry_guard = alchitry_analytics::init(telemetry_config);
 
     windows::warm_component_catalog();
-    workspace::run();
+    std::thread::Builder::new()
+        .name("alchitry-primitive-sv-warm".to_owned())
+        .spawn(alchitry_project::warm_primitive_sv_cache)
+        .ok();
+    workspace::run(saved_settings);
 }
 
 #[cfg(test)]
