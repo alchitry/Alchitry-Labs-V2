@@ -69,18 +69,29 @@ pub(super) fn map_offset_across_format(old: &str, new: &str, offset: usize) -> u
         .map_or(new.len(), |(start, _)| start)
 }
 
+pub(super) fn map_offset_across_edit(
+    changed: &std::ops::Range<usize>,
+    replacement_len: usize,
+    new: &str,
+    offset: usize,
+) -> usize {
+    let mapped = if offset <= changed.start {
+        offset
+    } else if offset >= changed.end {
+        offset
+            .saturating_sub(changed.end - changed.start)
+            .saturating_add(replacement_len)
+    } else {
+        changed.start + (offset - changed.start).min(replacement_len)
+    };
+    floor_char_boundary(new, mapped.min(new.len()))
+}
+
 fn map_offset_through_minimal_edit(old: &str, new: &str, offset: usize) -> usize {
     let Some((changed, replacement)) = minimal_text_edit(old, new) else {
         return offset.min(new.len());
     };
-    let mapped = if offset <= changed.start {
-        offset
-    } else if offset >= changed.end {
-        offset - (changed.end - changed.start) + replacement.len()
-    } else {
-        changed.start + (offset - changed.start).min(replacement.len())
-    };
-    floor_char_boundary(new, mapped.min(new.len()))
+    map_offset_across_edit(&changed, replacement.len(), new, offset)
 }
 
 fn floor_char_boundary(text: &str, mut offset: usize) -> usize {

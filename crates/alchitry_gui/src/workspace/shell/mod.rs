@@ -29,6 +29,7 @@ use crate::{
     },
     services::{
         document::DocumentStore,
+        file_watcher::DiskFingerprint,
         jobs::{JobControl, LoadTarget},
         settings::{LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode},
     },
@@ -119,6 +120,8 @@ pub(crate) struct WorkspaceShell {
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) project_open_id: u64,
     pub(super) autosave_task: Option<Task<()>>,
+    pub(super) project_file_fingerprint: Option<DiskFingerprint>,
+    pub(super) project_file_deleted_warned: bool,
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
     pub(crate) displayed_fps: FrameRateSample,
@@ -368,6 +371,8 @@ impl WorkspaceShell {
             project_revision: 0,
             project_open_id: 0,
             autosave_task: None,
+            project_file_fingerprint: None,
+            project_file_deleted_warned: false,
             _activation_subscription: activation_subscription,
             frame_rate,
             displayed_fps,
@@ -414,10 +419,12 @@ impl WorkspaceShell {
             let window_handle = window.window_handle();
             cx.spawn(async move |_, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1500))
+                        .await;
                     let updated = window_handle.update(cx, |_, window, cx| {
                         weak_shell.update(cx, |shell, cx| {
-                            shell.check_external_changes(window, cx);
+                            shell.check_external_file_changes(window, cx);
                         })
                     });
                     if updated.is_err() {

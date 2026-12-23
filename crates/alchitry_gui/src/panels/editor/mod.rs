@@ -39,7 +39,7 @@ use crate::{
         matching_bracket_pair, show_document_handler,
     },
     panels::simulation::extract_python_test_functions,
-    services::{jobs::SimulationJobConfig, settings::ScrollbarStyle},
+    services::{document::ExternalFileState, jobs::SimulationJobConfig, settings::ScrollbarStyle},
     ui::{
         EditorChrome, EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
@@ -57,7 +57,9 @@ use crate::{
 
 use diagnostics::{DiagnosticLineProvider, severity_band_color, severity_rank};
 pub(crate) use formatting::minimal_text_edit;
-use formatting::{editor_language, map_offset_across_format, word_at_offset};
+use formatting::{
+    editor_language, map_offset_across_edit, map_offset_across_format, word_at_offset,
+};
 use hover::{PanelHoverProvider, SymbolHover};
 pub(crate) use style::{code_editor_style, code_gutter_style};
 
@@ -423,10 +425,40 @@ impl EditorTabPanel {
             return;
         };
         self.editor.update(cx, |state, cx| {
+            let old_cursor = state.cursor();
+            let old_selection = state.selected_range();
+            let selection_reversed =
+                old_selection.start != old_selection.end && old_cursor == old_selection.start;
+            let old_scroll_y = state.scroll_y_f64();
+            let old_line = current[..old_cursor.min(current.len())]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
+            let line_height = f64::from(f32::from(
+                state.line_height().unwrap_or_else(|| window.line_height()),
+            ));
+
             let rope = state.text();
             let range_utf16 =
                 rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end);
             state.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
+
+            let mapped_cursor =
+                map_offset_across_edit(&range, replacement.len(), &updated_text, old_cursor);
+            let mapped_start = map_offset_across_edit(
+                &range,
+                replacement.len(),
+                &updated_text,
+                old_selection.start,
+            );
+            let mapped_end =
+                map_offset_across_edit(&range, replacement.len(), &updated_text, old_selection.end);
+            let mapped_range = mapped_start.min(mapped_end)..mapped_start.max(mapped_end);
+            state.set_selected_range_with_direction(mapped_range, selection_reversed, cx);
+            let new_line = state.text().offset_to_position(mapped_cursor).line as f64;
+            let next_scroll_y =
+                (old_scroll_y - (new_line - old_line as f64) * line_height).min(0.0);
+            state.set_scroll_y_f64(next_scroll_y, cx);
         });
     }
 
@@ -957,6 +989,7 @@ impl Render for EditorTabPanel {
                     .child(minimap),
             );
         }
+        let external_banner = self.render_external_change_banner(cx);
         let testbench_bar = self.render_testbench_bar(cx);
         div()
             .id(("smooth-scroll-editor", entity_id))
@@ -975,6 +1008,7 @@ impl Render for EditorTabPanel {
                 this.search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
             }))
+            .children(external_banner)
             .children(testbench_bar)
             .child(self.search_bar.clone())
             .child(editor_row)
@@ -983,6 +1017,97 @@ impl Render for EditorTabPanel {
 }
 
 impl EditorTabPanel {
+    fn render_external_change_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let file_name = {
+            let docs = self.shared.documents.borrow();
+            let doc = docs.get(self.file)?;
+            if doc.external_state != ExternalFileState::DeletedOnDisk {
+                return None;
+            }
+            doc.path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| doc.path.display().to_string())
+        };
+
+        let theme = cx.theme().clone();
+        let file = self.file;
+        let panel_entity_id = cx.entity_id();
+        let secondary_variant = ButtonCustomVariant::new(cx)
+            .color(theme.muted.alpha(0.55))
+            .foreground(theme.foreground)
+            .hover(theme.muted)
+            .hover_foreground(theme.foreground)
+            .active(theme.border);
+
+        let shell_keep = self.shell.clone();
+        let shell_close = self.shell.clone();
+        let keep_btn = Button::new(SharedString::from(format!(
+            "editor-banner-keep-deleted-{}",
+            file.0
+        )))
+        .primary()
+        .small()
+        .label("Keep in Editor")
+        .on_click(move |_, window, cx| {
+            let shell = shell_keep.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.keep_deleted_file_in_editor(file, cx);
+                });
+            });
+        });
+        let close_btn = Button::new(SharedString::from(format!(
+            "editor-banner-close-tab-{}",
+            file.0
+        )))
+        .custom(secondary_variant)
+        .small()
+        .label("Close Tab")
+        .on_click(move |_, window, cx| {
+            let shell = shell_close.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.close_editor_panel(panel_entity_id, window, cx);
+                });
+            });
+        });
+        let accent = theme.danger;
+        let message = format!("{file_name} was deleted on disk.");
+
+        Some(
+            div()
+                .id(format!("editor-external-banner-{}", file.0))
+                .test_support()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .border_b_1()
+                .border_color(accent.alpha(0.35))
+                .bg(accent.alpha(0.12))
+                .font_family(theme.font_family.clone())
+                .text_sm()
+                .text_color(theme.foreground)
+                .child(
+                    div()
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded_full()
+                        .flex_none()
+                        .bg(accent),
+                )
+                .child(div().flex_1().min_w_0().child(message))
+                .child(keep_btn)
+                .child(close_btn)
+                .into_any_element(),
+        )
+    }
+
     fn render_testbench_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (path, language, text) = {
             let docs = self.shared.documents.borrow();

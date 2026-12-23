@@ -799,7 +799,7 @@ impl WorkspaceShell {
         focus_path: Option<PathBuf>,
         renamed: Option<(PathBuf, PathBuf)>,
         removed: Option<PathBuf>,
-    ) {
+    ) -> bool {
         self.prune_closed_editor_panels(cx);
         let remap_path = |path: PathBuf| -> Option<PathBuf> {
             if removed
@@ -818,7 +818,7 @@ impl WorkspaceShell {
         let (project_path, overlays, open_paths, active_path) = {
             let session = self.shared.session.borrow();
             let Some(session) = session.as_ref() else {
-                return;
+                return false;
             };
             let overlays = self
                 .shared
@@ -869,7 +869,7 @@ impl WorkspaceShell {
             Ok(session) => session,
             Err(error) => {
                 *self.shared.status.borrow_mut() = format!("Could not refresh project: {error}");
-                return;
+                return false;
             }
         };
         self.set_session_with_initial(session, false, window, cx);
@@ -901,6 +901,7 @@ impl WorkspaceShell {
             }
         }
         self.notify_panels(cx);
+        true
     }
 }
 

@@ -880,9 +880,7 @@ impl WorkspaceShell {
             return Some(existing);
         }
 
-        if self.shared.documents.borrow().has_external_change(file) {
-            self.resolve_external_changes(&[file], true, window, cx);
-        }
+        self.sync_external_state_on_open(file, window, cx);
 
         let target_group = self.find_editor_target_group(window, cx);
         let panel = self.create_editor_panel(file, window, cx)?;

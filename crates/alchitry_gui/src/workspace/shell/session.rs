@@ -164,6 +164,11 @@ impl WorkspaceShell {
         let _ = (async_build_lookup, project_revision);
         *self.shared.simulation.borrow_mut() = SimulationModel::default();
         let project_path = session.info.path.clone();
+        self.project_file_fingerprint =
+            crate::services::file_watcher::DiskFingerprint::from_path(&project_path)
+                .ok()
+                .map(|(_, fingerprint)| fingerprint);
+        self.project_file_deleted_warned = false;
         *self.shared.session.borrow_mut() = Some(session);
         self.close_all_board_simulations(window, cx);
         self.reset_editor_tabs(window, cx);
