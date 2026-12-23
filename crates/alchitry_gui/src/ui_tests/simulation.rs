@@ -1063,3 +1063,596 @@ fn testbench_and_simulation_toolbars_share_padding_and_height(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+const FSM_DEMO_LUCID: &str = r#"module fsm_demo (
+    input clk,
+    input rst,
+    output out_byte[8]
+) {
+    enum States { IDLE, START_BIT, TX_BYTE, DONE }
+
+    .clk(clk) {
+        .rst(rst) {
+            dff state[$width(States)](#INIT(States.IDLE))
+        }
+    }
+
+    always {
+        out_byte = 8h00
+        case (state.q) {
+            States.IDLE: state.d = States.START_BIT
+            States.START_BIT: state.d = States.TX_BYTE
+            States.TX_BYTE: state.d = States.DONE
+            default: state.d = States.IDLE
+        }
+    }
+}
+"#;
+
+fn write_fsm_vcd(dir: &TestDirectory, name: &str) -> PathBuf {
+    let path = dir.0.join(name);
+    fs::write(
+        &path,
+        r#"$timescale 1ns $end
+$scope module TOP $end
+$scope module fsm_demo $end
+$var wire 1 ! clk $end
+$var wire 1 " rst $end
+$var wire 8 # out_byte $end
+$var wire 2 $ D_state_q $end
+$var wire 2 % D_state_d $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+1"
+b00000000 #
+b00 $
+b01 %
+#5
+1!
+#10
+0!
+0"
+b00011010 #
+b01 $
+b10 %
+#15
+1!
+#20
+0!
+b01000010 #
+b10 $
+b11 %
+#25
+1!
+#30
+0!
+b00011010 #
+b11 $
+b00 %
+#35
+1!
+#40
+0!
+b00000000 #
+b00 $
+b01 %
+"#,
+    )
+    .unwrap();
+    path
+}
+
+fn fsm_demo_ports() -> Vec<PortShape> {
+    vec![
+        PortShape {
+            lucid_name: "clk".to_owned(),
+            sv_name: "clk".to_owned(),
+            direction: "input".to_owned(),
+            signed: false,
+            bits: 1,
+            layout: Layout::Bits,
+        },
+        PortShape {
+            lucid_name: "rst".to_owned(),
+            sv_name: "rst".to_owned(),
+            direction: "input".to_owned(),
+            signed: false,
+            bits: 1,
+            layout: Layout::Bits,
+        },
+        PortShape {
+            lucid_name: "out_byte".to_owned(),
+            sv_name: "out_byte".to_owned(),
+            direction: "output".to_owned(),
+            signed: false,
+            bits: 8,
+            layout: Layout::Bits,
+        },
+    ]
+}
+
+fn stream_fsm_simulation_run(
+    cx: &mut TestAppContext,
+) -> (
+    TestDirectory,
+    TestDirectory,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    WindowHandle<Root>,
+    Entity<WorkspaceShell>,
+) {
+    let (directory, project_path) = project();
+    let fsm_source = create_project_file(
+        &project_path,
+        "source/fsm_demo.luc",
+        NewFileKind::Lucid,
+        FSM_DEMO_LUCID,
+    )
+    .unwrap();
+    let wave_dir = TestDirectory::new();
+    let vcd = write_fsm_vcd(&wave_dir, "fsm_demo.vcd");
+    let state_offset = FSM_DEMO_LUCID.find("state[").unwrap() as u32;
+    let name_map_path = wave_dir.0.join("name_map.json");
+    let name_map = serde_json::json!({
+        "modules": [{
+            "lucid_module": "fsm_demo",
+            "lucid_file": fsm_source.display().to_string(),
+            "sv_module": "fsm_demo",
+            "sv_file": "fsm_demo.sv",
+            "signals": [
+                {
+                    "lucid_name": "state.q",
+                    "sv_name": "D_state_q",
+                    "kind": "DffQ",
+                    "start": state_offset,
+                    "end": state_offset + 5
+                },
+                {
+                    "lucid_name": "state.d",
+                    "sv_name": "D_state_d",
+                    "kind": "DffD",
+                    "start": state_offset,
+                    "end": state_offset + 5
+                }
+            ]
+        }]
+    });
+    fs::write(&name_map_path, serde_json::to_string(&name_map).unwrap()).unwrap();
+
+    let py_file = project_path.parent().unwrap().join("testbench/test_fsm.py");
+
+    let (window_handle, shell) = workspace(cx);
+    let (sender, job) = JobHandle::for_test();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            shell
+                .shared
+                .simulation
+                .borrow_mut()
+                .begin_run(SimulationJobConfig::all());
+            shell.open_simulation_panel(window, cx);
+            shell.active_job_is_simulation = true;
+            shell.launch_job(job, "Running simulations", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    sender
+        .send_blocking(JobEvent::TestReport(TestReport {
+            file: py_file.clone(),
+            name: "fsm_transitions".to_owned(),
+            kind: TestKind::Python,
+            status: TestStatus::Passed,
+            message: None,
+            traceback: None,
+            location: None,
+            sim_time_ps: 40_000,
+            wall_ms: 8,
+            waveform: Some(vcd.clone()),
+            output: "     0.00ns INFO     fsm_transitions passed\n".to_owned(),
+            target_module: Some("fsm_demo".to_owned()),
+            ports: fsm_demo_ports(),
+            name_map: Some(name_map_path),
+        }))
+        .unwrap();
+    sender
+        .send_blocking(JobEvent::Finished {
+            message: "1 passed".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    (
+        directory,
+        wave_dir,
+        project_path,
+        fsm_source,
+        vcd,
+        window_handle,
+        shell,
+    )
+}
+
+#[gpui_kit::test]
+fn waveform_decodes_lucid_fsm_state_names_and_supports_raw_radix_override(cx: &mut TestAppContext) {
+    let (_directory, _wave_dir, _project_path, _fsm_source, _vcd, window_handle, shell) =
+        stream_fsm_simulation_run(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sim-scope-internal", cx);
+        window.render_frame(cx);
+
+        let sim = shell.read(cx).shared.simulation.borrow();
+        let wave = sim.selected_waveform().expect("loaded waveform").clone();
+        let state_sig = crate::panels::simulation::find_signal_by_id(&wave, "internal/state.q")
+            .expect("expected internal/state.q signal")
+            .clone();
+        assert_eq!(
+            sim.viewport.effective_radix(&state_sig),
+            alchitry_waveform::ValueRadix::Enum
+        );
+        let at = |ps: u64| {
+            let val = state_sig.value_at(ps).unwrap();
+            sim.viewport.format_signal_value(
+                &state_sig,
+                val,
+                sim.viewport.effective_radix(&state_sig),
+            )
+        };
+        assert_eq!(at(0), "IDLE");
+        assert_eq!(at(10_000), "START_BIT");
+        assert_eq!(at(20_000), "TX_BYTE");
+        assert_eq!(at(30_000), "DONE");
+        assert_eq!(at(40_000), "IDLE");
+        drop(sim);
+
+        // Move cursor to 20 ns and confirm decoded state name renders in the signal list value cell.
+        shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .jump_to_time(20_000);
+        window.render_frame(cx);
+
+        // Overriding radix to Hex displays raw hex (`0x2`), while Auto returns `TX_BYTE`.
+        {
+            let mut sim = shell.read(cx).shared.simulation.borrow_mut();
+            sim.viewport.radix_overrides.insert(
+                "internal/state.q".to_owned(),
+                alchitry_waveform::ValueRadix::Hex,
+            );
+            let radix = sim.viewport.effective_radix(&state_sig);
+            assert_eq!(radix, alchitry_waveform::ValueRadix::Hex);
+            let val = state_sig.value_at(20_000).unwrap();
+            assert_eq!(
+                sim.viewport.format_signal_value(&state_sig, val, radix),
+                "0x2"
+            );
+
+            sim.viewport.radix_overrides.remove("internal/state.q");
+            let auto_radix = sim.viewport.effective_radix(&state_sig);
+            assert_eq!(auto_radix, alchitry_waveform::ValueRadix::Enum);
+            assert_eq!(
+                sim.viewport
+                    .format_signal_value(&state_sig, val, auto_radix),
+                "TX_BYTE"
+            );
+        }
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn waveform_pinning_reordering_and_layout_persistence_survive_reload(cx: &mut TestAppContext) {
+    let (_directory, _wave_dir, project_path, _fsm_source, vcd, window_handle, shell) =
+        stream_fsm_simulation_run(cx);
+    let project_root = project_path.parent().unwrap().to_path_buf();
+    let py_file = project_root.join("testbench/test_fsm.py");
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = shell.read(cx).simulation_panels[0].clone();
+
+        // Pin an internal signal and a port signal, reorder them, and set radix/filter prefs.
+        panel.update(cx, |panel, cx| {
+            panel.toggle_pin_signal("internal/state.q", cx);
+            panel.toggle_pin_signal("ports/out_byte", cx);
+            panel.move_pinned_signal_up(1, cx);
+        });
+        {
+            let mut sim = shell.read(cx).shared.simulation.borrow_mut();
+            sim.viewport.radix_overrides.insert(
+                "ports/out_byte".to_owned(),
+                alchitry_waveform::ValueRadix::Binary,
+            );
+            sim.viewport.hide_static = true;
+            sim.persist_selected_layout(Some(&project_root));
+        }
+        window.render_frame(cx);
+
+        // Even under Ports scope, Pinned group appears at top with both pinned signals in reordered order.
+        let sim = shell.read(cx).shared.simulation.borrow();
+        let wave = sim.selected_waveform().unwrap();
+        let rows = crate::panels::simulation::flatten_visible_rows(wave, &sim.viewport);
+        assert!(matches!(
+            &rows[0],
+            crate::panels::simulation::VisibleRow::GroupHeader { id, label, signal_count: 2, .. }
+            if id == "pinned" && label == "Pinned"
+        ));
+        assert!(matches!(
+            &rows[1],
+            crate::panels::simulation::VisibleRow::Signal { signal, pinned_index: Some(0), .. }
+            if signal.id == "ports/out_byte"
+        ));
+        assert!(matches!(
+            &rows[2],
+            crate::panels::simulation::VisibleRow::Signal { signal, pinned_index: Some(1), .. }
+            if signal.id == "internal/state.q"
+        ));
+        drop(sim);
+
+        // Verify .alchitry/waveform_layouts.json was persisted on disk.
+        let layouts_file = crate::panels::simulation::state::waveform_layouts_path(&project_root);
+        assert!(
+            layouts_file.is_file(),
+            "expected layout file at {}",
+            layouts_file.display()
+        );
+
+        // Simulate a completely fresh SimulationModel (as if reopening project & re-running testbench).
+        *shell.read(cx).shared.simulation.borrow_mut() =
+            crate::panels::simulation::SimulationModel::default();
+        {
+            let mut sim = shell.read(cx).shared.simulation.borrow_mut();
+            sim.begin_run(SimulationJobConfig::all());
+            sim.push_report(TestReport {
+                file: py_file,
+                name: "fsm_transitions".to_owned(),
+                kind: TestKind::Python,
+                status: TestStatus::Passed,
+                message: None,
+                traceback: None,
+                location: None,
+                sim_time_ps: 40_000,
+                wall_ms: 8,
+                waveform: Some(vcd),
+                output: String::new(),
+                target_module: Some("fsm_demo".to_owned()),
+                ports: fsm_demo_ports(),
+                name_map: None,
+            });
+        }
+        panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
+        window.render_frame(cx);
+
+        // Verify pinned order, radix override, and hide_static were restored from disk!
+        let sim = shell.read(cx).shared.simulation.borrow();
+        assert_eq!(
+            sim.viewport.pinned_signals,
+            vec!["ports/out_byte".to_owned(), "internal/state.q".to_owned()]
+        );
+        assert_eq!(
+            sim.viewport.radix_overrides.get("ports/out_byte"),
+            Some(&alchitry_waveform::ValueRadix::Binary)
+        );
+        assert!(sim.viewport.hide_static);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &mut TestAppContext) {
+    let (_directory, _wave_dir, _project_path, _fsm_source, _vcd, window_handle, shell) =
+        stream_fsm_simulation_run(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sim-value-search-bar").is_some());
+        assert!(window.try_find("sim-value-search-prev").is_some());
+        assert!(window.try_find("sim-value-search-next").is_some());
+
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        let search_input = panel.read(cx).value_search_input.clone();
+
+        // Select FSM state signal and search by state name "TX_BYTE" -> 20 ns.
+        shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .selected_signal_id = Some("internal/state.q".to_owned());
+        search_input.update(cx, |input, cx| {
+            input.set_value("TX_BYTE", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("sim-value-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(20_000)
+        );
+
+        // Search "IDLE" (occurs at 0 and 40_000): Next -> 40_000, Prev -> 0.
+        search_input.update(cx, |input, cx| {
+            input.set_value("IDLE", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("sim-value-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(40_000)
+        );
+        window.click("sim-value-search-prev", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(0)
+        );
+
+        // Select out_byte bus and search hex "0x1A" (occurs at 10_000 and 30_000).
+        shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .selected_signal_id = Some("ports/out_byte".to_owned());
+        search_input.update(cx, |input, cx| {
+            input.set_value("0x1A", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("sim-value-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(10_000)
+        );
+        window.click("sim-value-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(30_000)
+        );
+        window.click("sim-value-search-prev", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(10_000)
+        );
+
+        // Binary search "0b01000010" (0x42 at 20_000).
+        search_input.update(cx, |input, cx| {
+            input.set_value("0b01000010", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("sim-value-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(20_000)
+        );
+
+        // Unmatched value shows status indicator and leaves cursor unchanged.
+        search_input.update(cx, |input, cx| {
+            input.set_value("NONEXISTENT", window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("sim-value-search-status").is_some());
+        window.click("sim-value-search-next", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(20_000)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn waveform_jump_to_source_opens_lucid_declaration_in_editor(cx: &mut TestAppContext) {
+    let (_directory, _wave_dir, _project_path, fsm_source, _vcd, window_handle, shell) =
+        stream_fsm_simulation_run(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        let wave = shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow()
+            .selected_waveform()
+            .unwrap()
+            .clone();
+        let state_sig = crate::panels::simulation::find_signal_by_id(&wave, "internal/state.q")
+            .unwrap()
+            .clone();
+        let jumped = panel.update(cx, |panel, cx| {
+            panel.jump_to_signal_source(&state_sig, window, cx)
+        });
+        assert!(
+            jumped,
+            "expected Jump to Source to resolve internal/state.q"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let expected_offset = FSM_DEMO_LUCID.find("state[").unwrap();
+        let opened_panel = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| {
+                let file_id = entry.panel.read(cx).file;
+                shell
+                    .read(cx)
+                    .shared
+                    .documents
+                    .borrow()
+                    .get(file_id)
+                    .is_some_and(|doc| doc.path == fsm_source)
+            })
+            .expect("expected fsm_demo.luc to be opened in an editor tab");
+        let cursor = opened_panel.panel.read(cx).editor.read(cx).selected_range();
+        assert_eq!(cursor, expected_offset..expected_offset);
+
+        // Also test Jump to Source for port `out_byte`.
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        let wave = shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow()
+            .selected_waveform()
+            .unwrap()
+            .clone();
+        let port_sig = crate::panels::simulation::find_signal_by_id(&wave, "ports/out_byte")
+            .unwrap()
+            .clone();
+        assert!(panel.update(cx, |panel, cx| {
+            panel.jump_to_signal_source(&port_sig, window, cx)
+        }));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let expected_port_offset = FSM_DEMO_LUCID.find("out_byte[8]").unwrap();
+        let opened_panel = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| {
+                let file_id = entry.panel.read(cx).file;
+                shell
+                    .read(cx)
+                    .shared
+                    .documents
+                    .borrow()
+                    .get(file_id)
+                    .is_some_and(|doc| doc.path == fsm_source)
+            })
+            .expect("expected fsm_demo.luc editor tab");
+        let cursor = opened_panel.panel.read(cx).editor.read(cx).selected_range();
+        assert_eq!(cursor, expected_port_offset..expected_port_offset);
+    })
+    .unwrap();
+}

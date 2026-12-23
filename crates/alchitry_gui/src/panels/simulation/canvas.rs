@@ -1,8 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use alchitry_waveform::{
-    BitState, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix, WaveSignal,
-    format_time_ps,
+    BitState, EnumStateTable, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix,
+    WaveSignal, format_time_ps,
 };
 use gpui_kit::{component::ActiveTheme, *};
 
@@ -210,7 +210,13 @@ impl Element for WaveformCanvas {
                     .take(last_visible)
                     .skip(first_visible)
                 {
-                    let VisibleRow::Signal { signal, radix, .. } = row else {
+                    let VisibleRow::Signal {
+                        signal,
+                        radix,
+                        enum_table,
+                        ..
+                    } = row
+                    else {
                         continue;
                     };
                     let row_y = f32::from(body_bounds.origin.y) + row_idx as f32 * ROW_HEIGHT_PX
@@ -229,6 +235,7 @@ impl Element for WaveformCanvas {
                         row_bounds,
                         signal,
                         *radix,
+                        enum_table.as_deref(),
                         &viewport,
                         stroke_color,
                         &mono_font,
@@ -582,6 +589,7 @@ fn paint_signal_row(
     row_bounds: Bounds<Pixels>,
     signal: &WaveSignal,
     radix: ValueRadix,
+    enum_table: Option<&EnumStateTable>,
     viewport: &WaveformViewport,
     color: Hsla,
     mono_font: &Font,
@@ -615,7 +623,8 @@ fn paint_signal_row(
     }
     let slice = &signal.transitions[start_idx..end_idx.max(start_idx + 1)];
 
-    if signal.bits <= 1 {
+    let render_as_enum_bus = radix == ValueRadix::Enum && enum_table.is_some();
+    if signal.bits <= 1 && !render_as_enum_bus {
         paint_single_bit_trace(
             row_bounds,
             slice,
@@ -629,7 +638,8 @@ fn paint_signal_row(
         paint_analog_trace(row_bounds, signal, slice, viewport, color, theme, window);
     } else {
         paint_bus_trace(
-            row_bounds, signal, slice, radix, viewport, color, mono_font, theme, window, cx,
+            row_bounds, signal, slice, radix, enum_table, viewport, color, mono_font, theme,
+            window, cx,
         );
     }
     let _ = width_px;
@@ -792,6 +802,7 @@ fn paint_bus_trace(
     signal: &WaveSignal,
     slice: &[Transition],
     radix: ValueRadix,
+    enum_table: Option<&EnumStateTable>,
     viewport: &WaveformViewport,
     color: Hsla,
     mono_font: &Font,
@@ -861,6 +872,8 @@ fn paint_bus_trace(
         }
 
         let has_x = value.has_x();
+        let is_decoded_enum = radix == ValueRadix::Enum
+            && enum_table.is_some_and(|table| table.decode_value(value).is_some());
         let seg_color = if has_x { theme.danger } else { color };
         let slope = 4.0_f32.min(seg_w * 0.35);
         let left_x = origin_x + x0;
@@ -876,7 +889,14 @@ fn paint_bus_trace(
         fill_path.line_to(point(px(left_x + slope), px(y_bot)));
         fill_path.close();
         if let Ok(path) = fill_path.build() {
-            window.paint_path(path, seg_color.alpha(if has_x { 0.22 } else { 0.10 }));
+            let fill_alpha = if has_x {
+                0.22
+            } else if is_decoded_enum {
+                0.16
+            } else {
+                0.10
+            };
+            window.paint_path(path, seg_color.alpha(fill_alpha));
         }
 
         // Crisp hexagonal outline
@@ -895,7 +915,7 @@ fn paint_bus_trace(
         // Value label inside capsule when there's comfortable breathing room
         let inner_w = seg_w - slope * 2.0 - 6.0;
         if inner_w >= 18.0 {
-            let raw_text = value.format(radix, signal.signed);
+            let raw_text = value.format_with_enum(radix, signal.signed, enum_table);
             let label = elide_monospace(&raw_text, inner_w, 6.8);
             if !label.is_empty() {
                 let text_color = if has_x {

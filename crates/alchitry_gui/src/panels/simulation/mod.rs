@@ -1,3 +1,4 @@
+pub(crate) mod analysis;
 mod canvas;
 pub(crate) mod state;
 
@@ -15,8 +16,8 @@ use std::{
 
 use alchitry_sim::{NameMap, Simulator, TestKind, TestStatus};
 use alchitry_waveform::{
-    LoadedWaveform, ScopeStyle, SignalRole, ValueRadix, WaveformLoadOptions, format_time_ps,
-    load_waveform,
+    LoadedWaveform, ScopeStyle, SignalRole, ValueRadix, WaveSignal, WaveformLoadOptions,
+    format_time_ps, load_waveform, parse_value_query,
 };
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
@@ -31,6 +32,7 @@ use gpui_kit::{
         menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         scroll::ScrollableElement,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
@@ -39,16 +41,20 @@ use gpui_kit::{
 use crate::{
     services::jobs::SimulationJobConfig,
     ui::{
-        PanelToolbar, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
+        BoundsObserver, DragSessionListener, PanelToolbar, ReorderBoundsRegistry,
+        SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
+        drag_reorder::{DRAG_ALPHA, pick_drop_slot},
         fading_tab_close_button, sash_handle_appearance, tab_close_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
+use analysis::{ProjectWaveformIndex, SignalSourceLocation};
 use canvas::{CanvasInteractionState, ROW_HEIGHT_PX, RULER_HEIGHT_PX, WaveformCanvas};
 pub(crate) use state::{
     ConsoleFilter, ConsoleSeverity, SignalScopeFilter, SimulationModel, SimulationRunState,
-    VisibleRow, WaveformLoadState, extract_python_test_functions, flatten_visible_rows,
+    VisibleRow, WaveformLoadState, extract_python_test_functions, find_signal_by_id,
+    flatten_visible_rows,
 };
 
 pub(crate) const SIMULATION_PANEL_CONTEXT: &str = "SimulationPanel";
@@ -61,6 +67,8 @@ actions!(
         SimFitWaveform,
         SimPrevEdge,
         SimNextEdge,
+        SimValueSearchPrev,
+        SimValueSearchNext,
         SimToggleConsoleLineWrap,
         SimJumpConsoleTimestamp,
         SimOpenConsoleLocation
@@ -68,6 +76,15 @@ actions!(
 );
 
 type ConsoleLineMeta = (Option<u64>, Option<(PathBuf, u32)>);
+
+#[derive(Clone, Debug)]
+struct PinnedDragState {
+    from_index: usize,
+    signal_name: String,
+    current_y: f32,
+    grab_offset_y: f32,
+    active_slot: Option<usize>,
+}
 
 pub(crate) struct SimulationPanel {
     focus_handle: FocusHandle,
@@ -79,6 +96,10 @@ pub(crate) struct SimulationPanel {
     horizontal_resizable: Entity<ResizableState>,
     filter_input: Entity<InputState>,
     _filter_subscription: Subscription,
+    pub(crate) value_search_input: Entity<InputState>,
+    _value_search_subscription: Subscription,
+    pin_drag: Option<PinnedDragState>,
+    pin_bounds: ReorderBoundsRegistry<usize>,
     canvas_interaction: Rc<RefCell<CanvasInteractionState>>,
     signal_scroll_y: f32,
     pub(crate) console_editor: Entity<EditorState>,
@@ -224,6 +245,27 @@ impl SimulationPanel {
                 }
             },
         );
+        let value_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find value…"));
+        let value_search_subscription = cx.subscribe_in(
+            &value_search_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    this.shared
+                        .simulation
+                        .borrow_mut()
+                        .viewport
+                        .value_search_query = text;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.jump_value_match(!*shift, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
         let initial_wrap = shared.simulation.borrow().console_line_wrap;
         let console_editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -252,6 +294,10 @@ impl SimulationPanel {
             horizontal_resizable: cx.new(|_| ResizableState::default()),
             filter_input,
             _filter_subscription: filter_subscription,
+            value_search_input,
+            _value_search_subscription: value_search_subscription,
+            pin_drag: None,
+            pin_bounds: ReorderBoundsRegistry::default(),
             canvas_interaction: Rc::new(RefCell::new(CanvasInteractionState::default())),
             signal_scroll_y: 0.0,
             console_editor,
@@ -268,8 +314,52 @@ impl SimulationPanel {
             console_collapsed: false,
             loading_keys: Rc::new(RefCell::new(Vec::new())),
         };
+        panel.ensure_waveform_index_fresh();
         panel.ensure_selected_waveform_loading(cx);
         panel
+    }
+
+    fn project_root(&self) -> Option<PathBuf> {
+        self.shared
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|session| session.info.path.parent().map(Path::to_path_buf))
+    }
+
+    fn ensure_waveform_index_fresh(&self) {
+        let docs = self.shared.documents.borrow();
+        let mut count = 0usize;
+        let mut sig_hash = 0u64;
+        for doc in docs.iter() {
+            count += 1;
+            sig_hash = sig_hash
+                .wrapping_mul(1_099_511_628_211)
+                .wrapping_add(u64::from(doc.id.0))
+                .wrapping_add(doc.revision.wrapping_mul(31))
+                .wrapping_add(doc.text.len() as u64);
+        }
+        let signature = (count, sig_hash);
+        let mut sim = self.shared.simulation.borrow_mut();
+        if sim.waveform_index_sig != Some(signature) {
+            let built = Arc::new(ProjectWaveformIndex::from_document_store(&docs));
+            sim.viewport.waveform_index = built;
+            sim.waveform_index_sig = Some(signature);
+        }
+        let target_module = sim
+            .selected_entry()
+            .and_then(|entry| entry.report.target_module.clone());
+        if sim.viewport.target_module != target_module {
+            sim.viewport.target_module = target_module;
+        }
+    }
+
+    fn persist_layout(&self) {
+        let project_root = self.project_root();
+        self.shared
+            .simulation
+            .borrow_mut()
+            .persist_selected_layout(project_root.as_deref());
     }
 
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {
@@ -279,27 +369,38 @@ impl SimulationPanel {
     }
 
     pub(crate) fn on_simulation_updated(&mut self, cx: &mut Context<Self>) {
+        self.ensure_waveform_index_fresh();
         self.ensure_selected_waveform_loading(cx);
         self.notify_tab_group(cx);
         cx.notify();
     }
 
     pub(crate) fn select_test(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.ensure_waveform_index_fresh();
+        let project_root = self.project_root();
         {
             let mut sim = self.shared.simulation.borrow_mut();
             if index >= sim.tests.len() {
                 return;
             }
             sim.selected_test = Some(index);
+            let entry = sim.tests[index].clone();
             let failure_ps = matches!(
-                sim.tests[index].report.status,
+                entry.report.status,
                 TestStatus::Failed | TestStatus::Errored
             )
-            .then_some(sim.tests[index].report.sim_time_ps);
-            if let WaveformLoadState::Loaded(wave) = sim.tests[index].waveform.clone() {
-                sim.viewport.sync_for_waveform(&wave, failure_ps);
+            .then_some(entry.report.sim_time_ps);
+            let saved = sim.saved_layout_for_entry(&entry, project_root.as_deref());
+            if let WaveformLoadState::Loaded(wave) = entry.waveform {
+                sim.viewport.sync_for_waveform_with_layout(
+                    &wave,
+                    failure_ps,
+                    entry.report.target_module,
+                    saved.as_ref(),
+                );
             }
         }
+        self.pin_drag = None;
         self.signal_scroll_y = 0.0;
         self.ensure_selected_waveform_loading(cx);
         cx.notify();
@@ -349,7 +450,7 @@ impl SimulationPanel {
                 TestKind::Python => ScopeStyle::Dut,
                 TestKind::SystemVerilog => ScopeStyle::Testbench,
             };
-            load_waveform(
+            let wave = load_waveform(
                 &wave_path,
                 &WaveformLoadOptions {
                     style,
@@ -358,8 +459,8 @@ impl SimulationPanel {
                     name_map: name_map.as_ref(),
                     sim_time_ps_hint: sim_time_ps,
                 },
-            )
-            .map(Arc::new)
+            )?;
+            Ok((Arc::new(wave), name_map.map(Arc::new)))
         };
 
         #[cfg(test)]
@@ -400,8 +501,10 @@ impl SimulationPanel {
         &mut self,
         run_id: u64,
         key: &str,
-        result: Result<Arc<LoadedWaveform>, String>,
+        result: Result<(Arc<LoadedWaveform>, Option<Arc<NameMap>>), String>,
     ) {
+        self.ensure_waveform_index_fresh();
+        let project_root = self.project_root();
         let mut sim = self.shared.simulation.borrow_mut();
         if sim.run_id != run_id {
             return;
@@ -414,10 +517,18 @@ impl SimulationPanel {
             )
             .then_some(sim.tests[pos].report.sim_time_ps);
             match result {
-                Ok(wave) => {
+                Ok((wave, name_map)) => {
                     sim.tests[pos].waveform = WaveformLoadState::Loaded(wave.clone());
+                    sim.tests[pos].name_map = name_map;
                     if is_selected {
-                        sim.viewport.sync_for_waveform(&wave, failure_ps);
+                        let entry = sim.tests[pos].clone();
+                        let saved = sim.saved_layout_for_entry(&entry, project_root.as_deref());
+                        sim.viewport.sync_for_waveform_with_layout(
+                            &wave,
+                            failure_ps,
+                            entry.report.target_module,
+                            saved.as_ref(),
+                        );
                     }
                 }
                 Err(error) => {
@@ -427,30 +538,188 @@ impl SimulationPanel {
         }
     }
 
+    pub(crate) fn toggle_pin_signal(&mut self, signal_id: &str, cx: &mut Context<Self>) {
+        self.shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .toggle_pin(signal_id);
+        self.persist_layout();
+        cx.notify();
+    }
+
+    pub(crate) fn move_pinned_signal_up(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .move_pinned_up(idx)
+        {
+            self.persist_layout();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn move_pinned_signal_down(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .move_pinned_down(idx)
+        {
+            self.persist_layout();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reorder_pinned_signal(
+        &mut self,
+        from_idx: usize,
+        slot: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .reorder_pinned_to_slot(from_idx, slot)
+        {
+            self.persist_layout();
+            cx.notify();
+        }
+    }
+
+    fn resolve_target_signal(
+        wave: &LoadedWaveform,
+        viewport: &state::WaveformViewport,
+    ) -> Option<WaveSignal> {
+        if let Some(id) = viewport.selected_signal_id.as_deref()
+            && let Some(sig) = find_signal_by_id(wave, id)
+        {
+            return Some(sig.clone());
+        }
+        let rows = flatten_visible_rows(wave, viewport);
+        rows.iter()
+            .find_map(|row| match row {
+                VisibleRow::Signal { signal, .. } if !signal.is_clock => Some(signal.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                rows.iter().find_map(|row| match row {
+                    VisibleRow::Signal { signal, .. } => Some(signal.clone()),
+                    _ => None,
+                })
+            })
+    }
+
+    fn value_search_status(&self, cx: &App) -> Option<(usize, Option<usize>)> {
+        let sim = self.shared.simulation.borrow();
+        let input_text = self.value_search_input.read(cx).value();
+        let query_text = input_text.trim();
+        if query_text.is_empty() {
+            return None;
+        }
+        let wave = sim.selected_waveform()?;
+        let signal = Self::resolve_target_signal(wave, &sim.viewport)?;
+        let enum_table = sim.viewport.enum_table_for(&signal);
+        let query = parse_value_query(query_text, enum_table.as_deref())?;
+        let matches = signal.matching_transitions(&query);
+        let current_1_based = sim
+            .viewport
+            .cursor_ps
+            .and_then(|cursor| matches.iter().position(|&t| t == cursor).map(|idx| idx + 1));
+        Some((matches.len(), current_1_based))
+    }
+
+    pub(crate) fn jump_value_match(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        self.ensure_waveform_index_fresh();
+        let live_input = self.value_search_input.read(cx).value().to_string();
+        let mut sim = self.shared.simulation.borrow_mut();
+        sim.viewport.value_search_query = live_input;
+        let query_text = sim.viewport.value_search_query.trim().to_owned();
+        if query_text.is_empty() {
+            return false;
+        }
+        let Some(wave) = sim.selected_waveform().cloned() else {
+            return false;
+        };
+        let Some(signal) = Self::resolve_target_signal(&wave, &sim.viewport) else {
+            return false;
+        };
+        if sim.viewport.selected_signal_id.is_none() {
+            sim.viewport.selected_signal_id = Some(signal.id.clone());
+        }
+        let enum_table = sim.viewport.enum_table_for(&signal);
+        let Some(query) = parse_value_query(&query_text, enum_table.as_deref()) else {
+            return false;
+        };
+        let now = sim.viewport.cursor_ps.unwrap_or(0);
+        let matches = signal.matching_transitions(&query);
+        if matches.is_empty() {
+            return false;
+        }
+        let target_ps = if forward {
+            signal
+                .next_value_match(now, &query)
+                .or_else(|| matches.first().copied())
+        } else {
+            signal
+                .prev_value_match(now, &query)
+                .or_else(|| matches.last().copied())
+        };
+        if let Some(target_ps) = target_ps {
+            sim.viewport.jump_to_time(target_ps);
+            drop(sim);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn resolve_signal_source(
+        &self,
+        signal: &WaveSignal,
+    ) -> Option<SignalSourceLocation> {
+        self.ensure_waveform_index_fresh();
+        let sim = self.shared.simulation.borrow();
+        let entry = sim.selected_entry();
+        let target_module = entry.and_then(|e| e.report.target_module.as_deref());
+        let name_map = entry.and_then(|e| e.name_map.as_deref());
+        let docs = self.shared.documents.borrow();
+        sim.viewport
+            .waveform_index
+            .resolve_signal_source(signal, target_module, name_map, &docs)
+    }
+
+    pub(crate) fn jump_to_signal_source(
+        &self,
+        signal: &WaveSignal,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(location) = self.resolve_signal_source(signal) else {
+            return false;
+        };
+        if let Some(file_id) = location.file_id {
+            let offset = location.offset;
+            self.defer_shell(window, cx, move |shell, window, cx| {
+                shell.open_file_at_offset(file_id, offset, window, cx);
+            });
+        } else {
+            self.open_source_location(location.path, location.line_1_based, window, cx);
+        }
+        true
+    }
+
     fn jump_edge(&mut self, forward: bool, cx: &mut Context<Self>) {
         let mut sim = self.shared.simulation.borrow_mut();
         let Some(wave) = sim.selected_waveform().cloned() else {
             return;
         };
-        let rows = flatten_visible_rows(&wave, &sim.viewport);
-        let target_signal = sim
-            .viewport
-            .selected_signal_id
-            .as_deref()
-            .and_then(|id| {
-                rows.iter().find_map(|row| match row {
-                    VisibleRow::Signal { signal, .. } if signal.id == id => Some(signal),
-                    _ => None,
-                })
-            })
-            .or_else(|| {
-                rows.iter().find_map(|row| match row {
-                    VisibleRow::Signal { signal, .. } if !signal.is_clock => Some(signal),
-                    _ => None,
-                })
-            });
-
-        let Some(signal) = target_signal else {
+        let Some(signal) = Self::resolve_target_signal(&wave, &sim.viewport) else {
             return;
         };
         let now = sim.viewport.cursor_ps.unwrap_or(0);
@@ -741,6 +1010,7 @@ impl SimulationPanel {
                                             );
                                             this.signal_scroll_y = 0.0;
                                             drop(sim);
+                                            this.persist_layout();
                                             cx.notify();
                                         },
                                     )),
@@ -761,6 +1031,7 @@ impl SimulationPanel {
                                             );
                                             this.signal_scroll_y = 0.0;
                                             drop(sim);
+                                            this.persist_layout();
                                             cx.notify();
                                         },
                                     )),
@@ -781,6 +1052,7 @@ impl SimulationPanel {
                                             );
                                             this.signal_scroll_y = 0.0;
                                             drop(sim);
+                                            this.persist_layout();
                                             cx.notify();
                                         },
                                     )),
@@ -793,6 +1065,7 @@ impl SimulationPanel {
                                     sim.viewport.hide_static = !sim.viewport.hide_static;
                                     this.signal_scroll_y = 0.0;
                                     drop(sim);
+                                    this.persist_layout();
                                     cx.notify();
                                 }),
                             ),
@@ -823,6 +1096,7 @@ impl SimulationPanel {
                                                             .borrow_mut()
                                                             .viewport
                                                             .global_radix = None;
+                                                        this.persist_layout();
                                                         cx.notify();
                                                     },
                                                 )),
@@ -839,6 +1113,7 @@ impl SimulationPanel {
                                                                 .borrow_mut()
                                                                 .viewport
                                                                 .global_radix = Some(radix);
+                                                            this.persist_layout();
                                                             cx.notify();
                                                         },
                                                     )),
@@ -848,6 +1123,66 @@ impl SimulationPanel {
                                     }
                                 }),
                         )
+                        .child({
+                            let search_status = self.value_search_status(cx);
+                            div()
+                                .id("sim-value-search-bar")
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .id("sim-value-search-input")
+                                        .test_support()
+                                        .w(px(116.0))
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            Input::new(&self.value_search_input)
+                                                .appearance(false)
+                                                .small()
+                                                .cleanable(true)
+                                                .w_full(),
+                                        ),
+                                )
+                                .when_some(search_status, |this, (total, current)| {
+                                    let (label, color) = if total == 0 {
+                                        ("Not found".to_owned(), theme.danger)
+                                    } else if let Some(curr) = current {
+                                        (format!("{curr}/{total}"), theme.muted_foreground)
+                                    } else {
+                                        (format!("{total}"), theme.muted_foreground)
+                                    };
+                                    this.child(
+                                        div()
+                                            .id("sim-value-search-status")
+                                            .test_support()
+                                            .px_1()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(color)
+                                            .child(label),
+                                    )
+                                })
+                                .child(
+                                    small_btn("sim-value-search-prev", "▲")
+                                        .tooltip("Previous matching value")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jump_value_match(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    small_btn("sim-value-search-next", "▼")
+                                        .tooltip("Next matching value")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jump_value_match(true, cx);
+                                        })),
+                                )
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1131,9 +1466,29 @@ impl SimulationPanel {
         let inspect_ps = viewport.inspect_time_ps();
         let scroll_y = self.signal_scroll_y;
         let view = cx.entity();
+        let pinned_total = viewport.pinned_signals.len();
+        let visible_pinned_count = rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row,
+                    VisibleRow::Signal {
+                        pinned_index: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        {
+            let mut slots = self.pin_bounds.slots.borrow_mut();
+            slots.clear();
+            slots.resize(visible_pinned_count + 1, None);
+        }
+        let active_pin_drag = self.pin_drag.clone();
 
         // Build left signal/value rows aligned pixel-for-pixel with WaveformCanvas
         let mut signal_row_elements = Vec::with_capacity(rows.len());
+        let mut visible_pin_pos = 0usize;
         for (row_idx, row) in rows.iter().enumerate() {
             match row {
                 VisibleRow::GroupHeader {
@@ -1170,6 +1525,7 @@ impl SimulationPanel {
                                     sim.viewport.expanded_groups.insert(group_id.clone());
                                 }
                                 drop(sim);
+                                this.persist_layout();
                                 cx.notify();
                             }))
                             .child(
@@ -1205,13 +1561,25 @@ impl SimulationPanel {
                     has_children,
                     expanded,
                     radix,
+                    pinned_index,
+                    is_pinned,
+                    enum_table,
                 } => {
                     let sig_id = signal.id.clone();
                     let sig_id_for_expand = signal.id.clone();
+                    let sig_id_for_pin = signal.id.clone();
                     let sig_id_for_menu = signal.id.clone();
+                    let sig_for_dblclick = signal.clone();
+                    let sig_for_menu = signal.clone();
+                    let is_pinned = *is_pinned;
+                    let pinned_index = *pinned_index;
                     let indent = (*depth as f32) * 12.0 + 6.0;
                     let is_selected =
                         viewport.selected_signal_id.as_deref() == Some(signal.id.as_str());
+                    let is_being_dragged = active_pin_drag
+                        .as_ref()
+                        .zip(pinned_index)
+                        .is_some_and(|(drag, idx)| drag.from_index == idx);
                     let row_bg = if is_selected {
                         theme.primary.alpha(0.10)
                     } else if row_idx % 2 == 1 {
@@ -1226,13 +1594,28 @@ impl SimulationPanel {
                         SignalRole::InOut => ("⇄", rgb(0xb87be8).into()),
                         SignalRole::Internal => ("·", theme.success.alpha(0.85)),
                     };
-                    let live_value = signal
-                        .value_at(inspect_ps)
-                        .map(|val| val.format(*radix, signal.signed))
+                    let active_val = signal.value_at(inspect_ps);
+                    let decoded_enum = active_val.and_then(|val| {
+                        (*radix == ValueRadix::Enum)
+                            .then(|| enum_table.as_deref().and_then(|t| t.decode_value(val)))
+                            .flatten()
+                    });
+                    let live_value = active_val
+                        .map(|val| {
+                            val.format_with_enum(*radix, signal.signed, enum_table.as_deref())
+                        })
                         .unwrap_or_else(|| "—".to_owned());
-                    let value_has_x = signal.value_at(inspect_ps).is_some_and(|val| val.has_x());
+                    let value_tooltip = active_val.and_then(|val| {
+                        let state_name = decoded_enum?;
+                        let raw_hex = val.format(ValueRadix::Hex, signal.signed);
+                        let raw_dec = val.format(ValueRadix::UnsignedDec, signal.signed);
+                        Some(format!("{state_name} ({raw_hex} · {raw_dec})"))
+                    });
+                    let value_has_x = active_val.is_some_and(|val| val.has_x());
                     let value_color = if value_has_x {
                         theme.danger
+                    } else if decoded_enum.is_some() {
+                        theme.primary
                     } else if signal.is_static && !signal.is_clock {
                         theme.muted_foreground
                     } else {
@@ -1246,30 +1629,177 @@ impl SimulationPanel {
                     let width_tag = (signal.bits > 1).then(|| format!("[{}]", signal.bits));
                     let current_override = viewport.radix_overrides.get(&signal.id).copied();
                     let view_for_menu = view.clone();
+                    let source_loc = self.resolve_signal_source(signal);
+
+                    let pin_bounds_observer = pinned_index.map(|pin_idx| {
+                        let slot_idx = visible_pin_pos;
+                        visible_pin_pos += 1;
+                        let is_last = visible_pin_pos == visible_pinned_count;
+                        let rows_reg = self.pin_bounds.rows.clone();
+                        let slots_reg = self.pin_bounds.slots.clone();
+                        BoundsObserver::new(move |bounds| {
+                            rows_reg.borrow_mut().insert(pin_idx, bounds);
+                            let mut slots = slots_reg.borrow_mut();
+                            if let Some(slot) = slots.get_mut(slot_idx) {
+                                *slot = Some(Bounds::new(
+                                    bounds.origin,
+                                    size(bounds.size.width, px(1.0)),
+                                ));
+                            }
+                            if is_last && let Some(slot) = slots.get_mut(slot_idx + 1) {
+                                *slot = Some(Bounds::new(
+                                    point(bounds.origin.x, bounds.origin.y + bounds.size.height),
+                                    size(bounds.size.width, px(1.0)),
+                                ));
+                            }
+                        })
+                    });
+
+                    let drag_handle = pinned_index.map(|pin_idx| {
+                        let drag_name = signal.name.clone();
+                        div()
+                            .id(("sim-pinned-drag-handle", pin_idx))
+                            .test_support()
+                            .flex_none()
+                            .w(px(12.0))
+                            .h(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_grab()
+                            .text_xs()
+                            .text_color(theme.muted_foreground.alpha(0.7))
+                            .hover(|this| this.text_color(theme.foreground))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    let viewport_bounds = this.pin_bounds.viewport.get();
+                                    let row_bounds = this
+                                        .pin_bounds
+                                        .rows
+                                        .borrow()
+                                        .get(&pin_idx)
+                                        .copied()
+                                        .unwrap_or_else(|| {
+                                            Bounds::new(
+                                                event.position,
+                                                size(px(200.0), px(ROW_HEIGHT_PX)),
+                                            )
+                                        });
+                                    this.pin_drag = Some(PinnedDragState {
+                                        from_index: pin_idx,
+                                        signal_name: drag_name.clone(),
+                                        current_y: f32::from(
+                                            row_bounds.origin.y - viewport_bounds.origin.y,
+                                        ),
+                                        grab_offset_y: f32::from(
+                                            event.position.y - row_bounds.origin.y,
+                                        ),
+                                        active_slot: None,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child("⋮⋮")
+                    });
+
+                    let mut value_el = div()
+                        .id(("sim-signal-value", row_idx))
+                        .test_support()
+                        .flex_none()
+                        .max_w(px(96.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_sm()
+                        .text_color(value_color)
+                        .child(live_value);
+                    if let Some(tip) = value_tooltip {
+                        value_el = value_el
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+                    }
 
                     signal_row_elements.push(
                         div()
                             .id(("sim-signal-row", row_idx))
                             .test_support()
+                            .relative()
                             .h(px(ROW_HEIGHT_PX))
                             .flex()
                             .items_center()
                             .gap_1()
                             .pl(px(indent))
-                            .pr_2()
+                            .pr_1p5()
                             .bg(row_bg)
+                            .when(is_being_dragged, |this| this.opacity(0.35))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 this.shared
                                     .simulation
                                     .borrow_mut()
                                     .viewport
                                     .selected_signal_id = Some(sig_id.clone());
+                                if event.click_count() >= 2 {
+                                    this.jump_to_signal_source(&sig_for_dblclick, window, cx);
+                                }
                                 cx.notify();
                             }))
                             .context_menu(move |menu, window, _cx| {
+                                let sig_id_pin = sig_id_for_menu.clone();
+                                let pin_label = if is_pinned {
+                                    "Unpin Signal"
+                                } else {
+                                    "Pin Signal"
+                                };
+                                let mut menu = menu.item(PopupMenuItem::new(pin_label).on_click(
+                                    window.listener_for(&view_for_menu, move |this, _, _, cx| {
+                                        this.toggle_pin_signal(&sig_id_pin, cx);
+                                    }),
+                                ));
+                                if let Some(pin_idx) = pinned_index {
+                                    if pin_idx > 0 {
+                                        menu = menu.item(
+                                            PopupMenuItem::new("Move Pinned Up").on_click(
+                                                window.listener_for(
+                                                    &view_for_menu,
+                                                    move |this, _, _, cx| {
+                                                        this.move_pinned_signal_up(pin_idx, cx);
+                                                    },
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    if pin_idx + 1 < pinned_total {
+                                        menu = menu.item(
+                                            PopupMenuItem::new("Move Pinned Down").on_click(
+                                                window.listener_for(
+                                                    &view_for_menu,
+                                                    move |this, _, _, cx| {
+                                                        this.move_pinned_signal_down(pin_idx, cx);
+                                                    },
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                }
+                                if source_loc.is_some() {
+                                    let sig_jump = sig_for_menu.clone();
+                                    menu =
+                                        menu.item(PopupMenuItem::new("Jump to Source").on_click(
+                                            window.listener_for(
+                                                &view_for_menu,
+                                                move |this, _, window, cx| {
+                                                    this.jump_to_signal_source(
+                                                        &sig_jump, window, cx,
+                                                    );
+                                                },
+                                            ),
+                                        ));
+                                }
                                 let sig_id_auto = sig_id_for_menu.clone();
-                                let mut menu = menu.item(
+                                menu = menu.separator().item(
                                     PopupMenuItem::new("Radix: Auto")
                                         .checked(current_override.is_none())
                                         .on_click(window.listener_for(
@@ -1281,6 +1811,7 @@ impl SimulationPanel {
                                                     .viewport
                                                     .radix_overrides
                                                     .remove(&sig_id_auto);
+                                                this.persist_layout();
                                                 cx.notify();
                                             },
                                         )),
@@ -1299,6 +1830,7 @@ impl SimulationPanel {
                                                         .viewport
                                                         .radix_overrides
                                                         .insert(sig_id_r.clone(), r);
+                                                    this.persist_layout();
                                                     cx.notify();
                                                 },
                                             )),
@@ -1306,6 +1838,8 @@ impl SimulationPanel {
                                 }
                                 menu
                             })
+                            .children(pin_bounds_observer)
+                            .children(drag_handle)
                             .child(if *has_children {
                                 let chevron = if *expanded {
                                     IconName::ChevronDown
@@ -1330,6 +1864,7 @@ impl SimulationPanel {
                                                 .insert(sig_id_for_expand.clone());
                                         }
                                         drop(sim);
+                                        this.persist_layout();
                                         cx.notify();
                                     }))
                                     .child(
@@ -1371,17 +1906,39 @@ impl SimulationPanel {
                                         .child(tag),
                                 )
                             })
+                            .child(value_el)
                             .child(
                                 div()
+                                    .id(("sim-signal-pin", row_idx))
+                                    .test_support()
                                     .flex_none()
-                                    .max_w(px(92.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_sm()
-                                    .text_color(value_color)
-                                    .child(live_value),
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(if is_pinned {
+                                        theme.primary
+                                    } else {
+                                        theme.muted_foreground.alpha(0.45)
+                                    })
+                                    .hover(|this| this.text_color(theme.primary))
+                                    .tooltip(move |window, cx| {
+                                        let msg = if is_pinned {
+                                            "Unpin signal"
+                                        } else {
+                                            "Pin signal"
+                                        };
+                                        Tooltip::new(msg).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_pin_signal(&sig_id_for_pin, cx);
+                                    }))
+                                    .child(if is_pinned { "★" } else { "☆" }),
                             )
                             .into_any_element(),
                     );
@@ -1409,6 +1966,84 @@ impl SimulationPanel {
             });
         });
 
+        let drag_session_listener = self.pin_drag.is_some().then(|| {
+            let panel_move = cx.entity().downgrade();
+            let panel_up = cx.entity().downgrade();
+            DragSessionListener::new(
+                move |pointer_y, _, cx| {
+                    let _ = panel_move.update(cx, |this, cx| {
+                        let viewport_bounds = this.pin_bounds.viewport.get();
+                        let slots = this.pin_bounds.slots.borrow();
+                        if let Some(drag) = this.pin_drag.as_mut() {
+                            drag.current_y = f32::from(pointer_y - viewport_bounds.origin.y)
+                                - drag.grab_offset_y;
+                            drag.active_slot =
+                                pick_drop_slot(f32::from(pointer_y), &slots, drag.active_slot);
+                            cx.notify();
+                        }
+                    });
+                },
+                move |_, cx| {
+                    let _ = panel_up.update(cx, |this, cx| {
+                        if let Some(drag) = this.pin_drag.take() {
+                            if let Some(slot) = drag.active_slot {
+                                this.reorder_pinned_signal(drag.from_index, slot, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    });
+                },
+            )
+        });
+
+        let drop_indicator_overlay = active_pin_drag.as_ref().and_then(|drag| {
+            let slot = drag.active_slot?;
+            let viewport_bounds = self.pin_bounds.viewport.get();
+            let slot_bounds = self
+                .pin_bounds
+                .slots
+                .borrow()
+                .get(slot)
+                .copied()
+                .flatten()?;
+            let top_y = f32::from(slot_bounds.origin.y - viewport_bounds.origin.y);
+            Some(
+                div()
+                    .absolute()
+                    .left_1()
+                    .right_1()
+                    .top(px(top_y - 1.0))
+                    .h(px(2.0))
+                    .rounded_full()
+                    .bg(theme.primary),
+            )
+        });
+
+        let drag_preview_overlay = active_pin_drag.as_ref().map(|drag| {
+            div()
+                .absolute()
+                .left_1()
+                .right_1()
+                .top(px(drag.current_y))
+                .h(px(ROW_HEIGHT_PX))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded_sm()
+                .bg(theme.muted)
+                .border_1()
+                .border_color(theme.primary)
+                .opacity(DRAG_ALPHA)
+                .font_family(theme.mono_font_family.clone())
+                .text_sm()
+                .text_color(theme.foreground)
+                .child("★")
+                .child(drag.signal_name.clone())
+        });
+
+        let viewport_bounds_cell = self.pin_bounds.viewport.clone();
         let signal_list_pane = div()
             .id("sim-signal-list-pane")
             .test_support()
@@ -1444,15 +2079,26 @@ impl SimulationPanel {
                     ),
             )
             .child(
-                div().flex_1().min_h_0().relative().overflow_hidden().child(
-                    div()
-                        .w_full()
-                        .relative()
-                        .top(px(-scroll_y))
-                        .flex()
-                        .flex_col()
-                        .children(signal_row_elements),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .child(BoundsObserver::new(move |bounds| {
+                        viewport_bounds_cell.set(bounds);
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .relative()
+                            .top(px(-scroll_y))
+                            .flex()
+                            .flex_col()
+                            .children(signal_row_elements),
+                    )
+                    .children(drop_indicator_overlay)
+                    .children(drag_preview_overlay)
+                    .children(drag_session_listener),
             );
 
         let canvas = WaveformCanvas {
@@ -1949,6 +2595,7 @@ impl SimulationPanel {
 
 impl Render for SimulationPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_waveform_index_fresh();
         self.ensure_selected_waveform_loading(cx);
         self.synchronize_console(window, cx);
         let theme = cx.theme().clone();
@@ -2026,6 +2673,12 @@ impl Render for SimulationPanel {
             }))
             .on_action(cx.listener(|this, _: &SimNextEdge, _, cx| {
                 this.jump_edge(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SimValueSearchPrev, _, cx| {
+                this.jump_value_match(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SimValueSearchNext, _, cx| {
+                this.jump_value_match(true, cx);
             }))
             .on_action(cx.listener(|this, _: &SimToggleConsoleLineWrap, _, cx| {
                 let mut sim = this.shared.simulation.borrow_mut();
