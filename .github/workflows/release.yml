@@ -177,6 +177,7 @@ jobs:
         shell: bash
         env:
           LOCAL_CONF: ${{ steps.config.outputs.local_conf }}
+          CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
           CONVEYOR_LOCAL_CONF: ${{ secrets.CONVEYOR_LOCAL_CONF }}
           MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
@@ -191,6 +192,11 @@ jobs:
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
           MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
         run: |
+          if [ -z "$CONVEYOR_SIGNING_KEY" ]; then
+            echo "Missing required secret: CONVEYOR_SIGNING_KEY" >&2
+            exit 1
+          fi
+
           HAS_MS_STORE=false
 
           if [ -n "$CONVEYOR_LOCAL_CONF" ]; then
@@ -200,7 +206,9 @@ jobs:
             fi
           fi
 
-          : > conveyor-ci.conf
+          cat > conveyor-ci.conf <<'EOF'
+          app.signing-key = ${env.CONVEYOR_SIGNING_KEY}
+          EOF
 
           if [ -n "$MAC_CERTIFICATE" ]; then
             printf '%s\n' "$MAC_CERTIFICATE" > apple.cer
@@ -239,9 +247,33 @@ jobs:
 
           echo "has_ms_store=$HAS_MS_STORE" >> "$GITHUB_OUTPUT"
 
+      - name: Cache Hydraulic Conveyor
+        uses: actions/cache@v6
+        with:
+          path: .conveyor
+          key: conveyor-22.4-${{ steps.config.outputs.channel }}-${{ github.run_id }}
+          restore-keys: |
+            conveyor-22.4-${{ steps.config.outputs.channel }}-
+            conveyor-22.4-
+
+      - name: Install Hydraulic Conveyor
+        shell: bash
+        run: |
+          CONVEYOR_VERSION=22.4
+          if [ ! -x ".conveyor/install/conveyor-${CONVEYOR_VERSION}/bin/conveyor" ]; then
+            curl -fsSL "https://downloads.hydraulic.dev/conveyor/conveyor-${CONVEYOR_VERSION}-linux-amd64.tar.gz" -o conveyor.tar.gz
+            mkdir -p .conveyor/install
+            tar xzf conveyor.tar.gz -C .conveyor/install
+            rm -f conveyor.tar.gz
+          fi
+          echo "$PWD/.conveyor/install/conveyor-${CONVEYOR_VERSION}/bin" >> "$GITHUB_PATH"
+
       - name: Run Hydraulic Conveyor (${{ steps.config.outputs.command }})
-        uses: hydraulic-software/conveyor/actions/build@v22.4
+        shell: bash
         env:
+          CONVEYOR_AGREE_TO_LICENSE: "1"
+          CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
+          CONVEYOR_PASSPHRASE: ${{ secrets.CONVEYOR_PASSPHRASE }}
           CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -253,12 +285,16 @@ jobs:
           MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
           MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
-        with:
-          command: ${{ steps.config.outputs.command }}
-          signing_key: ${{ secrets.CONVEYOR_SIGNING_KEY }}
-          agree_to_license: 1
-          cache_key: conveyor-${{ steps.config.outputs.channel }}
-          extra_flags: -f ${{ steps.config.outputs.config_file }} -Kapp.version=${{ steps.config.outputs.version }}
+        run: |
+          PASS_ARGS=()
+          if [ -n "$CONVEYOR_PASSPHRASE" ]; then
+            PASS_ARGS+=(--passphrase=env:CONVEYOR_PASSPHRASE)
+          fi
+          conveyor --cache-dir=".conveyor/cache" \
+            "${PASS_ARGS[@]}" \
+            -f "${{ steps.config.outputs.config_file }}" \
+            -Kapp.version="${{ steps.config.outputs.version }}" \
+            ${{ steps.config.outputs.command }}
 
       - name: Upload generated site artifact (dry-run)
         if: steps.config.outputs.action == 'site'
@@ -271,8 +307,11 @@ jobs:
 
       - name: Publish to Microsoft Store
         if: steps.config.outputs.action == 'publish' && steps.secrets.outputs.has_ms_store == 'true'
-        uses: hydraulic-software/conveyor/actions/build@v22.4
+        shell: bash
         env:
+          CONVEYOR_AGREE_TO_LICENSE: "1"
+          CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
+          CONVEYOR_PASSPHRASE: ${{ secrets.CONVEYOR_PASSPHRASE }}
           CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -284,12 +323,24 @@ jobs:
           MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
           MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+        run: |
+          PASS_ARGS=()
+          if [ -n "$CONVEYOR_PASSPHRASE" ]; then
+            PASS_ARGS+=(--passphrase=env:CONVEYOR_PASSPHRASE)
+          fi
+          conveyor --cache-dir=".conveyor/cache" \
+            "${PASS_ARGS[@]}" \
+            -f "${{ steps.config.outputs.config_file }}" \
+            -Kapp.version="${{ steps.config.outputs.version }}" \
+            make ms-store-release
+
+      - name: Upload Conveyor log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
         with:
-          command: make ms-store-release
-          signing_key: ${{ secrets.CONVEYOR_SIGNING_KEY }}
-          agree_to_license: 1
-          cache_key: conveyor-${{ steps.config.outputs.channel }}
-          extra_flags: -f ${{ steps.config.outputs.config_file }} -Kapp.version=${{ steps.config.outputs.version }}
+          name: conveyor-log-${{ steps.config.outputs.channel }}
+          path: ~/.cache/hydraulic/conveyor/logs/log.latest.txt
+          if-no-files-found: ignore
 
       - name: Clean up temporary secret files
         if: always()

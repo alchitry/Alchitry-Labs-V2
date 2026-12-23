@@ -26,7 +26,8 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 
 | Secret | Required | Purpose |
 |---|---|---|
-| `CONVEYOR_SIGNING_KEY` | Yes | Conveyor root signing key (passed to `hydraulic-software/conveyor/actions/build`). |
+| `CONVEYOR_SIGNING_KEY` | Yes | Conveyor root signing key from `defaults.conf` (`app.signing-key`, e.g. `<24 words>/YYYY-MM-DDTHH:MM:SSZ` or encrypted key blob). |
+| `CONVEYOR_PASSPHRASE` | Optional | Passphrase for decrypting an encrypted root signing key or `.p12`/`.pfx` key (passed via `--passphrase=env:CONVEYOR_PASSPHRASE`). |
 | `CONVEYOR_GITHUB_TOKEN` | Required for `beta` (optional for `stable`) | GitHub PAT with `repo` scope to publish releases and `gh-pages` (falls back to `GITHUB_TOKEN` for `stable`). |
 | `CONVEYOR_LOCAL_CONF` | Optional | Raw contents of your existing `conveyor-local.conf` (in `stable` env) or `conveyor-local-beta.conf` (in `beta` env), including `app.windows.store` and any custom signing settings. |
 | `MAC_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD` | Optional | Apple Developer ID certificate and notarization credentials (alternative to setting them in `CONVEYOR_LOCAL_CONF`). |
