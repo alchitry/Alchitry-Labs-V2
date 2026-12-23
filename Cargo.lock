@@ -316,6 +316,7 @@ dependencies = [
  "gpui-base",
  "gpui-kit",
  "image",
+ "jiff 1.1.1",
  "lsp-types",
  "lucid_syntax",
  "regex",

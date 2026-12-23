@@ -385,6 +385,22 @@ impl WorkspaceShell {
         );
     }
 
+    fn pause_serial_terminals_for_load(&mut self, cx: &mut Context<Self>) {
+        for panel in &self.serial_terminals {
+            panel.update(cx, |panel, cx| {
+                panel.pause_for_load(cx);
+            });
+        }
+    }
+
+    fn resume_serial_terminals_after_load(&mut self, cx: &mut Context<Self>) {
+        for panel in &self.serial_terminals {
+            panel.update(cx, |panel, cx| {
+                panel.resume_after_load(cx);
+            });
+        }
+    }
+
     fn begin_load_job(
         &mut self,
         project: PathBuf,
@@ -396,6 +412,7 @@ impl WorkspaceShell {
         self.board_picker_open = false;
         self.backend_picker_open = false;
         self.load_status = Some(LoadUiState::new_starting(board, target));
+        self.pause_serial_terminals_for_load(cx);
         let board_name = board.map_or("Unknown", Board::name);
         let event_name = match target {
             LoadTarget::Flash => "load_flash",
@@ -426,6 +443,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pause_serial_terminals_for_load(cx);
         self.active_job_is_build = false;
         self.active_job_is_load = true;
         self.active_job_is_simulation = false;
@@ -783,6 +801,9 @@ impl WorkspaceShell {
             {
                 *self.shared.status.borrow_mut() = status;
             }
+        }
+        if terminal && is_load {
+            self.resume_serial_terminals_after_load(cx);
         }
         if !is_load {
             self.notify_panels(cx);

@@ -11,7 +11,7 @@ use alchitry_boards::Board;
 use alchitry_interface::UsbUtil;
 
 #[derive(Debug)]
-pub(super) enum SerialEvent {
+pub(crate) enum SerialEvent {
     Data(Vec<u8>),
     Closed,
     Error(String),
