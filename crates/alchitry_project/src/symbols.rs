@@ -267,7 +267,7 @@ pub(super) fn valid_identifier(language: Language, name: &str) -> bool {
 fn is_indexed(role: FileRole) -> bool {
     matches!(
         role,
-        FileRole::Source | FileRole::Library | FileRole::IpStub
+        FileRole::Source | FileRole::Library | FileRole::IpStub | FileRole::Test
     )
 }
 

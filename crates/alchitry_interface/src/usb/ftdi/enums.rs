@@ -259,7 +259,7 @@ impl PortInterfaceType {
         match self {
             Self::InterfaceAny | Self::InterfaceA => 0x81,
             Self::InterfaceB => 0x83,
-            Self::InterfaceC => 0x84,
+            Self::InterfaceC => 0x85,
             Self::InterfaceD => 0x87,
         }
     }
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!(PortInterfaceType::InterfaceAny.out_endpoint(), 0x81);
         assert_eq!(PortInterfaceType::InterfaceA.out_endpoint(), 0x81);
         assert_eq!(PortInterfaceType::InterfaceB.out_endpoint(), 0x83);
-        assert_eq!(PortInterfaceType::InterfaceC.out_endpoint(), 0x84);
+        assert_eq!(PortInterfaceType::InterfaceC.out_endpoint(), 0x85);
         assert_eq!(PortInterfaceType::InterfaceD.out_endpoint(), 0x87);
     }
 }

@@ -290,11 +290,14 @@ impl AptabaseClient {
         Self {
             configured: false,
             enabled: Arc::new(AtomicBool::new(false)),
-            system_props: SystemProps::detect(
-                env!("CARGO_PKG_VERSION").to_owned(),
-                format!("alchitry-labs-rust@{}", env!("CARGO_PKG_VERSION")),
-                cfg!(debug_assertions),
-            ),
+            system_props: SystemProps {
+                os_name: detect_os_name().to_owned(),
+                os_version: String::new(),
+                locale: "en-US".to_owned(),
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                sdk_version: format!("alchitry-labs-rust@{}", env!("CARGO_PKG_VERSION")),
+                is_debug: cfg!(debug_assertions),
+            },
             session: Mutex::new(SessionState::new()),
             worker: None,
         }
@@ -312,11 +315,14 @@ impl AptabaseClient {
         let system_props =
             SystemProps::detect(config.app_version, config.sdk_version, config.is_debug);
         let enabled = Arc::new(AtomicBool::new(config.enabled));
+        let worker_enabled = Arc::clone(&enabled);
         let (sender, receiver) = mpsc::sync_channel::<WorkerCommand>(QUEUE_CAPACITY);
 
         let handle = thread::Builder::new()
             .name("alchitry-aptabase".to_owned())
-            .spawn(move || worker_loop(endpoint, app_key, request_timeout, receiver))
+            .spawn(move || {
+                worker_loop(endpoint, app_key, request_timeout, worker_enabled, receiver)
+            })
             .ok();
 
         let worker = handle.map(|handle| ActiveWorker {
@@ -389,20 +395,29 @@ impl AptabaseClient {
         let Some(worker) = &self.worker else {
             return;
         };
+        let deadline = Instant::now() + timeout;
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if worker.sender.send(WorkerCommand::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(timeout);
+        if send_within_deadline(&worker.sender, WorkerCommand::Flush(ack_tx), deadline)
+            && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+        {
+            let _ = ack_rx.recv_timeout(remaining);
         }
     }
 
     /// Flushes queued events and stops the background worker, waiting up to `timeout`.
     pub fn shutdown(self, timeout: Duration) {
-        let Some(worker) = self.worker else {
+        self.shutdown_ref(timeout);
+    }
+
+    pub(crate) fn shutdown_ref(&self, timeout: Duration) {
+        let Some(worker) = &self.worker else {
             return;
         };
+        let deadline = Instant::now() + timeout;
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if worker.sender.send(WorkerCommand::Shutdown(ack_tx)).is_ok()
-            && ack_rx.recv_timeout(timeout).is_ok()
+        if send_within_deadline(&worker.sender, WorkerCommand::Shutdown(ack_tx), deadline)
+            && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+            && ack_rx.recv_timeout(remaining).is_ok()
             && let Ok(mut handle) = worker.handle.lock()
             && let Some(handle) = handle.take()
         {
@@ -411,10 +426,34 @@ impl AptabaseClient {
     }
 }
 
+fn send_within_deadline(
+    sender: &mpsc::SyncSender<WorkerCommand>,
+    mut command: WorkerCommand,
+    deadline: Instant,
+) -> bool {
+    loop {
+        match sender.try_send(command) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                command = returned;
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() {
+                    return false;
+                }
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
 fn worker_loop(
     endpoint: String,
     app_key: String,
     timeout: Duration,
+    enabled: Arc<AtomicBool>,
     receiver: mpsc::Receiver<WorkerCommand>,
 ) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -445,7 +484,9 @@ fn worker_loop(
                     }
                 }
 
-                send_batch(&agent, &endpoint, &app_key, &batch);
+                if enabled.load(Ordering::Relaxed) {
+                    send_batch(&agent, &endpoint, &app_key, &batch);
+                }
 
                 if let Some(ack) = flush_ack {
                     let _ = ack.send(());
@@ -525,8 +566,11 @@ fn detect_os_version() -> String {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(output) = std::process::Command::new("cmd")
             .args(["/C", "ver"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             && output.status.success()
         {

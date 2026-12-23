@@ -185,7 +185,7 @@ pub fn build(
     cancelled: &AtomicBool,
     output: impl FnMut(&str),
 ) -> Result<BuildResult, BuildError> {
-    let prepared = prepare(workspace, directory)?;
+    let prepared = stage::prepare_with_jobs(workspace, directory, Some(config.jobs.max(1)))?;
     run_prepared(prepared, config, cancelled, output)
 }
 

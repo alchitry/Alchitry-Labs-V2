@@ -40,12 +40,17 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 }
                 Width::UnknownArray(_) => {
                     let signal_dimensions = if let ast::Expr::Signal(signal) = expression {
-                        let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
-                        if let [name] = names.as_slice() {
-                            self.state.symbolic_dimensions.get(name).cloned()
-                        } else {
-                            None
-                        }
+                        let joined = signal
+                            .names()
+                            .map(|name| name.text())
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        let root = super::strip_dff_suffix(&joined);
+                        self.state
+                            .symbolic_dimensions
+                            .get(&joined)
+                            .or_else(|| self.state.symbolic_dimensions.get(root))
+                            .cloned()
                     } else {
                         None
                     };
@@ -63,9 +68,17 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             }
         }
         if let ast::Expr::Signal(signal) = expression {
-            let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
-            if let [name] = names.as_slice()
-                && let Some(dimensions) = self.state.symbolic_dimensions.get(name)
+            let joined = signal
+                .names()
+                .map(|name| name.text())
+                .collect::<Vec<_>>()
+                .join(".");
+            let root = super::strip_dff_suffix(&joined);
+            if let Some(dimensions) = self
+                .state
+                .symbolic_dimensions
+                .get(&joined)
+                .or_else(|| self.state.symbolic_dimensions.get(root))
             {
                 let count = dimensions[0].clone();
                 let element_width = if dimensions.len() == 1 {
@@ -85,6 +98,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 matches!(info.info.value.width(), Width::Struct(id) if self.ctx.struct_layouts.contains_key(&id))
             });
         if !laid_out_struct_constant
+            && !self.references_locals(expression)
             && let Some(info) = self.expression_info(expression)
             && matches!(info.info.constness, Constness::Constant | Constness::Known)
             && let Some(literal) = constant_literal(&info.info.value)
@@ -316,11 +330,19 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         .members
                         .iter()
                         .map(|member| {
+                            let member_bits =
+                                type_bit_count(&member.width, &self.ctx.struct_layouts);
                             values
                                 .get(&member.name)
-                                .map(|value| self.expression(value))
+                                .map(|value| {
+                                    let translated = self.expression(value);
+                                    match member_bits {
+                                        Some(bits) => sized_cast(&bits.to_string(), &translated),
+                                        None => translated,
+                                    }
+                                })
                                 .unwrap_or_else(|| {
-                                    type_bit_count(&member.width, &self.ctx.struct_layouts)
+                                    member_bits
                                         .map(|width| format!("{width}'('x)"))
                                         .unwrap_or_else(|| "'x".to_owned())
                                 })
@@ -334,7 +356,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         .filter_map(|member| {
                             Some(format!(
                                 "{}: {}",
-                                member.name()?.text(),
+                                crate::names::legal_name(member.name()?.text()),
                                 self.expression(&member.value()?)
                             ))
                         })
@@ -397,8 +419,11 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             ("$width", [value]) => call
                 .args()
                 .next()
-                .and_then(|expression| self.enum_width(&expression))
-                .map(|width| width.to_string())
+                .and_then(|expression| {
+                    self.enum_width(&expression)
+                        .map(|width| width.to_string())
+                        .or_else(|| self.known_dimension_size(&expression, 1))
+                })
                 .unwrap_or_else(|| {
                     let is_array = call
                         .args()
@@ -467,7 +492,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             ("$pow", [base, exponent]) => format!("(({base}) ** ({exponent}))"),
             ("$build" | "$flatten", [value, ..]) => value.clone(),
             ("$fixed_point" | "$c_fixed_point" | "$f_fixed_point", [value, width, fractional]) => {
-                let scaled = format!("({value}) * (2 ** ({fractional}))");
+                let scaled = format!("({value}) * (2.0 ** ({fractional}))");
                 match name.as_str() {
                     // Nearest with ties rounding up, ceiling and floor, as in Labs.
                     "$fixed_point" => format!("({width})'($rtoi($floor({scaled} + 0.5)))"),
@@ -735,42 +760,162 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
         let mut value = self.named_signal(&head, mode);
         let mut current_path = head.join(".");
-        let mut index = 0;
-        while index < rest.len() {
-            match &rest[index] {
-                Ok(member) => {
-                    self.resolve_struct_member_width(&current_path);
-                    let selection_count = rest[index + 1..]
-                        .iter()
-                        .take_while(|segment| segment.is_err())
-                        .count();
-                    let after = rest[index + 1..index + 1 + selection_count]
-                        .iter()
-                        .filter_map(|segment| segment.as_ref().err())
-                        .collect::<Vec<_>>();
-                    if self.state.flattened_signals.contains(&current_path)
-                        && let Some(flattened) = self.packed_struct_member_selection(
-                            &value,
-                            &current_path,
-                            member,
-                            &[],
-                            &after,
-                        )
-                    {
-                        value = flattened;
+        if !rest.is_empty()
+            && self.state.flattened_signals.contains(&current_path)
+            && let Some(flattened) = self.packed_flattened_chain(&value, &current_path, &rest)
+        {
+            value = flattened;
+        } else {
+            let mut index = 0;
+            while index < rest.len() {
+                match &rest[index] {
+                    Ok(member) => {
+                        self.resolve_struct_member_width(&current_path);
+                        let selection_count = rest[index + 1..]
+                            .iter()
+                            .take_while(|segment| segment.is_err())
+                            .count();
+                        let after = rest[index + 1..index + 1 + selection_count]
+                            .iter()
+                            .filter_map(|segment| segment.as_ref().err())
+                            .collect::<Vec<_>>();
+                        if self.state.flattened_signals.contains(&current_path)
+                            && let Some(flattened) = self.packed_struct_member_selection(
+                                &value,
+                                &current_path,
+                                member,
+                                &[],
+                                &after,
+                            )
+                        {
+                            value = flattened;
+                            current_path.push('.');
+                            current_path.push_str(member);
+                            index += selection_count + 1;
+                            continue;
+                        }
+                        value.push('.');
+                        value.push_str(&crate::names::legal_name(member.clone()));
                         current_path.push('.');
                         current_path.push_str(member);
-                        index += selection_count + 1;
-                        continue;
+                        index += 1;
                     }
-                    value.push('.');
-                    value.push_str(member);
+                    Err(_) => {
+                        self.resolve_struct_member_width(&current_path);
+                        let selection_count = rest[index..]
+                            .iter()
+                            .take_while(|segment| segment.is_err())
+                            .count();
+                        let selections = rest[index..index + selection_count]
+                            .iter()
+                            .filter_map(|segment| segment.as_ref().err())
+                            .collect::<Vec<_>>();
+                        let is_flat = self.state.flattened_signals.contains(&current_path);
+                        if is_flat && let Some(Ok(member)) = rest.get(index + selection_count) {
+                            let post_start = index + selection_count + 1;
+                            let post_count = rest[post_start..]
+                                .iter()
+                                .take_while(|segment| segment.is_err())
+                                .count();
+                            let post = rest[post_start..post_start + post_count]
+                                .iter()
+                                .filter_map(|segment| segment.as_ref().err())
+                                .collect::<Vec<_>>();
+                            if let Some(flattened) = self.packed_struct_member_selection(
+                                &value,
+                                &current_path,
+                                member,
+                                &selections,
+                                &post,
+                            ) {
+                                value = flattened;
+                                current_path.push('.');
+                                current_path.push_str(member);
+                                index += selection_count + 1 + post_count;
+                                continue;
+                            }
+                        }
+                        if is_flat
+                            && let Some(flattened) =
+                                self.packed_array_selection(&value, &selections, &current_path)
+                        {
+                            value = flattened;
+                            index += selection_count;
+                            continue;
+                        }
+                        let base = value.clone();
+                        let mut dimension = 1;
+                        for selection in &selections {
+                            value.push_str(&self.selection_with_dimension(
+                                selection,
+                                &base,
+                                &current_path,
+                                dimension,
+                            ));
+                            dimension += selection.array_indices().count();
+                        }
+                        index += selection_count;
+                    }
+                }
+            }
+        }
+        if mode == SignalMode::Read && self.signal_signed(signal, &names) {
+            value = format!("$signed({value})");
+        }
+        value
+    }
+
+    fn packed_flattened_chain(
+        &mut self,
+        base: &str,
+        root_path: &str,
+        rest: &[Result<String, ast::BitSelection>],
+    ) -> Option<String> {
+        let mut current_path = root_path.to_owned();
+        let mut current_width = self.state.signal_widths.get(&current_path)?.clone();
+        let mut offset_terms: Vec<String> = Vec::new();
+        let mut selected_width: Option<String> = None;
+        let mut index = 0;
+
+        let mut seen_member = false;
+        while index < rest.len() {
+            match &rest[index] {
+                Ok(member_name) => {
+                    seen_member = true;
+                    let Width::Struct(struct_id) = current_width else {
+                        return None;
+                    };
+                    let (member_type, low_width) = {
+                        let structure = self.ctx.struct_layouts.get(&struct_id)?;
+                        let member_index = structure
+                            .members
+                            .iter()
+                            .position(|member| member.name == *member_name)?;
+                        let member_type = structure.members[member_index].width.clone();
+                        let low_width = structure.members[member_index + 1..].iter().try_fold(
+                            0u32,
+                            |width, member| {
+                                type_bit_count(&member.width, &self.ctx.struct_layouts)
+                                    .and_then(|member_width| width.checked_add(member_width))
+                            },
+                        )?;
+                        (member_type, low_width)
+                    };
+                    if low_width > 0 {
+                        offset_terms.push(low_width.to_string());
+                    }
                     current_path.push('.');
-                    current_path.push_str(member);
+                    current_path.push_str(member_name);
+                    self.state
+                        .signal_widths
+                        .insert(current_path.clone(), member_type.clone());
+                    self.state.flattened_signals.insert(current_path.clone());
+                    current_width = member_type;
+                    selected_width = type_bit_count(&current_width, &self.ctx.struct_layouts)
+                        .map(|bits| bits.to_string());
                     index += 1;
                 }
                 Err(_) => {
-                    self.resolve_struct_member_width(&current_path);
                     let selection_count = rest[index..]
                         .iter()
                         .take_while(|segment| segment.is_err())
@@ -779,58 +924,71 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         .iter()
                         .filter_map(|segment| segment.as_ref().err())
                         .collect::<Vec<_>>();
-                    let is_flat = self.state.flattened_signals.contains(&current_path);
-                    if is_flat && let Some(Ok(member)) = rest.get(index + selection_count) {
-                        let post_start = index + selection_count + 1;
-                        let post_count = rest[post_start..]
-                            .iter()
-                            .take_while(|segment| segment.is_err())
-                            .count();
-                        let post = rest[post_start..post_start + post_count]
-                            .iter()
-                            .filter_map(|segment| segment.as_ref().err())
-                            .collect::<Vec<_>>();
-                        if let Some(flattened) = self.packed_struct_member_selection(
-                            &value,
-                            &current_path,
-                            member,
-                            &selections,
-                            &post,
-                        ) {
-                            value = flattened;
-                            current_path.push('.');
-                            current_path.push_str(member);
-                            index += selection_count + 1 + post_count;
-                            continue;
+                    let dimensions = self.packed_dimensions(&current_path, &current_width);
+                    if dimensions.is_empty() {
+                        return None;
+                    }
+                    let (sel_offset, sel_width) = self.packed_array_offset(
+                        base,
+                        &selections,
+                        &current_path,
+                        &current_width,
+                        &dimensions,
+                    )?;
+                    if sel_offset != "0" {
+                        offset_terms.push(sel_offset);
+                    }
+                    let array_index_count: usize = selections
+                        .iter()
+                        .map(|selection| selection.array_indices().count())
+                        .sum();
+                    let has_bit_selector = selections.iter().any(|selection| {
+                        selection.const_selectors().next().is_some()
+                            || selection.fixed_width_selectors().next().is_some()
+                    });
+                    if has_bit_selector {
+                        if index + selection_count != rest.len() {
+                            return None;
                         }
-                    }
-                    if is_flat
-                        && let Some(flattened) =
-                            self.packed_array_selection(&value, &selections, &current_path)
-                    {
-                        value = flattened;
-                        index += selection_count;
-                        continue;
-                    }
-                    let base = value.clone();
-                    let mut dimension = 1;
-                    for selection in &selections {
-                        value.push_str(&self.selection_with_dimension(
-                            selection,
-                            &base,
+                        let combined_offset = if offset_terms.is_empty() {
+                            "0".to_owned()
+                        } else {
+                            offset_terms.join(" + ")
+                        };
+                        return self.packed_bit_selection(
+                            base,
                             &current_path,
-                            dimension,
-                        ));
-                        dimension += selection.array_indices().count();
+                            &combined_offset,
+                            array_index_count + 1,
+                            &selections,
+                        );
                     }
+                    for _ in 0..array_index_count {
+                        current_width = match current_width {
+                            Width::Array(_, element) | Width::UnknownArray(element) => *element,
+                            Width::Bits(_) | Width::UnknownBits => Width::Bits(1),
+                            Width::Struct(_) | Width::Unknown => return None,
+                        };
+                    }
+                    selected_width = Some(sel_width);
                     index += selection_count;
                 }
             }
         }
-        if mode == SignalMode::Read && self.signal_signed(signal, &names) {
-            value = format!("$signed({value})");
+
+        let offset = if offset_terms.is_empty() {
+            "0".to_owned()
+        } else {
+            offset_terms.join(" + ")
+        };
+        let width = selected_width?;
+        if width == "1" {
+            Some(format!("{base}[{offset}]"))
+        } else if seen_member {
+            Some(format!("{base}[({offset}) +: ({width})]"))
+        } else {
+            Some(format!("{base}[{offset} +: ({width})]"))
         }
-        value
     }
 
     fn struct_member_prefix_len(&self, names: &[String]) -> Option<usize> {
@@ -1021,6 +1179,23 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         dimension: usize,
         selections: &[&ast::BitSelection],
     ) -> Option<String> {
+        let stride = self
+            .state
+            .signal_widths
+            .get(lucid_base)
+            .cloned()
+            .and_then(|width| {
+                let dimensions = self.packed_dimensions(lucid_base, &width);
+                let leaf_width = self.packed_leaf_width(&width, dimensions.len())?;
+                let dim_idx = dimension.saturating_sub(1);
+                if dim_idx < dimensions.len() {
+                    Some(product_width(&dimensions[dim_idx + 1..], leaf_width))
+                } else {
+                    Some("1".to_owned())
+                }
+            })
+            .unwrap_or_else(|| "1".to_owned());
+
         if let Some(selector) = selections
             .iter()
             .find_map(|selection| selection.fixed_width_selectors().next())
@@ -1035,9 +1210,20 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .direction()
                 .map(|direction| direction.text().to_owned())
                 .unwrap_or_else(|| "+".to_owned());
-            return Some(format!(
-                "{base}[(({offset}) + ({start})){direction}:({width})]"
-            ));
+            if stride == "1" {
+                return Some(format!(
+                    "{base}[(({offset}) + ({start})){direction}:({width})]"
+                ));
+            }
+            return if direction == "-" {
+                Some(format!(
+                    "{base}[(({offset}) + (({start}) + 1) * ({stride}) - 1)-:(({width}) * ({stride}))]"
+                ))
+            } else {
+                Some(format!(
+                    "{base}[(({offset}) + ({start}) * ({stride}))+:(({width}) * ({stride}))]"
+                ))
+            };
         }
         if let Some(selector) = selections
             .iter()
@@ -1050,7 +1236,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             let high = self.selection_index(high, base, lucid_base, dimension);
             let low = self.selection_index(low, base, lucid_base, dimension);
             let width = format!("(({high}) - ({low}) + 1)");
-            return Some(format!("{base}[(({offset}) + ({low})) +: {width}]"));
+            if stride == "1" {
+                return Some(format!("{base}[(({offset}) + ({low})) +: {width}]"));
+            }
+            return Some(format!(
+                "{base}[(({offset}) + ({low}) * ({stride})) +: ({width} * ({stride}))]"
+            ));
         }
         None
     }
@@ -1114,7 +1305,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             if members.is_empty() {
                 base
             } else {
-                format!("{base}.{}", members.join("."))
+                let escaped = members
+                    .iter()
+                    .map(|member| crate::names::legal_name(member.clone()))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                format!("{base}.{escaped}")
             }
         };
         let [first, rest @ ..] = names else {
@@ -1130,12 +1326,11 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             return with_members(local.clone(), rest);
         }
         if mode == SignalMode::Write
-            && rest.is_empty()
             && self.state.types.declarations.iter().any(|declaration| {
                 declaration.name == *first && declaration.kind == lucid_analysis::SignalKind::InOut
             })
         {
-            return format!("IO_{first}");
+            return with_members(format!("IO_{first}"), rest);
         }
         if !rest.is_empty() && self.ctx.global_names.contains(first) {
             return format!("lucid_globals::G_{first}_{}", rest.join("_"));
@@ -1220,6 +1415,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let signed = self.expression_signed(expression);
         let size = self.known_dimension_size_for_name(lucid_base, dimension);
         if signed
+            && !self.references_locals(expression)
             && let Some(info) = self.expression_info(expression)
             && info.info.constness.is_known()
             && let Some(value) = info.info.value.integer()

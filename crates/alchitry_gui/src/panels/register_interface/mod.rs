@@ -58,6 +58,7 @@ const DEFAULT_BAUD_RATE: u32 = 1_000_000;
 const GRAPH_HEIGHT_PX: f32 = 160.0;
 
 struct RegisterConnection {
+    id: u64,
     stop: Arc<AtomicBool>,
     tx: async_channel::Sender<RegisterCommand>,
     #[cfg(test)]
@@ -119,6 +120,7 @@ pub(crate) struct RegisterInterfacePanel {
     devices: Vec<(Board, usize)>,
     selected_device: Option<(Board, usize)>,
     connection: Option<RegisterConnection>,
+    next_connection_id: u64,
     pub(crate) rows: Vec<RegisterRowState>,
     pub(crate) graph_link: Rc<RefCell<GraphLinkState>>,
     pub(crate) collecting_values: bool,
@@ -274,6 +276,7 @@ impl RegisterInterfacePanel {
             devices: Vec::new(),
             selected_device: None,
             connection: None,
+            next_connection_id: 0,
             rows: Vec::new(),
             graph_link: Rc::new(RefCell::new(GraphLinkState::default())),
             collecting_values: false,
@@ -394,6 +397,11 @@ impl RegisterInterfacePanel {
             return;
         };
 
+        if let Some(previous) = self.connection.take() {
+            previous.stop.store(true, Ordering::Relaxed);
+        }
+        self.next_connection_id = self.next_connection_id.wrapping_add(1);
+        let connection_id = self.next_connection_id;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
@@ -413,13 +421,14 @@ impl RegisterInterfacePanel {
             )
         });
         self.connection = Some(RegisterConnection {
+            id: connection_id,
             stop,
             tx: cmd_tx,
             #[cfg(test)]
             test_harness: None,
         });
         self.status = "Connected".to_owned();
-        self.listen_for_events(event_rx, cx);
+        self.listen_for_events(connection_id, event_rx, cx);
         self.notify_tab_group(cx);
         cx.notify();
     }
@@ -430,12 +439,18 @@ impl RegisterInterfacePanel {
         device: Box<dyn alchitry_interface::SerialDevice>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(previous) = self.connection.take() {
+            previous.stop.store(true, Ordering::Relaxed);
+        }
+        self.next_connection_id = self.next_connection_id.wrapping_add(1);
+        let connection_id = self.next_connection_id;
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
         let watched = self.watched_addresses();
         let collecting = self.collecting_values;
         self.connection = Some(RegisterConnection {
+            id: connection_id,
             stop,
             tx: cmd_tx,
             test_harness: Some(TestWorkerHarness {
@@ -560,6 +575,7 @@ impl RegisterInterfacePanel {
 
     fn listen_for_events(
         &self,
+        connection_id: u64,
         receiver: async_channel::Receiver<RegisterEvent>,
         cx: &mut Context<Self>,
     ) {
@@ -574,7 +590,16 @@ impl RegisterInterfacePanel {
                     }
                 }
                 let mut closed = false;
+                let mut active = false;
                 let result = panel.update(cx, |panel, cx| {
+                    if !panel
+                        .connection
+                        .as_ref()
+                        .is_some_and(|connection| connection.id == connection_id)
+                    {
+                        return;
+                    }
+                    active = true;
                     for event in batch {
                         if panel.apply_event(event, cx) {
                             closed = true;
@@ -582,7 +607,7 @@ impl RegisterInterfacePanel {
                     }
                     cx.notify();
                 });
-                if result.is_err() || closed {
+                if result.is_err() || !active || closed {
                     break;
                 }
             }

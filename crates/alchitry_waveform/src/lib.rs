@@ -166,7 +166,7 @@ impl SignalValueKind {
     pub fn to_f64(&self, signed: bool) -> Option<f64> {
         match self {
             Self::Bit(BitState::Zero) => Some(0.0),
-            Self::Bit(BitState::One) => Some(1.0),
+            Self::Bit(BitState::One) => Some(if signed { -1.0 } else { 1.0 }),
             Self::Real(v) => Some(*v),
             Self::Bits(bits) => {
                 if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) || bits.is_empty() {
@@ -395,8 +395,9 @@ fn convert_to_ps(raw: u64, timescale: Option<wellen::Timescale>) -> u64 {
     let Some(ts) = timescale else {
         return raw;
     };
-    let factor = u64::from(ts.factor.max(1));
-    match ts.unit {
+    let raw = u128::from(raw);
+    let factor = u128::from(ts.factor.max(1));
+    let ps = match ts.unit {
         TimescaleUnit::PicoSeconds => raw.saturating_mul(factor),
         TimescaleUnit::NanoSeconds => raw.saturating_mul(factor).saturating_mul(1_000),
         TimescaleUnit::MicroSeconds => raw.saturating_mul(factor).saturating_mul(1_000_000),
@@ -406,7 +407,8 @@ fn convert_to_ps(raw: u64, timescale: Option<wellen::Timescale>) -> u64 {
         TimescaleUnit::AttoSeconds => raw.saturating_mul(factor) / 1_000_000,
         TimescaleUnit::ZeptoSeconds => raw.saturating_mul(factor) / 1_000_000_000,
         TimescaleUnit::Unknown => raw,
-    }
+    };
+    u64::try_from(ps).unwrap_or(u64::MAX)
 }
 
 /// Unwraps synthetic simulator wrapper scopes (`TOP`, `alchitry_sv_dump` -> `tb`) so Icarus and
@@ -423,7 +425,7 @@ fn select_root_scope(hierarchy: &Hierarchy, target_module: Option<&str>) -> Opti
             let scope = &hierarchy[scope_ref];
             let name = scope.name(hierarchy);
             if name == target {
-                return Some(unwrap_synthetic_scope(hierarchy, scope_ref));
+                return Some(unwrap_synthetic_scope(hierarchy, scope_ref, target_module));
             }
         }
     }
@@ -438,17 +440,39 @@ fn select_root_scope(hierarchy: &Hierarchy, target_module: Option<&str>) -> Opti
         })
         .unwrap_or(top_scopes[0]);
 
-    Some(unwrap_synthetic_scope(hierarchy, chosen))
+    Some(unwrap_synthetic_scope(hierarchy, chosen, target_module))
 }
 
-fn unwrap_synthetic_scope(hierarchy: &Hierarchy, mut scope_ref: ScopeRef) -> ScopeRef {
+fn unwrap_synthetic_scope(
+    hierarchy: &Hierarchy,
+    mut scope_ref: ScopeRef,
+    target_module: Option<&str>,
+) -> ScopeRef {
     for _ in 0..4 {
         let scope = &hierarchy[scope_ref];
         let name = scope.name(hierarchy);
         let children: Vec<ScopeRef> = scope.scopes(hierarchy).collect();
-        if name == "TOP" && children.len() == 1 {
-            scope_ref = children[0];
-            continue;
+        if name == "TOP" {
+            let non_helper: Vec<ScopeRef> = children
+                .iter()
+                .copied()
+                .filter(|&child| {
+                    let child_name = hierarchy[child].name(hierarchy);
+                    child_name != "glbl" && child_name != "$unit"
+                })
+                .collect();
+            if let Some(target) = target_module
+                && let Some(&matched) = non_helper
+                    .iter()
+                    .find(|&&child| hierarchy[child].name(hierarchy) == target)
+            {
+                scope_ref = matched;
+                continue;
+            }
+            if non_helper.len() == 1 {
+                scope_ref = non_helper[0];
+                continue;
+            }
         }
         if name == "alchitry_sv_dump"
             && let Some(tb) = children
@@ -890,7 +914,12 @@ fn expand_layout_children(
             }
             let mut children = Vec::with_capacity(*len as usize);
             for index in 0..*len {
-                let elem_lsb = base_lsb + index * stride;
+                let Some(offset) = index.checked_mul(*stride) else {
+                    break;
+                };
+                let Some(elem_lsb) = base_lsb.checked_add(offset) else {
+                    break;
+                };
                 let elem_transitions =
                     slice_transitions(parent_transitions, total_bits, elem_lsb, *stride);
                 let name = format!("{parent_name}[{index}]");
@@ -931,7 +960,9 @@ fn expand_layout_children(
                 if *m_bits == 0 {
                     continue;
                 }
-                let abs_lsb = base_lsb + *m_lsb;
+                let Some(abs_lsb) = base_lsb.checked_add(*m_lsb) else {
+                    continue;
+                };
                 let member_transitions =
                     slice_transitions(parent_transitions, total_bits, abs_lsb, *m_bits);
                 let id = format!("{parent_id}.{member_name}");
@@ -977,7 +1008,11 @@ fn slice_transitions(
     let total = total_bits as usize;
     let width_usize = width as usize;
     let lsb_usize = lsb as usize;
-    if width_usize == 0 || lsb_usize + width_usize > total {
+    if width_usize == 0
+        || lsb_usize
+            .checked_add(width_usize)
+            .is_none_or(|end| end > total)
+    {
         return out;
     }
     let start = total - lsb_usize - width_usize;
@@ -1057,8 +1092,15 @@ fn decode_wellen_signal(signal: &Signal, bits: u32, time_table_ps: &[u64]) -> Ve
         };
         if let Some(last) = transitions.last_mut() {
             if last.time_ps == time_ps {
-                // Keep final settled delta value at the same timestamp.
+                // Keep final settled delta value at the same timestamp; drop if it settled back
+                // to the previous transition's value.
                 last.value = value;
+                if transitions.len() >= 2
+                    && transitions[transitions.len() - 2].value
+                        == transitions[transitions.len() - 1].value
+                {
+                    transitions.pop();
+                }
                 continue;
             }
             if last.value == value {
@@ -1254,9 +1296,14 @@ fn format_bits(bits: &str, radix: ValueRadix, default_signed: bool) -> String {
 fn format_hex(bits: &str) -> String {
     let nibble_count = bits.len().div_ceil(4);
     let pad = nibble_count * 4 - bits.len();
+    let pad_char = if pad > 0 && bits[..bits.len().min(4 - pad)].bytes().all(|b| b == b'z') {
+        'z'
+    } else {
+        '0'
+    };
     let mut padded = String::with_capacity(nibble_count * 4);
     for _ in 0..pad {
-        padded.push('0');
+        padded.push(pad_char);
     }
     padded.push_str(bits);
 

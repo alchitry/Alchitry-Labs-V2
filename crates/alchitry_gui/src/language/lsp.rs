@@ -201,6 +201,12 @@ impl HoverProvider for WorkspaceLanguageProvider {
         }
         let provider = self.clone();
         let text = text.to_string();
+        let initial_revision = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|document| document.revision);
         let delay = if self.has_diagnostic_at(offset) {
             DIAGNOSTIC_HOVER_DELAY
         } else {
@@ -212,13 +218,16 @@ impl HoverProvider for WorkspaceLanguageProvider {
                 if !provider.is_current() {
                     return None;
                 }
-                let revision = provider
+                let current_revision = provider
                     .shared
                     .documents
                     .borrow()
                     .get(provider.file)
-                    .map(|document| document.revision)
-                    .unwrap_or_default();
+                    .map(|document| document.revision);
+                if current_revision != initial_revision {
+                    return None;
+                }
+                let revision = current_revision.unwrap_or_default();
                 provider
                     .shared
                     .session
@@ -241,7 +250,16 @@ impl HoverProvider for WorkspaceLanguageProvider {
                 Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
                 Err(_) => return Ok(None),
             };
-            let still_current = cx.update(|_| provider.is_current());
+            let still_current = cx.update(|_| {
+                provider.is_current()
+                    && provider
+                        .shared
+                        .documents
+                        .borrow()
+                        .get(provider.file)
+                        .map(|document| document.revision)
+                        == initial_revision
+            });
             if !still_current {
                 return Ok(None);
             }

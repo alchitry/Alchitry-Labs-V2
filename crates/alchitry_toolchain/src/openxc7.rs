@@ -119,6 +119,7 @@ impl OpenXc7Store {
     /// Removes a downloaded openXC7 version. If it was active, switches to the newest
     /// remaining version (or clears the active selection when none remain).
     pub fn remove(&self, version: &str) -> Result<(), ToolchainError> {
+        let _lock = self.lock()?;
         let install = self
             .list()
             .into_iter()
@@ -129,7 +130,6 @@ impl OpenXc7Store {
         let was_active = self
             .active()
             .is_some_and(|active| active.version == version);
-        let _lock = self.lock()?;
         let doomed = self.staging_dir(&format!("{version}.removing"));
         store_util::remove_dir_via_staging(&self.root, &install.root, &doomed)?;
         if was_active {

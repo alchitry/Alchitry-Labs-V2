@@ -34,7 +34,7 @@ pub(crate) fn publish_diagnostics(
         let params = if let Some((uri, _, file_id)) = state.open_documents.get(uri_key) {
             PublishDiagnosticsParams {
                 uri: uri.clone(),
-                diagnostics: by_file.remove(file_id).unwrap_or_default(),
+                diagnostics: by_file.get(file_id).cloned().unwrap_or_default(),
                 version: state.versions.get(uri_key).copied(),
             }
         } else {

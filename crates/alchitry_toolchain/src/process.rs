@@ -112,7 +112,10 @@ pub fn run_split(
         }
         match receiver.recv_timeout(Duration::from_millis(10)) {
             Ok((stream, line)) => output(stream, &line),
-            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     };
     #[cfg(windows)]
@@ -170,8 +173,12 @@ pub fn run_to_file(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if let Ok((_, line)) = receiver.recv_timeout(Duration::from_millis(10)) {
-            output(&line);
+        match receiver.recv_timeout(Duration::from_millis(10)) {
+            Ok((_, line)) => output(&line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     };
     #[cfg(windows)]

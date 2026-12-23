@@ -3,14 +3,9 @@ source: crates/lucid_sv/tests/translation_snapshots.rs
 expression: "translate_fixture(\"arrays\")"
 ---
 // ---- arrays.sv ----
-typedef struct packed {
-    logic [7:0] x;
-    logic [7:0] y;
-} T_point;
-
 module arrays (
     input logic [(2)-1:0] pick,
-    input logic [(3)-1:0] offset,
+    input logic signed [(3)-1:0] offset,
     input logic [(32)-1:0] words,
     output logic [(24)-1:0] L_packed,
     output logic [(40)-1:0] joined,
@@ -21,6 +16,11 @@ module arrays (
     output logic [(8)-1:0] last,
     output logic chosen
 );
+typedef struct packed {
+    logic [7:0] x;
+    logic [7:0] y;
+} T_point;
+
     T_point [1:0] points;
     always_comb begin
         L_packed = {8'b00000001, 8'(2'b11), words[(pick) * (8) +: (8)]};

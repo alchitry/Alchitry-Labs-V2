@@ -263,9 +263,15 @@ pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCor
             let mut files = Vec::new();
             collect_core_files(&directory, &mut files)?;
             files.sort();
-            let xci = files.iter().find(|path| {
-                path.extension().and_then(|extension| extension.to_str()) == Some("xci")
-            });
+            let expected_xci = format!("{name}.xci");
+            let xci = files
+                .iter()
+                .find(|path| path.file_name().and_then(|file| file.to_str()) == Some(&expected_xci))
+                .or_else(|| {
+                    files.iter().find(|path| {
+                        path.extension().and_then(|extension| extension.to_str()) == Some("xci")
+                    })
+                });
             let Some(xci) = xci else {
                 scan.missing_xci.push(name);
                 continue;
@@ -330,6 +336,13 @@ fn collect_core_files(directory: &Path, files: &mut Vec<PathBuf>) -> io::Result<
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
+            let dir_name = entry.file_name();
+            let dir_name = dir_name.to_str().unwrap_or_default();
+            if dir_name.eq_ignore_ascii_case("example_design")
+                || dir_name.eq_ignore_ascii_case("synth")
+            {
+                continue;
+            }
             collect_core_files(&path, files)?;
         } else if file_type.is_file() {
             files.push(path);
@@ -748,6 +761,16 @@ fn upgrade_v1_1_disk_file(
     };
     ensure_no_symlink_parents(project_root, &new_relative)?;
     let new_path = project_root.join(&new_relative);
+    if !new_name.eq_ignore_ascii_case(old_name) && path_exists(&new_path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Cannot rename {} to {}: target already exists.",
+                old_path.display(),
+                new_path.display()
+            ),
+        ));
+    }
     fs::rename(&old_path, &new_path)?;
     Ok(Some(new_relative.to_string_lossy().replace('\\', "/")))
 }
@@ -871,7 +894,10 @@ fn ensure_no_registered_collision(project: &Map<String, Value>, path: &Path) -> 
         if let Some(files) = project.get(key).and_then(Value::as_array)
             && files.iter().any(|reference| {
                 disk_reference_path(reference).is_some_and(|registered| {
-                    paths_equal(&normalized_path(Path::new(registered)), &requested)
+                    paths_equal(
+                        &normalized_path(Path::new(&registered.replace('\\', "/"))),
+                        &requested,
+                    )
                 })
             })
         {
@@ -892,7 +918,10 @@ fn ensure_no_registered_collision(project: &Map<String, Value>, path: &Path) -> 
             }
             if references.iter().any(|reference| {
                 disk_reference_path(reference).is_some_and(|registered| {
-                    paths_equal(&normalized_path(Path::new(registered)), &requested)
+                    paths_equal(
+                        &normalized_path(Path::new(&registered.replace('\\', "/"))),
+                        &requested,
+                    )
                 })
             }) {
                 return Err(io::Error::new(
@@ -1005,7 +1034,20 @@ fn remove_empty_directories(directories: &[PathBuf]) {
 }
 
 fn set_project_version(json: &mut Value) -> io::Result<()> {
-    project_data_mut(json)?.insert(
+    let project = project_data_mut(json)?;
+    if let Some(version) = project
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(ProjectVersion::parse)
+    {
+        if version < ProjectVersion::V1_1 && !project.contains_key("ipCores") {
+            project.insert("ipCores".to_owned(), Value::Array(Vec::new()));
+        }
+        if version < ProjectVersion::V1_3 {
+            upgrade_v1_2_to_v1_3(project);
+        }
+    }
+    project.insert(
         "type".to_owned(),
         Value::String(ProjectVersion::LATEST.to_string()),
     );
@@ -1251,7 +1293,12 @@ fn rebase_file_reference(
     }) else {
         return Ok(());
     };
-    let original = PathBuf::from(&path_value);
+    let normalized_value = if cfg!(windows) {
+        path_value.clone()
+    } else {
+        path_value.replace('\\', "/")
+    };
+    let original = PathBuf::from(&normalized_value);
     let target = if original.is_absolute() {
         original
     } else {
@@ -1506,7 +1553,16 @@ fn remove_registered_reference(
     target: &Path,
 ) -> io::Result<Option<Option<PathBuf>>> {
     let target_string = target.to_string_lossy();
-    let target_canonical = canonicalize_path(target).ok();
+    let target_resolved = if target.is_absolute() {
+        target.to_owned()
+    } else {
+        project_root.join(target)
+    };
+    let target_canonical = canonicalize_path(&target_resolved).ok();
+    let target_is_in_project = target_canonical
+        .as_ref()
+        .is_some_and(|canonical| path_starts_with(canonical, project_root))
+        || (target.is_absolute() && path_starts_with(target, project_root));
     for key in ["sourceFiles", "constraintFiles", "testFiles"] {
         let Some(files) = project.get_mut(key).and_then(Value::as_array_mut) else {
             continue;
@@ -1520,30 +1576,32 @@ fn remove_registered_reference(
                     canonicalize_path(&candidate).is_ok_and(|resolved| resolved == *canonical)
                 }) || paths_equal(
                     &normalized_path(&candidate),
-                    &normalized_path(&if target.is_absolute() {
-                        target.to_owned()
-                    } else {
-                        project_root.join(target)
-                    }),
+                    &normalized_path(&target_resolved),
                 );
                 if matches {
                     removed_index = Some(index);
                     disk_path_to_delete = Some(canonicalize_path(&candidate).unwrap_or(candidate));
                     break;
                 }
-            } else if let Some((kind, virtual_path)) = virtual_reference_path(reference) {
-                let matches = kind == "Component"
-                    && (target_string
-                        .strip_prefix("alchitry-component:/")
-                        .is_some_and(|rest| rest == virtual_path)
-                        || target_string == virtual_path
-                        || target_string
-                            .replace('\\', "/")
-                            .ends_with(&format!("/{virtual_path}")));
-                if matches {
-                    removed_index = Some(index);
-                    disk_path_to_delete = None;
-                    break;
+            }
+        }
+        if removed_index.is_none() {
+            for (index, reference) in files.iter().enumerate() {
+                if let Some((kind, virtual_path)) = virtual_reference_path(reference) {
+                    let normalized_virtual = virtual_path.replace('\\', "/");
+                    let normalized_target = target_string.replace('\\', "/");
+                    let matches = kind == "Component"
+                        && (normalized_target
+                            .strip_prefix("alchitry-component:/")
+                            .is_some_and(|rest| rest == normalized_virtual)
+                            || normalized_target == normalized_virtual
+                            || (!target_is_in_project
+                                && normalized_target.ends_with(&format!("/{normalized_virtual}"))));
+                    if matches {
+                        removed_index = Some(index);
+                        disk_path_to_delete = None;
+                        break;
+                    }
                 }
             }
         }
@@ -1556,7 +1614,12 @@ fn remove_registered_reference(
 }
 
 fn resolve_disk_candidate(project_root: &Path, registered: &str) -> PathBuf {
-    let path = PathBuf::from(registered);
+    let normalized = if cfg!(windows) {
+        registered.to_owned()
+    } else {
+        registered.replace('\\', "/")
+    };
+    let path = PathBuf::from(normalized);
     if path.is_absolute() {
         path
     } else {

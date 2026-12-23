@@ -208,6 +208,7 @@ pub fn generate_mig_core(
     let vivado = resolve_vivado_executable(vivado_path)?;
     let cores_dir = absolute_path(cores_dir)?;
     fs::create_dir_all(&cores_dir)?;
+    ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut output)?;
     let managed_directory = cores_dir.join("managed_ip_project");
     let mig_dir = cores_dir.join("mig_7series_0");
     let backup_dir = cores_dir.join(".mig_7series_0_backup");
@@ -222,7 +223,6 @@ pub fn generate_mig_core(
     };
 
     let result = (|| {
-        ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut output)?;
         fs::create_dir_all(&managed_directory)?;
         fs::write(managed_directory.join("mig.prj"), mig_project)?;
         let script_path = cores_dir.join("mig_ip.tcl");
@@ -511,7 +511,24 @@ fn absolute_path(path: &Path) -> Result<PathBuf, BuildError> {
 }
 
 fn tcl(path: &Path) -> String {
-    format!("{{{}}}", tcl_path_contents(path))
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if raw.contains(['{', '}', '\\']) {
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('"');
+        for ch in raw.chars() {
+            match ch {
+                '\\' | '"' | '$' | '[' | ']' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        format!("{{{raw}}}")
+    }
 }
 
 fn tcl_path_contents(path: &Path) -> String {

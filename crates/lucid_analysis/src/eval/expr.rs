@@ -91,7 +91,24 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 Part::Name(name) => {
                     current = self.select_member(current, &name, signal.syntax().text_range());
                 }
-                Part::Selection(selection) => current = self.apply_selection(current, &selection),
+                Part::Selection(selection) => {
+                    if resolved_names > 0
+                        && (current.constness.is_known()
+                            || !matches!(
+                                current.width(),
+                                Width::Array(_, _) | Width::UnknownArray(_) | Width::Unknown
+                            ))
+                    {
+                        self.emit(
+                            selection.syntax().text_range(),
+                            Severity::Error,
+                            INVALID_DIMENSIONS,
+                            "Bit selection cannot be applied to a non-array namespace or instance",
+                        );
+                        return ExprInfo::poison();
+                    }
+                    current = self.apply_selection(current, &selection);
+                }
             }
         }
         current
@@ -199,14 +216,19 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let explicit_width = if prefix.is_empty() {
             None
         } else {
-            match prefix.replace('_', "").parse::<u32>() {
-                Ok(width) => Some(width),
-                Err(_) => {
+            match prefix
+                .replace('_', "")
+                .parse::<u32>()
+                .ok()
+                .filter(|&width| width <= super::MAX_EVAL_BITS)
+            {
+                Some(width) => Some(width),
+                None => {
                     self.emit(
                         range,
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Number width must fit in an integer",
+                        "Number width is out of range",
                     );
                     return ExprInfo::poison();
                 }
@@ -468,11 +490,18 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let operator = prefix.op();
         let constness = value.constness;
         match operator {
-            Some(ast::PrefixOp::Invert) => value
-                .value
-                .invert()
-                .map(|inverted| ExprInfo::new(inverted, constness))
-                .unwrap_or_else(ExprInfo::poison),
+            Some(ast::PrefixOp::Invert) => match value.value.invert() {
+                Some(inverted) => ExprInfo::new(inverted, constness),
+                None => {
+                    self.emit(
+                        prefix.syntax().text_range(),
+                        Severity::Error,
+                        INVALID_DIMENSIONS,
+                        "Bitwise invert cannot be applied to structs",
+                    );
+                    ExprInfo::poison()
+                }
+            },
             Some(ast::PrefixOp::Not) => match value.value {
                 Value::Undefined(_) => ExprInfo::undefined(Width::Bits(1), constness),
                 value => ExprInfo::new(
@@ -590,10 +619,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         if matches!(condition.value, Value::Undefined(_)) {
             return ExprInfo::undefined(width, constness);
         }
-        let selected = if condition.value.logical_truth() == Bit::B1 {
-            (&then_value.value, &else_value.value)
-        } else {
-            (&else_value.value, &then_value.value)
+        let selected = match condition.value.logical_truth() {
+            Bit::B1 => (&then_value.value, &else_value.value),
+            Bit::B0 => (&else_value.value, &then_value.value),
+            Bit::Bx | Bit::Bz => return ExprInfo::undefined(width, constness),
         };
         let value =
             resize_ternary(selected.0, selected.1, &width).unwrap_or_else(|| selected.0.clone());
@@ -652,6 +681,15 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         if value.is_poisoned() || count_info.is_poisoned() {
             return ExprInfo::poison();
         }
+        if !count_info.constness.is_known() {
+            self.emit(
+                count_expr.syntax().text_range(),
+                Severity::Error,
+                INVALID_CONSTANT,
+                "Duplication count must be constant",
+            );
+            return ExprInfo::poison();
+        }
         if matches!(count_info.value, Value::Undefined(_)) {
             return ExprInfo::undefined(
                 Width::Unknown,
@@ -697,7 +735,18 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let width = duplicate_width(&value.width(), count);
         let duplicated = match &value.value {
             Value::Bits(bits) => {
-                let Some(capacity) = bits.bits.len().checked_mul(count) else {
+                let Some(capacity) = bits
+                    .bits
+                    .len()
+                    .checked_mul(count)
+                    .filter(|&total| total <= super::MAX_EVAL_BITS as usize)
+                else {
+                    self.emit(
+                        dup.syntax().text_range(),
+                        Severity::Error,
+                        INVALID_CONSTANT,
+                        "Duplication count is too large",
+                    );
                     return ExprInfo::poison();
                 };
                 let mut output = Vec::new();
@@ -762,18 +811,31 @@ fn concat_width(widths: &[Width]) -> Option<Width> {
         return Some(Width::Bits(total));
     }
     let mut total = 0u32;
+    let mut unknown_outer = false;
     let mut element_width: Option<Width> = None;
     for width in widths {
-        let Width::Array(size, element) = width else {
-            return None;
+        let element = match width {
+            Width::Array(size, element) => {
+                total = total.checked_add(*size)?;
+                element
+            }
+            Width::UnknownArray(element) => {
+                unknown_outer = true;
+                element
+            }
+            _ => return None,
         };
-        total = total.checked_add(*size)?;
         element_width = Some(match element_width {
             None => element.as_ref().clone(),
             Some(ref current) => current.merge(element)?,
         });
     }
-    Some(Width::Array(total, Box::new(element_width?)))
+    let element_width = element_width?;
+    if unknown_outer {
+        Some(Width::UnknownArray(Box::new(element_width)))
+    } else {
+        Some(Width::Array(total, Box::new(element_width)))
+    }
 }
 
 fn resize_ternary(selected: &Value, other: &Value, width: &Width) -> Option<Value> {

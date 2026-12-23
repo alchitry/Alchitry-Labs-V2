@@ -351,13 +351,23 @@ pub(crate) fn start_build(
 
 pub(crate) fn project_info_value(state: &ServerState) -> Value {
     let Some(info) = state.workspace.project_info() else {
+        let candidates = state
+            .project_candidates
+            .iter()
+            .map(|path| {
+                json!({
+                    "path": path.display().to_string(),
+                    "uri": path_to_uri(path).map(|uri| uri.to_string()).unwrap_or_default(),
+                })
+            })
+            .collect::<Vec<_>>();
         return json!({
             "name": Value::Null,
             "board": Value::Null,
             "top": Value::Null,
             "files": [],
             "ipCores": [],
-            "candidates": state.project_candidates.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+            "candidates": candidates,
         });
     };
     let files = info

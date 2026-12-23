@@ -64,9 +64,11 @@ pub(crate) fn read_active_id(root: &Path) -> Option<String> {
 }
 
 pub(crate) fn write_active_id(root: &Path, active: String) -> Result<(), ToolchainError> {
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fs::create_dir_all(root)?;
     let state_path = root.join("state.json");
-    let temp_path = root.join(format!(".state-{}.tmp", std::process::id()));
+    let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = root.join(format!(".state-{}-{seq}.tmp", std::process::id()));
     let data = serde_json::to_vec(&ActiveState { active })
         .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
     fs::write(&temp_path, data)?;

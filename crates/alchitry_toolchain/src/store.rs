@@ -110,6 +110,7 @@ impl Store {
     /// Deletes an install. If it was active, switches to the newest remaining install
     /// (or clears the active selection when none remain).
     pub fn remove(&self, id: &str) -> Result<(), ToolchainError> {
+        let _lock = self.lock()?;
         let install = self
             .list()
             .into_iter()
@@ -118,7 +119,6 @@ impl Store {
                 ToolchainError::InvalidConfig(format!("toolchain `{id}` is not installed"))
             })?;
         let was_active = self.active().is_some_and(|active| active.id == id);
-        let _lock = self.lock()?;
         let doomed = self.staging_dir(&format!("{id}.removing"));
         store_util::remove_dir_via_staging(&self.root, &install.root, &doomed)
             .map_err(|error| in_use_error(id, error))?;

@@ -37,7 +37,7 @@ pub enum Instruction {
     FuseDna = 0x32,
     IscNoop = 0x14,
     IscDisable = 0x16,
-    Bypass = 0x2F,
+    Bypass = 0x3F,
 }
 
 impl Instruction {
@@ -114,7 +114,7 @@ impl XilinxJtag {
         self.jtag.navigate_to_state(JtagState::RunTestIdle)?;
         self.jtag.send_clocks(100)?;
         self.jtag
-            .shift_ir_with_check_hex(6, "09", Some("31"), Some("11"))?;
+            .shift_ir_with_check_hex(6, "09", Some("31"), Some("31"))?;
         self.jtag.navigate_to_state(JtagState::TestLogicReset)
     }
 

@@ -229,15 +229,21 @@ impl UsbDevice {
                 continue;
             }
 
-            let handle = dev.open()?;
+            let Ok(handle) = dev.open() else {
+                continue;
+            };
             if let Some(expected_desc) = description {
-                let s_desc = handle.read_product_string_ascii(&desc)?;
+                let Ok(s_desc) = handle.read_product_string_ascii(&desc) else {
+                    continue;
+                };
                 if s_desc != expected_desc {
                     continue;
                 }
             }
             if let Some(expected_serial) = serial {
-                let s_ser = handle.read_serial_number_string_ascii(&desc)?;
+                let Ok(s_ser) = handle.read_serial_number_string_ascii(&desc) else {
+                    continue;
+                };
                 if s_ser != expected_serial {
                     continue;
                 }
@@ -257,12 +263,16 @@ impl UsbDevice {
         let mut devices = Vec::new();
 
         for dev in list.iter() {
-            let desc = dev.device_descriptor()?;
+            let Ok(desc) = dev.device_descriptor() else {
+                continue;
+            };
             if desc.vendor_id() == FT2232_H_VID && desc.product_id() == FT2232_H_PID {
                 let Ok(handle) = dev.open() else {
                     continue;
                 };
-                let s_desc = handle.read_product_string_ascii(&desc)?;
+                let Ok(s_desc) = handle.read_product_string_ascii(&desc) else {
+                    continue;
+                };
                 let matched = ALL_BOARDS.into_iter().find(|&b| {
                     let descriptor = if serial_descriptor {
                         b.serial_usb_descriptor()

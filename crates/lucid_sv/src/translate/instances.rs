@@ -200,10 +200,23 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     child_net_slice(&net, port, &index_names, &counts, &index_suffix)
                 }
                 Some(connection) if arrayed && connection.local => match port.direction {
-                    lucid_analysis::Direction::InOut => format!(
-                        "{}{index_suffix}",
-                        self.connection_value(connection, &port.name, false, SignalMode::Raw)
-                    ),
+                    lucid_analysis::Direction::InOut => {
+                        let root_name = connection
+                            .expr
+                            .as_ref()
+                            .and_then(|expr| match expr {
+                                ast::Expr::Signal(signal) => {
+                                    signal.names().next().map(|name| name.text())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| port.name.clone());
+                        self.state.bound_inouts.insert(root_name);
+                        format!(
+                            "{}{index_suffix}",
+                            self.connection_value(connection, &port.name, false, SignalMode::Raw)
+                        )
+                    }
                     lucid_analysis::Direction::Input => {
                         sections.instance_declarations.push_str(&net_declaration);
                         let value =
@@ -256,7 +269,17 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     };
                     let value = self.connection_value(connection, &port.name, false, mode);
                     if port.direction == lucid_analysis::Direction::InOut {
-                        self.state.bound_inouts.insert(value.clone());
+                        let root_name = connection
+                            .expr
+                            .as_ref()
+                            .and_then(|expr| match expr {
+                                ast::Expr::Signal(signal) => {
+                                    signal.names().next().map(|name| name.text())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| port.name.clone());
+                        self.state.bound_inouts.insert(root_name);
                     }
                     value
                 }

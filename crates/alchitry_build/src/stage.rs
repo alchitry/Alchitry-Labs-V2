@@ -25,6 +25,14 @@ pub(crate) fn prepare(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
 ) -> Result<PreparedBuild, BuildError> {
+    prepare_with_jobs(workspace, directory, None)
+}
+
+pub(crate) fn prepare_with_jobs(
+    workspace: &mut Workspace,
+    directory: impl AsRef<Path>,
+    jobs: Option<usize>,
+) -> Result<PreparedBuild, BuildError> {
     let started_at = SystemTime::now();
     let directory = std::path::absolute(directory.as_ref())?;
     let staged = stage_sources(workspace, &directory)?;
@@ -103,6 +111,7 @@ pub(crate) fn prepare(
                 &source_directory,
                 &constraint_directory,
                 &xci_files,
+                jobs,
             ),
         )?;
         script

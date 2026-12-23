@@ -607,12 +607,7 @@ impl Workspace {
                     ));
                     return None;
                 };
-                let path = PathBuf::from(&path);
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    base.join(path)
-                };
+                let path = resolve_path(base, &path);
                 match fs::read_to_string(&path) {
                     Ok(text) => (path, text, role),
                     Err(error) => {
@@ -773,7 +768,12 @@ fn file_reference(reference: &Value) -> (Option<String>, Option<String>) {
 }
 
 fn resolve_path(base: &Path, path: &str) -> PathBuf {
-    let path = PathBuf::from(path);
+    let normalized = if cfg!(windows) {
+        path.to_owned()
+    } else {
+        path.replace('\\', "/")
+    };
+    let path = PathBuf::from(normalized);
     if path.is_absolute() {
         path
     } else {

@@ -21,12 +21,41 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .always_locals
                     .values()
                     .any(|existing| existing == &sv_name)
+                    || self
+                        .state
+                        .signal_widths
+                        .keys()
+                        .any(|decl| crate::names::legal_name(decl.clone()) == sv_name)
+                    || self
+                        .state
+                        .param_names
+                        .iter()
+                        .any(|param| crate::names::parameter_name(param) == sv_name)
                 {
                     sv_name = format!("L_{}_{suffix}", name.text());
                     suffix += 1;
                 }
-                let ty =
-                    self.declaration_type_named(&name.text(), signal.width(), signal.is_signed());
+                let ty = {
+                    let base = if signal.is_signed() {
+                        "logic signed"
+                    } else {
+                        "logic"
+                    };
+                    if let Some(width) = signal.width() {
+                        let dims: Vec<String> = width
+                            .array_sizes()
+                            .filter_map(|dimension| dimension.expr())
+                            .map(|expression| self.dimension_value(&expression))
+                            .collect();
+                        if width.struct_type().is_none() && !dims.is_empty() {
+                            format!("{base} [({})-1:0]", super::types::product_width(&dims, 1))
+                        } else {
+                            self.declaration_type(Some(width), signal.is_signed())
+                        }
+                    } else {
+                        self.declaration_type(None, signal.is_signed())
+                    }
+                };
                 sections
                     .declarations
                     .push_str(&format!("    {ty} {sv_name};\n"));
@@ -46,7 +75,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .map(|target| target.names().map(|name| name.text()).collect::<Vec<_>>())
                 .unwrap_or_default();
             if let [dff, field, ..] = names.as_slice()
-                && field == "d"
+                && field != "q"
                 && self.state.dffs.contains(dff)
                 && !driven.contains(dff)
             {
@@ -112,11 +141,13 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             .unwrap_or_else(|| "'x".to_owned())
                     };
                     output.push_str(&format!("{padding}    {label}: begin\n"));
+                    let case_scope = self.state.local_names.len();
                     if let Some(block) = element.block() {
                         for statement in block.statements() {
                             self.always_stat(output, statement, indent + 2);
                         }
                     }
+                    self.state.local_names.truncate(case_scope);
                     output.push_str(&format!("{padding}    end\n"));
                 }
                 output.push_str(&format!("{padding}endcase\n"));

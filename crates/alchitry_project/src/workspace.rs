@@ -310,6 +310,8 @@ impl Workspace {
 
     pub fn top_interface(&mut self) -> Option<TopInterface> {
         self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
         self.effective_top()?;
         top_interface(&self.db, self.project)
     }

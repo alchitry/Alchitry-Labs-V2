@@ -300,7 +300,11 @@ fn stores() -> Vec<Store> {
 fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
     let parsed = parse_install_args(args)?;
     let release = resolve_release(parsed.release.as_deref())?;
-    let installed = install_release(&release, &parsed.profiles, parsed.force)?;
+    let cancel = CancelToken::default();
+    let handler = cancel.clone();
+    // Ctrl-C cancels the install; the previous active toolchain is left untouched.
+    let _ = ctrlc::set_handler(move || handler.cancel());
+    let installed = install_release_with_cancel(&release, &parsed.profiles, parsed.force, &cancel)?;
     println!(
         "Installed and activated {} ({})",
         installed.id, installed.release.date
@@ -312,9 +316,6 @@ fn install(args: &[String]) -> Result<i32, Box<dyn Error>> {
             .is_some_and(|profiles| profiles.contains(&Profile::Artix7))
         && (parsed.force || OpenXc7Store::user().active().is_none())
     {
-        let cancel = CancelToken::default();
-        let handler = cancel.clone();
-        let _ = ctrlc::set_handler(move || handler.cancel());
         let progress = LineProgress::default();
         let result = install_openxc7(&progress, &cancel);
         progress.finish();
@@ -369,18 +370,27 @@ fn install_release(
     profiles: &[Profile],
     force: bool,
 ) -> Result<Installed, Box<dyn Error>> {
-    let store = Store::user();
     let cancel = CancelToken::default();
     let handler = cancel.clone();
     // Ctrl-C cancels the install; the previous active toolchain is left untouched.
     let _ = ctrlc::set_handler(move || handler.cancel());
+    install_release_with_cancel(release, profiles, force, &cancel)
+}
+
+fn install_release_with_cancel(
+    release: &Release,
+    profiles: &[Profile],
+    force: bool,
+    cancel: &CancelToken,
+) -> Result<Installed, Box<dyn Error>> {
+    let store = Store::user();
     let progress = LineProgress::default();
     let installer = Installer {
         store: &store,
         activate: true,
         force,
     };
-    let result = installer.install(release, profiles, &progress, &cancel);
+    let result = installer.install(release, profiles, &progress, cancel);
     progress.finish();
     Ok(result?)
 }
@@ -446,6 +456,7 @@ fn use_install(args: &[String]) -> Result<i32, Box<dyn Error>> {
     // Dev installs are used when no user install is active.
     for store in stores().into_iter().skip(1) {
         if store.list().iter().any(|install| &install.id == id) {
+            store.set_active(id)?;
             user.clear_active()?;
             println!("Activated {id} ({:?} install)", store.kind());
             return Ok(0);

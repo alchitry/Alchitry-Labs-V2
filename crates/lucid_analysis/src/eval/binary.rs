@@ -269,7 +269,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             0
         };
         let output_width = if is_left && constant_shift {
-            match input_width.checked_add(shift_count as u32) {
+            match input_width
+                .checked_add(shift_count as u32)
+                .filter(|&width| width <= super::MAX_EVAL_BITS)
+            {
                 Some(width) => width,
                 None => {
                     self.emit(

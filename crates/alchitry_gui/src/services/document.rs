@@ -30,7 +30,10 @@ impl DocumentStore {
             let Some(source) = workspace.file(file.id) else {
                 continue;
             };
-            let read_only = file
+            let read_only = matches!(
+                file.role,
+                FileRole::Library | FileRole::IpStub | FileRole::Primitive
+            ) || file
                 .path
                 .to_string_lossy()
                 .starts_with("alchitry-component:");

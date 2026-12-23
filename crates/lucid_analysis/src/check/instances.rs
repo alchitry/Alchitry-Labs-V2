@@ -228,9 +228,10 @@ impl CheckContext<'_> {
             let Some(constraint) = &parameter.constraint else {
                 continue;
             };
-            let Some(range) = explicit_parameters.get(&parameter.name).copied() else {
-                continue;
-            };
+            let range = explicit_parameters
+                .get(&parameter.name)
+                .copied()
+                .unwrap_or(instance_range);
             let Some(expression) = parse_expression(constraint) else {
                 continue;
             };
@@ -324,12 +325,11 @@ impl CheckContext<'_> {
 
         for port in &interface.ports {
             let width = instance_port_width(&array_sizes, &port.width);
+            let port_key = format!("{instance_text}.{}", port.name);
             let connected = port_connections.contains_key(&port.name)
-                || self
-                    .wired_instance_ports
-                    .contains(&format!("{instance_text}.{}", port.name));
+                || self.wired_instance_ports.contains(&port_key);
             self.record_signal(
-                format!("{instance_text}.{}", port.name),
+                port_key.clone(),
                 match port.direction {
                     Direction::Input => SignalKind::InstanceInput,
                     Direction::Output => SignalKind::InstanceOutput,
@@ -340,13 +340,14 @@ impl CheckContext<'_> {
                     .map_or(instance_range, |connection| connection.range),
                 connected,
             );
-            self.widths
-                .insert(format!("{instance_text}.{}", port.name), width.clone());
-            self.signedness
-                .insert(format!("{instance_text}.{}", port.name), port.signed);
+            self.widths.insert(port_key.clone(), width.clone());
+            self.signedness.insert(port_key.clone(), port.signed);
+            if port.direction == Direction::Output {
+                self.readonly.insert(port_key);
+            }
             self.scope.add_local(
                 vec![instance_text.clone(), port.name.clone()],
-                ExprInfo::undefined(width, Constness::Dynamic),
+                super::undefined_info(width, port.signed, Constness::Dynamic),
             );
         }
         let previous_driver_source = self.begin_driver_source();
@@ -407,14 +408,20 @@ impl CheckContext<'_> {
                 );
                 continue;
             }
-            let signal_name = connection
-                .value
-                .as_ref()
-                .and_then(|value| match value {
-                    ast::Expr::Signal(signal) => signal.names().next().map(|name| name.text()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| connection.name.clone());
+            let (full_signal_name, signal_name) = match &connection.value {
+                Some(ast::Expr::Signal(signal)) => {
+                    let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+                    let full = names.join(".");
+                    let resolved = (1..=names.len())
+                        .rev()
+                        .map(|length| names[..length].join("."))
+                        .find(|name| self.widths.contains_key(name))
+                        .or_else(|| names.first().cloned())
+                        .unwrap_or_else(|| connection.name.clone());
+                    (full, resolved)
+                }
+                _ => (connection.name.clone(), connection.name.clone()),
+            };
             if port.direction == Direction::InOut
                 && self.directions.get(&signal_name) != Some(&Direction::InOut)
             {
@@ -427,12 +434,15 @@ impl CheckContext<'_> {
                 );
             }
             if port.direction == Direction::Output {
-                if self.readonly.contains(&signal_name) {
+                if self.readonly.contains(&full_signal_name) || self.readonly.contains(&signal_name)
+                {
                     self.emit(
                         connection.range,
                         Severity::Error,
                         super::WRITE_READ_ONLY,
-                        format!("Cannot connect output port to read-only signal '{signal_name}'"),
+                        format!(
+                            "Cannot connect output port to read-only signal '{full_signal_name}'"
+                        ),
                         Vec::new(),
                     );
                 }
@@ -457,13 +467,25 @@ impl CheckContext<'_> {
                 }
             }
             if array_sizes.is_empty() || connection.inherited {
-                self.check_width_assignment(
-                    &port.width,
-                    &actual,
-                    connection.value.as_ref(),
-                    connection.range,
-                    "Port connection",
-                );
+                if port.direction == Direction::Output {
+                    let port_source =
+                        super::undefined_info(port.width.clone(), port.signed, Constness::Dynamic);
+                    self.check_width_assignment(
+                        &actual.width(),
+                        &port_source,
+                        None,
+                        connection.range,
+                        "Port connection",
+                    );
+                } else {
+                    self.check_width_assignment(
+                        &port.width,
+                        &actual,
+                        connection.value.as_ref(),
+                        connection.range,
+                        "Port connection",
+                    );
+                }
             } else if !instance_array_port_compatible(&array_sizes, &port.width, &actual.width()) {
                 self.emit(
                     connection.range,

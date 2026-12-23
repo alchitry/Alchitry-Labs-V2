@@ -171,7 +171,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             );
             return ExprInfo::poison();
         };
-        if exponent > 1_000_000 {
+        if exponent > super::MAX_EVAL_BITS
+            || (base.bits() > 1
+                && base.bits().saturating_mul(u64::from(exponent))
+                    > u64::from(super::MAX_EVAL_BITS))
+        {
             self.emit(
                 range,
                 Severity::Error,
@@ -181,9 +185,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             return ExprInfo::poison();
         }
         let result = base.pow(exponent);
+        let signed = result.sign() == num_bigint::Sign::Minus;
         let width = BitList::minimum_bits(&result);
         ExprInfo::new(
-            Value::Bits(BitList::from_bigint(&result, width, false)),
+            Value::Bits(BitList::from_bigint(&result, width, signed)),
             constness,
         )
     }
@@ -451,12 +456,16 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             );
             return ExprInfo::poison();
         };
-        if size == 0 {
+        if size == 0 || size > super::MAX_EVAL_BITS {
             self.emit(
                 expressions[1].syntax().text_range(),
                 Severity::Error,
                 "L0202",
-                "$resize() size must be greater than zero",
+                if size == 0 {
+                    "$resize() size must be greater than zero"
+                } else {
+                    "$resize() size is too large to evaluate"
+                },
             );
             return ExprInfo::poison();
         }
@@ -509,9 +518,6 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 ),
             );
         }
-        if value.width().is_unknown() {
-            return ExprInfo::undefined(Width::UnknownBits, constness);
-        }
         if args.len() == 1 {
             let width = match value.width() {
                 Width::Bits(width) => width,
@@ -548,16 +554,39 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             );
             return ExprInfo::poison();
         };
-        let Some(size) = dimensions.get(index).copied() else {
-            self.emit(
-                range,
-                Severity::Error,
-                "L0203",
-                "$width() dimension index is out of range",
-            );
-            return ExprInfo::poison();
-        };
-        int_result(BigInt::from(size), constness)
+        let mut current = value.width();
+        for _ in 0..index {
+            match current {
+                Width::Array(_, element) | Width::UnknownArray(element) => current = *element,
+                Width::Unknown => return ExprInfo::undefined(Width::UnknownBits, constness),
+                _ => {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        "L0203",
+                        "$width() dimension index is out of range",
+                    );
+                    return ExprInfo::poison();
+                }
+            }
+        }
+        match current {
+            Width::Bits(width) | Width::Array(width, _) => {
+                int_result(BigInt::from(width), constness)
+            }
+            Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => {
+                ExprInfo::undefined(Width::UnknownBits, constness)
+            }
+            Width::Struct(_) => {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    "L0204",
+                    "$width() does not accept struct values",
+                );
+                ExprInfo::poison()
+            }
+        }
     }
 
     /// Mirrors Labs' `ExprParser` fixed-point functions: the second argument is the total
@@ -570,6 +599,17 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         range: rowan::TextRange,
         constness: Constness,
     ) -> ExprInfo {
+        if let FunctionArg::Value(info) = &args[0]
+            && !info.constness.is_known()
+        {
+            self.emit(
+                expressions[0].syntax().text_range(),
+                Severity::Error,
+                "L0202",
+                "Fixed-point value must be constant",
+            );
+            return ExprInfo::poison();
+        }
         let number = match &args[0] {
             FunctionArg::Real(value) => *value,
             FunctionArg::Value(value) => match value.value.integer() {
@@ -594,12 +634,16 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             );
             return ExprInfo::poison();
         };
-        if width == 0 {
+        if width == 0 || width > super::MAX_EVAL_BITS {
             self.emit(
                 expressions[1].syntax().text_range(),
                 Severity::Error,
                 "L0202",
-                "Fixed-point width must be greater than zero",
+                if width == 0 {
+                    "Fixed-point width must be greater than zero"
+                } else {
+                    "Fixed-point width is too large to evaluate"
+                },
             );
             return ExprInfo::poison();
         }
@@ -642,7 +686,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             _ if (adjusted - floor).abs() < (adjusted - ceiling).abs() => floor,
             _ => ceiling,
         };
-        if !scaled.is_finite() || scaled < i128::MIN as f64 || scaled > i128::MAX as f64 {
+        if !scaled.is_finite() || scaled < i128::MIN as f64 || scaled >= 2f64.powi(127) {
             self.emit(
                 range,
                 Severity::Error,
@@ -742,7 +786,7 @@ fn valid_arg_count(name: &str, count: usize) -> bool {
         "clog2" | "reverse" | "flatten" | "signed" | "unsigned" => count == 1,
         "pow" | "cdiv" | "resize" => count == 2,
         "build" => count >= 2,
-        "width" => count >= 1,
+        "width" => count == 1 || count == 2,
         "fixed_point" | "c_fixed_point" | "f_fixed_point" => count == 3,
         "is_sim" | "tick" | "silent_tick" => count == 0,
         "assert" => count == 1,

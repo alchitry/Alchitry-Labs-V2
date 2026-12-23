@@ -101,6 +101,7 @@ enum RawKind {
     Question,
     #[regex(r"(?s:.)", priority = 0)]
     Other,
+    BlockComment,
 }
 
 #[derive(Clone, Copy)]
@@ -138,8 +139,22 @@ pub fn lex(text: &str) -> Vec<Token> {
     let mut lexer = RawKind::lexer(text);
     while let Some(kind) = lexer.next() {
         let span = lexer.span();
+        let kind = kind.unwrap_or(RawKind::Other);
+        if matches!(kind, RawKind::Slash)
+            && let Some(body) = lexer.remainder().strip_prefix('*')
+            && let Some(end) = body.find("*/")
+        {
+            let bump = 1 + end + 2;
+            lexer.bump(bump);
+            raw.push(RawToken {
+                kind: RawKind::BlockComment,
+                start: span.start,
+                end: span.end + bump,
+            });
+            continue;
+        }
         raw.push(RawToken {
-            kind: kind.unwrap_or(RawKind::Other),
+            kind,
             start: span.start,
             end: span.end,
         });
@@ -148,17 +163,6 @@ pub fn lex(text: &str) -> Vec<Token> {
     let mut index = 0;
     while index < raw.len() {
         let token = raw[index];
-        if text[token.start..].starts_with("/*")
-            && let Some(comment_len) = text[token.start..].find("*/").map(|end| end + 2)
-        {
-            let comment_end = token.start + comment_len;
-            tokens.push(make_token(SyntaxKind::BLOCK_COMMENT, comment_len));
-            index += 1;
-            while raw.get(index).is_some_and(|next| next.start < comment_end) {
-                index += 1;
-            }
-            continue;
-        }
         if matches!(token.kind, RawKind::Word) {
             let word = &text[token.start..token.end];
             if word.ends_with('x') && text[token.end..].starts_with('{') {
@@ -380,5 +384,6 @@ fn map_raw(kind: RawKind) -> SyntaxKind {
         RawKind::Pipe => SyntaxKind::PIPE,
         RawKind::Question => SyntaxKind::QUESTION,
         RawKind::Other => SyntaxKind::ERROR_TOKEN,
+        RawKind::BlockComment => SyntaxKind::BLOCK_COMMENT,
     }
 }

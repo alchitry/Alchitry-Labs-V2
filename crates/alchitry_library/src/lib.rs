@@ -168,56 +168,65 @@ impl ComponentLibrary {
     }
 
     pub fn find(&self, requested: &str) -> Option<Component> {
-        let requested = normalize_requested_path(requested)?;
-        if let Some(component) = primitive_component(&requested) {
+        let requested_raw = normalize_requested_path_raw(requested)?;
+        let requested_snake = normalize_requested_path(requested)?;
+        if let Some(component) = primitive_component(&requested_snake) {
             return Some(component);
         }
-        for (path, bytes) in builtin_files() {
-            if matches_component_path(path, &requested)
-                && let Some(component) = component_from_bytes(path, bytes, ComponentOrigin::Builtin)
-            {
-                return Some(component);
-            }
-        }
-
         for source in &self.sources {
-            let ComponentSource::Directory(directory) = source else {
-                continue;
-            };
-            let root = effective_component_directory(directory);
-            if requested.contains('/') {
-                let direct = root.join(&requested);
-                if direct.is_file()
-                    && is_component_file(&direct)
-                    && let Ok(bytes) = fs::read(&direct)
-                {
-                    let virtual_path = direct.to_string_lossy().into_owned();
-                    if let Some(component) = component_from_bytes(
-                        &virtual_path,
-                        &bytes,
-                        ComponentOrigin::Directory(root.clone()),
-                    ) {
-                        return Some(component);
+            match source {
+                ComponentSource::Builtin => {
+                    for (path, bytes) in builtin_files() {
+                        if (matches_component_path(path, &requested_raw)
+                            || matches_component_path(path, &requested_snake))
+                            && let Some(component) =
+                                component_from_bytes(path, bytes, ComponentOrigin::Builtin)
+                        {
+                            return Some(component);
+                        }
                     }
                 }
-            }
-            let mut candidates = Vec::new();
-            collect_directory(&root, &root, &mut candidates);
-            candidates.sort_by(|left, right| left.0.cmp(&right.0));
-            for (relative, path) in candidates {
-                if !matches_component_path(&relative, &requested) {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                let virtual_path = path.to_string_lossy().into_owned();
-                if let Some(component) = component_from_bytes(
-                    &virtual_path,
-                    &bytes,
-                    ComponentOrigin::Directory(root.clone()),
-                ) {
-                    return Some(component);
+                ComponentSource::Directory(directory) => {
+                    let root = effective_component_directory(directory);
+                    for candidate in [&requested_raw, &requested_snake] {
+                        if candidate.contains('/') {
+                            let direct = root.join(candidate);
+                            if direct.is_file()
+                                && is_component_file(&direct)
+                                && let Ok(bytes) = fs::read(&direct)
+                            {
+                                let virtual_path = direct.to_string_lossy().into_owned();
+                                if let Some(component) = component_from_bytes(
+                                    &virtual_path,
+                                    &bytes,
+                                    ComponentOrigin::Directory(root.clone()),
+                                ) {
+                                    return Some(component);
+                                }
+                            }
+                        }
+                    }
+                    let mut candidates = Vec::new();
+                    collect_directory(&root, &root, &mut candidates);
+                    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+                    for (relative, path) in candidates {
+                        if !matches_component_path(&relative, &requested_raw)
+                            && !matches_component_path(&relative, &requested_snake)
+                        {
+                            continue;
+                        }
+                        let Ok(bytes) = fs::read(&path) else {
+                            continue;
+                        };
+                        let virtual_path = path.to_string_lossy().into_owned();
+                        if let Some(component) = component_from_bytes(
+                            &virtual_path,
+                            &bytes,
+                            ComponentOrigin::Directory(root.clone()),
+                        ) {
+                            return Some(component);
+                        }
+                    }
                 }
             }
         }
@@ -889,7 +898,7 @@ fn skip_metadata_whitespace(header: &str, mut offset: usize) -> usize {
     offset
 }
 
-fn normalize_requested_path(path: &str) -> Option<String> {
+fn normalize_requested_path_raw(path: &str) -> Option<String> {
     let path = path
         .strip_prefix("alchitry-component:")
         .unwrap_or(path)
@@ -906,6 +915,12 @@ fn normalize_requested_path(path: &str) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
+    Some(parts.join("/"))
+}
+
+fn normalize_requested_path(path: &str) -> Option<String> {
+    let raw = normalize_requested_path_raw(path)?;
+    let mut parts = raw.split('/').map(str::to_owned).collect::<Vec<_>>();
     if let Some(file_name) = parts.last_mut() {
         *file_name = snake_case_file_name(file_name);
     }
@@ -914,7 +929,14 @@ fn normalize_requested_path(path: &str) -> Option<String> {
 
 fn matches_component_path(path: &str, requested: &str) -> bool {
     let normalized = path.replace('\\', "/");
-    if normalized == requested || normalized.strip_prefix("library/components/") == Some(requested)
+    let normalized_snake = match normalized.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/{}", snake_case_file_name(file)),
+        None => snake_case_file_name(&normalized),
+    };
+    if normalized == requested
+        || normalized.strip_prefix("library/components/") == Some(requested)
+        || normalized_snake == requested
+        || normalized_snake.strip_prefix("library/components/") == Some(requested)
     {
         return true;
     }
@@ -925,27 +947,31 @@ fn matches_component_path(path: &str, requested: &str) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    if let Some(extension) = Path::new(requested)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    {
-        file_name == requested
-            || Path::new(file_name)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                == Path::new(requested)
+    let file_name_snake = snake_case_file_name(file_name);
+    let matches_file = |candidate: &str| {
+        if let Some(extension) = Path::new(requested)
+            .extension()
+            .and_then(|extension| extension.to_str())
+        {
+            candidate == requested
+                || Path::new(candidate)
                     .file_stem()
                     .and_then(|stem| stem.to_str())
-                && Path::new(file_name)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    == Some(extension)
-    } else {
-        Path::new(file_name)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            == Some(requested)
-    }
+                    == Path::new(requested)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                    && Path::new(candidate)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        == Some(extension)
+        } else {
+            Path::new(candidate)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                == Some(requested)
+        }
+    };
+    matches_file(file_name) || matches_file(&file_name_snake)
 }
 
 fn snake_case_file_name(name: &str) -> String {

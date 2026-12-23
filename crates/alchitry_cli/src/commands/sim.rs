@@ -133,15 +133,19 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let mut project_inputs = Vec::<PathBuf>::new();
     let mut explicit_py_tests = Vec::<PathBuf>::new();
     let mut explicit_sv_benches = Vec::<PathBuf>::new();
-    let has_alp_arg = parsed
-        .positional
-        .iter()
-        .any(|path| path.is_file() && has_extension(path, "alp"));
+    let has_project_arg = parsed.positional.iter().any(|path| {
+        (path.is_file() && has_extension(path, "alp"))
+            || (path.is_dir()
+                && find_project_file(std::slice::from_ref(path))
+                    .ok()
+                    .flatten()
+                    .is_some())
+    });
 
     for path in &parsed.positional {
         if path.is_file() && has_extension(path, "py") {
             explicit_py_tests.push(canonical_or_clone(path));
-        } else if has_alp_arg
+        } else if has_project_arg
             && path.is_file()
             && (has_extension(path, "sv") || has_extension(path, "v"))
         {
@@ -179,7 +183,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         PathBuf::from(".")
     };
 
-    if !has_alp_arg && let Some(checker) = alchitry_python::TyChecker::from_environment() {
+    if !has_project_arg && let Some(checker) = alchitry_python::TyChecker::from_environment() {
         workspace.set_python_checker(checker);
     }
     for path in &explicit_py_tests {

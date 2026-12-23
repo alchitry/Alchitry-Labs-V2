@@ -109,7 +109,7 @@ pub(super) fn run_worker_loop(
 
     let mut time_origin = Instant::now();
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !commands.is_closed() && !events.is_closed() {
         let had_activity = step_worker(
             device.as_mut(),
             &mut watched_addresses,
@@ -119,6 +119,9 @@ pub(super) fn run_worker_loop(
             &commands,
             events,
         )?;
+        if commands.is_closed() || events.is_closed() {
+            break;
+        }
         if !had_activity {
             thread::sleep(Duration::from_millis(20));
         } else if collecting && !watched_addresses.is_empty() && commands.is_empty() {

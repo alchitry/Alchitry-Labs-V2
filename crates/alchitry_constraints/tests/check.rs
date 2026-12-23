@@ -920,3 +920,83 @@ fn model_helpers_expose_extensions_vendors_display_and_overflow_safe_bit_counts(
     assert_eq!(huge_array.bit_count(), None);
     assert_eq!(PortType::Unknown.bit_count(), None);
 }
+
+#[test]
+fn bank_vcco_input_any_vcco_is_order_independent_and_checks_inout_and_diff_term() {
+    // Reversed order: LVCMOS33 output first, then HSTL_I_18 input (input_any_vcco=true) on 3.3V bank 14.
+    let top = TopPorts {
+        ports: vec![
+            top_port("out_sig", PortDirection::Output, PortType::Bits(1)),
+            top_port("in_sig", PortDirection::Input, PortType::Bits(1)),
+        ],
+    };
+    let source = "pin out_sig A3 STANDARD(LVCMOS33)\npin in_sig A2 STANDARD(HSTL_I_18)\n";
+    let (_, diagnostics) = check_acf(&[file(source, 1)], Some(Board::Au), Some(&top));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+    // DIFF_TERM(TRUE) on LVDS_25 (2.5V) must fail on fixed-3.3V bank 14 even as the first pin.
+    let top_in = TopPorts {
+        ports: vec![top_port("rx", PortDirection::Input, PortType::Bits(1))],
+    };
+    let (_, diagnostics) = check_acf(
+        &[file("pin rx A2 STANDARD(LVDS_25) DIFF_TERM(TRUE)\n", 1)],
+        Some(Board::Au),
+        Some(&top_in),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0205"]);
+
+    // InOut port does not ignore VCCO.
+    let top_inout = TopPorts {
+        ports: vec![
+            top_port("io", PortDirection::InOut, PortType::Bits(1)),
+            top_port("out_sig", PortDirection::Output, PortType::Bits(1)),
+        ],
+    };
+    let (_, diagnostics) = check_acf(
+        &[file(
+            "pin io B75 STANDARD(LVDS_25)\npin out_sig B72 STANDARD(LVCMOS33)\n",
+            1,
+        )],
+        Some(Board::AuV2T35),
+        Some(&top_inout),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0205"]);
+}
+
+#[test]
+fn duplicate_scalar_port_with_index_zero_is_detected_and_single_bit_struct_is_covered() {
+    let top = TopPorts {
+        ports: vec![top_port("clk", PortDirection::Input, PortType::Bits(1))],
+    };
+    let (_, diagnostics) = check_acf(
+        &[file(
+            "pin clk A2 STANDARD(LVCMOS33)\npin clk[0] A3 STANDARD(LVCMOS33)\n",
+            1,
+        )],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0303"]);
+
+    let struct_top = TopPorts {
+        ports: vec![top_port(
+            "flag",
+            PortDirection::Output,
+            PortType::Struct(vec![("bit".to_owned(), PortType::Bits(1))]),
+        )],
+    };
+    let (_, diagnostics) = check_acf(
+        &[file("pin flag.bit A2 STANDARD(LVCMOS33)\n", 1)],
+        Some(Board::Au),
+        Some(&struct_top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+    // LVCMOS18 is supported on Bank 34 (1.8V) on Au V2.
+    let (_, diagnostics) = check_acf(
+        &[file("pin clk B72 STANDARD(LVCMOS18)\n", 1)],
+        Some(Board::AuV2T35),
+        Some(&top),
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}

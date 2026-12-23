@@ -183,13 +183,8 @@ fn project_globals(
     project: Project,
     global_ids: &[(String, crate::GlobalId<'_>)],
 ) -> GlobalScope {
-    let mut globals = GlobalScope::default();
-    for (_, global) in global_ids {
-        let scope = global_scope(db, project, *global);
-        globals.global_names.extend(scope.global_names.clone());
-        globals.constants.extend(scope.constants.clone());
-        globals.enums.extend(scope.enums.clone());
-        globals.structs.extend(scope.structs.clone());
-    }
-    globals
+    global_ids
+        .first()
+        .map(|(_, global)| global_scope(db, project, *global).clone())
+        .unwrap_or_default()
 }

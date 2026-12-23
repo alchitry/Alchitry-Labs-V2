@@ -113,19 +113,27 @@ pub fn run_python_tests_with_cancel(
         let message =
             "the active toolchain is missing the 'sim' profile; run `alchitry toolchain install --profile sim,ice40`"
                 .to_owned();
-        return files
+        let reports: Vec<_> = files
             .iter()
             .map(|file| errored_report(file, "<toolchain>", message.clone(), None, String::new()))
             .collect();
+        for report in &reports {
+            on_event(&PyDriverEvent::TestResult(report.clone()));
+        }
+        return reports;
     }
 
     let collected = match collect_tests(files, toolchain, cancelled) {
         Ok(collected) => collected,
         Err(error) => {
-            return files
+            let reports: Vec<_> = files
                 .iter()
                 .map(|file| errored_report(file, "<collect>", error.clone(), None, String::new()))
                 .collect();
+            for report in &reports {
+                on_event(&PyDriverEvent::TestResult(report.clone()));
+            }
+            return reports;
         }
     };
 

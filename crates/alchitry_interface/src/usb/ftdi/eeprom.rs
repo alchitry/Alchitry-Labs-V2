@@ -61,13 +61,19 @@ pub fn generate_eeprom(
 
     // String descriptor layout calculation
     let mfg_offset = 0x9Ausize;
-    let mfg_len = 2 + manufacturer.len() * 2;
+    let mfg_len = 2 + manufacturer.chars().count() * 2;
 
     let desc_offset = mfg_offset + mfg_len;
-    let desc_len = 2 + description.len() * 2;
+    let desc_len = 2 + description.chars().count() * 2;
 
     let serial_offset = desc_offset + desc_len;
-    let serial_len = 2 + serial.len() * 2;
+    let serial_len = 2 + serial.chars().count() * 2;
+
+    let end_offset = serial_offset + serial_len;
+    assert!(
+        end_offset + 2 <= 254,
+        "EEPROM string descriptors exceed available 256-byte EEPROM space"
+    );
 
     // Header pointers (Words 7, 8, 9)
     buf[14] = mfg_len as u8;
@@ -91,6 +97,10 @@ pub fn generate_eeprom(
     if ua_data.len() % 2 != 0 {
         ua_data.push(0);
     }
+    assert!(
+        0x1A + ua_data.len() <= mfg_offset,
+        "EEPROM user area exceeds available space before string descriptors"
+    );
 
     // Write User Area into buffer with 16-bit word byte swap
     for i in (0..ua_data.len()).step_by(2) {
@@ -99,7 +109,7 @@ pub fn generate_eeprom(
     }
 
     fn write_string_desc(buf: &mut [u8; 256], offset: usize, s: &str) {
-        let length = 2 + s.len() * 2;
+        let length = 2 + s.chars().count() * 2;
         buf[offset] = 0x03;
         buf[offset + 1] = length as u8;
         for (idx, ch) in s.chars().enumerate() {
@@ -114,7 +124,6 @@ pub fn generate_eeprom(
     write_string_desc(&mut buf, serial_offset, serial);
 
     // Terminator at end of serial string descriptor
-    let end_offset = serial_offset + serial_len;
     buf[end_offset] = 0x03;
     buf[end_offset + 1] = 0x02;
 

@@ -17,6 +17,7 @@ pub(crate) struct ConfirmationPrompt {
     confirm_label: String,
     cancel_label: String,
     destructive: bool,
+    dismiss_result: bool,
 }
 
 impl ConfirmationPrompt {
@@ -30,11 +31,17 @@ impl ConfirmationPrompt {
             confirm_label: confirm_label.into(),
             cancel_label: cancel_label.into(),
             destructive: false,
+            dismiss_result: false,
         }
     }
 
     pub(crate) fn destructive(mut self) -> Self {
         self.destructive = true;
+        self
+    }
+
+    pub(crate) fn dismiss_as_confirm(mut self) -> Self {
+        self.dismiss_result = true;
         self
     }
 }
@@ -57,12 +64,13 @@ impl ConfirmationDialog {
             Some(Box::new(on_choice) as ConfirmationChoice),
         ));
         let release_choice = on_choice.clone();
+        let dismiss_result = prompt.dismiss_result;
         cx.on_release(move |_, cx| {
             cx.defer(move |cx| {
                 let Some(on_choice) = release_choice.borrow_mut().take() else {
                     return;
                 };
-                on_choice(false, cx);
+                on_choice(dismiss_result, cx);
             });
         })
         .detach();

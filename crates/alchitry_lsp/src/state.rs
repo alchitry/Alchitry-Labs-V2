@@ -255,6 +255,9 @@ impl ServerState {
         paths.sort();
         paths.dedup();
         for path in paths {
+            if self.is_open_path(&path) {
+                continue;
+            }
             let role = if self.extern_paths.contains(&path) {
                 FileRole::Extern
             } else {
@@ -263,6 +266,9 @@ impl ServerState {
             let _ = self.load_from_disk(&path, role);
         }
         for path in self.extern_paths.clone() {
+            if self.is_open_path(&path) {
+                continue;
+            }
             let _ = self.load_from_disk(&path, FileRole::Extern);
         }
         self.workspace.set_top(self.top_override.clone());
@@ -271,6 +277,18 @@ impl ServerState {
     }
 
     fn load_project_text(&mut self, path: PathBuf, text: String) {
+        let open_texts = self
+            .open_documents
+            .values()
+            .filter_map(|(_, open_path, file_id)| {
+                if *open_path == path || is_component_path(open_path) {
+                    return None;
+                }
+                self.workspace
+                    .file(*file_id)
+                    .map(|file| (open_path.clone(), file.text.clone()))
+            })
+            .collect::<Vec<_>>();
         self.workspace
             .load_project(path.clone(), text, &self.component_library);
         self.project_path = Some(path);
@@ -281,9 +299,44 @@ impl ServerState {
         }
         self.refresh_file_ids();
         for external in self.extern_paths.clone() {
+            if self.is_open_path(&external) {
+                continue;
+            }
             let _ = self.load_from_disk(&external, FileRole::Extern);
         }
+        for (open_path, open_text) in open_texts {
+            let role = self.role_for_path(&open_path);
+            if let Ok(file_id) = self
+                .workspace
+                .upsert_file(open_path.clone(), open_text, role)
+            {
+                self.file_ids.insert(open_path, file_id);
+            }
+        }
+        self.refresh_file_ids();
         self.project_changed = true;
+    }
+
+    pub(crate) fn is_open_path(&self, path: &Path) -> bool {
+        self.open_documents
+            .values()
+            .any(|(_, open_path, _)| open_path == path)
+    }
+
+    pub(crate) fn is_workspace_file(&self, path: &Path) -> bool {
+        if self.extern_paths.contains(path) {
+            return true;
+        }
+        if let Some(info) = self.workspace.project_info() {
+            if normalize_path(&info.path) == path {
+                return true;
+            }
+            return info
+                .files
+                .iter()
+                .any(|file| normalize_path(&file.path) == path);
+        }
+        self.roots.iter().any(|root| path.starts_with(root))
     }
 
     fn refresh_file_ids(&mut self) {
@@ -470,7 +523,8 @@ fn option_path(options: &Value, key: &str, root: &Path) -> Option<PathBuf> {
 pub(crate) fn uri_to_path(uri: &Uri) -> Result<PathBuf, String> {
     let url = url::Url::parse(uri.as_str()).map_err(|error| error.to_string())?;
     if uri.as_str().starts_with("alchitry-component:") {
-        return Ok(PathBuf::from(format!("alchitry-component:{}", url.path())));
+        let decoded = percent_decode_utf8(url.path())?;
+        return Ok(PathBuf::from(format!("alchitry-component:{decoded}")));
     }
     url.to_file_path()
         .map_err(|_| "document URI is not a local file".to_owned())
@@ -478,16 +532,58 @@ pub(crate) fn uri_to_path(uri: &Uri) -> Result<PathBuf, String> {
 
 pub(crate) fn path_to_uri(path: &Path) -> Result<Uri, String> {
     if is_component_path(path) {
-        return path
-            .to_string_lossy()
-            .parse::<Uri>()
-            .map_err(|error| error.to_string());
+        let raw = path.to_string_lossy();
+        let rest = raw.strip_prefix("alchitry-component:").unwrap_or(&raw);
+        let encoded = format!("alchitry-component:{}", percent_encode_uri_path(rest));
+        return encoded.parse::<Uri>().map_err(|error| error.to_string());
     }
     let url = url::Url::from_file_path(path)
         .map_err(|_| "workspace path cannot be represented as a file URI".to_owned())?;
     url.as_str()
         .parse::<Uri>()
         .map_err(|error| error.to_string())
+}
+
+fn percent_encode_uri_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if unreserved {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).map_err(|error| error.to_string())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub(crate) fn is_component_uri(uri: &Uri) -> bool {

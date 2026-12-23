@@ -293,12 +293,12 @@ impl<'a> Parser<'a> {
             self.bump();
         } else if self.at(K::SEMICOLON) {
             self.bump();
-        } else if !self.at_eof() {
+        } else if !self.at_eof() && !self.at(K::R_BRACE) {
             self.error(
                 "expected newline, semicolon, or end of file",
                 self.current_range(),
             );
-            self.recover_line("unexpected tokens after pin constraint", false);
+            self.recover_line("unexpected tokens after pin constraint", true);
         }
     }
 

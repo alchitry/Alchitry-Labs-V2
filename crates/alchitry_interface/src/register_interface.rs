@@ -123,6 +123,7 @@ pub fn read_registers(device: &mut dyn SerialDevice, start: u32, end: u32) -> Re
     }
     let mut values = Vec::with_capacity((u64::from(end) - u64::from(start) + 1) as usize);
     for (chunk_start, count) in chunk_range(start, end, MAX_BURST_COUNT) {
+        device.flush_read_buffer()?;
         let request = encode_burst_read_request(chunk_start, count);
         write_all(device, &request)?;
         let mut response = vec![0u8; 4 * count];

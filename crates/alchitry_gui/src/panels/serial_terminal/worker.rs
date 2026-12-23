@@ -46,6 +46,9 @@ pub(super) fn serial_worker(
             while let Ok(bytes) = writes.try_recv() {
                 let mut offset = 0;
                 while offset < bytes.len() {
+                    if stop.load(Ordering::Relaxed) || events.is_closed() {
+                        return Ok(());
+                    }
                     let written = device
                         .write_data(&bytes[offset..])
                         .map_err(|error| error.to_string())?;
@@ -56,7 +59,7 @@ pub(super) fn serial_worker(
                     }
                 }
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || writes.is_closed() || events.is_closed() {
                 break;
             }
             let count = device

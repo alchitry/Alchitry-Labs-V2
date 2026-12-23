@@ -288,6 +288,21 @@ impl Element for BoardCanvas {
         // 9. Register mouse event handlers for momentary push buttons and toggleable DIP switches.
         if self.interactive {
             self.register_mouse_handlers(board_bounds, sx, sy, hitbox, window);
+        } else {
+            let released = {
+                let mut state = self.interaction.borrow_mut();
+                state.hovered = None;
+                state.reset_pressed = false;
+                state.buttons_pressed = [false; 5];
+                match state.active_press.take() {
+                    Some(ActiveButtonPress::Reset) => Some(SimCommand::Reset(false)),
+                    Some(ActiveButtonPress::Io(index)) => Some(SimCommand::Button(index, false)),
+                    None => None,
+                }
+            };
+            if let Some(cmd) = released {
+                (self.on_command)(cmd, cx);
+            }
         }
     }
 }

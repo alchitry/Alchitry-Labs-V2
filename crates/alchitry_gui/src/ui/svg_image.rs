@@ -175,6 +175,7 @@ struct ScalableSvgInner {
     current: Option<(DeviceSize, Arc<RenderImage>)>,
     pending_size: Option<DeviceSize>,
     generation: u64,
+    source_generation: u64,
     stale_images: Vec<Arc<RenderImage>>,
 }
 
@@ -187,6 +188,7 @@ impl ScalableSvgLayer {
                 current: None,
                 pending_size: None,
                 generation: 0,
+                source_generation: 0,
                 stale_images: Vec::new(),
             })),
         }
@@ -205,6 +207,7 @@ impl ScalableSvgLayer {
         }
         inner.pending_size = None;
         inner.generation = inner.generation.wrapping_add(1);
+        inner.source_generation = inner.source_generation.wrapping_add(1);
     }
 
     pub fn source(&self) -> SvgSource {
@@ -271,6 +274,7 @@ impl ScalableSvgLayer {
             } else if inner.pending_size != Some(target_key) {
                 inner.generation = inner.generation.wrapping_add(1);
                 let generation = inner.generation;
+                let source_generation = inner.source_generation;
                 inner.pending_size = Some(target_key);
                 let debounce = if inner.current.is_none() {
                     Duration::ZERO
@@ -308,11 +312,15 @@ impl ScalableSvgLayer {
                     let mut should_refresh = false;
                     {
                         let mut state = inner_rc.borrow_mut();
-                        if state.pending_size == Some(target_key) {
+                        if state.source_generation == source_generation
+                            && state.pending_size == Some(target_key)
+                        {
                             state.pending_size = None;
                         }
                         if let Some(image) = rendered {
-                            if state.generation == generation || state.current.is_none() {
+                            if state.source_generation == source_generation
+                                && (state.generation == generation || state.current.is_none())
+                            {
                                 if let Some((_, old)) = state.current.replace((target_key, image)) {
                                     state.stale_images.push(old);
                                 }

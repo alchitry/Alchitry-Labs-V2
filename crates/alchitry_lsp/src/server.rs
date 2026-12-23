@@ -174,13 +174,18 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
                 }
                 if let Ok(path) = uri_to_path(&uri) {
                     let path = normalize_path(&path);
-                    if state.file_ids.contains_key(&path) {
-                        let role = state.role_for_path(&path);
-                        if let Ok(text) = fs::read_to_string(&path) {
-                            let _ = state.workspace.upsert_file(path, text, role);
-                        } else {
+                    if !state.is_open_path(&path) && state.file_ids.contains_key(&path) {
+                        if !state.is_workspace_file(&path) {
                             state.workspace.remove_file(&path);
                             state.file_ids.remove(&path);
+                        } else {
+                            let role = state.role_for_path(&path);
+                            if let Ok(text) = fs::read_to_string(&path) {
+                                let _ = state.workspace.upsert_file(path, text, role);
+                            } else {
+                                state.workspace.remove_file(&path);
+                                state.file_ids.remove(&path);
+                            }
                         }
                     }
                 }
@@ -196,7 +201,7 @@ fn handle_notification(state: &mut ServerState, notification: Notification) -> b
                         continue;
                     };
                     let path = normalize_path(&path);
-                    let is_open = state.open_documents.contains_key(event.uri.as_str());
+                    let is_open = state.is_open_path(&path);
                     project_changed |= has_extension(&path, "alp");
                     match event.typ {
                         FileChangeType::DELETED if !is_open => {

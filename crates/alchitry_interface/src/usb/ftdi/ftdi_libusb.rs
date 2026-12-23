@@ -640,8 +640,7 @@ impl SerialDevice for FtdiLibUsb {
     }
 
     fn flush_read_buffer(&mut self) -> Result<()> {
-        self.usb.flush_read_buffer();
-        Ok(())
+        self.usb_purge_rx_buffer()
     }
 }
 

@@ -70,14 +70,15 @@ impl EvalScope for Scope {
     }
 
     fn resolve_struct(&self, path: &[String]) -> Option<StructType> {
-        self.local_structs
-            .iter()
-            .find(|struct_type| {
-                struct_type.name == path.join(".")
-                    || path.last().is_some_and(|name| struct_type.name == *name)
-            })
-            .cloned()
-            .or_else(|| self.globals.resolve_struct(path))
+        if path.len() == 1
+            && let Some(struct_type) = self
+                .local_structs
+                .iter()
+                .find(|struct_type| struct_type.name == path[0])
+        {
+            return Some(struct_type.clone());
+        }
+        self.globals.resolve_struct(path)
     }
 
     fn unresolved_signal(&self, path: &[String]) -> Option<(&'static str, String)> {

@@ -62,7 +62,9 @@ pub(super) fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
         })
         .collect::<Vec<_>>();
     result.sort_by_key(|signal| (signal.start, signal.end, signal.lucid_name.clone()));
-    result.dedup_by(|left, right| left.start == right.start && left.end == right.end);
+    result.dedup_by(|left, right| {
+        left.start == right.start && left.end == right.end && left.lucid_name == right.lucid_name
+    });
     result
 }
 
@@ -105,7 +107,8 @@ pub(super) fn instance_port_types<'db>(
             let Some(struct_type) = port.width().and_then(|width| width.struct_type()) else {
                 continue;
             };
-            let Some(sv_type) = resolve_struct_sv_type(&struct_type, global_names, struct_types)
+            let Some(sv_type) =
+                resolve_struct_sv_type(&struct_type, global_names, struct_types, None)
             else {
                 continue;
             };
@@ -172,14 +175,6 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             })
             .collect();
         let mut output = String::new();
-        if let Some(body) = &body {
-            for structure in body.stats().filter_map(|stat| match stat {
-                ast::Stat::Struct(structure) => Some(structure),
-                _ => None,
-            }) {
-                self.struct_declaration(&mut output, &structure);
-            }
-        }
         output.push_str(&format!("module {}", self.state.sv_module));
         // Importing in the header makes global types and constants visible to ports and params.
         if !self.ctx.global_names.is_empty() {
@@ -233,6 +228,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             ));
         }
         output.push_str(");\n");
+        if let Some(body) = &body {
+            for structure in body.stats().filter_map(|stat| match stat {
+                ast::Stat::Struct(structure) => Some(structure),
+                _ => None,
+            }) {
+                self.struct_declaration(&mut output, &structure);
+            }
+        }
 
         let mut sections = ModuleSections::default();
         if let Some(body) = &body {
@@ -485,7 +488,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
     ) {
         output.push_str("typedef struct packed {\n");
         for member in structure.members() {
-            let member_name = member.name().map(|name| name.text()).unwrap_or_default();
+            let member_name =
+                crate::names::legal_name(member.name().map(|name| name.text()).unwrap_or_default());
             let ty = self.declaration_type(member.width(), member.is_signed());
             output.push_str(&format!("    {ty} {member_name};\n"));
         }

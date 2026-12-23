@@ -79,6 +79,9 @@ impl TerminalBuffer {
     }
 
     fn apply_csi(&mut self, params: &str, command: char) {
+        const MAX_CSI_ROW: usize = 4096;
+        const MAX_CSI_COL: usize = 4096;
+
         let params = params
             .trim_start_matches(['?', '>', '!'])
             .split(';')
@@ -89,25 +92,30 @@ impl TerminalBuffer {
         match command {
             'A' => self.row = self.row.saturating_sub(count),
             'B' => {
-                self.row = self.row.saturating_add(count);
+                self.row = self.row.saturating_add(count).min(MAX_CSI_ROW);
                 self.ensure_row();
             }
             'C' => {
-                self.column = self.column.saturating_add(count);
+                self.column = self.column.saturating_add(count).min(MAX_CSI_COL);
                 self.pad_to_column(self.column);
             }
             'D' => self.column = self.column.saturating_sub(count),
             'G' | '`' => {
-                self.column = first.saturating_sub(1);
+                self.column = first.saturating_sub(1).min(MAX_CSI_COL);
                 self.pad_to_column(self.column);
             }
             'd' => {
-                self.row = first.saturating_sub(1);
+                self.row = first.saturating_sub(1).min(MAX_CSI_ROW);
                 self.ensure_row();
             }
             'H' | 'f' => {
-                self.row = first.saturating_sub(1);
-                self.column = params.get(1).copied().unwrap_or(0).saturating_sub(1);
+                self.row = first.saturating_sub(1).min(MAX_CSI_ROW);
+                self.column = params
+                    .get(1)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(1)
+                    .min(MAX_CSI_COL);
                 self.ensure_row();
                 self.pad_to_column(self.column);
             }

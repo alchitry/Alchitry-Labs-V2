@@ -1,6 +1,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use libloading::Library;
@@ -479,10 +480,42 @@ fn c_bytes_to_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-pub struct OverlappedContext {
+struct SharedD3xxHandle {
     handle: FtHandle,
-    overlapped: [u64; 8], // 64 bytes, 8-byte aligned
+    closed: AtomicBool,
+}
+
+unsafe impl Send for SharedD3xxHandle {}
+unsafe impl Sync for SharedD3xxHandle {}
+
+impl SharedD3xxHandle {
+    fn close_now(&self) -> Result<()> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let api = api()?;
+        let status = unsafe { (api.close)(self.handle) };
+        check_status(status, "FT_Close")
+    }
+}
+
+impl Drop for SharedD3xxHandle {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::AcqRel)
+            && let Ok(api) = api()
+        {
+            unsafe {
+                (api.close)(self.handle);
+            }
+        }
+    }
+}
+
+pub struct OverlappedContext {
+    shared: Arc<SharedD3xxHandle>,
+    overlapped: Box<[u64; 8]>, // 64 bytes, 8-byte aligned, stable heap address across moves
     buffer: Vec<u8>,
+    pending_pipe: Option<u8>,
 }
 
 unsafe impl Send for OverlappedContext {}
@@ -493,7 +526,7 @@ impl OverlappedContext {
         let mut bytes_transferred: u32 = 0;
         let status = unsafe {
             (api.get_overlapped_result)(
-                self.handle,
+                self.shared.handle,
                 self.overlapped.as_mut_ptr().cast::<c_void>(),
                 &mut bytes_transferred,
                 i32::from(wait),
@@ -502,6 +535,9 @@ impl OverlappedContext {
         let ft_status = D3xxStatus::from_code(status).ok_or_else(|| {
             InterfaceError::InvalidArgument(format!("Unknown FT_STATUS code: {status}"))
         })?;
+        if wait || ft_status != D3xxStatus::IoIncomplete {
+            self.pending_pipe = None;
+        }
         Ok((bytes_transferred as usize, ft_status))
     }
 
@@ -515,9 +551,21 @@ impl OverlappedContext {
 impl Drop for OverlappedContext {
     fn drop(&mut self) {
         if let Ok(api) = api() {
+            if let Some(pipe_id) = self.pending_pipe.take() {
+                let mut bytes_transferred: u32 = 0;
+                unsafe {
+                    (api.abort_pipe)(self.shared.handle, pipe_id);
+                    (api.get_overlapped_result)(
+                        self.shared.handle,
+                        self.overlapped.as_mut_ptr().cast::<c_void>(),
+                        &mut bytes_transferred,
+                        1,
+                    );
+                }
+            }
             unsafe {
                 (api.release_overlapped)(
-                    self.handle,
+                    self.shared.handle,
                     self.overlapped.as_mut_ptr().cast::<c_void>(),
                 );
             }
@@ -527,7 +575,7 @@ impl Drop for OverlappedContext {
 
 pub struct D3xxConnection {
     handle: FtHandle,
-    closed: bool,
+    shared: Arc<SharedD3xxHandle>,
 }
 
 unsafe impl Send for D3xxConnection {}
@@ -537,11 +585,13 @@ impl D3xxConnection {
         self.handle
     }
 
-    pub fn close(mut self) -> Result<()> {
-        self.closed = true;
-        let api = api()?;
-        let status = unsafe { (api.close)(self.handle) };
-        check_status(status, "FT_Close")
+    pub fn close(self) -> Result<()> {
+        match Arc::try_unwrap(self.shared) {
+            Ok(shared) => shared.close_now(),
+            // OverlappedContext still references the handle; SharedD3xxHandle::drop will close it
+            // once all in-flight overlapped operations finish and drop.
+            Err(_shared) => Ok(()),
+        }
     }
 
     pub fn get_device_info(&self) -> Result<D3xxDeviceInfo> {
@@ -750,15 +800,16 @@ impl D3xxConnection {
 
     pub fn initialize_overlapped(&self) -> Result<OverlappedContext> {
         let api = api()?;
-        let mut overlapped = [0u64; 8];
+        let mut overlapped = Box::new([0u64; 8]);
         let status = unsafe {
             (api.initialize_overlapped)(self.handle, overlapped.as_mut_ptr().cast::<c_void>())
         };
         check_status(status, "FT_InitializeOverlapped")?;
         Ok(OverlappedContext {
-            handle: self.handle,
+            shared: Arc::clone(&self.shared),
             overlapped,
             buffer: Vec::new(),
+            pending_pipe: None,
         })
     }
 
@@ -776,8 +827,8 @@ impl D3xxConnection {
             .map_err(|_| InterfaceError::InvalidArgument("buffer exceeds u32::MAX".into()))?;
 
         #[cfg(target_os = "windows")]
-        let _status = unsafe {
-            (api.read_pipe)(
+        let status = unsafe {
+            (api.read_pipe_ex)(
                 self.handle,
                 fifo_id,
                 ctx.buffer.as_mut_ptr(),
@@ -788,7 +839,7 @@ impl D3xxConnection {
         };
 
         #[cfg(not(target_os = "windows"))]
-        let _status = {
+        let status = {
             let read_async = api.read_pipe_async.ok_or_else(|| {
                 InterfaceError::Unsupported(
                     "FT_ReadPipeAsync not available on this platform".into(),
@@ -806,6 +857,17 @@ impl D3xxConnection {
             }
         };
 
+        if status == FT_IO_PENDING {
+            ctx.pending_pipe = Some(0x82u8.wrapping_add(fifo_id));
+        } else if status == FT_OK {
+            ctx.pending_pipe = None;
+        } else {
+            ctx.pending_pipe = None;
+            return Err(InterfaceError::D3xx {
+                function: "readPipeAsync".into(),
+                code: status,
+            });
+        }
         Ok(bytes_transferred as usize)
     }
 
@@ -824,7 +886,7 @@ impl D3xxConnection {
 
         #[cfg(target_os = "windows")]
         let status = unsafe {
-            (api.write_pipe)(
+            (api.write_pipe_ex)(
                 self.handle,
                 fifo_id,
                 ctx.buffer.as_ptr(),
@@ -853,7 +915,12 @@ impl D3xxConnection {
             }
         };
 
-        if status != FT_OK && status != FT_IO_PENDING {
+        if status == FT_IO_PENDING {
+            ctx.pending_pipe = Some(0x02u8.wrapping_add(fifo_id));
+        } else if status == FT_OK {
+            ctx.pending_pipe = None;
+        } else {
+            ctx.pending_pipe = None;
             return Err(InterfaceError::D3xx {
                 function: "writePipeAsync".into(),
                 code: status,
@@ -884,18 +951,6 @@ impl D3xxConnection {
             .map_err(|_| InterfaceError::InvalidArgument("path contains NUL byte".into()))?;
         let status = unsafe { (api.is_device_path)(self.handle, cstr.as_ptr()) };
         Ok(status == FT_OK)
-    }
-}
-
-impl Drop for D3xxConnection {
-    fn drop(&mut self) {
-        if !self.closed
-            && let Ok(api) = api()
-        {
-            unsafe {
-                (api.close)(self.handle);
-            }
-        }
     }
 }
 
@@ -1015,7 +1070,10 @@ impl D3xx {
 
         let connection = D3xxConnection {
             handle,
-            closed: false,
+            shared: Arc::new(SharedD3xxHandle {
+                handle,
+                closed: AtomicBool::new(false),
+            }),
         };
         connection.set_defaults()?;
         Ok(connection)

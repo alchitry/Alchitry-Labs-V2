@@ -25,7 +25,14 @@ pub(crate) fn signal_name(path: &[String]) -> String {
     match path {
         [single] => legal_name(single.clone()),
         [] => "L_missing".to_owned(),
-        [base, members @ ..] => format!("{}.{}", legal_name(base.clone()), members.join(".")),
+        [base, members @ ..] => {
+            let escaped_members = members
+                .iter()
+                .map(|member| legal_name(member.clone()))
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("{}.{escaped_members}", legal_name(base.clone()))
+        }
     }
 }
 

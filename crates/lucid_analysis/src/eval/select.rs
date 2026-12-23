@@ -136,10 +136,13 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     };
                     let high = high_int.map(|index| normalize_bit_index(index, &value.width()));
                     let low = low_int.map(|index| normalize_bit_index(index, &value.width()));
+                    let width_known = matches!(value.width(), Width::Bits(_) | Width::Array(_, _));
                     let result_width = match (high, low) {
-                        (Some(high), Some(low)) if high >= low => {
-                            u32::try_from(high - low + 1).ok()
-                        }
+                        (Some(high), Some(low)) if !width_known && high < 0 && low >= 0 => None,
+                        (Some(high), Some(low)) if high >= low => high
+                            .checked_sub(low)
+                            .and_then(|diff| diff.checked_add(1))
+                            .and_then(|width| u32::try_from(width).ok()),
                         (Some(_), Some(_)) => {
                             self.emit(
                                 selector_range,

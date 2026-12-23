@@ -264,6 +264,20 @@ pub(crate) fn download(
 ) -> Result<(), ToolchainError> {
     let partial = destination.with_extension("partial");
     let mut offset = fs::metadata(&partial).map_or(0, |metadata| metadata.len());
+    if offset > 0 && release.size > 0 {
+        if offset == release.size {
+            if let Ok(actual) = hash_file(&partial)
+                && actual.eq_ignore_ascii_case(&release.sha256)
+            {
+                progress.bytes(offset, Some(release.size));
+                fs::rename(&partial, destination)?;
+                return Ok(());
+            }
+            offset = 0;
+        } else if offset > release.size {
+            offset = 0;
+        }
+    }
     let mut response: Box<dyn Read> = if let Some(path) = release.url.strip_prefix("file://") {
         let mut file = File::open(path)?;
         if offset > file.metadata()?.len() {
@@ -272,18 +286,28 @@ pub(crate) fn download(
         file.seek(SeekFrom::Start(offset))?;
         Box::new(file)
     } else {
-        let request = ureq::get(&release.url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .build();
-        let request = if offset == 0 {
-            request
-        } else {
-            request.header("Range", &format!("bytes={offset}-"))
+        let make_request = |range_offset: u64| {
+            let request = ureq::get(&release.url)
+                .config()
+                .timeout_connect(Some(std::time::Duration::from_secs(30)))
+                .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+                .build();
+            if range_offset == 0 {
+                request
+            } else {
+                request.header("Range", &format!("bytes={range_offset}-"))
+            }
         };
-        let response = request
-            .call()
-            .map_err(|error| ToolchainError::Http(error.to_string()))?;
+        let response = match make_request(offset).call() {
+            Ok(response) => response,
+            Err(ureq::Error::StatusCode(416)) if offset > 0 => {
+                offset = 0;
+                make_request(0)
+                    .call()
+                    .map_err(|error| ToolchainError::Http(error.to_string()))?
+            }
+            Err(error) => return Err(ToolchainError::Http(error.to_string())),
+        };
         if offset > 0 && response.status() != 206 {
             offset = 0;
         }
@@ -383,6 +407,7 @@ pub(crate) fn extract_tgz_strip(
                 original.display()
             )));
         }
+        ensure_no_symlink_ancestors(destination, &path)?;
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -406,15 +431,14 @@ pub(crate) fn extract_tgz_strip(
             continue;
         }
         if entry.header().entry_type().is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(|error| ToolchainError::InvalidArchive(error.to_string()))?
+                .ok_or_else(|| ToolchainError::InvalidArchive("symlink has no target".to_owned()))?
+                .into_owned();
+            validate_symlink_target(&path, &target)?;
             #[cfg(windows)]
             {
-                let target = entry
-                    .link_name()
-                    .map_err(|error| ToolchainError::InvalidArchive(error.to_string()))?
-                    .ok_or_else(|| {
-                        ToolchainError::InvalidArchive("symlink has no target".to_owned())
-                    })?
-                    .into_owned();
                 symlinks.push((output, target));
                 continue;
             }
@@ -438,28 +462,128 @@ pub(crate) fn extract_tgz_strip(
         }
     }
     #[cfg(windows)]
-    for (link, target) in symlinks {
-        let target_path = if target.is_absolute() {
-            target
-        } else {
-            link.parent().unwrap_or(destination).join(target)
-        };
+    {
         let root = destination.canonicalize()?;
-        let target_path = target_path.canonicalize()?;
-        if !target_path.starts_with(&root) {
-            return Err(ToolchainError::InvalidArchive(
-                "symlink target escapes the install root".to_owned(),
-            ));
-        }
-        if target_path.is_file() {
-            fs::copy(target_path, link)?;
-        } else {
-            return Err(ToolchainError::InvalidArchive(
-                "directory symlinks are not supported on Windows".to_owned(),
-            ));
+        let symlink_map: std::collections::HashMap<PathBuf, PathBuf> = symlinks
+            .iter()
+            .map(|(link, target)| (link.clone(), target.clone()))
+            .collect();
+        for (link, target) in symlinks {
+            let mut current_link = link.clone();
+            let mut current_target = target;
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(current_link.clone());
+            let resolved = loop {
+                let candidate = if current_target.is_absolute() {
+                    current_target
+                } else {
+                    normalize_lexical(
+                        &current_link
+                            .parent()
+                            .unwrap_or(destination)
+                            .join(current_target),
+                    )
+                };
+                if let Some(next_target) = symlink_map.get(&candidate) {
+                    if !visited.insert(candidate.clone()) {
+                        return Err(ToolchainError::InvalidArchive(
+                            "symlink cycle detected in archive".to_owned(),
+                        ));
+                    }
+                    current_link = candidate;
+                    current_target = next_target.clone();
+                } else {
+                    break candidate;
+                }
+            };
+            let Ok(target_path) = resolved.canonicalize() else {
+                continue;
+            };
+            if !target_path.starts_with(&root) {
+                return Err(ToolchainError::InvalidArchive(
+                    "symlink target escapes the install root".to_owned(),
+                ));
+            }
+            if target_path.is_file() {
+                fs::copy(target_path, link)?;
+            } else {
+                return Err(ToolchainError::InvalidArchive(
+                    "directory symlinks are not supported on Windows".to_owned(),
+                ));
+            }
         }
     }
     Ok(())
+}
+
+fn ensure_no_symlink_ancestors(destination: &Path, relative: &Path) -> Result<(), ToolchainError> {
+    let mut current = destination.to_path_buf();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        current.push(component.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ToolchainError::InvalidArchive(format!(
+                "archive entry traverses symlinked directory: {}",
+                relative.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_symlink_target(link_relative: &Path, target: &Path) -> Result<(), ToolchainError> {
+    if target.is_absolute() {
+        return Err(ToolchainError::InvalidArchive(format!(
+            "symlink target escapes its install root: {}",
+            target.display()
+        )));
+    }
+    let mut depth: isize = 0;
+    if let Some(parent) = link_relative.parent() {
+        for component in parent.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                depth += 1;
+            }
+        }
+    }
+    for component in target.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(ToolchainError::InvalidArchive(format!(
+                        "symlink target escapes its install root: {}",
+                        target.display()
+                    )));
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(ToolchainError::InvalidArchive(format!(
+                    "symlink target escapes its install root: {}",
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn archive_relative_path(path: &Path, strip_root: &str) -> Result<PathBuf, ToolchainError> {

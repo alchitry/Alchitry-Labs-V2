@@ -3,11 +3,6 @@ source: crates/lucid_sv/tests/translation_snapshots.rs
 expression: "translate_fixture(\"dff\")"
 ---
 // ---- registers.sv ----
-typedef struct packed {
-    logic [3:0] low;
-    logic [3:0] high;
-} T_pair;
-
 module registers (
     input logic clk,
     input logic rst,
@@ -17,6 +12,11 @@ module registers (
     output logic [(8)-1:0] value,
     output logic [(2)-1:0] state
 );
+typedef struct packed {
+    logic [3:0] low;
+    logic [3:0] high;
+} T_pair;
+
     logic [7:0] D_counter_d, D_counter_q = '0;
     T_pair D_saved_d, D_saved_q = '0;
     logic [7:0] D_loose_d, D_loose_q = '0;

@@ -385,11 +385,13 @@ impl InteractiveSim {
         };
         let snapshot = Arc::new(Mutex::new(initial_snapshot));
         let harness_pid = Arc::new(AtomicU32::new(0));
+        let child_slot = Arc::new(Mutex::new(None));
         let (sender, receiver) = mpsc::channel::<WorkerMsg>();
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let snapshot_ref = snapshot.clone();
         let pid_ref = harness_pid.clone();
+        let child_slot_ref = child_slot.clone();
         let toolchain_owned = toolchain.clone();
 
         let worker = thread::spawn(move || {
@@ -401,6 +403,7 @@ impl InteractiveSim {
                 receiver,
                 snapshot_ref,
                 pid_ref,
+                child_slot_ref,
                 ready_tx,
             );
         });
@@ -418,6 +421,11 @@ impl InteractiveSim {
             }
             Err(_) => {
                 let _ = sender.send(WorkerMsg::Stop);
+                if let Ok(mut guard) = child_slot.lock()
+                    && let Some(child) = guard.as_mut()
+                {
+                    let _ = child.kill();
+                }
                 let _ = worker.join();
                 Err(SimError::Build(
                     "interactive harness timed out waiting for READY".to_owned(),
@@ -453,7 +461,7 @@ impl Drop for InteractiveSim {
 }
 
 struct LiveHarness {
-    child: Child,
+    child: Arc<Mutex<Option<Child>>>,
     stdin: std::process::ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
 }
@@ -463,6 +471,7 @@ impl LiveHarness {
         built: &BuiltHarness,
         toolchain: &Toolchain,
         pid_slot: &AtomicU32,
+        child_slot: Arc<Mutex<Option<Child>>>,
     ) -> Result<Self, String> {
         let mut child = built
             .spawn(toolchain)
@@ -476,13 +485,20 @@ impl LiveHarness {
             .stdout
             .take()
             .ok_or_else(|| "interactive harness has no stdout pipe".to_owned())?;
+        if let Ok(mut guard) = child_slot.lock() {
+            *guard = Some(child);
+        }
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
         loop {
             ready_line.clear();
             match reader.read_line(&mut ready_line) {
                 Ok(0) => {
-                    let status = child.wait().ok();
+                    let status = child_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                        .and_then(|mut child| child.wait().ok());
                     pid_slot.store(0, Ordering::Relaxed);
                     return Err(format!(
                         "interactive harness exited before READY (status: {status:?})"
@@ -494,15 +510,19 @@ impl LiveHarness {
                     }
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Ok(mut guard) = child_slot.lock()
+                        && let Some(mut child) = guard.take()
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     pid_slot.store(0, Ordering::Relaxed);
                     return Err(format!("failed reading READY from harness: {error}"));
                 }
             }
         }
         Ok(Self {
-            child,
+            child: child_slot,
             stdin,
             stdout: reader,
         })
@@ -521,7 +541,11 @@ impl LiveHarness {
             line.clear();
             match self.stdout.read_line(&mut line) {
                 Ok(0) => {
-                    let status = self.child.try_wait().ok().flatten();
+                    let status = self.child.lock().ok().and_then(|mut guard| {
+                        guard
+                            .as_mut()
+                            .and_then(|child| child.try_wait().ok().flatten())
+                    });
                     return Err(format!(
                         "interactive harness terminated unexpectedly (status: {status:?})"
                     ));
@@ -539,20 +563,24 @@ impl LiveHarness {
         }
     }
 
-    fn shutdown(mut self, pid_slot: &AtomicU32) {
-        let _ = self.stdin.write_all(b"X\n");
-        let _ = self.stdin.flush();
-        drop(self.stdin);
-        let deadline = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < deadline {
-            if self.child.try_wait().ok().flatten().is_some() {
-                pid_slot.store(0, Ordering::Relaxed);
-                return;
+    fn shutdown(self, pid_slot: &AtomicU32) {
+        let mut stdin = self.stdin;
+        let _ = stdin.write_all(b"X\n");
+        let _ = stdin.flush();
+        drop(stdin);
+        let mut child = self.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(child) = child.as_mut() {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    pid_slot.store(0, Ordering::Relaxed);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         pid_slot.store(0, Ordering::Relaxed);
     }
 }
@@ -573,9 +601,11 @@ fn worker_loop(
     receiver: mpsc::Receiver<WorkerMsg>,
     snapshot: Arc<Mutex<BoardSnapshot>>,
     pid_slot: Arc<AtomicU32>,
+    child_slot: Arc<Mutex<Option<Child>>>,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
-    let mut live = match LiveHarness::spawn(&built, &toolchain, &pid_slot) {
+    let mut live = match LiveHarness::spawn(&built, &toolchain, &pid_slot, Arc::clone(&child_slot))
+    {
         Ok(live) => {
             let _ = ready_tx.send(Ok(()));
             Some(live)
@@ -648,7 +678,12 @@ fn worker_loop(
                         if let Some(old) = live.take() {
                             old.shutdown(&pid_slot);
                         }
-                        match LiveHarness::spawn(&built, &toolchain, &pid_slot) {
+                        match LiveHarness::spawn(
+                            &built,
+                            &toolchain,
+                            &pid_slot,
+                            Arc::clone(&child_slot),
+                        ) {
                             Ok(mut restarted) => {
                                 let _ = apply_all_inputs(&mut restarted, &built, &binding, &inputs);
                                 live = Some(restarted);
@@ -798,9 +833,12 @@ fn handle_crash(
     pid_slot: &AtomicU32,
     error: String,
 ) {
-    if let Some(mut dead) = live.take() {
-        let _ = dead.child.kill();
-        let _ = dead.child.wait();
+    if let Some(dead) = live.take()
+        && let Ok(mut guard) = dead.child.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
     }
     pid_slot.store(0, Ordering::Relaxed);
     *running = false;

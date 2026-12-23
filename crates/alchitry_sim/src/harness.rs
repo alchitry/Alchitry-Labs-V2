@@ -32,7 +32,7 @@ impl BuiltHarness {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
         Ok(command.spawn()?)
     }
 }
@@ -342,7 +342,7 @@ pub fn build_harness(
 ) -> Result<BuiltHarness, SimError> {
     require(simulator, toolchain, false).map_err(SimError::Build)?;
     let (harness_sv, input_ports) = generate_harness_sv(binding);
-    let hash = harness_hash(&staged.sources, &harness_sv, simulator);
+    let hash = harness_hash(&staged.sources, &staged.includes, &harness_sv, simulator);
     let cache_dir = std::env::temp_dir()
         .join("alchitry-interactive")
         .join(format!("{:?}_{}", simulator, &hash[..16]).to_ascii_lowercase());
@@ -449,13 +449,19 @@ fn compile_error_to_sim_error(simulator: Simulator, error: SimCompileError) -> S
     }
 }
 
-fn harness_hash(sources: &[PathBuf], harness_sv: &str, simulator: Simulator) -> String {
+fn harness_hash(
+    sources: &[PathBuf],
+    includes: &[PathBuf],
+    harness_sv: &str,
+    simulator: Simulator,
+) -> String {
     let mut hash = Sha256::new();
     for source in sources {
         if let Ok(bytes) = fs::read(source) {
             hash.update(bytes);
         }
     }
+    crate::hash_include_headers(&mut hash, includes);
     hash.update(harness_sv.as_bytes());
     hash.update([simulator as u8]);
     let digest = hash.finalize();
@@ -657,7 +663,12 @@ mod tests {
             },
         };
 
-        let hash = harness_hash(&staged.sources, &harness_sv, Simulator::Icarus);
+        let hash = harness_hash(
+            &staged.sources,
+            &staged.includes,
+            &harness_sv,
+            Simulator::Icarus,
+        );
         let cache_dir = std::env::temp_dir()
             .join("alchitry-interactive")
             .join(format!("icarus_{}", &hash[..16]));
@@ -680,7 +691,12 @@ mod tests {
 
         // Changing source content alters the hash and invalidates the cache (attempting rebuild).
         fs::write(&src_file, "module top; wire x; endmodule\n").unwrap();
-        let new_hash = harness_hash(&staged.sources, &harness_sv, Simulator::Icarus);
+        let new_hash = harness_hash(
+            &staged.sources,
+            &staged.includes,
+            &harness_sv,
+            Simulator::Icarus,
+        );
         assert_ne!(new_hash, hash);
         assert!(build_harness(&staged, &binding, &tc, Simulator::Icarus).is_err());
 

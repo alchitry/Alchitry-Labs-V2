@@ -145,18 +145,6 @@ impl CheckContext<'_> {
                 "q" => self.record_signal(format!("{name_text}.q"), SignalKind::DffQ, range, true),
                 _ => {}
             }
-            if field == "d" || field == "q" {
-                self.record_signal(
-                    format!("{name_text}.{field}"),
-                    if field == "d" {
-                        SignalKind::DffD
-                    } else {
-                        SignalKind::DffQ
-                    },
-                    range,
-                    true,
-                );
-            }
             if field == "q" || matches!(field, "clk" | "rst" | "arst") {
                 self.readonly.insert(format!("{name_text}.{field}"));
             }
@@ -252,8 +240,10 @@ impl CheckContext<'_> {
             );
         }
         self.declare(&struct_name, range, true);
-        let struct_id = u32::try_from(self.scope.globals().structs.len() + self.widths.len() + 1)
-            .unwrap_or(u32::MAX);
+        let struct_id = u32::try_from(
+            self.scope.globals().structs.len() + self.scope.local_structs().len() + 1,
+        )
+        .unwrap_or(u32::MAX);
         let mut members = Vec::new();
         let mut seen = HashMap::new();
         for member in struct_dec.members() {

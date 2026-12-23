@@ -160,7 +160,7 @@ impl WExpr {
 }
 
 fn parse_number(text: &str) -> Option<u64> {
-    let compact = text.replace('_', "");
+    let compact = text.replace('_', "").to_ascii_lowercase();
     let (radix, digits) = if let Some((_, digits)) = compact.split_once('h') {
         (16, digits)
     } else if let Some((_, digits)) = compact.split_once('b') {

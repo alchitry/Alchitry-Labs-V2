@@ -60,8 +60,11 @@ pub fn format(text: &str) -> String {
                     line_start = false;
                 }
                 output.push_str(&source.replace("\r\n", "\n").replace('\r', "\n"));
-                if token.kind == K::NATIVE_BLOCK && source.contains('\n') {
-                    line_start = source.ends_with('\n');
+                if token.kind == K::NATIVE_BLOCK {
+                    depth += 1;
+                    if source.contains('\n') {
+                        line_start = source.ends_with('\n');
+                    }
                 }
             }
         }

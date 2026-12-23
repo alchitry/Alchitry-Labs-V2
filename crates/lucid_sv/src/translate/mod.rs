@@ -319,12 +319,19 @@ pub(super) fn resolve_struct_sv_type(
     struct_type: &ast::StructType,
     global_names: &HashSet<String>,
     struct_types: &HashMap<String, String>,
+    current_global: Option<&str>,
 ) -> Option<String> {
     let names = struct_type
         .names()
         .map(|name| name.text())
         .collect::<Vec<_>>();
     let name = names.last()?;
+    if names.len() == 1
+        && let Some(global) = current_global
+        && let Some(sv_type) = struct_types.get(&format!("{global}.{name}"))
+    {
+        return Some(sv_type.clone());
+    }
     let key = if names.len() > 1 && global_names.contains(&names[0]) {
         format!("{}.{}", names[0], name)
     } else {
@@ -1235,6 +1242,59 @@ mod tests {
         // Disjoint DFF clocks emit separate always_ff blocks
         assert!(sv.text.contains("always_ff @(posedge clk)"), "{}", sv.text);
         assert!(sv.text.contains("always_ff @(posedge clk2)"), "{}", sv.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn regression_fixes_repeat_folding_nested_flattened_and_keyword_members() {
+        let db = AnalysisDatabase::default();
+        let global = SourceFile::new(
+            &db,
+            FileId(101),
+            PathBuf::from("src/g.luc"),
+            "global G {\n    struct inner { lo[4], hi[4] }\n    struct outer { a<inner>, reg[8] }\n}\n"
+                .to_owned(),
+        );
+        let source = SourceFile::new(
+            &db,
+            FileId(102),
+            PathBuf::from("src/reg_test.luc"),
+            "module reg_test (input pkt<G.outer>, input mat[4][8], output out_lo[4], output out_reg[8], output slice[2][8], output acc[4]) {\n    always {\n        out_lo = pkt.a.lo\n        out_reg = pkt.reg\n        slice = mat[2:1]\n        acc = 0\n        repeat (i, 4) {\n            acc = i\n        }\n    }\n}\n"
+                .to_owned(),
+        );
+        let project = Project::new(&db, vec![global, source], Vec::new(), Vec::new(), None);
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let sv = translated
+            .files
+            .iter()
+            .find(|f| f.name == "reg_test.sv")
+            .unwrap();
+        // Nested flattened struct access computes offset into pkt
+        assert!(
+            sv.text.contains("out_lo = pkt[(8 + 4) +: (4)];"),
+            "{}",
+            sv.text
+        );
+        // Keyword member in flattened struct translates cleanly
+        assert!(
+            sv.text.contains("out_reg = pkt[(0) +: (8)];"),
+            "{}",
+            sv.text
+        );
+        // 2D flattened slice scales by element stride (8 bits)
+        assert!(
+            sv.text
+                .contains("slice = mat[((0) + (1'b1) * (8)) +: (((2'b10) - (1'b1) + 1) * (8))];"),
+            "{}",
+            sv.text
+        );
+        // Repeat loop variable is not constant-folded away
+        assert!(sv.text.contains("acc = R_i;"), "{}", sv.text);
         assert_sv_clean(&translated.files);
     }
 }

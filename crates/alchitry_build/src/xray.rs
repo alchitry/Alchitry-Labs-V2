@@ -352,13 +352,58 @@ pub(crate) fn sanitize_xdc(text: &str) -> String {
 }
 
 fn remove_option(line: &str, option: &str) -> String {
-    let mut tokens = line.split_whitespace().peekable();
     let mut result = Vec::new();
-    while let Some(token) = tokens.next() {
-        if token == option {
-            let _ = tokens.next();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let skip_ws = |mut pos: usize| {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        pos
+    };
+    let read_tcl_word = |start: usize| -> usize {
+        let mut pos = start;
+        let mut brace_depth = 0usize;
+        let mut in_quotes = false;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            if byte == b'\\' && pos + 1 < bytes.len() {
+                pos += 2;
+                continue;
+            }
+            if !in_quotes && brace_depth == 0 && byte.is_ascii_whitespace() {
+                break;
+            }
+            match byte {
+                b'"' if brace_depth == 0 => {
+                    in_quotes = !in_quotes;
+                }
+                b'{' if !in_quotes => {
+                    brace_depth += 1;
+                }
+                b'}' if !in_quotes && brace_depth > 0 => {
+                    brace_depth -= 1;
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        pos
+    };
+
+    while i < bytes.len() {
+        i = skip_ws(i);
+        if i >= bytes.len() {
+            break;
+        }
+        let end = read_tcl_word(i);
+        let word = &line[i..end];
+        i = end;
+        if word == option {
+            let arg_start = skip_ws(i);
+            i = read_tcl_word(arg_start);
         } else {
-            result.push(token);
+            result.push(word);
         }
     }
     result.join(" ")

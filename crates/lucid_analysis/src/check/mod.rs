@@ -231,8 +231,17 @@ fn check_module_inner<'db>(
             .body()
             .into_iter()
             .flat_map(|body| body.syntax().descendants())
-            .filter_map(ast::Signal::cast)
-            .filter_map(|signal| {
+            .filter_map(|node| {
+                let signal = if let Some(assign) = ast::AssignStat::cast(node.clone()) {
+                    assign.target()
+                } else if let Some(ast::Connection::Sig(sig_con)) = ast::Connection::cast(node) {
+                    match sig_con.value() {
+                        Some(ast::Expr::Signal(signal)) => Some(signal),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }?;
                 let names: Vec<_> = signal.names().map(|name| name.text()).collect();
                 (names.len() >= 2).then(|| format!("{}.{}", names[0], names[1]))
             })
@@ -489,12 +498,11 @@ impl<'db> CheckContext<'db> {
             let Some(base_name) = names.first() else {
                 continue;
             };
-            let full_name = names.join(".");
-            let name = if self.widths.contains_key(&full_name) {
-                full_name
-            } else {
-                base_name.clone()
-            };
+            let name = (1..=names.len())
+                .rev()
+                .map(|length| names[..length].join("."))
+                .find(|candidate| self.widths.contains_key(candidate))
+                .unwrap_or_else(|| base_name.clone());
             if self.widths.contains_key(&name) {
                 self.facts.reads.push(access_fact(
                     &name,

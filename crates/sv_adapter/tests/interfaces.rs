@@ -82,8 +82,9 @@ fn extracts_unpacked_array_port_types_and_dimensions() {
     let words = port(module, "words");
     assert_eq!(words.ty, SvType::Array(3, Box::new(SvType::Bits(2))));
     assert_eq!(words.dims.len(), 2);
-    assert!(words.dims[0].contains("(1)"));
+    assert!(words.dims[0].contains("(2)"));
     assert!(words.dims[0].contains("(0)"));
+    assert!(words.dims[1].contains("(1)"));
     assert!(words.dims[1].contains("+ 1"));
 }
 
@@ -223,4 +224,26 @@ fn excludes_interfaces_and_packages_from_modules() {
 
     let names: Vec<_> = modules.iter().map(|module| module.name.as_str()).collect();
     assert_eq!(names, vec!["real_mod"]);
+}
+
+#[test]
+fn excludes_localparam_from_param_dependent_and_handles_single_unpacked_dim() {
+    let modules = modules(
+        "module m #(parameter W = 8, localparam LP = 4) (\n\
+         input logic [LP-1:0] local_wide,\n\
+         input logic [W-1:0] param_wide,\n\
+         input logic [7:0] arr [4]\n\
+         );\n\
+         endmodule\n",
+    );
+    let module = modules.iter().find(|module| module.name == "m").unwrap();
+    assert!(!port(module, "local_wide").param_dependent);
+    assert!(port(module, "param_wide").param_dependent);
+    assert_eq!(
+        port(module, "arr").dims,
+        vec![
+            "(4)".to_owned(),
+            "((7) >= (0) ? (7) - (0) + 1 : (0) - (7) + 1)".to_owned()
+        ]
+    );
 }

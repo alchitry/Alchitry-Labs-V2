@@ -174,6 +174,7 @@ fn build_module_signature(
                 );
             }
             let mut default = None;
+            let mut current_value = ExprInfo::undefined(Width::Unknown, Constness::Constant);
             if let Some(expression) = param.default().and_then(|default| default.expr()) {
                 let scope = ModuleEvalScope {
                     params: &param_values,
@@ -187,35 +188,35 @@ fn build_module_signature(
                 if !evaluated.is_poisoned() {
                     default = Some(evaluated.clone());
                 }
-                if let Some(constraint) =
-                    param.constraint().and_then(|constraint| constraint.expr())
+                current_value = evaluated;
+            }
+            if let Some(constraint) = param.constraint().and_then(|constraint| constraint.expr()) {
+                let mut with_current = param_values.clone();
+                with_current.push((name_text.clone(), current_value));
+                let scope = ModuleEvalScope {
+                    params: &with_current,
+                    globals,
+                };
+                let mut diagnostics = Vec::new();
+                let constraint_result = evaluate(&constraint, &scope, &mut diagnostics);
+                if emit_diagnostics {
+                    emit_eval_diagnostics(db, file.id(db), diagnostics);
+                }
+                if emit_diagnostics
+                    && default.is_some()
+                    && constraint_result.constness.is_known()
+                    && constraint_result.value.logical_truth() == crate::value::Bit::B0
                 {
-                    let mut with_current = param_values.clone();
-                    with_current.push((name_text.clone(), evaluated.clone()));
-                    let scope = ModuleEvalScope {
-                        params: &with_current,
-                        globals,
-                    };
-                    let mut diagnostics = Vec::new();
-                    let constraint_result = evaluate(&constraint, &scope, &mut diagnostics);
-                    if emit_diagnostics {
-                        emit_eval_diagnostics(db, file.id(db), diagnostics);
-                    }
-                    if emit_diagnostics
-                        && constraint_result.constness.is_known()
-                        && constraint_result.value.logical_truth() == crate::value::Bit::B0
-                    {
-                        emit_header_diagnostic(
-                            db,
-                            file.id(db),
-                            constraint.syntax().text_range(),
-                            DEFAULT_CONSTRAINT,
-                            format!(
-                                "Default value for parameter '{name_text}' does not satisfy its constraint"
-                            ),
-                            Vec::new(),
-                        );
-                    }
+                    emit_header_diagnostic(
+                        db,
+                        file.id(db),
+                        constraint.syntax().text_range(),
+                        DEFAULT_CONSTRAINT,
+                        format!(
+                            "Default value for parameter '{name_text}' does not satisfy its constraint"
+                        ),
+                        Vec::new(),
+                    );
                 }
             }
             let constraint = param

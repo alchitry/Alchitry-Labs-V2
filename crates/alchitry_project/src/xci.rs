@@ -89,13 +89,11 @@ fn xml_parameter(text: &str, name: &str) -> Option<String> {
         let after_open = &remaining[open_start..];
         let open_end = after_open.find('>')?;
         let tag = &after_open[1..open_end];
-        if tag
-            .split_whitespace()
-            .next()
-            .is_some_and(|tag_name| tag_name.rsplit(':').next() == Some("configurableElementValue"))
-            && tag
-                .to_ascii_uppercase()
-                .contains(&name.to_ascii_uppercase())
+        if !tag.trim_end().ends_with('/')
+            && tag.split_whitespace().next().is_some_and(|tag_name| {
+                tag_name.rsplit(':').next() == Some("configurableElementValue")
+            })
+            && xml_attr_matches_parameter(tag, name)
         {
             let closing = format!("</{}>", tag.split_whitespace().next()?);
             let content = &after_open[open_end + 1..];
@@ -107,13 +105,56 @@ fn xml_parameter(text: &str, name: &str) -> Option<String> {
     None
 }
 
+fn xml_attr_matches_parameter(tag: &str, name: &str) -> bool {
+    let mut rest = tag;
+    while let Some(eq) = rest.find('=') {
+        let attr_name = rest[..eq]
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .rsplit(':')
+            .next()
+            .unwrap_or_default();
+        let after_eq = rest[eq + 1..].trim_start();
+        let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            rest = after_eq;
+            continue;
+        };
+        let value_rest = &after_eq[1..];
+        let Some(end_quote) = value_rest.find(quote) else {
+            break;
+        };
+        let value = &value_rest[..end_quote];
+        if attr_name.eq_ignore_ascii_case("referenceId") {
+            let suffix = format!(".{name}");
+            if value.eq_ignore_ascii_case(name)
+                || value
+                    .len()
+                    .checked_sub(suffix.len())
+                    .is_some_and(|start| value[start..].eq_ignore_ascii_case(&suffix))
+            {
+                return true;
+            }
+        }
+        rest = &value_rest[end_quote + 1..];
+    }
+    false
+}
+
 fn xml_element(text: &str, target: &str) -> Option<String> {
     let mut remaining = text;
     while let Some(open_start) = remaining.find('<') {
         let after_open = &remaining[open_start..];
         let open_end = after_open.find('>')?;
-        let tag_name = after_open[1..open_end].split_whitespace().next()?;
-        if !tag_name.starts_with(['/', '!', '?']) && tag_name.rsplit(':').next() == Some(target) {
+        let tag = &after_open[1..open_end];
+        let Some(tag_name) = tag.split_whitespace().next() else {
+            remaining = &after_open[open_end + 1..];
+            continue;
+        };
+        if !tag.trim_end().ends_with('/')
+            && !tag_name.starts_with(['/', '!', '?'])
+            && tag_name.rsplit(':').next() == Some(target)
+        {
             let closing = format!("</{tag_name}>");
             let content = &after_open[open_end + 1..];
             let close = content.find(&closing)?;

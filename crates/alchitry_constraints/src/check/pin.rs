@@ -167,7 +167,10 @@ impl Checker<'_> {
             );
             return;
         }
-        if self.set.pins.iter().any(|existing| existing.port == port) {
+        if self.set.pins.iter().any(|existing| {
+            existing.port == port
+                || (resolved_port.is_some() && existing.resolved_port == resolved_port)
+        }) {
             self.emit(
                 Severity::Error,
                 DUPLICATE_PORT,

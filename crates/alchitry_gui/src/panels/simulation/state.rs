@@ -669,12 +669,19 @@ pub(crate) fn parse_console_lines(report: &TestReport) -> Vec<ConsoleLine> {
     }
     if lines.is_empty() {
         if let Some(message) = &report.message {
-            lines.push(ConsoleLine {
-                text: message.clone(),
-                timestamp_ps: (report.sim_time_ps > 0).then_some(report.sim_time_ps),
-                severity: ConsoleSeverity::Error,
-                location: report.location.clone(),
-            });
+            let timestamp_ps = (report.sim_time_ps > 0).then_some(report.sim_time_ps);
+            for (index, raw) in message.lines().enumerate() {
+                lines.push(ConsoleLine {
+                    text: raw.to_owned(),
+                    timestamp_ps: (index == 0).then_some(timestamp_ps).flatten(),
+                    severity: ConsoleSeverity::Error,
+                    location: if index == 0 {
+                        report.location.clone()
+                    } else {
+                        parse_console_location(raw)
+                    },
+                });
+            }
         }
         if let Some(traceback) = &report.traceback {
             for raw in traceback.lines() {

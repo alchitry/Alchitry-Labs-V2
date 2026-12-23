@@ -71,6 +71,12 @@ impl TyChecker {
             .as_ref()
             .is_some_and(|path| path.join("cocotb").is_dir());
 
+        let desired_workspace = workspace_root(files);
+        if self.process.as_ref().is_some_and(|process| {
+            process.workspace_root != desired_workspace || process.extra_paths != extra_paths
+        }) {
+            self.process = None;
+        }
         let mut last_error = None;
         for _ in 0..2 {
             if self.process.is_none() {
@@ -113,6 +119,12 @@ impl TyChecker {
             .iter()
             .find(|file| file.id == file_id)
             .ok_or_else(|| "Python completion file is not in the workspace".to_owned())?;
+        let desired_workspace = workspace_root(files);
+        if self.process.as_ref().is_some_and(|process| {
+            process.workspace_root != desired_workspace || process.extra_paths != extra_paths
+        }) {
+            self.process = None;
+        }
         let mut last_error = None;
         for _ in 0..2 {
             if self.process.is_none() {
@@ -196,6 +208,8 @@ struct TyProcess {
     messages: Receiver<Result<Value, String>>,
     next_request_id: i64,
     documents: HashMap<String, OpenDocument>,
+    workspace_root: Option<PathBuf>,
+    extra_paths: Vec<PathBuf>,
     workspace_uri: Option<String>,
     configuration: Value,
     warmed_up: bool,
@@ -215,7 +229,9 @@ impl TyProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if let Some(workspace) = &workspace {
+        if let Some(workspace) = &workspace
+            && workspace.is_dir()
+        {
             command.current_dir(workspace);
         }
         if !extra_paths.is_empty()
@@ -246,6 +262,8 @@ impl TyProcess {
             messages,
             next_request_id: 1,
             documents: HashMap::new(),
+            workspace_root: workspace.clone(),
+            extra_paths: extra_paths.to_vec(),
             workspace_uri,
             configuration: json!({
                 "environment": {
@@ -313,6 +331,9 @@ impl TyProcess {
                 "textDocument/diagnostic",
                 json!({"textDocument": {"uri": uri}}),
             )?;
+            if let Some(error) = response.get("error") {
+                return Err(format!("ty diagnostic failed: {error}"));
+            }
             self.warmed_up = true;
             let Some(items) = response
                 .get("result")
@@ -415,6 +436,9 @@ impl TyProcess {
             }),
             timeout,
         )?;
+        if let Some(error) = response.get("error") {
+            return Err(format!("ty completion failed: {error}"));
+        }
         self.warmed_up = true;
         let Some(result) = response.get("result") else {
             return Ok(Vec::new());
@@ -554,11 +578,12 @@ fn write_message(stdin: &mut ChildStdin, message: &Value) -> Result<(), String> 
 
 fn workspace_root(files: &[PythonSource]) -> Option<PathBuf> {
     let parent = files.first()?.path.parent()?;
-    if parent.file_name().is_some_and(|name| name == TEST_DIR) {
+    let root = if parent.file_name().is_some_and(|name| name == TEST_DIR) {
         parent.parent().map(Path::to_path_buf)
     } else {
         Some(parent.to_path_buf())
-    }
+    };
+    root.filter(|path| !path.as_os_str().is_empty())
 }
 
 fn path_uri(path: &Path) -> Option<String> {

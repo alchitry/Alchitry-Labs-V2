@@ -129,7 +129,11 @@ impl CheckContext<'_> {
                 continue;
             }
             if !self.facts.signals.iter().any(|signal| {
-                signal.name == *name && matches!(signal.kind, SignalKind::Sig | SignalKind::Output)
+                signal.name == *name
+                    && matches!(
+                        signal.kind,
+                        SignalKind::Sig | SignalKind::Output | SignalKind::InstanceInput
+                    )
             }) {
                 continue;
             }
@@ -255,11 +259,12 @@ impl CheckContext<'_> {
             }
             ast::AlwaysStat::Repeat(repeat) => {
                 let expressions: Vec<_> = repeat.expressions().collect();
-                for expression in &expressions {
+                let has_loop_variable = expressions.len() > 1;
+                let expr_start = usize::from(has_loop_variable);
+                for expression in &expressions[expr_start..] {
                     state = self.flow_read_expr(expression, state, flow_ctx);
                 }
                 let base = state;
-                let has_loop_variable = expressions.len() > 1;
                 let loop_name = if has_loop_variable {
                     match &expressions[0] {
                         ast::Expr::Signal(signal) => signal.name().map(|name| name.text()),
@@ -643,16 +648,28 @@ impl CheckContext<'_> {
                     _ => None,
                 })
                 .map(|size| size as usize);
+            let array_element = match current_width {
+                Width::Array(_, element) | Width::UnknownArray(element) => {
+                    Some((**element).clone())
+                }
+                _ => None,
+            };
+            let element_bits = array_element
+                .as_ref()
+                .map(|element| width_bit_count(element, &self.scope).unwrap_or(1) as usize)
+                .unwrap_or(1);
             match expressions.as_slice() {
                 [index] => {
                     let value = self.constant_index(index, loop_values);
                     let ranges = match (value, size) {
                         (Some(index), Some(size)) => normalize_index(index, size)
-                            .map(|index| vec![(index, index + 1)])
+                            .map(|index| vec![(index * element_bits, (index + 1) * element_bits)])
                             .unwrap_or_default(),
                         (None, Some(size)) => {
                             *certain = false;
-                            (0..size).map(|index| (index, index + 1)).collect()
+                            (0..size)
+                                .map(|index| (index * element_bits, (index + 1) * element_bits))
+                                .collect()
                         }
                         (_, None) => {
                             *certain = false;
@@ -660,7 +677,7 @@ impl CheckContext<'_> {
                         }
                     };
                     select_ranges(bits, &ranges);
-                    *current_width = Width::Bits(1);
+                    *current_width = array_element.unwrap_or(Width::Bits(1));
                 }
                 [high, low] => {
                     let high_value = self.constant_index(high, loop_values);
@@ -674,8 +691,12 @@ impl CheckContext<'_> {
                                 bits.clear();
                                 continue;
                             };
-                            select_ranges(bits, &[(low, high + 1)]);
-                            *current_width = Width::Bits((high - low + 1) as u32);
+                            select_ranges(bits, &[(low * element_bits, (high + 1) * element_bits)]);
+                            let slice_len = (high - low + 1) as u32;
+                            *current_width = match array_element {
+                                Some(element) => Width::Array(slice_len, Box::new(element)),
+                                None => Width::Bits(slice_len),
+                            };
                         }
                         (Some(_), Some(_), None) => {
                             *certain = false;
@@ -711,6 +732,16 @@ impl CheckContext<'_> {
                     _ => None,
                 })
                 .map(|size| size as usize);
+            let array_element = match current_width {
+                Width::Array(_, element) | Width::UnknownArray(element) => {
+                    Some((**element).clone())
+                }
+                _ => None,
+            };
+            let element_bits = array_element
+                .as_ref()
+                .map(|element| width_bit_count(element, &self.scope).unwrap_or(1) as usize)
+                .unwrap_or(1);
             let start = self.constant_index(start_expr, loop_values);
             let ranges = match (dimension, start) {
                 (Some(dimension), Some(start)) => {
@@ -727,13 +758,13 @@ impl CheckContext<'_> {
                         Some(start)
                     };
                     low.filter(|low| low.checked_add(size).is_some_and(|end| end <= dimension))
-                        .map(|low| vec![(low, low + size)])
+                        .map(|low| vec![(low * element_bits, (low + size) * element_bits)])
                         .unwrap_or_default()
                 }
                 (Some(dimension), None) if size <= dimension => {
                     *certain = false;
                     (0..=dimension - size)
-                        .map(|low| (low, low + size))
+                        .map(|low| (low * element_bits, (low + size) * element_bits))
                         .collect()
                 }
                 _ => {
@@ -742,7 +773,10 @@ impl CheckContext<'_> {
                 }
             };
             select_ranges(bits, &ranges);
-            *current_width = Width::Bits(size as u32);
+            *current_width = match array_element {
+                Some(element) => Width::Array(size as u32, Box::new(element)),
+                None => Width::Bits(size as u32),
+            };
             if coarse {
                 *certain = false;
             }
@@ -877,6 +911,7 @@ impl CheckContext<'_> {
         if self.readonly.contains(&full_name)
             || self.readonly.contains(&write_name)
             || self.readonly.contains(base_name)
+            || (!target_value.is_poisoned() && target_value.constness.is_known())
         {
             self.emit(
                 target_range,
@@ -956,10 +991,20 @@ impl CheckContext<'_> {
             );
         }
         let mut values = HashSet::new();
+        let mut seen_default = false;
         for element in case_stat.elements() {
-            if !element.is_default()
-                && let Some(value_expr) = element.expr()
-            {
+            if element.is_default() {
+                if seen_default {
+                    self.emit(
+                        element.syntax().text_range(),
+                        Severity::Error,
+                        crate::codes::DUPLICATE_CASE_VALUE,
+                        "Duplicate default case",
+                        Vec::new(),
+                    );
+                }
+                seen_default = true;
+            } else if let Some(value_expr) = element.expr() {
                 let value = self.evaluate(&value_expr);
                 self.record_reads(&value_expr);
                 if !value.is_poisoned() && !value.constness.is_known() {
@@ -1108,8 +1153,10 @@ impl CheckContext<'_> {
             let key = vec![name.clone()];
             let previous_local = self.scope.remove_local(&key);
             let previous_width = self.widths.get(&name).cloned();
+            let was_readonly = self.readonly.contains(&name);
             let width = 32;
             self.widths.insert(name.clone(), Width::Bits(width));
+            self.readonly.insert(name.clone());
             if self.generic {
                 self.scope.add_local(
                     key.clone(),
@@ -1154,6 +1201,9 @@ impl CheckContext<'_> {
                 self.scope.add_local(key, previous_local);
             } else {
                 self.scope.remove_local(&key);
+            }
+            if !was_readonly {
+                self.readonly.remove(&name);
             }
             if let Some(previous_width) = previous_width {
                 self.widths.insert(name, previous_width);

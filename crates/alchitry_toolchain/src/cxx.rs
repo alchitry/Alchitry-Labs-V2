@@ -59,10 +59,10 @@ fn candidates<const N: usize>(
     standard_var: &str,
     names: [&str; N],
 ) -> Vec<PathBuf> {
-    if let Some(value) = env::var_os(override_var) {
+    if let Some(value) = env::var_os(override_var).filter(|v| !v.is_empty()) {
         return vec![PathBuf::from(value)];
     }
-    if let Some(value) = env::var_os(standard_var) {
+    if let Some(value) = env::var_os(standard_var).filter(|v| !v.is_empty()) {
         return vec![PathBuf::from(value)];
     }
     names.into_iter().map(PathBuf::from).collect()

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{SyntaxKind as K, SyntaxNode, SyntaxToken, lex, parse};
 
 type ByteRange = (usize, usize);
-type Spacing = HashMap<ByteRange, (bool, bool)>;
+type Spacing = HashMap<ByteRange, (Option<bool>, Option<bool>)>;
 
 pub fn format(text: &str) -> String {
     let parsed = parse(text);
@@ -214,7 +214,7 @@ fn operator_spacing(root: &SyntaxNode) -> Spacing {
             K::BIN_EXPR => {
                 for token in direct_tokens(&node) {
                     if is_binary_operator(token.kind()) {
-                        mark_spacing(&mut spacing, &token, true, true);
+                        mark_spacing(&mut spacing, &token, Some(true), Some(true));
                     }
                 }
             }
@@ -223,13 +223,13 @@ fn operator_spacing(root: &SyntaxNode) -> Spacing {
                     .into_iter()
                     .find(|token| is_prefix_operator(token.kind()))
                 {
-                    mark_spacing(&mut spacing, &token, false, false);
+                    mark_spacing(&mut spacing, &token, None, Some(false));
                 }
             }
             K::TERNARY_EXPR => {
                 for token in direct_tokens(&node) {
                     if matches!(token.kind(), K::QUESTION | K::COLON) {
-                        mark_spacing(&mut spacing, &token, true, true);
+                        mark_spacing(&mut spacing, &token, Some(true), Some(true));
                     }
                 }
             }
@@ -245,7 +245,12 @@ fn direct_tokens(node: &SyntaxNode) -> Vec<SyntaxToken> {
         .collect()
 }
 
-fn mark_spacing(spacing: &mut Spacing, token: &SyntaxToken, before: bool, after: bool) {
+fn mark_spacing(
+    spacing: &mut Spacing,
+    token: &SyntaxToken,
+    before: Option<bool>,
+    after: Option<bool>,
+) {
     let range = token.text_range();
     spacing.insert(
         (
@@ -288,6 +293,10 @@ fn is_prefix_operator(kind: K) -> bool {
     )
 }
 
+fn tokens_would_merge(left: K, right: K) -> bool {
+    matches!((left, right), (K::PIPE, K::PIPE) | (K::AMP, K::AMP))
+}
+
 fn spacing_between(
     tokens: &[crate::Token],
     token_ranges: &[ByteRange],
@@ -304,11 +313,18 @@ fn spacing_between(
     {
         return None;
     }
+    if tokens_would_merge(left_token.kind, right_token.kind) {
+        return Some(true);
+    }
     if left_token.kind == K::EQ || right_token.kind == K::EQ {
         return Some(true);
     }
-    let left_after = spacing.get(&token_ranges[left]).map(|(_, after)| *after);
-    let right_before = spacing.get(&token_ranges[right]).map(|(before, _)| *before);
+    let left_after = spacing
+        .get(&token_ranges[left])
+        .and_then(|(_, after)| *after);
+    let right_before = spacing
+        .get(&token_ranges[right])
+        .and_then(|(before, _)| *before);
     if left_after == Some(true) || right_before == Some(true) {
         return Some(true);
     }

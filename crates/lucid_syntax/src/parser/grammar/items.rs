@@ -194,7 +194,7 @@ pub(crate) fn skip_balanced_braces(parser: &mut Parser<'_>) -> bool {
     let mut depth = 0usize;
     while let Some(kind) = parser.nth(0) {
         match kind {
-            SyntaxKind::L_BRACE => depth += 1,
+            SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => depth += 1,
             SyntaxKind::R_BRACE => {
                 depth -= 1;
                 parser.bump();

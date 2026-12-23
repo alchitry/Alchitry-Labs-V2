@@ -98,7 +98,7 @@ impl ManifestBuilder {
         if !toolchain.has(Profile::Sim) {
             return Err(SimError::MissingProfile("sim"));
         }
-        let sources_hash = hash_sources(&staged.sources)?;
+        let sources_hash = hash_sources(&staged.sources, &staged.includes)?;
         let module_port_names = staged
             .translation
             .name_map
@@ -332,13 +332,14 @@ fn integer_literal(number: i128) -> String {
     }
 }
 
-fn hash_sources(sources: &[PathBuf]) -> Result<String, SimError> {
+fn hash_sources(sources: &[PathBuf], includes: &[PathBuf]) -> Result<String, SimError> {
     let mut hash = Sha256::new();
     for source in sources {
         let name = source.file_name().unwrap_or_default().to_string_lossy();
         hash.update(name.as_bytes());
         hash.update(fs::read(source)?);
     }
+    crate::hash_include_headers(&mut hash, includes);
     let digest = hash.finalize();
     Ok(crate::digest_hex(&digest[..]))
 }

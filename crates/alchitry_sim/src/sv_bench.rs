@@ -140,7 +140,14 @@ pub fn run_sv_bench_with_cancel(
         );
     }
 
-    let hash = bench_hash(&staged.sources, bench, &text, simulator, options.trace);
+    let hash = bench_hash(
+        &staged.sources,
+        &staged.includes,
+        bench,
+        &text,
+        simulator,
+        options.trace,
+    );
     let slug = sanitize_slug(&format!("{top}_{}", &hash[..12]));
     let wave_path = match options.trace {
         Trace::Fst => Some(
@@ -193,7 +200,7 @@ pub fn run_sv_bench_with_cancel(
                 let dump_sv = build_dir.join("alchitry_sv_dump.sv");
                 let content = format!(
                     "module alchitry_sv_dump;\n    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, {top});\n    end\nendmodule\n",
-                    posix_path(wave)
+                    escape_sv_string(&posix_path(wave))
                 );
                 if let Err(error) = fs::write(&dump_sv, content) {
                     return errored(
@@ -238,7 +245,7 @@ pub fn run_sv_bench_with_cancel(
                 let dump_sv = build_dir.join("alchitry_sv_dump.sv");
                 let content = format!(
                     "module alchitry_sv_dump;\n    {top} tb();\n    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, tb);\n    end\nendmodule\n",
-                    posix_path(wave)
+                    escape_sv_string(&posix_path(wave))
                 );
                 if let Err(error) = fs::write(&dump_sv, content) {
                     return errored(
@@ -449,53 +456,85 @@ fn find_failure_line(output: &str) -> Option<String> {
     None
 }
 
+fn escape_sv_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn parse_sim_time_ps(simulator: Simulator, output: &str) -> u64 {
     match simulator {
         Simulator::Icarus => {
-            // e.g. `...: $finish called at 10000 (1ps)`
+            // e.g. `...: $finish called at 10000 (1ps)` or `(10ns)` or `(100fs)`
             for line in output.lines() {
                 if let Some((_, tail)) = line.split_once("$finish called at ") {
                     let digits: String = tail
                         .chars()
                         .take_while(|character| character.is_ascii_digit())
                         .collect();
-                    if let Ok(value) = digits.parse::<u64>() {
-                        if tail.contains("(1ns)") {
-                            return value.saturating_mul(1_000);
-                        }
-                        if tail.contains("(1us)") {
-                            return value.saturating_mul(1_000_000);
-                        }
-                        if tail.contains("(1ms)") {
-                            return value.saturating_mul(1_000_000_000);
-                        }
-                        if tail.contains("(1s)") {
-                            return value.saturating_mul(1_000_000_000_000);
-                        }
-                        return value;
+                    if let Ok(value) = digits.parse::<u128>() {
+                        let unit_str = tail
+                            .split_once('(')
+                            .and_then(|(_, rest)| rest.split_once(')'))
+                            .map(|(inside, _)| inside.trim())
+                            .unwrap_or("1ps");
+                        let factor_digits: String = unit_str
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        let factor = factor_digits.parse::<u128>().unwrap_or(1).max(1);
+                        let unit = unit_str[factor_digits.len()..].trim();
+                        let scaled = value.saturating_mul(factor);
+                        let ps = match unit {
+                            "fs" => scaled / 1_000,
+                            "ps" => scaled,
+                            "ns" => scaled.saturating_mul(1_000),
+                            "us" => scaled.saturating_mul(1_000_000),
+                            "ms" => scaled.saturating_mul(1_000_000_000),
+                            "s" => scaled.saturating_mul(1_000_000_000_000),
+                            _ => scaled,
+                        };
+                        return u64::try_from(ps).unwrap_or(u64::MAX);
                     }
                 }
             }
             0
         }
         Simulator::Verilator => {
-            // e.g. `- Verilator: $finish at 10ns; walltime ...`
+            // e.g. `- Verilator: $finish at 10ns; walltime ...` or `12.5ns` or `1000fs`
             for line in output.lines() {
                 if let Some((_, tail)) = line.split_once("Verilator: $finish at ") {
                     let token = tail.split(';').next().unwrap_or("").trim();
-                    let digits: String = token
+                    let num_str: String = token
                         .chars()
-                        .take_while(|character| character.is_ascii_digit())
+                        .take_while(|character| character.is_ascii_digit() || *character == '.')
                         .collect();
-                    let unit = &token[digits.len()..];
-                    if let Ok(value) = digits.parse::<u64>() {
-                        return match unit {
+                    let unit = token[num_str.len()..].trim();
+                    if let Ok(value) = num_str.parse::<f64>()
+                        && value.is_finite()
+                        && value >= 0.0
+                    {
+                        let ps = match unit {
+                            "fs" => value / 1_000.0,
                             "ps" => value,
-                            "ns" => value.saturating_mul(1_000),
-                            "us" => value.saturating_mul(1_000_000),
-                            "ms" => value.saturating_mul(1_000_000_000),
-                            "s" => value.saturating_mul(1_000_000_000_000),
+                            "ns" => value * 1_000.0,
+                            "us" => value * 1_000_000.0,
+                            "ms" => value * 1_000_000_000.0,
+                            "s" => value * 1_000_000_000_000.0,
                             _ => value,
+                        };
+                        return if ps >= u64::MAX as f64 {
+                            u64::MAX
+                        } else {
+                            ps.round() as u64
                         };
                     }
                 }
@@ -531,6 +570,7 @@ fn verilator_safe_dir(preferred: &Path, hash: &str) -> PathBuf {
 
 fn bench_hash(
     sources: &[PathBuf],
+    includes: &[PathBuf],
     bench: &Path,
     bench_text: &str,
     simulator: Simulator,
@@ -542,6 +582,7 @@ fn bench_hash(
             hash.update(bytes);
         }
     }
+    crate::hash_include_headers(&mut hash, includes);
     hash.update(bench.to_string_lossy().as_bytes());
     hash.update(bench_text.as_bytes());
     hash.update([simulator as u8, trace as u8]);

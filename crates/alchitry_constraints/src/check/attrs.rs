@@ -335,24 +335,35 @@ impl Checker<'_> {
         if let Some((converter, resolved)) = resolved_pin
             && let Some(io_standard) = attributes.standard_info(converter.standards)
         {
-            if let Some((previous, previous_standard)) = self.set.pins.iter().find_map(|previous| {
-                if previous.bank != Some(resolved.bank) {
-                    return None;
-                }
-                let previous_standard = previous.attributes.standard_info(converter.standards)?;
-                let previous_direction = self
-                    .top
-                    .and_then(|top| top.get(&previous.port.name))
-                    .map(|port| port.direction);
-                let ignores_vcco = previous_direction != Some(PortDirection::Output)
-                    && previous_standard.input_any_vcco
-                    && !previous
-                        .attributes
-                        .diff_term
-                        .as_ref()
-                        .is_some_and(|value| value.value);
-                (!ignores_vcco).then_some((previous, previous_standard))
-            }) {
+            let diff_term_enabled = attributes
+                .diff_term
+                .as_ref()
+                .is_some_and(|value| value.value);
+            let current_ignores_vcco = port_direction == Some(PortDirection::Input)
+                && io_standard.input_any_vcco
+                && !diff_term_enabled;
+            if !current_ignores_vcco
+                && let Some((previous, previous_standard)) =
+                    self.set.pins.iter().find_map(|previous| {
+                        if previous.bank != Some(resolved.bank) {
+                            return None;
+                        }
+                        let previous_standard =
+                            previous.attributes.standard_info(converter.standards)?;
+                        let previous_direction = self
+                            .top
+                            .and_then(|top| top.get(&previous.port.name))
+                            .map(|port| port.direction);
+                        let ignores_vcco = previous_direction == Some(PortDirection::Input)
+                            && previous_standard.input_any_vcco
+                            && !previous
+                                .attributes
+                                .diff_term
+                                .as_ref()
+                                .is_some_and(|value| value.value);
+                        (!ignores_vcco).then_some((previous, previous_standard))
+                    })
+            {
                 let _ = previous;
                 if previous_standard.vcco != io_standard.vcco {
                     self.emit(
@@ -382,9 +393,7 @@ impl Checker<'_> {
                 );
                 return None;
             };
-            let any_vcco_input =
-                port_direction == Some(PortDirection::Input) && io_standard.input_any_vcco;
-            if !any_vcco_input && !bank_vcco.contains(&io_standard.vcco) {
+            if !current_ignores_vcco && !bank_vcco.contains(&io_standard.vcco) {
                 self.emit(
                     Severity::Error,
                     BANK_VCCO,

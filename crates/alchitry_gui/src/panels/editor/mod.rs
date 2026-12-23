@@ -423,7 +423,10 @@ impl EditorTabPanel {
             return;
         };
         self.editor.update(cx, |state, cx| {
-            state.replace_text_in_range(Some(range), &replacement, window, cx);
+            let rope = state.text();
+            let range_utf16 =
+                rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end);
+            state.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
         });
     }
 
@@ -670,14 +673,15 @@ impl EditorTabPanel {
                                     &formatted,
                                     old_selection.end,
                                 );
-                                let mapped_selection = if selection_reversed {
-                                    mapped_end..mapped_start
-                                } else {
-                                    mapped_start..mapped_end
-                                };
+                                let mapped_range =
+                                    mapped_start.min(mapped_end)..mapped_start.max(mapped_end);
                                 editor.update(cx, |state, cx| {
                                     state.replace_all(formatted.clone(), window, cx);
-                                    state.set_selected_range(mapped_selection, cx);
+                                    state.set_selected_range_with_direction(
+                                        mapped_range,
+                                        selection_reversed,
+                                        cx,
+                                    );
                                     let new_line =
                                         state.text().offset_to_position(mapped_cursor).line as f64;
                                     state.set_scroll_y_f64(

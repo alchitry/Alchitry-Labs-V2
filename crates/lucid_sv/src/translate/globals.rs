@@ -95,7 +95,9 @@ pub(super) fn translate_globals(
                     let folded = scope
                         .constants
                         .iter()
-                        .find(|(path, _)| path.last() == Some(&name))
+                        .find(|(path, _)| {
+                            path.len() == 2 && path[0] == namespace && path[1] == name
+                        })
                         .map(|(_, info)| info);
                     let value = folded
                         .and_then(|info| constant_literal(&info.value))

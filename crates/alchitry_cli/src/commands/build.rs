@@ -118,14 +118,31 @@ pub(crate) fn run_build(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("build");
-    let cancelled = std::sync::atomic::AtomicBool::new(false);
-    let result = build_project(
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_flag = cancelled.clone();
+    let _ = ctrlc::set_handler(move || {
+        cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let result = match build_project(
         &mut workspace,
         &directory,
         &parsed.config,
         &cancelled,
         |line| println!("{line}"),
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(error @ alchitry_build::BuildError::Diagnostics(_))
+        | Err(error @ alchitry_build::BuildError::Translation(_)) => {
+            if let alchitry_build::BuildError::Diagnostics(diagnostics)
+            | alchitry_build::BuildError::Translation(diagnostics) = &error
+            {
+                print_project_diagnostics(&workspace, diagnostics);
+            }
+            eprintln!("{error}");
+            return Ok(1);
+        }
+        Err(error) => return Err(error.into()),
+    };
     println!("Build completed: {}", result.prepared.directory.display());
     if let Some(bitstream) = result.bitstream {
         println!("Bitstream: {}", bitstream.display());

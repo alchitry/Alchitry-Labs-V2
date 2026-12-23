@@ -42,11 +42,11 @@ pub(crate) fn trim_tree(
     close_dependencies(root, &all_paths, &mut kept, platform)?;
 
     for path in all_paths.iter().rev() {
-        if !kept.contains(path) && path.exists() {
-            let metadata = fs::symlink_metadata(path)?;
-            if metadata.file_type().is_symlink() || metadata.is_file() {
-                fs::remove_file(path)?;
-            }
+        if !kept.contains(path)
+            && let Ok(metadata) = fs::symlink_metadata(path)
+            && (metadata.file_type().is_symlink() || metadata.is_file())
+        {
+            fs::remove_file(path)?;
         }
     }
     remove_empty_dirs(root)?;

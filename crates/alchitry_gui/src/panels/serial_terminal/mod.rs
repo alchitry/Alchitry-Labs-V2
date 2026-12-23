@@ -23,7 +23,9 @@ use gpui_kit::{
         ActiveTheme, Icon,
         button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Editor, EditorState, GutterStyle, Input, InputState, default_context_menu},
+        input::{
+            Editor, EditorState, GutterStyle, Input, InputState, RopeExt, default_context_menu,
+        },
         menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
@@ -47,6 +49,7 @@ pub(crate) const SERIAL_TERMINAL_CONTEXT: &str = "SerialTerminal";
 actions!(alchitry_serial_terminal, [ClearSerialTerminal]);
 
 struct SerialConnection {
+    id: u64,
     stop: Arc<AtomicBool>,
     tx: async_channel::Sender<Vec<u8>>,
 }
@@ -59,6 +62,7 @@ pub(crate) struct SerialTerminalPanel {
     devices: Vec<(Board, usize)>,
     selected_device: Option<(Board, usize)>,
     connection: Option<SerialConnection>,
+    next_connection_id: u64,
     buffer: TerminalBuffer,
     pending_bytes: Vec<u8>,
     needs_sync: bool,
@@ -180,6 +184,7 @@ impl SerialTerminalPanel {
             devices: Vec::new(),
             selected_device: None,
             connection: None,
+            next_connection_id: 0,
             buffer: TerminalBuffer::default(),
             pending_bytes: Vec::new(),
             needs_sync: false,
@@ -252,14 +257,23 @@ impl SerialTerminalPanel {
             return;
         };
 
+        if let Some(previous) = self.connection.take() {
+            previous.stop.store(true, Ordering::Relaxed);
+        }
+        self.next_connection_id = self.next_connection_id.wrapping_add(1);
+        let connection_id = self.next_connection_id;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let (writer, writes) = async_channel::unbounded();
         let (events, receiver) = async_channel::unbounded();
         thread::spawn(move || serial_worker(board, index, baud, thread_stop, writes, events));
-        self.connection = Some(SerialConnection { stop, tx: writer });
+        self.connection = Some(SerialConnection {
+            id: connection_id,
+            stop,
+            tx: writer,
+        });
         self.status = "Connected".to_owned();
-        self.listen_for_serial_events(receiver, cx);
+        self.listen_for_serial_events(connection_id, receiver, cx);
         self.notify_tab_group(cx);
         cx.notify();
     }
@@ -275,6 +289,7 @@ impl SerialTerminalPanel {
 
     fn listen_for_serial_events(
         &self,
+        connection_id: u64,
         receiver: async_channel::Receiver<SerialEvent>,
         cx: &mut Context<Self>,
     ) {
@@ -282,7 +297,16 @@ impl SerialTerminalPanel {
         cx.spawn(async move |_, cx| {
             while let Ok(event) = receiver.recv().await {
                 let closed = matches!(event, SerialEvent::Closed | SerialEvent::Error(_));
+                let mut active = false;
                 let result = panel.update(cx, |panel, cx| {
+                    if !panel
+                        .connection
+                        .as_ref()
+                        .is_some_and(|connection| connection.id == connection_id)
+                    {
+                        return;
+                    }
+                    active = true;
                     match event {
                         SerialEvent::Data(bytes) => panel.feed_bytes(&bytes),
                         SerialEvent::Closed => {
@@ -300,7 +324,7 @@ impl SerialTerminalPanel {
                     }
                     cx.notify();
                 });
-                if result.is_err() || closed {
+                if result.is_err() || !active || closed {
                     break;
                 }
             }
@@ -337,7 +361,10 @@ impl SerialTerminalPanel {
                     .iter()
                     .any(|(selection, _)| !selection.is_empty());
                 state.set_readonly(false, cx);
-                state.replace_text_in_range(Some(range), &replacement, window, cx);
+                let rope = state.text();
+                let range_utf16 = rope.offset_to_offset_utf16(range.start)
+                    ..rope.offset_to_offset_utf16(range.end);
+                state.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
                 state.set_readonly(true, cx);
                 if !had_selection {
                     state.set_selected_range(cursor..cursor, cx);

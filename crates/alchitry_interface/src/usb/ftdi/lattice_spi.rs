@@ -256,6 +256,8 @@ impl LatticeSpi {
     }
 
     fn flash_wait(&mut self) -> Result<()> {
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_secs(60);
         let mut count = 0u8;
         loop {
             let mut data = [FlashCommand::Rsr1.command(), 0];
@@ -270,6 +272,11 @@ impl LatticeSpi {
                 }
             } else {
                 count = 0;
+            }
+            if start.elapsed() >= timeout {
+                return Err(InterfaceError::Timeout(
+                    "Timed out waiting for Lattice SPI flash ready".into(),
+                ));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -316,6 +323,10 @@ impl BoardLoader for LatticeSpi {
         self.flash_power_up()?;
         let chip = self.flash_read_id()?;
         Log::flash_id(chip.jedec_id_u32());
+        if chip == FlashChip::Sst26vf032b {
+            self.flash_write_enable()?;
+            self.flash_unlock()?;
+        }
         Log::stage(LoadStage::ErasingFlash {
             sectors: None,
             sector_size_bytes: None,

@@ -109,9 +109,14 @@ fn replacement_for_match(
     if !regex_mode {
         return replacement.to_owned();
     }
-    let slice = &text[range.clone()];
-    regex
-        .captures(slice)
+    let captures = regex
+        .captures_at(text, range.start)
+        .filter(|caps| {
+            caps.get(0)
+                .is_some_and(|matched| matched.start() == range.start && matched.end() == range.end)
+        })
+        .or_else(|| regex.captures(&text[range.clone()]));
+    captures
         .map(|caps| {
             let mut out = String::new();
             caps.expand(replacement, &mut out);
@@ -351,6 +356,7 @@ impl EditorSearchBar {
             return;
         };
         let regex_mode = self.regex;
+        let mut replaced_end = None;
         let _ = self.editor.update(cx, |editor, cx| {
             let text = editor.value().to_string();
             if range.end > text.len() {
@@ -361,10 +367,19 @@ impl EditorSearchBar {
             let range_utf16 =
                 rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end);
             editor.replace_text_in_range(Some(range_utf16), &expanded, window, cx);
+            replaced_end = Some(range.start + expanded.len());
         });
         self.recompute_matches(false, cx);
         if !self.matches.is_empty() {
-            self.current_match %= self.matches.len();
+            if let Some(after_replace) = replaced_end {
+                self.current_match = self
+                    .matches
+                    .iter()
+                    .position(|matched| matched.start >= after_replace)
+                    .unwrap_or(0);
+            } else {
+                self.current_match %= self.matches.len();
+            }
             self.reveal_current_match(cx);
             self.apply_decorations(cx);
         }

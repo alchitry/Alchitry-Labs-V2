@@ -98,9 +98,11 @@ pub fn to_xdc_with_bitstream_xdc(
             )
             .unwrap();
         }
-        if let Some(frequency) = &attributes.frequency_hz {
+        if let Some(frequency) = &attributes.frequency_hz
+            && frequency.value > 0
+        {
             let period_ns = 1_000_000_000f64 / frequency.value as f64;
-            let clock_name = format!("clk_{}", pin.port.name);
+            let clock_name = unique_clock_name(&pin.port, &set.pins);
             writeln!(
                 output,
                 "create_clock -name {} -period {:.3} [get_ports {}]",
@@ -139,13 +141,28 @@ pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
             continue;
         };
         if let Some(port) = exported_port(pin, top) {
-            writeln!(
-                output,
-                "set_io {} {}",
-                pcf_value(&port),
-                pcf_value(fpga_pin)
-            )
-            .unwrap();
+            if pin
+                .attributes
+                .pull
+                .as_ref()
+                .is_some_and(|pull| pull.value == PinPull::Up)
+            {
+                writeln!(
+                    output,
+                    "set_io -pullup yes {} {}",
+                    pcf_value(&port),
+                    pcf_value(fpga_pin)
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    output,
+                    "set_io {} {}",
+                    pcf_value(&port),
+                    pcf_value(fpga_pin)
+                )
+                .unwrap();
+            }
         }
     }
     append_native(&mut output, set);
@@ -162,7 +179,10 @@ pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
         ) else {
             continue;
         };
-        let clock_name = format!("clk_{}", pin.port.name);
+        if frequency.value == 0 {
+            continue;
+        }
+        let clock_name = unique_clock_name(&pin.port, &set.pins);
         let period_ns = 1_000_000_000f64 / frequency.value as f64;
         writeln!(
             output,
@@ -184,6 +204,34 @@ pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
     }
     append_native(&mut output, set);
     output
+}
+
+fn unique_clock_name(port: &PortPath, pins: &[PinConstraint]) -> String {
+    let same_base_clocks = pins
+        .iter()
+        .filter(|pin| {
+            pin.port.name == port.name
+                && pin
+                    .attributes
+                    .frequency_hz
+                    .as_ref()
+                    .is_some_and(|f| f.value > 0)
+        })
+        .count();
+    let mut name = format!("clk_{}", port.name);
+    if same_base_clocks > 1 {
+        for selector in &port.selectors {
+            match selector {
+                Selector::Index(index) => {
+                    let _ = write!(name, "_{index}");
+                }
+                Selector::Member(member) => {
+                    let _ = write!(name, "_{member}");
+                }
+            }
+        }
+    }
+    name
 }
 
 fn exported_port(pin: &PinConstraint, top: &TopPorts) -> Option<String> {
@@ -379,7 +427,10 @@ mod tests {
                 range: TextRange::empty(TextSize::from(0)),
             }],
         };
-        assert_eq!(to_pcf(&constraints, &top), "set_io data[16] M1\n");
+        assert_eq!(
+            to_pcf(&constraints, &top),
+            "set_io -pullup yes data[16] M1\n"
+        );
 
         let xdc = to_xdc(&constraints, &top, 2);
         assert!(
@@ -435,7 +486,7 @@ mod tests {
         // items[1] starts at bit 6; `high` sits above 2-bit `low`, so bit 0 is flat bit 8.
         assert_eq!(
             to_pcf(&struct_constraints, &struct_top),
-            "set_io items[8] M1\n"
+            "set_io -pullup yes items[8] M1\n"
         );
         assert!(
             to_xdc(&struct_constraints, &struct_top, 2)
@@ -462,7 +513,10 @@ mod tests {
             selectors: vec![Selector::Member("bit".to_owned())],
         };
         struct_constraints.pins[0].resolved_port = Some("flag".to_owned());
-        assert_eq!(to_pcf(&struct_constraints, &scalar_top), "set_io flag M1\n");
+        assert_eq!(
+            to_pcf(&struct_constraints, &scalar_top),
+            "set_io -pullup yes flag M1\n"
+        );
         assert!(
             to_xdc(&struct_constraints, &scalar_top, 2)
                 .contains("set_property PACKAGE_PIN {M1} [get_ports {flag}]")

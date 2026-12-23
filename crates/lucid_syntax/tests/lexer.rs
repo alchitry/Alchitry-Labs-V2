@@ -320,3 +320,17 @@ fn unknown_characters_become_error_tokens_without_losing_utf8() {
     assert_eq!(kinds(source), vec![K::ERROR_TOKEN, K::ERROR_TOKEN]);
     assert_eq!(text_from_tokens(source), source);
 }
+
+#[test]
+fn block_comments_preserve_offsets_with_internal_slashes_strings_utf8_and_slash_star_slash() {
+    let url_comment = "/* http://example.com */ sig a\n/* é */";
+    assert_eq!(text_from_tokens(url_comment), url_comment);
+    assert!(lucid_syntax::parse(url_comment).syntax_node().text() == url_comment);
+
+    let quoted_close = "/* \"*/\" */ sig a";
+    assert_eq!(text_from_tokens(quoted_close), quoted_close);
+    assert!(lucid_syntax::parse(quoted_close).syntax_node().text() == quoted_close);
+
+    assert_eq!(kinds("/*/"), vec![K::SLASH, K::STAR, K::SLASH]);
+    assert_eq!(kinds("/*/*/"), vec![K::BLOCK_COMMENT]);
+}

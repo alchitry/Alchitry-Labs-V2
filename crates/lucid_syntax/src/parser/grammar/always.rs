@@ -228,6 +228,14 @@ fn case_label_follows(parser: &Parser<'_>) -> bool {
     }
 
     let mut nesting = Vec::new();
+    match first {
+        SyntaxKind::L_PAREN => nesting.push(SyntaxKind::R_PAREN),
+        SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
+        SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => {
+            nesting.push(SyntaxKind::R_BRACE)
+        }
+        _ => {}
+    }
     let mut ternaries = 0usize;
     let mut previous = first;
     let mut after_newline = false;
@@ -236,7 +244,9 @@ fn case_label_follows(parser: &Parser<'_>) -> bool {
             match kind {
                 SyntaxKind::L_PAREN => nesting.push(SyntaxKind::R_PAREN),
                 SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
-                SyntaxKind::L_BRACE => nesting.push(SyntaxKind::R_BRACE),
+                SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => {
+                    nesting.push(SyntaxKind::R_BRACE)
+                }
                 SyntaxKind::R_PAREN | SyntaxKind::R_BRACKET | SyntaxKind::R_BRACE
                     if nesting.last() == Some(&kind) =>
                 {
@@ -265,7 +275,9 @@ fn case_label_follows(parser: &Parser<'_>) -> bool {
             SyntaxKind::QUESTION => ternaries += 1,
             SyntaxKind::L_PAREN => nesting.push(SyntaxKind::R_PAREN),
             SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
-            SyntaxKind::L_BRACE => nesting.push(SyntaxKind::R_BRACE),
+            SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => {
+                nesting.push(SyntaxKind::R_BRACE)
+            }
             SyntaxKind::COMMA | SyntaxKind::SEMICOLON | SyntaxKind::R_BRACE => return false,
             _ => {}
         }
@@ -351,14 +363,18 @@ fn assignment_follows(parser: &Parser<'_>) -> bool {
                 SyntaxKind::NEWLINE | SyntaxKind::SEMICOLON | SyntaxKind::R_BRACE => return false,
                 SyntaxKind::L_PAREN => nesting.push(SyntaxKind::R_PAREN),
                 SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
-                SyntaxKind::L_BRACE => nesting.push(SyntaxKind::R_BRACE),
+                SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => {
+                    nesting.push(SyntaxKind::R_BRACE)
+                }
                 _ => {}
             }
         } else {
             match kind {
                 SyntaxKind::L_PAREN => nesting.push(SyntaxKind::R_PAREN),
                 SyntaxKind::L_BRACKET => nesting.push(SyntaxKind::R_BRACKET),
-                SyntaxKind::L_BRACE => nesting.push(SyntaxKind::R_BRACE),
+                SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => {
+                    nesting.push(SyntaxKind::R_BRACE)
+                }
                 SyntaxKind::R_PAREN | SyntaxKind::R_BRACKET | SyntaxKind::R_BRACE
                     if nesting.last() == Some(&kind) =>
                 {

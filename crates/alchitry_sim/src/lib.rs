@@ -49,6 +49,43 @@ pub use simulator::{SimOptions, parse_simulator, require, resolve_simulator};
 pub use stage::{StagedDesign, stage};
 pub use sv_bench::{detect_sv_bench_top, run_sv_bench, run_sv_bench_with_cancel};
 
+pub(crate) fn hash_include_headers(hash: &mut sha2::Sha256, includes: &[std::path::PathBuf]) {
+    use sha2::Digest as _;
+    let mut header_files = Vec::new();
+    let mut pending: Vec<std::path::PathBuf> = includes.to_vec();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                pending.push(path);
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("svh") || ext.eq_ignore_ascii_case("vh")
+                    })
+            {
+                header_files.push(path);
+            }
+        }
+    }
+    header_files.sort();
+    header_files.dedup();
+    for header in header_files {
+        if let Ok(bytes) = std::fs::read(&header) {
+            hash.update(header.to_string_lossy().as_bytes());
+            hash.update(bytes);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_toolchain() -> alchitry_toolchain::Toolchain {
     use std::sync::{Mutex, OnceLock};

@@ -252,3 +252,28 @@ fn corpus_formatting_is_idempotent_and_preserves_non_trivia_tokens() {
         );
     }
 }
+
+#[test]
+fn preserves_nested_reduction_operators_and_comma_before_prefix_ops() {
+    let input = "module m (input a[4], input b[4], output o) {\n    const X = $pow(2, -3)\n    sig c[8] = c{a, -b}\n    always {\n        o = | |a & &b\n    }\n}\n";
+    let formatted = format(input);
+    assert!(parse(&formatted).errors().is_empty(), "{formatted}");
+    assert!(formatted.contains("o = | |a & &b"), "{formatted}");
+    assert!(formatted.contains("$pow(2, -3)"), "{formatted}");
+    assert!(formatted.contains("c{a, -b}"), "{formatted}");
+    assert_eq!(format(&formatted), formatted);
+}
+
+#[test]
+fn parses_builder_case_labels_and_testbench_with_builders() {
+    let case_source = "module m (input a[4], output o) {\n    always {\n        case (a) {\n            4x{1b0}: o = 0\n            4x{1b1}: o = 1\n            c{2b10, 2b01}: o = 1\n            default: o = 0\n        }\n    }\n}\n";
+    assert!(
+        parse(case_source).errors().is_empty(),
+        "{:?}",
+        parse(case_source).errors()
+    );
+
+    let tb_source = "testbench tb { sig x = c{1b0, 1b1} }\nmodule top () {}\n";
+    let parsed = parse(tb_source);
+    assert_eq!(parsed.errors().len(), 1, "{:?}", parsed.errors());
+}

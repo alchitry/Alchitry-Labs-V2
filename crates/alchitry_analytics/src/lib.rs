@@ -140,9 +140,9 @@ fn runtime_or_compile_env(var: &str, compile_time: Option<&'static str>) -> Opti
         })
 }
 
-static GLOBAL_ANALYTICS: OnceLock<Mutex<Option<AptabaseClient>>> = OnceLock::new();
+static GLOBAL_ANALYTICS: OnceLock<Mutex<Option<std::sync::Arc<AptabaseClient>>>> = OnceLock::new();
 
-fn global_analytics_slot() -> &'static Mutex<Option<AptabaseClient>> {
+fn global_analytics_slot() -> &'static Mutex<Option<std::sync::Arc<AptabaseClient>>> {
     GLOBAL_ANALYTICS.get_or_init(|| Mutex::new(None))
 }
 
@@ -150,15 +150,27 @@ fn global_analytics_slot() -> &'static Mutex<Option<AptabaseClient>> {
 /// shuts down the Sentry client cleanly.
 pub struct TelemetryGuard {
     _crash_guard: CrashGuard,
+    client: std::sync::Arc<AptabaseClient>,
     shutdown_timeout: Duration,
 }
 
 impl Drop for TelemetryGuard {
     fn drop(&mut self) {
-        if let Ok(mut slot) = global_analytics_slot().lock()
-            && let Some(client) = slot.take()
-        {
-            client.shutdown(self.shutdown_timeout);
+        let should_shutdown = if let Ok(mut slot) = global_analytics_slot().lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.client))
+            {
+                slot.take();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_shutdown {
+            self.client.shutdown_ref(self.shutdown_timeout);
         }
     }
 }
@@ -176,28 +188,34 @@ pub fn init(config: TelemetryConfig) -> TelemetryGuard {
         enabled: config.crash_reporting_enabled,
     });
 
-    let client = config
-        .aptabase_key
-        .map(|key| key.trim().to_owned())
-        .filter(|key| !key.is_empty())
-        .map(|app_key| {
-            let mut aptabase = AptabaseConfig::new(app_key, aptabase_version)
-                .with_enabled(config.analytics_enabled)
-                .with_debug(config.is_debug);
-            if let Some(host) = config.aptabase_host {
-                aptabase = aptabase.with_host(host);
-            }
-            AptabaseClient::new(aptabase)
-        });
+    let client = std::sync::Arc::new(
+        config
+            .aptabase_key
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+            .map(|app_key| {
+                let mut aptabase = AptabaseConfig::new(app_key, aptabase_version)
+                    .with_enabled(config.analytics_enabled)
+                    .with_debug(config.is_debug);
+                if let Some(host) = config.aptabase_host {
+                    aptabase = aptabase.with_host(host);
+                }
+                AptabaseClient::new(aptabase)
+            })
+            .unwrap_or_else(AptabaseClient::disabled),
+    );
 
-    if let Ok(mut slot) = global_analytics_slot().lock()
-        && let Some(previous) = slot.replace(client.unwrap_or_else(AptabaseClient::disabled))
-    {
-        previous.shutdown(Duration::from_millis(250));
+    let previous = global_analytics_slot()
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.replace(std::sync::Arc::clone(&client)));
+    if let Some(previous) = previous {
+        previous.shutdown_ref(Duration::from_millis(250));
     }
 
     TelemetryGuard {
         _crash_guard: crash_guard,
+        client,
         shutdown_timeout: Duration::from_secs(2),
     }
 }
@@ -207,16 +225,18 @@ pub fn is_configured() -> bool {
     let analytics_configured = global_analytics_slot()
         .lock()
         .ok()
-        .and_then(|slot| slot.as_ref().map(AptabaseClient::is_configured))
+        .and_then(|slot| slot.as_ref().map(|client| client.is_configured()))
         .unwrap_or(false);
     analytics_configured || crash::is_configured()
 }
 
 /// Dynamically enables or disables Aptabase analytics reporting.
 pub fn set_analytics_enabled(enabled: bool) {
-    if let Ok(slot) = global_analytics_slot().lock()
-        && let Some(client) = slot.as_ref()
-    {
+    let client = global_analytics_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(client) = client {
         client.set_enabled(enabled);
     }
 }
@@ -226,7 +246,7 @@ pub fn is_analytics_enabled() -> bool {
     global_analytics_slot()
         .lock()
         .ok()
-        .and_then(|slot| slot.as_ref().map(AptabaseClient::is_enabled))
+        .and_then(|slot| slot.as_ref().map(|client| client.is_enabled()))
         .unwrap_or(false)
 }
 
@@ -242,9 +262,11 @@ pub fn is_crash_reporting_enabled() -> bool {
 
 /// Starts a new Aptabase session identifier.
 pub fn new_session() {
-    if let Ok(slot) = global_analytics_slot().lock()
-        && let Some(client) = slot.as_ref()
-    {
+    let client = global_analytics_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(client) = client {
         client.new_session();
     }
 }
@@ -258,18 +280,22 @@ pub fn track(event_name: impl Into<String>) {
 ///
 /// This is non-blocking and silently no-ops when analytics are disabled or unconfigured.
 pub fn track_event(event_name: impl Into<String>, props: Props) {
-    if let Ok(slot) = global_analytics_slot().lock()
-        && let Some(client) = slot.as_ref()
-    {
+    let client = global_analytics_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(client) = client {
         client.track_event(event_name, props);
     }
 }
 
 /// Flushes any queued Aptabase events, waiting up to 2 seconds.
 pub fn flush() {
-    if let Ok(slot) = global_analytics_slot().lock()
-        && let Some(client) = slot.as_ref()
-    {
+    let client = global_analytics_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(client) = client {
         client.flush(Duration::from_secs(2));
     }
 }

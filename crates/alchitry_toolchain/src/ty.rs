@@ -128,6 +128,7 @@ impl TyStore {
     /// Removes a downloaded Ty version. If it was active, switches to the newest
     /// remaining version (or clears the active selection when none remain).
     pub fn remove(&self, version: &str) -> Result<(), ToolchainError> {
+        let _lock = store_util::lock_dir(&self.root)?;
         let exists = self.list().iter().any(|install| install.version == version);
         if !exists {
             return Err(ToolchainError::InvalidConfig(format!(
@@ -214,6 +215,7 @@ pub fn install_ty_to(
     progress: &dyn Progress,
     cancel: &CancelToken,
 ) -> Result<TyBinary, ToolchainError> {
+    let _lock = store_util::lock_dir(&store.root)?;
     let platform = Platform::host()?;
     let artifact = ty_artifact(platform)?;
     let version = ty_version()?;
@@ -256,20 +258,20 @@ pub fn install_ty_to(
     let staged_binary = staging.join(format!("ty{}", platform_exe_suffix(platform)));
     progress.stage(InstallStage::Extract);
     progress.log("Extracting the ty executable");
-    let extraction = extract_binary(&archive_path, &staged_binary, &release.sha256);
-    if let Err(error) = extraction {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
-    set_executable(&staged_binary)?;
-
-    fs::create_dir_all(&version_root)?;
-    let destination = version_root.join(format!("ty{}", platform_exe_suffix(platform)));
-    if destination.exists() {
-        fs::remove_file(&destination)?;
-    }
-    fs::rename(&staged_binary, &destination)?;
-    fs::remove_dir_all(&staging)?;
+    let install_result = (|| -> Result<PathBuf, ToolchainError> {
+        extract_binary(&archive_path, &staged_binary, &release.sha256)?;
+        set_executable(&staged_binary)?;
+        fs::create_dir_all(&version_root)?;
+        let destination = version_root.join(format!("ty{}", platform_exe_suffix(platform)));
+        #[cfg(windows)]
+        if destination.exists() {
+            fs::remove_file(&destination)?;
+        }
+        fs::rename(&staged_binary, &destination)?;
+        Ok(destination)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    let destination = install_result?;
     progress.stage(InstallStage::Activate);
     store.set_active(&version)?;
     Ok(TyBinary {
@@ -286,25 +288,40 @@ pub fn ty_version_of(path: &Path) -> Option<String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     stdout.lines().chain(stderr.lines()).find_map(|line| {
-        line.split_whitespace()
-            .find(|token| {
-                token
-                    .chars()
-                    .next()
-                    .is_some_and(|character| character.is_ascii_digit())
-            })
-            .map(|version| version.trim_start_matches('v').to_owned())
+        line.split_whitespace().find_map(|token| {
+            let stripped = token.strip_prefix('v').unwrap_or(token);
+            stripped
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+                .then(|| stripped.to_owned())
+        })
     })
 }
 
 fn compare_versions(left: &str, right: &str) -> Ordering {
-    let parse = |version: &str| {
-        version
+    fn split(version: &str) -> (Vec<u64>, Option<&str>) {
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (version, None),
+        };
+        let nums = core
             .split('.')
             .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
-    };
-    parse(left).cmp(&parse(right)).then_with(|| left.cmp(right))
+            .collect::<Vec<_>>();
+        (nums, pre)
+    }
+    let (l_nums, l_pre) = split(left);
+    let (r_nums, r_pre) = split(right);
+    l_nums
+        .cmp(&r_nums)
+        .then_with(|| match (l_pre, r_pre) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(l), Some(r)) => l.cmp(r),
+        })
+        .then_with(|| left.cmp(right))
 }
 
 fn extract_binary(

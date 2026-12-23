@@ -61,7 +61,7 @@ const ARTIX_V1_ADAPTER_BANK_VOLTAGES: &[BankVoltage] = &[
     },
     BankVoltage {
         bank: 34,
-        vcco: &["3.3", "2.5"],
+        vcco: &["3.3", "2.5", "1.8"],
     },
     BankVoltage {
         bank: 35,

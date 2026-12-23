@@ -17,6 +17,33 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let (Width::Array(..) | Width::Struct(_)) = width else {
             return None;
         };
+        let mut leaf = width;
+        while let Width::Array(_, element) | Width::UnknownArray(element) = leaf {
+            leaf = element;
+        }
+        if let Width::Struct(struct_id) = leaf {
+            let base = self
+                .ctx
+                .struct_layouts
+                .get(struct_id)
+                .and_then(|structure| {
+                    self.state
+                        .struct_types
+                        .get(&structure.name)
+                        .map(|sv_name| sv_name.as_str())
+                });
+            if let Some(base) = base {
+                width_dimensions(width)?;
+                return Some(format!(
+                    "{} ",
+                    self.width_type(width, false, false, Some(base))
+                ));
+            }
+            if let Some(bits) = type_bit_count(width, &self.ctx.struct_layouts) {
+                return Some(format!("logic [({bits})-1:0] "));
+            }
+            return None;
+        }
         width_dimensions(width)?;
         Some(format!("{} ", self.width_type(width, false, false, None)))
     }
@@ -131,6 +158,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         width: Option<ast::SignalWidth>,
         signed: bool,
     ) -> String {
+        let base = if signed { "logic signed" } else { "logic" };
         let declaration_name = strip_dff_suffix(name);
         if let Some(width) = self
             .state
@@ -141,11 +169,11 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .or_else(|| self.state.struct_array_widths.get(&format!("{name}.q")))
             .cloned()
         {
-            format!("logic [({width})-1:0]")
+            format!("{base} [({width})-1:0]")
         } else if let Some((_, width, _)) =
             self.struct_array_info_for_ast(name, width.clone(), false)
         {
-            format!("logic [({width})-1:0]")
+            format!("{base} [({width})-1:0]")
         } else {
             self.declaration_type(width, signed)
         }
@@ -228,6 +256,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     &struct_type,
                     &self.ctx.global_names,
                     &self.state.struct_types,
+                    self.state.current_global.as_deref(),
                 )
             })
             .unwrap_or(logic);

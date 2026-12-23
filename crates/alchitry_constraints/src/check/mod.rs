@@ -321,6 +321,9 @@ fn leaf_paths(name: &str, ty: &PortType, limit: u64) -> Option<Vec<String>> {
     if count > limit {
         return None;
     }
+    if count == 1 {
+        return Some(vec![name.to_owned()]);
+    }
     let mut paths = Vec::with_capacity(count as usize);
     collect_leaf_paths(name, ty, &mut paths);
     Some(paths)

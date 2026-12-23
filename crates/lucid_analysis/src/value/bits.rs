@@ -71,20 +71,27 @@ impl BitList {
         if width == 0 {
             return Self::new(Vec::new(), signed);
         }
-        let modulus = BigInt::one() << width as usize;
-        let mut normalized = value % &modulus;
-        if normalized.sign() == Sign::Minus {
-            normalized += &modulus;
-        }
-        let bits = (0..width)
-            .map(|index| {
-                if ((&normalized >> index as usize) & BigInt::one()).is_zero() {
-                    Bit::B0
-                } else {
+        let bytes = value.to_signed_bytes_le();
+        let sign_ext = if value.sign() == Sign::Minus {
+            Bit::B1
+        } else {
+            Bit::B0
+        };
+        let width_usize = width as usize;
+        let mut bits = Vec::with_capacity(width_usize);
+        for index in 0..width_usize {
+            let byte_idx = index / 8;
+            let bit = if let Some(&byte) = bytes.get(byte_idx) {
+                if (byte >> (index % 8)) & 1 != 0 {
                     Bit::B1
+                } else {
+                    Bit::B0
                 }
-            })
-            .collect();
+            } else {
+                sign_ext
+            };
+            bits.push(bit);
+        }
         Self { bits, signed }
     }
 

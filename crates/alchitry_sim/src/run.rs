@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use alchitry_project::Workspace;
@@ -49,6 +49,9 @@ pub fn run_project_tests_with_cancel(
         .as_deref()
         .map(str::to_ascii_lowercase);
     for bench in request.system_verilog_benches {
+        if request.cancelled.load(Ordering::Relaxed) {
+            break;
+        }
         if let Some(pattern) = &lower_filter {
             let path_text = bench.to_string_lossy().to_ascii_lowercase();
             if !path_text.contains(pattern) {

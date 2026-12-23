@@ -323,9 +323,7 @@ impl Drop for ToolchainManager {
     fn drop(&mut self) {
         self.cancel();
         self.requests.close();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        drop(self.worker.take());
     }
 }
 

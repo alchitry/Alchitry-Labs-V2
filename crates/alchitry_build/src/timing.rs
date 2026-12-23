@@ -123,13 +123,20 @@ fn json_number(value: &serde_json::Value) -> Option<f64> {
 }
 
 pub fn parse_vivado_timing(text: &str) -> TimingSummary {
-    let (wns, tns) = parse_vivado_table(text)
-        .unwrap_or_else(|| (number_after(text, "WNS(ns)"), number_after(text, "TNS(ns)")));
+    let (wns, tns, extra_failed) = parse_vivado_table(text).unwrap_or_else(|| {
+        (
+            number_after(text, "WNS(ns)"),
+            number_after(text, "TNS(ns)"),
+            false,
+        )
+    });
     let met_banner = text.contains("All user specified timing constraints are met.");
+    let not_met_banner = text.contains("Timing constraints are not met.");
     TimingSummary {
-        constraints_met: (wns.is_some_and(|value| value >= 0.0)
-            && tns.is_some_and(|value| value >= 0.0))
-            || (met_banner && wns.is_none()),
+        constraints_met: !not_met_banner
+            && !extra_failed
+            && ((wns.is_some_and(|value| value >= 0.0) && tns.is_some_and(|value| value >= 0.0))
+                || (met_banner && wns.is_none())),
         wns_ns: wns,
         tns_ns: tns,
         clocks: Vec::new(),
@@ -150,7 +157,7 @@ pub fn parse_icecube_timing(text: &str) -> TimingSummary {
     }
 }
 
-fn parse_vivado_table(text: &str) -> Option<(Option<f64>, Option<f64>)> {
+fn parse_vivado_table(text: &str) -> Option<(Option<f64>, Option<f64>, bool)> {
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
         if line.contains("WNS(ns)") && line.contains("TNS(ns)") {
@@ -159,10 +166,20 @@ fn parse_vivado_table(text: &str) -> Option<(Option<f64>, Option<f64>)> {
                 continue;
             }
             let values = lines.next()?;
-            let mut cols = values.split_whitespace();
-            let wns = cols.next().and_then(|token| token.parse::<f64>().ok());
-            let tns = cols.next().and_then(|token| token.parse::<f64>().ok());
-            return Some((wns, tns));
+            let cols: Vec<&str> = values.split_whitespace().collect();
+            let parse_col = |idx: usize| cols.get(idx).and_then(|token| token.parse::<f64>().ok());
+            let wns = parse_col(0);
+            let tns = parse_col(1);
+            let mut extra_failed = false;
+            if line.contains("WHS(ns)") {
+                extra_failed |= parse_col(4).is_some_and(|value| value < 0.0);
+                extra_failed |= parse_col(5).is_some_and(|value| value < 0.0);
+            }
+            if line.contains("WPWS(ns)") {
+                extra_failed |= parse_col(8).is_some_and(|value| value < 0.0);
+                extra_failed |= parse_col(9).is_some_and(|value| value < 0.0);
+            }
+            return Some((wns, tns, extra_failed));
         }
     }
     None
@@ -170,21 +187,14 @@ fn parse_vivado_table(text: &str) -> Option<(Option<f64>, Option<f64>)> {
 
 fn number_after(text: &str, label: &str) -> Option<f64> {
     let position = text.find(label)? + label.len();
-    for token in text[position..]
-        .split(|character: char| {
-            !(character.is_ascii_digit() || matches!(character, '.' | '-' | '+'))
-        })
-        .filter(|token| !token.is_empty())
-    {
-        if token
-            .chars()
-            .all(|character| matches!(character, '.' | '-' | '+'))
-        {
-            continue;
-        }
-        return token.parse().ok();
+    let line = text[position..].lines().next().unwrap_or_default();
+    let rest = line.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '='));
+    let first = rest.split_whitespace().next()?;
+    let trimmed = first.trim_end_matches([',', ';']);
+    if trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("n/a") {
+        return None;
     }
-    None
+    trimmed.parse::<f64>().ok()
 }
 
 #[cfg(test)]

@@ -184,28 +184,44 @@ impl CheckContext<'_> {
                             self.record_reads(&expression);
                         }
                     }
-                    let target = connection.value.as_ref().and_then(|expr| match expr {
-                        ast::Expr::Signal(signal) => signal.names().next().map(|name| name.text()),
+                    let target = match &connection.value {
+                        Some(ast::Expr::Signal(signal)) => {
+                            let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+                            let full_name = names.join(".");
+                            let resolved = (1..=names.len())
+                                .rev()
+                                .map(|length| names[..length].join("."))
+                                .find(|name| self.widths.contains_key(name))
+                                .or_else(|| names.first().cloned());
+                            resolved.map(|write_name| (full_name, write_name))
+                        }
+                        None => Some(("q".to_owned(), "q".to_owned())),
                         _ => None,
-                    });
-                    if let Some(target) = target {
-                        if self.readonly.contains(&target) {
+                    };
+                    if let Some((full_name, write_name)) = target {
+                        if self.readonly.contains(&full_name) || self.readonly.contains(&write_name)
+                        {
                             self.emit(
                                 connection.range,
                                 Severity::Error,
                                 WRITE_READ_ONLY,
-                                format!("Cannot connect DFF q to read-only signal '{target}'"),
+                                format!("Cannot connect DFF q to read-only signal '{full_name}'"),
                                 Vec::new(),
                             );
                         }
                         let previous_source = self.begin_driver_source();
-                        self.record_write(&target, connection.range);
+                        self.record_write(&write_name, connection.range);
                         self.end_driver_source(previous_source);
                     }
+                    let dff_source = super::undefined_info(
+                        dff_width.clone(),
+                        dff.is_signed(),
+                        crate::value::Constness::Dynamic,
+                    );
                     self.check_width_assignment(
-                        &dff_width,
-                        &actual,
-                        connection.value.as_ref(),
+                        &actual.width(),
+                        &dff_source,
+                        None,
                         connection.range,
                         "DFF q connection",
                     );

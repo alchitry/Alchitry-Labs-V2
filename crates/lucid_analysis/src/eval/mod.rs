@@ -15,6 +15,8 @@ use crate::value::{ExprInfo, StructType};
 
 pub use expr::{evaluate, evaluate_expr};
 
+pub(crate) const MAX_EVAL_BITS: u32 = 1_048_576;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalDiagnostic {
     pub severity: Severity,

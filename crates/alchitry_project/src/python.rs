@@ -99,6 +99,7 @@ struct TargetInfo {
     ports: HashSet<String>,
     internal_signals: HashSet<String>,
     instances: HashSet<String>,
+    is_primitive: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +122,7 @@ pub(crate) fn python_completions(
         return Vec::new();
     }
 
+    workspace.refresh_sv_analysis();
     let externals = workspace.sync_external_modules();
     workspace.sync_lucid_project_inputs(externals);
     let modules = python_module_info(workspace);
@@ -145,12 +147,14 @@ pub(crate) fn python_completions(
                 string_index,
             )
         {
-            completions.extend(modules.keys().map(|name| PythonCompletion {
-                label: name.clone(),
-                kind: CompletionKind::Module,
-                detail: Some("Alchitry module".to_owned()),
-                insert_text: None,
-            }));
+            completions.extend(modules.iter().filter(|(_, info)| !info.is_primitive).map(
+                |(name, _)| PythonCompletion {
+                    label: name.clone(),
+                    kind: CompletionKind::Module,
+                    detail: Some("Alchitry module".to_owned()),
+                    insert_text: None,
+                },
+            ));
         } else if let Some(current_segment) = current_segment {
             let segment_has_equals = tokens[current_segment.start..current_segment.end]
                 .iter()
@@ -466,6 +470,10 @@ fn python_module_info(workspace: &Workspace) -> HashMap<String, TargetInfo> {
                 }
             }
             ModuleRef::External(external) => {
+                info.is_primitive = external
+                    .location(&workspace.db)
+                    .and_then(|(file_id, _)| workspace.file(file_id))
+                    .is_some_and(|file| file.role == FileRole::Primitive);
                 let interface = external.interface(&workspace.db);
                 info.parameters.extend(
                     interface
@@ -789,14 +797,17 @@ fn scan_string(text: &str, start: usize, mut line: usize) -> (usize, String, usi
             return (offset + 1, value, line);
         }
         if bytes[offset] == b'\\' && offset + 1 < bytes.len() {
-            let escaped = bytes[offset + 1];
-            if escaped == quote || escaped == b'\\' {
-                value.push(escaped as char);
+            let escaped = text[offset + 1..].chars().next().unwrap_or_default();
+            if escaped == '\n' {
+                line += 1;
+            }
+            if escaped == quote as char || escaped == '\\' {
+                value.push(escaped);
             } else {
                 value.push('\\');
-                value.push(escaped as char);
+                value.push(escaped);
             }
-            offset += 2;
+            offset += 1 + escaped.len_utf8();
         } else {
             let character = text[offset..].chars().next().unwrap_or_default();
             if character == '\n' {
@@ -890,13 +901,18 @@ fn find_functions(tokens: &[Token]) -> Vec<Function> {
     let line_numbers = lines.keys().copied().collect::<Vec<_>>();
     let mut functions = Vec::new();
     let mut pending = Vec::new();
+    let mut decorator_end_line: Option<usize> = None;
 
     for (line_position, line) in line_numbers.iter().enumerate() {
+        if decorator_end_line.is_some_and(|end| *line <= end) {
+            continue;
+        }
         let indexes = &lines[line];
         let first = &tokens[indexes[0]];
         if punct(first, '@') {
-            if let Some(decorator) = parse_decorator(tokens, indexes[0]) {
+            if let Some((decorator, end_line)) = parse_decorator(tokens, indexes[0]) {
                 pending.push(decorator);
+                decorator_end_line = Some(end_line);
             }
             continue;
         }
@@ -915,17 +931,28 @@ fn find_functions(tokens: &[Token]) -> Vec<Function> {
         };
 
         let open = (def_index + 1..tokens.len()).find(|index| punct(&tokens[*index], '('));
-        let first_parameter = open.and_then(|open| {
-            let close = find_matching(tokens, open, '(', ')')?;
+        let close = open.and_then(|open| find_matching(tokens, open, '(', ')'));
+        let first_parameter = open.zip(close).and_then(|(open, close)| {
             (open + 1..close).find_map(|index| match &tokens[index].kind {
                 TokenKind::Ident(name) if name != "*" => Some(name.clone()),
                 TokenKind::Punct(',') | TokenKind::Punct('*') | TokenKind::Punct('/') => None,
                 _ => None,
             })
         });
+        let header_end_line = close
+            .and_then(|close_idx| {
+                (close_idx + 1..tokens.len())
+                    .find(|&idx| punct(&tokens[idx], ':'))
+                    .map(|colon_idx| tokens[colon_idx].line)
+                    .or_else(|| Some(tokens[close_idx].line))
+            })
+            .unwrap_or(*line);
         let def_indent = first.column;
-        let mut end_line = *line;
+        let mut end_line = header_end_line;
         for next_line in line_numbers.iter().skip(line_position + 1) {
+            if *next_line <= header_end_line {
+                continue;
+            }
             let next_tokens = &lines[next_line];
             let next = &tokens[next_tokens[0]];
             if next.column <= def_indent {
@@ -943,7 +970,7 @@ fn find_functions(tokens: &[Token]) -> Vec<Function> {
     functions
 }
 
-fn parse_decorator(tokens: &[Token], start: usize) -> Option<Decorator> {
+fn parse_decorator(tokens: &[Token], start: usize) -> Option<(Decorator, usize)> {
     let mut index = start + 1;
     let (path, after_path) = qualified_name(tokens, index)?;
     index = after_path;
@@ -953,11 +980,15 @@ fn parse_decorator(tokens: &[Token], start: usize) -> Option<Decorator> {
         arguments = parse_arguments(tokens, index + 1, close);
         index = close + 1;
     }
-    Some(Decorator {
-        path,
-        range: TextRange::new(tokens[start].range.start(), tokens[index - 1].range.end()),
-        arguments,
-    })
+    let end_token = &tokens[index - 1];
+    Some((
+        Decorator {
+            path,
+            range: TextRange::new(tokens[start].range.start(), end_token.range.end()),
+            arguments,
+        },
+        end_token.line,
+    ))
 }
 
 fn qualified_name(tokens: &[Token], start: usize) -> Option<(String, usize)> {

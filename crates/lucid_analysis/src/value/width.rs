@@ -65,7 +65,8 @@ impl Width {
         match (self, source) {
             (Self::Unknown, _) | (_, Self::Unknown) => true,
             (Self::Bits(target), Self::Bits(source)) => target == source,
-            (Self::Bits(_), Self::UnknownBits) | (Self::UnknownBits, _) => true,
+            (Self::Bits(_), Self::UnknownBits)
+            | (Self::UnknownBits, Self::Bits(_) | Self::UnknownBits) => true,
             (Self::Array(size, element), Self::Array(source_size, source_element)) => {
                 size == source_size && element.can_assign_nested(source_element)
             }
@@ -83,7 +84,8 @@ impl Width {
         match (self, source) {
             (Self::Unknown, _) | (_, Self::Unknown) => true,
             (Self::Bits(target), Self::Bits(source)) => target == source,
-            (Self::Bits(_), Self::UnknownBits) | (Self::UnknownBits, _) => true,
+            (Self::Bits(_), Self::UnknownBits)
+            | (Self::UnknownBits, Self::Bits(_) | Self::UnknownBits) => true,
             (Self::Array(size, element), Self::Array(source_size, source_element)) => {
                 size == source_size && element.can_assign_nested(source_element)
             }

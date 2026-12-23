@@ -86,3 +86,21 @@ fn corpus_formatting_is_idempotent() {
         );
     }
 }
+#[test]
+fn native_block_inside_attribute_block_preserves_following_indentation() {
+    let input = "STANDARD(LVCMOS33) {\nnative {\nset_property FOO BAR\n}\npin led[0] B21\n}\n";
+    let formatted = format(input);
+    assert!(
+        formatted.contains("    pin led[0] B21\n"),
+        "expected pin to stay indented inside attribute block:\n{formatted}"
+    );
+    assert_eq!(format(&formatted), formatted);
+
+    let single_line = "STANDARD(LVCMOS33) { pin clk N14 }\n";
+    let parsed = acf_syntax::parse(single_line);
+    assert!(
+        parsed.errors().is_empty(),
+        "closing brace should terminate pin cleanly: {:?}",
+        parsed.errors()
+    );
+}

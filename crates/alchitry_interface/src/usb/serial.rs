@@ -77,7 +77,12 @@ impl SerialDevice for GenericSerial {
             match self.port.read(&mut data[offset..]) {
                 Ok(0) => break,
                 Ok(n) => offset += n,
-                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                    ) =>
+                {
                     if start.elapsed() >= timeout {
                         break;
                     }

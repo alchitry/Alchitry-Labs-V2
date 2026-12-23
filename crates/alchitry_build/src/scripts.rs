@@ -20,14 +20,19 @@ pub(super) fn vivado_script(
     source_directory: &Path,
     constraint_directory: &Path,
     xci_files: &[std::path::PathBuf],
+    jobs: Option<usize>,
 ) -> String {
     let project_directory = source_directory.parent().unwrap_or(source_directory);
     // Non-project (in-memory) flow: IP cores must be generated and synthesized
     // out-of-context with `synth_ip` before `synth_design` can link them.
-    let mut script = format!(
+    let mut script = String::new();
+    if let Some(jobs) = jobs.filter(|&jobs| jobs > 0) {
+        script.push_str(&format!("set_param general.maxThreads {jobs}\n"));
+    }
+    script.push_str(&format!(
         "create_project -in_memory -part {}\nset_property target_language Verilog [current_project]\n",
         board.fpga_part()
-    );
+    ));
     let globals = source_directory.join("lucid_globals.sv");
     script.push_str(&format!(
         "if {{[file exists {}]}} {{ read_verilog -sv {} }}\n",
@@ -39,10 +44,9 @@ pub(super) fn vivado_script(
         tcl(source_directory),
         tcl(source_directory)
     ));
-    script.push_str(&format!(
-        "foreach source $source_files {{ if {{$source ne {}}} {{ read_verilog -sv [list $source] }} }}\n",
-        tcl(&globals)
-    ));
+    script.push_str(
+        "foreach source $source_files { if {[file tail $source] ne \"lucid_globals.sv\"} { read_verilog -sv [list $source] } }\n",
+    );
     if !xci_files.is_empty() {
         for xci in xci_files {
             script.push_str(&format!("read_ip {}\n", tcl_list(xci)));
@@ -181,8 +185,24 @@ fn sanitize_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+fn tcl_double_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' | '$' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn synplify_quote(path: &Path) -> String {
-    format!("\"{}\"", sanitize_path(path).replace('"', "\\\""))
+    tcl_double_quote(&sanitize_path(path))
 }
 
 fn tcl(path: &Path) -> String {
@@ -194,7 +214,11 @@ fn tcl_list(path: &Path) -> String {
 }
 
 fn tcl_text(value: &str) -> String {
-    format!("{{{}}}", value.replace('\\', "\\\\").replace('}', "\\}"))
+    if value.contains(['{', '}', '\\']) {
+        tcl_double_quote(value)
+    } else {
+        format!("{{{value}}}")
+    }
 }
 
 fn constraint_files(directory: &Path, extensions: &[&str]) -> Vec<std::path::PathBuf> {
@@ -264,6 +288,7 @@ mod tests {
             Path::new("/build/source"),
             Path::new("/build/constraint"),
             &xci,
+            None,
         );
         assert!(vivado.contains("xc7a35tftg256-1"));
         assert!(vivado.contains("M_top"));
@@ -357,6 +382,7 @@ mod tests {
             Path::new("/build/source"),
             Path::new("/build/constraint"),
             &xci,
+            None,
         );
         let position = |needle: &str| {
             vivado
@@ -386,6 +412,7 @@ mod tests {
             Path::new("/build/source"),
             Path::new("/build/constraint"),
             &[],
+            None,
         );
         assert!(!vivado.contains("read_ip"));
         assert!(!vivado.contains("synth_ip"));
@@ -406,6 +433,7 @@ mod tests {
             source_directory,
             constraint_directory,
             &xci,
+            None,
         );
 
         assert!(vivado.contains("read_verilog -sv [list $source]"));
@@ -439,6 +467,7 @@ mod tests {
             Path::new("/build/source"),
             &constraint_directory,
             &[],
+            None,
         );
 
         let expected_xdc = xdc.to_string_lossy().replace('\\', "/");
@@ -472,7 +501,7 @@ mod tests {
 
     #[test]
     fn tcl_text_and_synplify_quote_escape_special_characters() {
-        assert_eq!(tcl_text(r"a\b}c"), r"{a\\b\}c}");
+        assert_eq!(tcl_text(r"a\b}c"), r#""a\\b}c""#);
         assert_eq!(
             synplify_quote(Path::new(r#"dir/"quoted"/top.sv"#)),
             r#""dir/\"quoted\"/top.sv""#

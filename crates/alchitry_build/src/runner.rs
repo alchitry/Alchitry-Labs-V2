@@ -371,7 +371,10 @@ fn find_file_path(directory: &Path, predicate: impl Fn(&Path) -> bool) -> Option
         entries.sort_by_key(|entry| entry.path());
         for entry in entries {
             let path = entry.path();
-            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
                 pending.push_back(path);
             } else if predicate(&path) {
                 return Some(path);

@@ -72,6 +72,19 @@ impl D2xxHandle {
     }
 }
 
+impl Drop for D2xxHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            if let Ok(api) = api() {
+                unsafe {
+                    (api.close)(self.0);
+                }
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FtDeviceListInfoNode {
@@ -313,9 +326,13 @@ impl D2xx {
         Ok(D2xxHandle(handle))
     }
 
-    pub fn close(handle: D2xxHandle) -> Result<()> {
+    pub fn close(mut handle: D2xxHandle) -> Result<()> {
+        let raw = std::mem::replace(&mut handle.0, ptr::null_mut());
+        if raw.is_null() {
+            return Ok(());
+        }
         let api = api()?;
-        let status = unsafe { (api.close)(handle.0) };
+        let status = unsafe { (api.close)(raw) };
         check_status(status, "FT_Close")
     }
 

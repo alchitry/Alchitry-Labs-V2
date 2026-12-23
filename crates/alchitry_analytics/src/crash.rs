@@ -5,12 +5,13 @@ use std::{
     error::Error,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 static CRASH_REPORTING_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static CRASH_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
+static CRASH_REPORTING_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Severity level for manually captured Sentry messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,11 +47,14 @@ pub struct CrashConfig {
 /// Guard keeping the Sentry client active until dropped.
 pub struct CrashGuard {
     _guard: Option<sentry::ClientInitGuard>,
+    generation: u64,
 }
 
 impl Drop for CrashGuard {
     fn drop(&mut self) {
-        if self._guard.is_some() {
+        if self._guard.is_some()
+            && CRASH_REPORTING_GENERATION.load(Ordering::Relaxed) == self.generation
+        {
             CRASH_REPORTING_CONFIGURED.store(false, Ordering::Relaxed);
         }
     }
@@ -64,6 +68,7 @@ impl Drop for CrashGuard {
 /// `before_send` filter that drops all events whenever crash reporting is
 /// disabled via [`set_crash_reporting_enabled`].
 pub fn init_crash_reporting(config: CrashConfig) -> CrashGuard {
+    let generation = CRASH_REPORTING_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     CRASH_REPORTING_ENABLED.store(config.enabled, Ordering::Relaxed);
 
     let dsn = config
@@ -74,12 +79,18 @@ pub fn init_crash_reporting(config: CrashConfig) -> CrashGuard {
 
     let Some(dsn) = dsn else {
         CRASH_REPORTING_CONFIGURED.store(false, Ordering::Relaxed);
-        return CrashGuard { _guard: None };
+        return CrashGuard {
+            _guard: None,
+            generation,
+        };
     };
 
     let Ok(Some(parsed_dsn)) = sentry::IntoDsn::into_dsn(dsn) else {
         CRASH_REPORTING_CONFIGURED.store(false, Ordering::Relaxed);
-        return CrashGuard { _guard: None };
+        return CrashGuard {
+            _guard: None,
+            generation,
+        };
     };
 
     let mut options = sentry::ClientOptions::default();
@@ -103,6 +114,7 @@ pub fn init_crash_reporting(config: CrashConfig) -> CrashGuard {
 
     CrashGuard {
         _guard: configured.then_some(guard),
+        generation,
     }
 }
 

@@ -49,6 +49,15 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_build_inner(None, window, cx);
+    }
+
+    fn start_build_inner(
+        &mut self,
+        load_after: Option<LoadTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_job.is_some() {
             *self.shared.status.borrow_mut() = "A job is already running.".to_owned();
             cx.notify();
@@ -59,7 +68,7 @@ impl WorkspaceShell {
             false,
             window,
             cx,
-            |shell, window, cx| {
+            move |shell, window, cx| {
                 let Some((project, board)) = shell
                     .shared
                     .session
@@ -72,6 +81,11 @@ impl WorkspaceShell {
                     cx.notify();
                     return;
                 };
+                if shell.active_job.is_some() {
+                    *shell.shared.status.borrow_mut() = "A job is already running.".to_owned();
+                    cx.notify();
+                    return;
+                }
                 let config = shell.settings_store.settings().to_build_config();
                 let library = shell.settings_store.settings().component_library();
                 let board_name = board.map_or("Unknown", Board::name);
@@ -88,6 +102,7 @@ impl WorkspaceShell {
                 );
                 shell.focus_output_panel(window, cx);
                 *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
+                shell.pending_load_after_build = load_after;
                 #[cfg(test)]
                 let job = if let Some(hook) = shell.test_build_hook.clone() {
                     hook.borrow_mut()()
@@ -107,8 +122,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_load_after_build = Some(target);
-        self.start_build(window, cx);
+        self.start_build_inner(Some(target), window, cx);
     }
 
     pub(in crate::workspace) fn start_simulation(
@@ -419,6 +433,7 @@ impl WorkspaceShell {
         self.active_job = Some(job.control);
         let events = job.events;
         cx.spawn_in(window, async move |shell, cx| {
+            let mut saw_terminal = false;
             while let Ok(event) = events.recv().await {
                 let finished = matches!(
                     event,
@@ -428,8 +443,19 @@ impl WorkspaceShell {
                     shell.handle_job_event(id, event, window, cx)
                 });
                 if finished {
+                    saw_terminal = true;
                     break;
                 }
+            }
+            if !saw_terminal {
+                let _ = shell.update_in(cx, |shell, window, cx| {
+                    shell.handle_job_event(
+                        id,
+                        JobEvent::Failed("Background job terminated unexpectedly.".to_owned()),
+                        window,
+                        cx,
+                    );
+                });
             }
         })
         .detach();
@@ -480,6 +506,7 @@ impl WorkspaceShell {
         self.active_job = Some(job.control);
         let events = job.events;
         cx.spawn_in(window, async move |shell, cx| {
+            let mut saw_terminal = false;
             while let Ok(event) = events.recv().await {
                 let finished = matches!(
                     event,
@@ -489,8 +516,19 @@ impl WorkspaceShell {
                     shell.handle_job_event(id, event, window, cx)
                 });
                 if finished {
+                    saw_terminal = true;
                     break;
                 }
+            }
+            if !saw_terminal {
+                let _ = shell.update_in(cx, |shell, window, cx| {
+                    shell.handle_job_event(
+                        id,
+                        JobEvent::Failed("Background job terminated unexpectedly.".to_owned()),
+                        window,
+                        cx,
+                    );
+                });
             }
         })
         .detach();

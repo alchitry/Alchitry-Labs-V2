@@ -283,14 +283,6 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
             }
             let tree = SyntaxTree::parse(source.path.clone(), source.text.clone());
             let origins = tree.origins();
-            for diagnostic in tree.diagnostics().iter().cloned().chain(tree.unparsed()) {
-                diagnostics.push(convert_diagnostic(
-                    diagnostic,
-                    origins,
-                    &source_by_path,
-                    source.file,
-                ));
-            }
             let (waivers, invalid_waivers) = Waivers::read(&tree);
             for diagnostic in invalid_waivers {
                 diagnostics.push(convert_diagnostic(
@@ -559,6 +551,12 @@ fn extract_modules(
 
             let parameter_names: Vec<_> = parameters
                 .iter()
+                .filter(|&&parameter| {
+                    !matches!(
+                        &hir[parameter].kind,
+                        SymbolKind::Parameter(param) if param.is_local()
+                    )
+                })
                 .map(|&parameter| hir[parameter].name.text.as_ref())
                 .collect();
             let definition_name = design.symbol(symbol_ref).name.text.to_string();
@@ -654,8 +652,10 @@ fn extract_modules(
 }
 
 fn sv_port_dimensions(hir: &Hir, ty: &Type, origins: &Origins) -> Option<Vec<String>> {
-    ty.dims
+    let packed = ty.packed.min(ty.dims.len());
+    ty.dims[packed..]
         .iter()
+        .chain(&ty.dims[..packed])
         .map(|dimension| match dimension {
             Dim::Range(msb, lsb) => {
                 let msb = origins.slice(hir[*msb].span);
@@ -664,7 +664,10 @@ fn sv_port_dimensions(hir: &Hir, ty: &Type, origins: &Origins) -> Option<Vec<Str
                     "(({msb}) >= ({lsb}) ? ({msb}) - ({lsb}) + 1 : ({lsb}) - ({msb}) + 1)"
                 ))
             }
-            Dim::Single(_) => Some("1".to_owned()),
+            Dim::Single(size) => {
+                let text = origins.slice(hir[*size].span).trim();
+                (!text.is_empty() && text != "$").then(|| format!("({text})"))
+            }
             Dim::Empty | Dim::Wildcard => None,
         })
         .collect()

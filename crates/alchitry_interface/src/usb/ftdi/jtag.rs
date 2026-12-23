@@ -183,7 +183,12 @@ impl Jtag {
 
                 if let Some(tdo_buf) = tdo.as_deref_mut() {
                     read_buffer.resize(bct, 0);
-                    self.mpsse.ftdi.read_data_with_timeout(&mut read_buffer)?;
+                    let got = self.mpsse.ftdi.read_data_with_timeout(&mut read_buffer)?;
+                    if got != bct {
+                        return Err(InterfaceError::Timeout(format!(
+                            "JTAG TDO read timed out (expected {bct} bytes, got {got})"
+                        )));
+                    }
                     tdo_buf[tdo_bytes..tdo_bytes + bct].copy_from_slice(&read_buffer);
                     tdo_bytes += bct;
                 }
@@ -211,9 +216,15 @@ impl Jtag {
                     1
                 };
                 let mut tail = [0u8; 2];
-                self.mpsse
+                let got = self
+                    .mpsse
                     .ftdi
                     .read_data_with_timeout(&mut tail[..bytes_to_read])?;
+                if got != bytes_to_read {
+                    return Err(InterfaceError::Timeout(format!(
+                        "JTAG TDO tail read timed out (expected {bytes_to_read} bytes, got {got})"
+                    )));
+                }
                 tdo_buf[tdo_bytes] = if bytes_to_read == 2 {
                     tail[1] >> (8 - (partial_bits + 1))
                 } else {
@@ -273,18 +284,27 @@ impl Jtag {
     }
 
     pub fn send_clocks(&mut self, cycles: u64) -> Result<()> {
-        let actual_cycles = if cycles / 8 > 65536 {
-            self.send_clocks(cycles - 65536 * 8)?;
-            65536u64
-        } else {
-            cycles / 8
-        };
-
-        self.mpsse.ftdi.write_data(&[
-            MpsseCommand::ClkN8.command(),
-            ((actual_cycles - 1) & 0xFF) as u8,
-            (((actual_cycles - 1) >> 8) & 0xFF) as u8,
-        ])?;
+        let total_groups = cycles / 8;
+        let rem_bits = cycles % 8;
+        let full_chunks = total_groups / 65536;
+        let tail_groups = total_groups % 65536;
+        if tail_groups > 0 {
+            self.mpsse.ftdi.write_data(&[
+                MpsseCommand::ClkN8.command(),
+                ((tail_groups - 1) & 0xFF) as u8,
+                (((tail_groups - 1) >> 8) & 0xFF) as u8,
+            ])?;
+        }
+        for _ in 0..full_chunks {
+            self.mpsse
+                .ftdi
+                .write_data(&[MpsseCommand::ClkN8.command(), 0xFF, 0xFF])?;
+        }
+        if rem_bits > 0 {
+            self.mpsse
+                .ftdi
+                .write_data(&[MpsseCommand::ClkN.command(), (rem_bits - 1) as u8])?;
+        }
         Ok(())
     }
 

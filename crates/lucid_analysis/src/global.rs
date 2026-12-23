@@ -3,7 +3,7 @@ use lucid_syntax::{ast, parse};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use salsa::Accumulator as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use text_size::TextRange;
 
 use crate::codes;
@@ -334,24 +334,103 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
         enums,
         structs,
     };
+    let mut unresolved_members: Vec<_> = struct_member_widths
+        .into_iter()
+        .filter(|member| member.width.is_some())
+        .collect();
     let mut unresolved: Vec<_> = constant_definitions;
-    for _ in 0..=unresolved.len() {
-        if unresolved.is_empty() {
-            break;
-        }
-        let mut next = Vec::new();
+    let max_iterations = unresolved.len() + unresolved_members.len() + 1;
+    for _ in 0..max_iterations {
         let mut changed = false;
+
+        // Resolve struct member widths whose dimensions are already known so struct constants
+        // evaluate against real member widths instead of placeholder 1-bit widths.
+        let mut next_members = Vec::new();
+        for member_width in unresolved_members {
+            let Some(width_expr) = member_width.width.as_ref() else {
+                continue;
+            };
+            let scope = GlobalEvalScope {
+                global: &member_width.global,
+                values: &result,
+            };
+            let is_struct = width_expr.struct_type.is_some();
+            let mut complete = true;
+            let mut width = match &width_expr.struct_type {
+                Some(path) => match scope.resolve_struct(path) {
+                    Some(struct_type) => Width::Struct(struct_type.id),
+                    None => {
+                        complete = false;
+                        Width::Unknown
+                    }
+                },
+                None => match width_expr.dimensions.last() {
+                    Some(packed_width) => match evaluate_global_dimension(packed_width, &scope) {
+                        Some(size) => Width::Bits(size),
+                        None => {
+                            complete = false;
+                            Width::UnknownBits
+                        }
+                    },
+                    None => Width::Bits(1),
+                },
+            };
+            let array_dimensions = if is_struct {
+                width_expr.dimensions.as_slice()
+            } else {
+                &width_expr.dimensions[..width_expr.dimensions.len().saturating_sub(1)]
+            };
+            for dimension in array_dimensions.iter().rev() {
+                width = match evaluate_global_dimension(dimension, &scope) {
+                    Some(size) => Width::Array(size, Box::new(width)),
+                    None => {
+                        complete = false;
+                        Width::UnknownArray(Box::new(width))
+                    }
+                };
+            }
+            if let Some(struct_type) = result
+                .structs
+                .iter_mut()
+                .find(|struct_type| struct_type.id == member_width.struct_id)
+                && let Some(member) = struct_type
+                    .members
+                    .iter_mut()
+                    .find(|member| member.name == member_width.member)
+                && member.width != width
+            {
+                member.width = width;
+                changed = true;
+            }
+            if !complete {
+                next_members.push(member_width);
+            }
+        }
+        unresolved_members = next_members;
+
+        let pending_struct_ids: HashSet<u32> = unresolved_members
+            .iter()
+            .map(|member| member.struct_id)
+            .collect();
+        let mut next = Vec::new();
         for definition in unresolved {
+            // Defer struct constants whose target struct still has unresolved member widths.
+            if matches!(definition.expression, ast::Expr::StructConst(_))
+                && !pending_struct_ids.is_empty()
+            {
+                next.push(definition);
+                continue;
+            }
             let scope = GlobalEvalScope {
                 global: &definition.global,
                 values: &result,
             };
             let mut diagnostics = Vec::new();
             let value = evaluate(&definition.expression, &scope, &mut diagnostics);
-            for diagnostic in diagnostics {
-                emit_eval_diagnostic(db, definition.file.id(db), diagnostic);
-            }
             if value.constness.is_known() && !value.is_poisoned() {
+                for diagnostic in diagnostics {
+                    emit_eval_diagnostic(db, definition.file.id(db), diagnostic);
+                }
                 let path = vec![definition.global.clone(), definition.name.clone()];
                 result.constants.push((path, value.clone()));
                 changed = true;
@@ -359,54 +438,25 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                 next.push(definition);
             }
         }
-        if !changed {
+        unresolved = next;
+        if !changed || (unresolved.is_empty() && unresolved_members.is_empty()) {
             break;
         }
-        unresolved = next;
     }
-    for member_width in struct_member_widths {
-        let Some(width_expr) = member_width.width else {
-            continue;
-        };
+    // Emit diagnostics once for any constants that remained unresolved after fixed-point iteration.
+    for definition in unresolved {
         let scope = GlobalEvalScope {
-            global: &member_width.global,
+            global: &definition.global,
             values: &result,
         };
-        let is_struct = width_expr.struct_type.is_some();
-        let mut width = match &width_expr.struct_type {
-            Some(path) => scope
-                .resolve_struct(path)
-                .map(|struct_type| Width::Struct(struct_type.id))
-                .unwrap_or(Width::Unknown),
-            None => match width_expr.dimensions.last() {
-                Some(packed_width) => evaluate_global_dimension(packed_width, &scope)
-                    .map(Width::Bits)
-                    .unwrap_or(Width::UnknownBits),
-                None => Width::Bits(1),
-            },
-        };
-        let array_dimensions = if is_struct {
-            width_expr.dimensions.as_slice()
-        } else {
-            &width_expr.dimensions[..width_expr.dimensions.len().saturating_sub(1)]
-        };
-        for dimension in array_dimensions.iter().rev() {
-            let size = evaluate_global_dimension(dimension, &scope);
-            width = match size {
-                Some(size) => Width::Array(size, Box::new(width)),
-                None => Width::UnknownArray(Box::new(width)),
-            };
+        let mut diagnostics = Vec::new();
+        let value = evaluate(&definition.expression, &scope, &mut diagnostics);
+        for diagnostic in diagnostics {
+            emit_eval_diagnostic(db, definition.file.id(db), diagnostic);
         }
-        if let Some(struct_type) = result
-            .structs
-            .iter_mut()
-            .find(|struct_type| struct_type.id == member_width.struct_id)
-            && let Some(member) = struct_type
-                .members
-                .iter_mut()
-                .find(|member| member.name == member_width.member)
-        {
-            member.width = width;
+        if value.constness.is_known() && !value.is_poisoned() {
+            let path = vec![definition.global.clone(), definition.name.clone()];
+            result.constants.push((path, value));
         }
     }
     result

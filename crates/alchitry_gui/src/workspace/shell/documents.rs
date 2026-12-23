@@ -137,7 +137,8 @@ impl WorkspaceShell {
         );
         self.open_confirmation_dialog(
             "File changed on disk",
-            ConfirmationPrompt::new(message, KEEP_EDITOR_CHANGES, RELOAD_FROM_DISK),
+            ConfirmationPrompt::new(message, KEEP_EDITOR_CHANGES, RELOAD_FROM_DISK)
+                .dismiss_as_confirm(),
             window,
             cx,
             move |shell, keep_changes, window, cx| {
