@@ -230,12 +230,8 @@ fn output_panel_search_finds_navigates_and_disables_replace_mode(cx: &mut TestAp
         assert!(!search_bar.read(cx).replace_mode());
 
         // Replace shortcut must not enable replace mode on read-only output.
-        let replace_shortcut = if cfg!(target_os = "macos") {
-            "cmd-shift-f"
-        } else {
-            "ctrl-h"
-        };
-        window.press(replace_shortcut, cx);
+        let replace_shortcut = mod_key("r");
+        window.press(&replace_shortcut, cx);
         assert!(!search_bar.read(cx).replace_mode());
 
         window.input("needle", cx);

@@ -489,3 +489,178 @@ fn next_tab_shortcut_can_be_rebound_in_settings(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn shortcuts_settings_preset_defaults_to_jetbrains_and_switches_live_to_vscode(
+    cx: &mut TestAppContext,
+) {
+    let (_settings_dir, _proj_dir, settings_file, main_window, shell, editor) =
+        setup_shortcuts_workspace(cx);
+    assert_eq!(
+        cx.read(|cx| shell.read(cx).settings_store.settings().keymap),
+        crate::services::settings::KeymapPreset::JetBrains
+    );
+
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+    cx.update_window(dialog_window, |_, window, cx| {
+        assert!(
+            window
+                .try_find("settings-shortcuts-preset-jetbrains")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("settings-shortcuts-preset-vscode")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("settings-shortcuts-preset-eclipse")
+                .is_some()
+        );
+        assert!(window.try_find("settings-shortcuts-preset-xcode").is_some());
+        assert!(window.try_find("settings-shortcuts-preset-emacs").is_some());
+
+        // Customize a shortcut under JetBrains first to verify switching presets clears overrides.
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
+        window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
+        window.render_frame(cx);
+        window.press(&mod_key("shift-w"), cx);
+        window.render_frame(cx);
+
+        // Switch to the VS Code preset and save.
+        window.click("settings-shortcuts-preset-vscode", cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let reloaded = SettingsStore::load_from(settings_file);
+    assert_eq!(
+        reloaded.settings().keymap,
+        crate::services::settings::KeymapPreset::VsCode
+    );
+    assert!(
+        reloaded.settings().shortcuts.is_empty(),
+        "switching keymap preset should clear custom overrides"
+    );
+
+    // VS Code's Toggle Editor Line Wrap (`alt-z`) is now live, while the discarded override is not.
+    cx.update_window(main_window.into(), |_, window, cx| {
+        assert!(!shell.read(cx).shared.editor_line_wrap.get());
+        window.focus(&editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+
+        window.press(&mod_key("shift-w"), cx);
+        window.render_frame(cx);
+        assert!(
+            !shell.read(cx).shared.editor_line_wrap.get(),
+            "cleared JetBrains override must not fire after switching to VS Code preset"
+        );
+
+        window.press("alt-z", cx);
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).shared.editor_line_wrap.get(),
+            "VS Code preset shortcut `alt-z` should toggle editor line wrap"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn shortcuts_settings_preset_cancel_discards_unsaved_preset_change(cx: &mut TestAppContext) {
+    let (_settings_dir, _proj_dir, settings_file, main_window, shell, editor) =
+        setup_shortcuts_workspace(cx);
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.click("settings-shortcuts-preset-vscode", cx);
+        window.render_frame(cx);
+        window.click("cancel-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        SettingsStore::load_from(settings_file).settings().keymap,
+        crate::services::settings::KeymapPreset::JetBrains
+    );
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.press("alt-z", cx);
+        window.render_frame(cx);
+        assert!(
+            !shell.read(cx).shared.editor_line_wrap.get(),
+            "canceled VS Code preset must not activate `alt-z`"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn shortcuts_settings_reset_restores_active_preset_defaults(cx: &mut TestAppContext) {
+    let (_settings_dir, _proj_dir, settings_file, main_window, shell, editor) =
+        setup_shortcuts_workspace(cx);
+    let custom_wrap = mod_key("shift-w");
+
+    // Select VS Code preset and override Toggle Editor Line Wrap.
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.click("settings-shortcuts-preset-vscode", cx);
+        window.render_frame(cx);
+        filter_shortcuts(window, "Toggle Editor Line Wrap", cx);
+        window.click("settings-shortcut-record-view.toggle_editor_line_wrap", cx);
+        window.render_frame(cx);
+        window.press(&custom_wrap, cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let saved = SettingsStore::load_from(settings_file.clone());
+    assert_eq!(
+        saved.settings().keymap,
+        crate::services::settings::KeymapPreset::VsCode
+    );
+    assert_eq!(
+        saved
+            .settings()
+            .shortcuts
+            .get("view.toggle_editor_line_wrap"),
+        Some(&Some(custom_wrap))
+    );
+
+    // Reset all restores VS Code's defaults while keeping VS Code selected.
+    let dialog_window = open_settings_shortcuts_section(cx, main_window, &shell);
+    cx.update_window(dialog_window, |_, window, cx| {
+        window.click("settings-shortcuts-reset-all", cx);
+        window.render_frame(cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let reloaded = SettingsStore::load_from(settings_file);
+    assert_eq!(
+        reloaded.settings().keymap,
+        crate::services::settings::KeymapPreset::VsCode
+    );
+    assert!(reloaded.settings().shortcuts.is_empty());
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        assert!(!shell.read(cx).shared.editor_line_wrap.get());
+        window.press("alt-z", cx);
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).shared.editor_line_wrap.get(),
+            "resetting under VS Code preset should restore `alt-z`"
+        );
+    })
+    .unwrap();
+}

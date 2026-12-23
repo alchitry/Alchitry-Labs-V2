@@ -4,6 +4,7 @@ use gpui_kit::{Action, OperatingSystem, base::input};
 
 use crate::{
     panels::serial_terminal::{ClearSerialTerminal, SERIAL_TERMINAL_CONTEXT},
+    services::settings::KeymapPreset,
     workspace::actions::{
         BuildProject, CancelJob, EraseFlash, FormatDocument, LaunchInteractiveSimulation,
         LoadToFlash, LoadToRam, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
@@ -98,9 +99,10 @@ pub(crate) struct ShortcutSpec {
     pub category: ShortcutCategory,
     pub contexts: &'static [&'static str],
     pub mac_extra_contexts: &'static [&'static str],
+    /// JetBrains (default) platform bindings.
     pub defaults: PlatformDefaults,
     /// True when `gpui_kit::init` registers default bindings for this action in
-    /// `contexts` that we preserve unless the user overrides or clears them.
+    /// `contexts` that we manage through the active keymap and user overrides.
     pub from_gpui_baseline: bool,
     pub action_type_id: fn() -> TypeId,
     pub build_action: fn() -> Box<dyn Action>,
@@ -119,8 +121,16 @@ impl ShortcutSpec {
         contexts
     }
 
-    pub(crate) fn default_bindings(&self, os: OperatingSystem) -> &'static [&'static str] {
-        self.defaults.for_os(os)
+    pub(crate) fn default_bindings(
+        &self,
+        preset: KeymapPreset,
+        os: OperatingSystem,
+    ) -> &'static [&'static str] {
+        let platform_defaults = preset_overrides(preset)
+            .iter()
+            .find_map(|&(id, defaults)| (id == self.id).then_some(defaults))
+            .unwrap_or(self.defaults);
+        platform_defaults.for_os(os)
     }
 }
 
@@ -286,7 +296,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::FileAndProject,
         action: OpenSettings,
         contexts: &[WORKSPACE_CONTEXT],
-        defaults: PlatformDefaults::mac_and_other(&["cmd-,"], &["ctrl-,"]),
+        defaults: PlatformDefaults::mac_and_other(&["cmd-,"], &["ctrl-alt-s"]),
         baseline: false,
     },
     // Build & Hardware
@@ -296,7 +306,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::BuildAndHardware,
         action: BuildProject,
         contexts: &[WORKSPACE_CONTEXT],
-        defaults: PlatformDefaults::NONE,
+        defaults: PlatformDefaults::mac_and_other(&["cmd-f9"], &["ctrl-f9"]),
         baseline: false,
     },
     shortcut_spec! {
@@ -332,7 +342,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::BuildAndHardware,
         action: RunSimulation,
         contexts: &[WORKSPACE_CONTEXT],
-        defaults: PlatformDefaults::NONE,
+        defaults: PlatformDefaults::mac_and_other(&["ctrl-r"], &["shift-f10"]),
         baseline: false,
     },
     shortcut_spec! {
@@ -350,7 +360,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::BuildAndHardware,
         action: CancelJob,
         contexts: &[WORKSPACE_CONTEXT],
-        defaults: PlatformDefaults::NONE,
+        defaults: PlatformDefaults::mac_and_other(&["cmd-f2"], &["ctrl-f2"]),
         baseline: false,
     },
     // View
@@ -461,7 +471,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::CodeAndSearch,
         action: input::ToggleCodeActions,
         contexts: &[INPUT_CONTEXT],
-        defaults: PlatformDefaults::mac_and_other(&["cmd-."], &["ctrl-."]),
+        defaults: PlatformDefaults::same(&["alt-enter"]),
         baseline: true,
     },
     shortcut_spec! {
@@ -470,7 +480,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::CodeAndSearch,
         action: input::ShowHover,
         contexts: &[INPUT_CONTEXT],
-        defaults: PlatformDefaults::NONE,
+        defaults: PlatformDefaults::mac_and_other(&["ctrl-j"], &["ctrl-q"]),
         baseline: false,
     },
     shortcut_spec! {
@@ -479,7 +489,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::CodeAndSearch,
         action: input::GoToDefinition,
         contexts: &[INPUT_CONTEXT],
-        defaults: PlatformDefaults::NONE,
+        defaults: PlatformDefaults::mac_and_other(&["cmd-b"], &["ctrl-b"]),
         baseline: false,
     },
     shortcut_spec! {
@@ -497,7 +507,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::CodeAndSearch,
         action: input::Replace,
         contexts: &[INPUT_CONTEXT],
-        defaults: PlatformDefaults::mac_and_other(&["cmd-shift-f"], &["ctrl-h"]),
+        defaults: PlatformDefaults::mac_and_other(&["cmd-r"], &["ctrl-r"]),
         baseline: true,
     },
     // Editing
@@ -516,7 +526,7 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Editing,
         action: input::Redo,
         contexts: &[INPUT_CONTEXT],
-        defaults: PlatformDefaults::mac_and_other(&["cmd-shift-z"], &["ctrl-y"]),
+        defaults: PlatformDefaults::mac_and_other(&["cmd-shift-z"], &["ctrl-shift-z"]),
         baseline: true,
     },
     shortcut_spec! {
@@ -759,3 +769,253 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         baseline: true,
     },
 ];
+
+const VSCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
+    (
+        "app.open_settings",
+        PlatformDefaults::mac_and_other(&["cmd-,"], &["ctrl-,"]),
+    ),
+    (
+        "build.build_project",
+        PlatformDefaults::mac_and_other(&["cmd-shift-b"], &["ctrl-shift-b"]),
+    ),
+    ("build.run_simulation", PlatformDefaults::same(&["f5"])),
+    ("build.cancel_job", PlatformDefaults::same(&["shift-f5"])),
+    (
+        "view.next_tab",
+        PlatformDefaults::mac_and_other(&["cmd-alt-right"], &["ctrl-pagedown"]),
+    ),
+    (
+        "view.previous_tab",
+        PlatformDefaults::mac_and_other(&["cmd-alt-left"], &["ctrl-pageup"]),
+    ),
+    (
+        "view.split_editor_right",
+        PlatformDefaults::mac_and_other(&["cmd-\\"], &["ctrl-\\"]),
+    ),
+    (
+        "view.toggle_editor_line_wrap",
+        PlatformDefaults::same(&["alt-z"]),
+    ),
+    (
+        "editor.format_document",
+        PlatformDefaults {
+            mac: &["shift-alt-f"],
+            windows: &["shift-alt-f"],
+            linux: &["ctrl-shift-i"],
+        },
+    ),
+    (
+        "editor.toggle_code_actions",
+        PlatformDefaults::mac_and_other(&["cmd-."], &["ctrl-."]),
+    ),
+    ("editor.show_hover", PlatformDefaults::NONE),
+    ("editor.go_to_definition", PlatformDefaults::same(&["f12"])),
+    (
+        "editor.replace",
+        PlatformDefaults::mac_and_other(&["cmd-alt-f"], &["ctrl-h"]),
+    ),
+    (
+        "editor.redo",
+        PlatformDefaults {
+            mac: &["cmd-shift-z"],
+            windows: &["ctrl-y"],
+            linux: &["ctrl-shift-z"],
+        },
+    ),
+];
+
+const ECLIPSE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
+    (
+        "file.new_project",
+        PlatformDefaults::mac_and_other(&["cmd-n"], &["ctrl-n"]),
+    ),
+    (
+        "app.open_settings",
+        PlatformDefaults::mac_and_other(&["cmd-,"], &["ctrl-,"]),
+    ),
+    (
+        "build.build_project",
+        PlatformDefaults::mac_and_other(&["cmd-b"], &["ctrl-b"]),
+    ),
+    (
+        "build.run_simulation",
+        PlatformDefaults::mac_and_other(&["cmd-f11"], &["ctrl-f11"]),
+    ),
+    (
+        "view.next_tab",
+        PlatformDefaults::mac_and_other(&["cmd-f6"], &["ctrl-f6"]),
+    ),
+    (
+        "view.previous_tab",
+        PlatformDefaults::mac_and_other(&["cmd-shift-f6"], &["ctrl-shift-f6"]),
+    ),
+    (
+        "view.toggle_editor_line_wrap",
+        PlatformDefaults::mac_and_other(&["alt-cmd-y"], &["alt-shift-y"]),
+    ),
+    (
+        "editor.format_document",
+        PlatformDefaults::mac_and_other(&["cmd-shift-f"], &["ctrl-shift-f"]),
+    ),
+    (
+        "editor.toggle_code_actions",
+        PlatformDefaults::mac_and_other(&["cmd-1"], &["ctrl-1"]),
+    ),
+    ("editor.show_hover", PlatformDefaults::same(&["f2"])),
+    ("editor.go_to_definition", PlatformDefaults::same(&["f3"])),
+    (
+        "editor.replace",
+        PlatformDefaults::mac_and_other(&["cmd-alt-f"], &["ctrl-h"]),
+    ),
+    (
+        "editor.redo",
+        PlatformDefaults::mac_and_other(&["cmd-shift-z"], &["ctrl-y"]),
+    ),
+];
+
+const XCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
+    (
+        "app.open_settings",
+        PlatformDefaults::mac_and_other(&["cmd-,"], &["ctrl-,"]),
+    ),
+    (
+        "build.build_project",
+        PlatformDefaults::mac_and_other(&["cmd-b"], &["ctrl-b"]),
+    ),
+    (
+        "build.run_simulation",
+        PlatformDefaults::mac_and_other(&["cmd-r"], &["ctrl-r"]),
+    ),
+    (
+        "build.cancel_job",
+        PlatformDefaults::mac_and_other(&["cmd-."], &["ctrl-."]),
+    ),
+    (
+        "view.next_tab",
+        PlatformDefaults::mac_and_other(&["cmd-shift-]"], &["ctrl-shift-]"]),
+    ),
+    (
+        "view.previous_tab",
+        PlatformDefaults::mac_and_other(&["cmd-shift-["], &["ctrl-shift-["]),
+    ),
+    (
+        "view.split_editor_right",
+        PlatformDefaults::mac_and_other(&["cmd-alt-enter"], &["ctrl-alt-enter"]),
+    ),
+    (
+        "editor.format_document",
+        PlatformDefaults::same(&["ctrl-i"]),
+    ),
+    (
+        "editor.toggle_code_actions",
+        PlatformDefaults::mac_and_other(&["cmd-shift-a"], &["ctrl-shift-a"]),
+    ),
+    ("editor.show_hover", PlatformDefaults::NONE),
+    (
+        "editor.go_to_definition",
+        PlatformDefaults::mac_and_other(&["ctrl-cmd-j"], &["ctrl-alt-j"]),
+    ),
+    (
+        "editor.replace",
+        PlatformDefaults::mac_and_other(&["cmd-alt-f"], &["ctrl-alt-f"]),
+    ),
+    (
+        "editor.add_cursor_above",
+        PlatformDefaults::same(&["ctrl-shift-up"]),
+    ),
+    (
+        "editor.add_cursor_below",
+        PlatformDefaults::same(&["ctrl-shift-down"]),
+    ),
+];
+
+const EMACS_OVERRIDES: &[(&str, PlatformDefaults)] = &[
+    (
+        "file.save",
+        PlatformDefaults::mac_and_other(&["cmd-s"], &["ctrl-alt-s"]),
+    ),
+    (
+        "app.open_settings",
+        PlatformDefaults::mac_and_other(&["cmd-,"], &["ctrl-,"]),
+    ),
+    ("build.build_project", PlatformDefaults::same(&["f7"])),
+    ("build.run_simulation", PlatformDefaults::same(&["f5"])),
+    ("build.cancel_job", PlatformDefaults::same(&["ctrl-g"])),
+    (
+        "editor.format_document",
+        PlatformDefaults::same(&["ctrl-alt-\\"]),
+    ),
+    (
+        "editor.show_completions",
+        PlatformDefaults::same(&["alt-/"]),
+    ),
+    ("editor.show_hover", PlatformDefaults::same(&["f1"])),
+    (
+        "editor.go_to_definition",
+        PlatformDefaults::same(&["alt-."]),
+    ),
+    ("editor.search", PlatformDefaults::same(&["ctrl-s"])),
+    ("editor.replace", PlatformDefaults::same(&["alt-shift-5"])),
+    ("editor.undo", PlatformDefaults::same(&["ctrl-/"])),
+    ("editor.redo", PlatformDefaults::same(&["ctrl-shift-/"])),
+    ("editor.cut", PlatformDefaults::same(&["ctrl-w"])),
+    ("editor.copy", PlatformDefaults::same(&["alt-w"])),
+    ("editor.paste", PlatformDefaults::same(&["ctrl-y"])),
+    (
+        "editor.select_all",
+        PlatformDefaults::mac_and_other(&["cmd-a"], &["ctrl-shift-a"]),
+    ),
+    (
+        "editor.delete_previous_word",
+        PlatformDefaults::same(&["alt-backspace"]),
+    ),
+    (
+        "editor.delete_next_word",
+        PlatformDefaults::same(&["alt-d"]),
+    ),
+    (
+        "editor.delete_to_line_start",
+        PlatformDefaults::mac_and_other(&["cmd-backspace", "ctrl-u"], &["ctrl-u"]),
+    ),
+    (
+        "editor.delete_to_line_end",
+        PlatformDefaults::mac_and_other(&["ctrl-k", "cmd-delete"], &["ctrl-k"]),
+    ),
+    (
+        "editor.move_previous_word",
+        PlatformDefaults::mac_and_other(&["alt-b", "alt-left"], &["alt-b", "ctrl-left"]),
+    ),
+    (
+        "editor.move_next_word",
+        PlatformDefaults::mac_and_other(&["alt-f", "alt-right"], &["alt-f", "ctrl-right"]),
+    ),
+    (
+        "editor.move_line_start",
+        PlatformDefaults::mac_and_other(&["ctrl-a", "home", "cmd-left"], &["ctrl-a", "home"]),
+    ),
+    (
+        "editor.move_line_end",
+        PlatformDefaults::mac_and_other(&["ctrl-e", "end", "cmd-right"], &["ctrl-e", "end"]),
+    ),
+    (
+        "editor.move_doc_start",
+        PlatformDefaults::mac_and_other(&["alt-shift-,", "cmd-up"], &["alt-shift-,", "ctrl-home"]),
+    ),
+    (
+        "editor.move_doc_end",
+        PlatformDefaults::mac_and_other(&["alt-shift-.", "cmd-down"], &["alt-shift-.", "ctrl-end"]),
+    ),
+];
+
+pub(super) fn preset_overrides(
+    preset: KeymapPreset,
+) -> &'static [(&'static str, PlatformDefaults)] {
+    match preset {
+        KeymapPreset::JetBrains => &[],
+        KeymapPreset::VsCode => VSCODE_OVERRIDES,
+        KeymapPreset::Eclipse => ECLIPSE_OVERRIDES,
+        KeymapPreset::Xcode => XCODE_OVERRIDES,
+        KeymapPreset::Emacs => EMACS_OVERRIDES,
+    }
+}

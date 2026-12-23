@@ -161,6 +161,7 @@ impl WorkspaceShell {
         let build_log_line_wrap = updated.build_log_line_wrap;
         let editor_scrollbar = updated.editor_scrollbar;
         let build_log_scrollbar = updated.build_log_scrollbar;
+        let keymap = updated.keymap;
         let shortcuts = updated.shortcuts.clone();
         let previous_user_library =
             clean_path(self.settings_store.settings().user_library_path.as_deref());
@@ -180,7 +181,7 @@ impl WorkspaceShell {
                 .unwrap_or(false),
         );
         self.track_labs_opened(window);
-        apply_keybindings(&shortcuts, cx);
+        apply_keybindings(keymap, &shortcuts, cx);
         crate::theme::LabsTheme::from_settings(self.settings_store.settings()).apply(cx);
         cx.refresh_windows();
         self.apply_line_wrap(LineWrapTarget::Editor, editor_line_wrap, window, cx);

@@ -12,6 +12,7 @@ use crate::{
     panels::simulation::{
         SIMULATION_PANEL_CONTEXT, SimFitWaveform, SimNextEdge, SimPrevEdge, SimZoomIn, SimZoomOut,
     },
+    services::settings::KeymapPreset,
     workspace::actions::{WORKSPACE_CONTEXT, register_menus},
 };
 
@@ -128,6 +129,7 @@ pub(crate) fn canonicalize_recorded_keystroke(
 
 pub(crate) fn effective_bindings(
     spec: &ShortcutSpec,
+    preset: KeymapPreset,
     overrides: &BTreeMap<String, Option<String>>,
     os: OperatingSystem,
 ) -> Vec<String> {
@@ -135,7 +137,7 @@ pub(crate) fn effective_bindings(
         Some(Some(binding)) => vec![binding.clone()],
         Some(None) => Vec::new(),
         None => spec
-            .default_bindings(os)
+            .default_bindings(preset, os)
             .iter()
             .map(|binding| (*binding).to_owned())
             .collect(),
@@ -144,10 +146,11 @@ pub(crate) fn effective_bindings(
 
 pub(crate) fn effective_keystrokes(
     spec: &ShortcutSpec,
+    preset: KeymapPreset,
     overrides: &BTreeMap<String, Option<String>>,
     os: OperatingSystem,
 ) -> Vec<Keystroke> {
-    effective_bindings(spec, overrides, os)
+    effective_bindings(spec, preset, overrides, os)
         .into_iter()
         .filter_map(|binding| Keystroke::parse_with_os(&binding, os).ok())
         .collect()
@@ -155,13 +158,14 @@ pub(crate) fn effective_keystrokes(
 
 pub(crate) fn is_modified(
     spec: &ShortcutSpec,
+    preset: KeymapPreset,
     overrides: &BTreeMap<String, Option<String>>,
     os: OperatingSystem,
 ) -> bool {
     let Some(override_value) = overrides.get(spec.id) else {
         return false;
     };
-    let defaults = spec.default_bindings(os);
+    let defaults = spec.default_bindings(preset, os);
     match override_value {
         None => !defaults.is_empty(),
         Some(binding) => {
@@ -184,10 +188,11 @@ pub(crate) fn is_modified(
 pub(crate) fn set_shortcut_override(
     overrides: &mut BTreeMap<String, Option<String>>,
     spec: &ShortcutSpec,
+    preset: KeymapPreset,
     new_binding: Option<String>,
     os: OperatingSystem,
 ) {
-    let defaults = spec.default_bindings(os);
+    let defaults = spec.default_bindings(preset, os);
     let matches_default = match &new_binding {
         None => defaults.is_empty(),
         Some(binding) => {
@@ -223,13 +228,14 @@ fn contexts_overlap(left: &ShortcutSpec, right: &ShortcutSpec, os: OperatingSyst
 }
 
 pub(crate) fn find_conflicts(
+    preset: KeymapPreset,
     overrides: &BTreeMap<String, Option<String>>,
     os: OperatingSystem,
 ) -> BTreeMap<&'static str, Vec<&'static str>> {
     let resolved: Vec<(&ShortcutSpec, Vec<(gpui_kit::Modifiers, String)>)> = SHORTCUTS
         .iter()
         .map(|spec| {
-            let strokes = effective_keystrokes(spec, overrides, os)
+            let strokes = effective_keystrokes(spec, preset, overrides, os)
                 .into_iter()
                 .map(|stroke| (stroke.modifiers, stroke.key))
                 .collect();
@@ -277,16 +283,20 @@ fn ensure_baseline_keybindings(cx: &mut App) -> Vec<KeyBinding> {
     baseline
 }
 
-pub(crate) fn apply_keybindings(overrides: &BTreeMap<String, Option<String>>, cx: &mut App) {
+pub(crate) fn apply_keybindings(
+    preset: KeymapPreset,
+    overrides: &BTreeMap<String, Option<String>>,
+    cx: &mut App,
+) {
     let os = cx.platform_info().os;
     let baseline = ensure_baseline_keybindings(cx);
 
-    let mut overridden_baseline_targets: HashSet<(TypeId, &'static str)> = HashSet::new();
+    let mut managed_baseline_targets: HashSet<(TypeId, &'static str)> = HashSet::new();
     for spec in SHORTCUTS {
-        if spec.from_gpui_baseline && overrides.contains_key(spec.id) {
+        if spec.from_gpui_baseline {
             let type_id = (spec.action_type_id)();
             for context in spec.contexts_for_os(os) {
-                overridden_baseline_targets.insert((type_id, context));
+                managed_baseline_targets.insert((type_id, context));
             }
         }
     }
@@ -295,7 +305,7 @@ pub(crate) fn apply_keybindings(overrides: &BTreeMap<String, Option<String>>, cx
         .into_iter()
         .filter(|binding| {
             let type_id = binding.action().as_any().type_id();
-            !overridden_baseline_targets
+            !managed_baseline_targets
                 .iter()
                 .any(|(target_id, target_context)| {
                     *target_id == type_id && binding_matches_context(binding, target_context)
@@ -304,12 +314,8 @@ pub(crate) fn apply_keybindings(overrides: &BTreeMap<String, Option<String>>, cx
         .collect();
 
     for spec in SHORTCUTS {
-        if spec.from_gpui_baseline && !overrides.contains_key(spec.id) {
-            // Unmodified baseline shortcuts stay exactly as registered by `gpui_kit::init`.
-            continue;
-        }
         let contexts = spec.contexts_for_os(os);
-        for keystroke in effective_bindings(spec, overrides, os) {
+        for keystroke in effective_bindings(spec, preset, overrides, os) {
             for context in &contexts {
                 let predicate = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
                 if let Ok(binding) = KeyBinding::load(
@@ -348,29 +354,83 @@ mod tests {
 
     use super::{
         SHORTCUTS, apply_keybindings, canonicalize_recorded_keystroke, effective_bindings,
-        find_conflicts, is_modified, set_shortcut_override, shortcut_by_id,
-        validate_shortcut_string,
+        find_conflicts, is_modified, registry::preset_overrides, set_shortcut_override,
+        shortcut_by_id, validate_shortcut_string,
     };
-    use crate::workspace::actions::{BuildProject, FormatDocument, OpenProject};
+    use crate::{
+        services::settings::KeymapPreset,
+        workspace::actions::{BuildProject, EraseFlash, FormatDocument, OpenProject},
+    };
 
     #[test]
-    fn shortcut_ids_are_unique_and_defaults_parse_on_every_platform() {
+    fn shortcut_ids_are_unique_and_all_presets_parse_and_have_no_conflicts_on_every_platform() {
         let mut ids = HashSet::new();
         for spec in SHORTCUTS {
             assert!(ids.insert(spec.id), "duplicate shortcut id: {}", spec.id);
+        }
+
+        for &preset in KeymapPreset::ALL {
+            let mut preset_ids = HashSet::new();
+            for &(id, _) in preset_overrides(preset) {
+                assert!(
+                    ids.contains(id),
+                    "preset {preset:?} references unknown shortcut id `{id}`"
+                );
+                assert!(
+                    preset_ids.insert(id),
+                    "preset {preset:?} has duplicate override for `{id}`"
+                );
+            }
+
             for os in [
                 OperatingSystem::Mac,
                 OperatingSystem::Windows,
                 OperatingSystem::Linux,
             ] {
-                for binding in spec.default_bindings(os) {
-                    let parsed = Keystroke::parse_with_os(binding, os).unwrap_or_else(|e| {
-                        panic!("failed to parse {binding} for {}: {e}", spec.id)
-                    });
+                for spec in SHORTCUTS {
+                    for binding in spec.default_bindings(preset, os) {
+                        let parsed = Keystroke::parse_with_os(binding, os).unwrap_or_else(|e| {
+                            panic!(
+                                "failed to parse `{binding}` for `{}` in {preset:?} on {os:?}: {e}",
+                                spec.id
+                            )
+                        });
+                        assert!(
+                            canonicalize_recorded_keystroke(&parsed, os).is_ok(),
+                            "preset {preset:?} shortcut `{binding}` for `{}` on {os:?} should be valid",
+                            spec.id
+                        );
+                    }
+                }
+                let conflicts = find_conflicts(preset, &BTreeMap::new(), os);
+                assert!(
+                    conflicts.is_empty(),
+                    "preset {preset:?} has conflicts on {os:?}: {conflicts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_preset_is_jetbrains_and_presets_significantly_differ() {
+        assert_eq!(KeymapPreset::default(), KeymapPreset::JetBrains);
+
+        for os in [
+            OperatingSystem::Mac,
+            OperatingSystem::Windows,
+            OperatingSystem::Linux,
+        ] {
+            for (i, &left) in KeymapPreset::ALL.iter().enumerate() {
+                for &right in KeymapPreset::ALL.iter().skip(i + 1) {
+                    let differing = SHORTCUTS
+                        .iter()
+                        .filter(|spec| {
+                            spec.default_bindings(left, os) != spec.default_bindings(right, os)
+                        })
+                        .count();
                     assert!(
-                        canonicalize_recorded_keystroke(&parsed, os).is_ok(),
-                        "default shortcut `{binding}` for `{}` on {os:?} should be valid",
-                        spec.id
+                        differing >= 5,
+                        "presets {left:?} and {right:?} should significantly differ on {os:?} (only {differing} differences)"
                     );
                 }
             }
@@ -433,19 +493,23 @@ mod tests {
     }
 
     #[test]
-    fn overrides_normalize_back_to_default_and_detect_conflicts() {
+    fn overrides_normalize_back_to_preset_default_and_detect_conflicts() {
         let os = OperatingSystem::Linux;
+        let preset = KeymapPreset::JetBrains;
         let open = shortcut_by_id("file.open_project").unwrap();
         let build = shortcut_by_id("build.build_project").unwrap();
         let mut overrides = BTreeMap::new();
 
-        assert!(!is_modified(open, &overrides, os));
-        assert_eq!(effective_bindings(open, &overrides, os), vec!["ctrl-o"]);
+        assert!(!is_modified(open, preset, &overrides, os));
+        assert_eq!(
+            effective_bindings(open, preset, &overrides, os),
+            vec!["ctrl-o"]
+        );
 
         // Assigning the same key as `Open Project` to `Build Project` creates a conflict.
-        set_shortcut_override(&mut overrides, build, Some("ctrl-o".to_owned()), os);
-        assert!(is_modified(build, &overrides, os));
-        let conflicts = find_conflicts(&overrides, os);
+        set_shortcut_override(&mut overrides, build, preset, Some("ctrl-o".to_owned()), os);
+        assert!(is_modified(build, preset, &overrides, os));
+        let conflicts = find_conflicts(preset, &overrides, os);
         assert!(
             conflicts
                 .get("build.build_project")
@@ -458,15 +522,45 @@ mod tests {
         );
 
         // Clearing `Open Project` resolves the conflict.
-        set_shortcut_override(&mut overrides, open, None, os);
-        assert!(is_modified(open, &overrides, os));
-        assert!(effective_bindings(open, &overrides, os).is_empty());
-        assert!(find_conflicts(&overrides, os).is_empty());
+        set_shortcut_override(&mut overrides, open, preset, None, os);
+        assert!(is_modified(open, preset, &overrides, os));
+        assert!(effective_bindings(open, preset, &overrides, os).is_empty());
+        assert!(find_conflicts(preset, &overrides, os).is_empty());
 
-        // Setting `Open Project` back to its platform default removes the override.
-        set_shortcut_override(&mut overrides, open, Some("ctrl-o".to_owned()), os);
+        // Setting `Open Project` back to its preset default removes the override.
+        set_shortcut_override(&mut overrides, open, preset, Some("ctrl-o".to_owned()), os);
         assert!(!overrides.contains_key("file.open_project"));
-        assert!(!is_modified(open, &overrides, os));
+        assert!(!is_modified(open, preset, &overrides, os));
+
+        // Setting `Build Project` back to VS Code's default removes the override under VS Code.
+        let mut vscode_overrides = BTreeMap::new();
+        set_shortcut_override(
+            &mut vscode_overrides,
+            build,
+            KeymapPreset::VsCode,
+            Some("ctrl-f9".to_owned()),
+            os,
+        );
+        assert!(is_modified(
+            build,
+            KeymapPreset::VsCode,
+            &vscode_overrides,
+            os
+        ));
+        set_shortcut_override(
+            &mut vscode_overrides,
+            build,
+            KeymapPreset::VsCode,
+            Some("ctrl-shift-b".to_owned()),
+            os,
+        );
+        assert!(!vscode_overrides.contains_key("build.build_project"));
+        assert!(!is_modified(
+            build,
+            KeymapPreset::VsCode,
+            &vscode_overrides,
+            os
+        ));
     }
 
     #[gpui_kit::test]
@@ -475,7 +569,7 @@ mod tests {
     ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_keybindings(&BTreeMap::new(), cx);
+            apply_keybindings(KeymapPreset::default(), &BTreeMap::new(), cx);
 
             let os = cx.platform_info().os;
             let default_open = if os == OperatingSystem::Mac {
@@ -492,6 +586,16 @@ mod tests {
                 "alt-cmd-l"
             } else {
                 "ctrl-alt-l"
+            };
+            let default_build = if os == OperatingSystem::Mac {
+                "cmd-f9"
+            } else {
+                "ctrl-f9"
+            };
+            let default_replace = if os == OperatingSystem::Mac {
+                "cmd-r"
+            } else {
+                "ctrl-r"
             };
 
             let keymap = cx.key_bindings();
@@ -513,13 +617,36 @@ mod tests {
                     .bindings_for_action(&FormatDocument)
                     .any(|b| b.keystrokes()[0].unparse(os) == default_format)
             );
+            assert!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&BuildProject)
+                    .any(|b| b.keystrokes()[0].unparse(os) == default_build)
+            );
+            assert_eq!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&input::Replace)
+                    .map(|b| b.keystrokes()[0].unparse(os))
+                    .collect::<Vec<_>>(),
+                vec![default_replace]
+            );
+            assert_eq!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&input::ToggleCodeActions)
+                    .map(|b| b.keystrokes()[0].unparse(os))
+                    .collect::<Vec<_>>(),
+                vec!["alt-enter"]
+            );
+            assert_eq!(keymap.borrow().bindings_for_action(&EraseFlash).count(), 0);
 
             // Customize BuildProject, rebind Undo, and unbind OpenProject.
             let mut overrides = BTreeMap::new();
             overrides.insert("build.build_project".to_owned(), Some("f7".to_owned()));
             overrides.insert("editor.undo".to_owned(), Some("ctrl-u".to_owned()));
             overrides.insert("file.open_project".to_owned(), None);
-            apply_keybindings(&overrides, cx);
+            apply_keybindings(KeymapPreset::JetBrains, &overrides, cx);
 
             let keymap = cx.key_bindings();
             assert_eq!(keymap.borrow().bindings_for_action(&OpenProject).count(), 0);
@@ -540,8 +667,51 @@ mod tests {
                 vec!["ctrl-u"]
             );
 
-            // Resetting back to defaults restores both workspace and baseline GPUI bindings.
-            apply_keybindings(&BTreeMap::new(), cx);
+            // Switching to VS Code preset replaces JetBrains bindings with VS Code bindings.
+            apply_keybindings(KeymapPreset::VsCode, &BTreeMap::new(), cx);
+            let vscode_build = if os == OperatingSystem::Mac {
+                "shift-cmd-b"
+            } else {
+                "ctrl-shift-b"
+            };
+            let vscode_code_actions = if os == OperatingSystem::Mac {
+                "cmd-."
+            } else {
+                "ctrl-."
+            };
+            let vscode_replace = if os == OperatingSystem::Mac {
+                "alt-cmd-f"
+            } else {
+                "ctrl-h"
+            };
+            let keymap = cx.key_bindings();
+            assert_eq!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&BuildProject)
+                    .map(|b| b.keystrokes()[0].unparse(os))
+                    .collect::<Vec<_>>(),
+                vec![vscode_build]
+            );
+            assert_eq!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&input::ToggleCodeActions)
+                    .map(|b| b.keystrokes()[0].unparse(os))
+                    .collect::<Vec<_>>(),
+                vec![vscode_code_actions]
+            );
+            assert_eq!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&input::Replace)
+                    .map(|b| b.keystrokes()[0].unparse(os))
+                    .collect::<Vec<_>>(),
+                vec![vscode_replace]
+            );
+
+            // Switching back to JetBrains defaults restores both workspace and baseline GPUI bindings.
+            apply_keybindings(KeymapPreset::JetBrains, &BTreeMap::new(), cx);
             let keymap = cx.key_bindings();
             assert!(
                 keymap
@@ -555,10 +725,13 @@ mod tests {
                     .bindings_for_action(&input::Undo)
                     .any(|b| b.keystrokes()[0].unparse(os) == default_undo)
             );
-            assert_eq!(
-                keymap.borrow().bindings_for_action(&BuildProject).count(),
-                0
+            assert!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&BuildProject)
+                    .any(|b| b.keystrokes()[0].unparse(os) == default_build)
             );
+            assert_eq!(keymap.borrow().bindings_for_action(&EraseFlash).count(), 0);
         });
     }
 }

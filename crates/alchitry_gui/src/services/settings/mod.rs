@@ -5,7 +5,7 @@ mod validation;
 #[cfg(test)]
 pub(crate) use schema::WorkspaceLayout;
 pub(crate) use schema::{
-    EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
+    EditorLayout, KeymapPreset, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
     SavedWindowBounds, SavedWindowMode, ScrollbarStyle, StaleBuildBehavior, ThemeMode,
     ToolSettings,
 };
@@ -22,9 +22,9 @@ mod tests {
     use alchitry_build::{Artix7Backend, Ice40Backend};
 
     use super::{
-        EditorLayout, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab,
-        SavedWindowBounds, SavedWindowMode, ScrollbarStyle, SettingsStore, StaleBuildBehavior,
-        ThemeMode, ToolSettings, WorkspaceLayout,
+        EditorLayout, KeymapPreset, LineWrapTarget, SavedPane, SavedPaneAxis, SavedPaneChild,
+        SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle, SettingsStore,
+        StaleBuildBehavior, ThemeMode, ToolSettings, WorkspaceLayout,
     };
 
     #[test]
@@ -113,6 +113,7 @@ mod tests {
                     active_file: Some(root.join("demo/source/top.luc")),
                 },
             )]),
+            keymap: KeymapPreset::VsCode,
             shortcuts: BTreeMap::from([
                 ("build.build_project".to_owned(), Some("f7".to_owned())),
                 ("file.open_project".to_owned(), None),
@@ -360,9 +361,11 @@ mod tests {
 
         fs::write(&settings_path, r#"{"last_project":"/tmp/demo.alp"}"#).unwrap();
         let mut store = SettingsStore::load_from(settings_path.clone());
+        assert_eq!(store.settings().keymap, KeymapPreset::JetBrains);
         assert!(store.settings().shortcuts.is_empty());
 
         let mut updated = store.settings().clone();
+        updated.keymap = KeymapPreset::Eclipse;
         updated
             .shortcuts
             .insert("build.build_project".to_owned(), Some("ctrl-b".to_owned()));
@@ -370,7 +373,10 @@ mod tests {
         store.update(updated.clone()).unwrap();
 
         let reloaded = SettingsStore::load_from(settings_path);
+        assert_eq!(reloaded.settings().keymap, KeymapPreset::Eclipse);
         assert_eq!(reloaded.settings().shortcuts, updated.shortcuts);
+        let serialized = serde_json::to_value(reloaded.settings()).unwrap();
+        assert_eq!(serialized["keymap"], "eclipse");
 
         let mut invalid = reloaded.settings().clone();
         invalid.shortcuts.insert(

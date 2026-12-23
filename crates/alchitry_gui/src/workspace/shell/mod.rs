@@ -151,7 +151,11 @@ impl WorkspaceShell {
             }
         };
         crate::theme::LabsTheme::from_settings(settings_store.settings()).apply(cx);
-        apply_keybindings(&settings_store.settings().shortcuts, cx);
+        apply_keybindings(
+            settings_store.settings().keymap,
+            &settings_store.settings().shortcuts,
+            cx,
+        );
         let shared = SharedWorkspace {
             session: Rc::new(RefCell::new(None)),
             documents: Rc::new(RefCell::new(DocumentStore::default())),
@@ -632,7 +636,11 @@ pub(crate) fn run() {
             gpui_kit::init(cx);
             let saved_settings = SettingsStore::load_default();
             crate::theme::LabsTheme::from_settings(saved_settings.settings()).apply(cx);
-            apply_keybindings(&saved_settings.settings().shortcuts, cx);
+            apply_keybindings(
+                saved_settings.settings().keymap,
+                &saved_settings.settings().shortcuts,
+                cx,
+            );
             let mut window_options = TitleBar::window_options();
             window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
             if let Some(saved) = saved_settings.settings().layout.window.clone() {

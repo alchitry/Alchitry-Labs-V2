@@ -51,6 +51,8 @@ pub(crate) struct ToolSettings {
     #[serde(default)]
     pub editor_layouts: BTreeMap<PathBuf, EditorLayout>,
     #[serde(default)]
+    pub keymap: KeymapPreset,
+    #[serde(default)]
     pub shortcuts: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub send_analytics: Option<bool>,
@@ -79,6 +81,7 @@ impl Default for ToolSettings {
             build_log_scrollbar: ScrollbarStyle::Minimap,
             layout: WorkspaceLayout::default(),
             editor_layouts: BTreeMap::new(),
+            keymap: KeymapPreset::default(),
             shortcuts: BTreeMap::new(),
             send_analytics: None,
             send_crash_reports: None,
@@ -208,6 +211,57 @@ pub(crate) enum StaleBuildBehavior {
     Ask,
     Rebuild,
     Skip,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum KeymapPreset {
+    #[default]
+    JetBrains,
+    VsCode,
+    Eclipse,
+    Xcode,
+    Emacs,
+}
+
+impl KeymapPreset {
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::JetBrains,
+        Self::VsCode,
+        Self::Eclipse,
+        Self::Xcode,
+        Self::Emacs,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::JetBrains => "jetbrains",
+            Self::VsCode => "vscode",
+            Self::Eclipse => "eclipse",
+            Self::Xcode => "xcode",
+            Self::Emacs => "emacs",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::JetBrains => "JetBrains",
+            Self::VsCode => "VS Code",
+            Self::Eclipse => "Eclipse",
+            Self::Xcode => "Xcode",
+            Self::Emacs => "Emacs",
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::JetBrains => "IntelliJ IDEA, CLion, RustRover, PyCharm (default)",
+            Self::VsCode => "Visual Studio Code",
+            Self::Eclipse => "Eclipse, Vitis, STM32CubeIDE",
+            Self::Xcode => "Apple Xcode",
+            Self::Emacs => "Emacs navigation and editing",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

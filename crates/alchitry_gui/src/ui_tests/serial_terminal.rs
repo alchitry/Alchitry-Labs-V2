@@ -150,12 +150,8 @@ fn serial_terminal_search_bar_is_find_only_and_clear_action_clears_output(cx: &m
         assert!(window.try_find("search-replace-mode").is_none());
 
         // Replace shortcut must not open replace controls on read-only terminal output.
-        let replace_shortcut = if cfg!(target_os = "macos") {
-            "cmd-shift-f"
-        } else {
-            "ctrl-h"
-        };
-        window.press(replace_shortcut, cx);
+        let replace_shortcut = mod_key("r");
+        window.press(&replace_shortcut, cx);
         window.render_frame(cx);
         assert!(window.try_find("search-replace-input").is_none());
 

@@ -23,7 +23,10 @@ use rfd::AsyncFileDialog;
 use crate::{
     language::highlighter_factory,
     services::{
-        settings::{ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings, clean_input_path},
+        settings::{
+            KeymapPreset, ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings,
+            clean_input_path,
+        },
         toolchain::{
             PackageId, ToolchainAction, ToolchainEvent, ToolchainManager, ToolchainProgress,
             ToolchainSnapshot,
@@ -124,6 +127,7 @@ pub(crate) struct SettingsWindow {
     _ui_scale_input_subscription: Subscription,
     _editor_font_size_slider_subscription: Subscription,
     _editor_font_size_input_subscription: Subscription,
+    keymap: KeymapPreset,
     shortcuts: BTreeMap<String, Option<String>>,
     recording_shortcut: Option<&'static str>,
     recording_error: Option<String>,
@@ -429,6 +433,7 @@ impl SettingsWindow {
             _ui_scale_input_subscription: ui_scale_input_subscription,
             _editor_font_size_slider_subscription: editor_font_size_slider_subscription,
             _editor_font_size_input_subscription: editor_font_size_input_subscription,
+            keymap: settings.keymap,
             shortcuts: settings.shortcuts,
             recording_shortcut: None,
             recording_error: None,
@@ -496,9 +501,21 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    fn select_keymap_preset(&mut self, preset: KeymapPreset, cx: &mut Context<Self>) {
+        if self.keymap == preset {
+            return;
+        }
+        self.keymap = preset;
+        self.shortcuts.clear();
+        self.recording_shortcut = None;
+        self.recording_error = None;
+        self.error = None;
+        cx.notify();
+    }
+
     fn clear_shortcut(&mut self, spec: &'static ShortcutSpec, cx: &mut Context<Self>) {
         let os = cx.platform_info().os;
-        set_shortcut_override(&mut self.shortcuts, spec, None, os);
+        set_shortcut_override(&mut self.shortcuts, spec, self.keymap, None, os);
         self.recording_shortcut = None;
         self.recording_error = None;
         self.error = None;
@@ -538,7 +555,13 @@ impl SettingsWindow {
         match canonicalize_recorded_keystroke(keystroke, os) {
             Ok(canonical) => {
                 if let Some(spec) = shortcut_by_id(shortcut_id) {
-                    set_shortcut_override(&mut self.shortcuts, spec, Some(canonical), os);
+                    set_shortcut_override(
+                        &mut self.shortcuts,
+                        spec,
+                        self.keymap,
+                        Some(canonical),
+                        os,
+                    );
                 }
                 self.recording_shortcut = None;
                 self.recording_error = None;
@@ -970,6 +993,7 @@ impl SettingsWindow {
             theme: self.theme,
             ui_scale,
             editor_font_size,
+            keymap: self.keymap,
             shortcuts: self.shortcuts.clone(),
             send_analytics: self.send_analytics,
             send_crash_reports: self.send_crash_reports,

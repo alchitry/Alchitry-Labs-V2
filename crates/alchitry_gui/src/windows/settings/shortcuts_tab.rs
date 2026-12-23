@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    services::settings::KeymapPreset,
     ui::section_description,
     workspace::shortcuts::{
         SHORTCUTS, ShortcutCategory, ShortcutSpec, effective_bindings, effective_keystrokes,
@@ -29,10 +30,62 @@ impl SettingsWindow {
             .value()
             .trim()
             .to_ascii_lowercase();
-        let conflicts = find_conflicts(&self.shortcuts, os);
+        let conflicts = find_conflicts(self.keymap, &self.shortcuts, os);
         let has_any_modified = SHORTCUTS
             .iter()
-            .any(|spec| is_modified(spec, &self.shortcuts, os));
+            .any(|spec| is_modified(spec, self.keymap, &self.shortcuts, os));
+
+        let keymap_selector = div()
+            .id("settings-shortcuts-keymap-selector")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("Keymap Preset"))
+                    .child(
+                        div()
+                            .id("settings-shortcuts-preset-description")
+                            .test_support()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.keymap.description()),
+                    ),
+            )
+            .child(div().flex().flex_wrap().items_center().gap_1p5().children(
+                KeymapPreset::ALL.iter().copied().map(|preset| {
+                    let active = self.keymap == preset;
+                    let button =
+                        Button::new(format!("settings-shortcuts-preset-{}", preset.id()))
+                            .small()
+                            .label(preset.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_keymap_preset(preset, cx);
+                            }));
+                    if active {
+                        button.primary()
+                    } else {
+                        button.outline()
+                    }
+                }),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Switch all shortcuts to match a familiar IDE. Selecting a different preset clears custom overrides."),
+            );
 
         let mut content = div()
             .flex()
@@ -42,6 +95,7 @@ impl SettingsWindow {
                 "Customize keyboard shortcuts for workspace and editor commands. Click a shortcut to record a new key combination, press Esc to cancel, or use Clear to unbind.",
                 cx,
             ))
+            .child(keymap_selector)
             .child(
                 div()
                     .flex()
@@ -90,13 +144,13 @@ impl SettingsWindow {
                     {
                         return true;
                     }
-                    let raw_match = effective_bindings(spec, &self.shortcuts, os)
+                    let raw_match = effective_bindings(spec, self.keymap, &self.shortcuts, os)
                         .iter()
                         .any(|binding| binding.to_ascii_lowercase().contains(&query));
                     if raw_match {
                         return true;
                     }
-                    effective_keystrokes(spec, &self.shortcuts, os)
+                    effective_keystrokes(spec, self.keymap, &self.shortcuts, os)
                         .iter()
                         .any(|ks| Kbd::format(ks).to_ascii_lowercase().contains(&query))
                 })
@@ -116,8 +170,8 @@ impl SettingsWindow {
 
             for (index, spec) in matching_specs.into_iter().enumerate() {
                 let recording = self.recording_shortcut == Some(spec.id);
-                let modified = is_modified(spec, &self.shortcuts, os);
-                let keystrokes = effective_keystrokes(spec, &self.shortcuts, os);
+                let modified = is_modified(spec, self.keymap, &self.shortcuts, os);
+                let keystrokes = effective_keystrokes(spec, self.keymap, &self.shortcuts, os);
                 let has_binding = !keystrokes.is_empty();
                 let formatted_label = if recording {
                     "Press shortcut…".to_owned()

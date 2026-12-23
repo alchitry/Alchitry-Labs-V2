@@ -296,7 +296,11 @@ impl WorkspaceShell {
 
 #[cfg(test)]
 pub(crate) fn register_keybindings(cx: &mut App) {
-    super::shortcuts::apply_keybindings(&std::collections::BTreeMap::new(), cx);
+    super::shortcuts::apply_keybindings(
+        crate::services::settings::KeymapPreset::default(),
+        &std::collections::BTreeMap::new(),
+        cx,
+    );
 }
 
 pub(super) fn register_menus(cx: &mut App) {
