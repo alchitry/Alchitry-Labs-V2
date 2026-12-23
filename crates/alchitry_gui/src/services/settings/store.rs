@@ -108,6 +108,34 @@ impl SettingsStore {
         }
     }
 
+    pub fn set_workspace_and_editor_layout(
+        &mut self,
+        workspace_layout: WorkspaceLayout,
+        editor_layout: Option<(PathBuf, Option<EditorLayout>)>,
+    ) {
+        let workspace_changed = self.settings.layout != workspace_layout;
+        let editor_changed = editor_layout.as_ref().is_some_and(|(project, layout)| {
+            self.settings.editor_layouts.get(project) != layout.as_ref()
+        });
+        if !workspace_changed && !editor_changed {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        if workspace_changed {
+            updated.layout = workspace_layout;
+        }
+        if editor_changed && let Some((project, layout)) = editor_layout {
+            if let Some(layout) = layout {
+                updated.editor_layouts.insert(project, layout);
+            } else {
+                updated.editor_layouts.remove(&project);
+            }
+        }
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
     pub fn editor_layout(&self, project: &Path) -> Option<&EditorLayout> {
         self.settings.editor_layouts.get(project)
     }

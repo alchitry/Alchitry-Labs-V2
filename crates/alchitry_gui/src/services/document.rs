@@ -30,11 +30,18 @@ impl DocumentStore {
             let Some(source) = workspace.file(file.id) else {
                 continue;
             };
+            let read_only = file
+                .path
+                .to_string_lossy()
+                .starts_with("alchitry-component:");
             let text = source.text.clone();
-            let disk_text = fs::read_to_string(&file.path).unwrap_or_else(|_| text.clone());
-            let disk_modified = fs::metadata(&file.path)
-                .and_then(|metadata| metadata.modified())
-                .ok();
+            let disk_modified = if read_only {
+                None
+            } else {
+                fs::metadata(&file.path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+            };
             store.documents.insert(
                 file.id,
                 DocumentModel {
@@ -42,12 +49,9 @@ impl DocumentStore {
                     path: file.path.clone(),
                     language: file.language,
                     role: file.role,
-                    read_only: file
-                        .path
-                        .to_string_lossy()
-                        .starts_with("alchitry-component:"),
+                    read_only,
                     saved_text: text.clone(),
-                    disk_text,
+                    disk_text: text.clone(),
                     disk_modified,
                     text,
                     revision: 0,

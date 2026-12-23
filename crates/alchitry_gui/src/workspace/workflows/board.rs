@@ -326,6 +326,7 @@ mod tests {
             info,
             component_library,
             diagnostic_count: 0,
+            diagnostics_pending: false,
         }
     }
 

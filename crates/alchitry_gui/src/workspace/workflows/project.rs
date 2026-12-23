@@ -75,42 +75,125 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         let library = self.settings_store.settings().component_library();
-        match ProjectSession::open_with_library(&path, &library) {
-            Ok(session) => {
-                let name = session.info.name.clone();
-                let board_name = session.info.board.map_or("Unknown", Board::name);
-                let file_count = session.info.files.len();
-                let diagnostic_count = session.diagnostic_count;
-                self.set_session(session, window, cx);
-                alchitry_analytics::track_event(
-                    "project_opened",
-                    alchitry_analytics::Props::new()
-                        .with("board", board_name)
-                        .with("source", source),
-                );
-                alchitry_analytics::add_breadcrumb(
-                    "project",
-                    format!("Opened project ({board_name}, source={source})"),
-                );
-                *self.shared.status.borrow_mut() =
-                    format!("Opened {name} · {file_count} files · {diagnostic_count} diagnostics");
-                self.notify_panels(cx);
-            }
-            Err(error) => {
-                if self
-                    .settings_store
-                    .settings()
-                    .last_project
-                    .as_ref()
-                    .is_some_and(|saved| saved == &path)
-                {
-                    self.settings_store.set_last_project(None);
+        #[cfg(test)]
+        {
+            match ProjectSession::open_with_library(&path, &library) {
+                Ok(session) => {
+                    self.finish_open_project_session(session, None, source, window, cx);
                 }
-                *self.shared.status.borrow_mut() = format!("Could not open project: {error}");
-                self.notify_panels(cx);
+                Err(error) => {
+                    self.handle_open_project_error(&path, error, cx);
+                }
             }
+            cx.notify();
         }
-        cx.notify();
+        #[cfg(not(test))]
+        {
+            self.project_open_id = self.project_open_id.wrapping_add(1);
+            let open_id = self.project_open_id;
+            let label = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.display().to_string());
+            *self.shared.status.borrow_mut() = format!("Opening {label}…");
+            cx.notify();
+
+            let load_path = path.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let session =
+                            ProjectSession::open_with_library_deferred(&load_path, &library)?;
+                        let last_build = session.info.board.and_then(|board| {
+                            let project_directory =
+                                session.info.path.parent().unwrap_or_else(|| Path::new("."));
+                            let build_directory = project_directory.join("build");
+                            build_directory.is_dir().then(|| {
+                                let reports = alchitry_build::read_build_reports(
+                                    &build_directory,
+                                    board,
+                                    None,
+                                );
+                                crate::workspace::BuildState::Previous {
+                                    timing: reports.timing,
+                                    utilization: reports.utilization,
+                                }
+                            })
+                        });
+                        Ok::<_, String>((session, last_build))
+                    })
+                    .await;
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    if shell.project_open_id != open_id {
+                        return;
+                    }
+                    match result {
+                        Ok((session, last_build)) => {
+                            shell.finish_open_project_session(
+                                session,
+                                Some(last_build),
+                                source,
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(error) => {
+                            shell.handle_open_project_error(&path, error, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn finish_open_project_session(
+        &mut self,
+        session: ProjectSession,
+        preloaded_build: Option<Option<crate::workspace::BuildState>>,
+        source: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = session.info.name.clone();
+        let board_name = session.info.board.map_or("Unknown", Board::name);
+        let file_count = session.info.files.len();
+        let diagnostic_count = session.diagnostic_count;
+        let diagnostics_pending = session.diagnostics_pending;
+        self.set_session_with_preloaded_build(session, true, preloaded_build, window, cx);
+        alchitry_analytics::track_event(
+            "project_opened",
+            alchitry_analytics::Props::new()
+                .with("board", board_name)
+                .with("source", source),
+        );
+        alchitry_analytics::add_breadcrumb(
+            "project",
+            format!("Opened project ({board_name}, source={source})"),
+        );
+        *self.shared.status.borrow_mut() = if diagnostics_pending {
+            format!("Opened {name} · {file_count} files · Analyzing…")
+        } else {
+            format!("Opened {name} · {file_count} files · {diagnostic_count} diagnostics")
+        };
+        self.notify_panels(cx);
+    }
+
+    fn handle_open_project_error(&mut self, path: &Path, error: String, cx: &mut Context<Self>) {
+        if self
+            .settings_store
+            .settings()
+            .last_project
+            .as_ref()
+            .is_some_and(|saved| saved == path)
+        {
+            self.settings_store.set_last_project(None);
+        }
+        *self.shared.status.borrow_mut() = format!("Could not open project: {error}");
+        self.notify_panels(cx);
     }
 
     pub(in crate::workspace) fn begin_create_project(

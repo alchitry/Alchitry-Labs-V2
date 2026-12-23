@@ -18,52 +18,53 @@ fn line_for_offset(starts: &[usize], offset: usize) -> usize {
 }
 
 pub(super) fn lucid_fold_ranges(text: &str) -> Vec<FoldRange> {
-    use lucid_syntax::SyntaxKind as Kind;
+    use lucid_syntax::{SyntaxElement, SyntaxKind as Kind};
     let starts = line_starts(text);
-    let mut offset = 0;
     let mut stack: Vec<usize> = Vec::new();
     let mut folds = Vec::new();
-    for token in lucid_syntax::lex(text) {
-        let len = u32::from(token.len) as usize;
-        let start = offset;
-        offset += len;
-        match token.kind {
-            Kind::L_BRACE | Kind::C_OPEN | Kind::X_OPEN => {
-                stack.push(line_for_offset(&starts, start))
-            }
-            Kind::R_BRACE => {
-                if let Some(start_line) = stack.pop() {
-                    let end_line = line_for_offset(&starts, start);
-                    if end_line.saturating_sub(start_line) >= 2 {
-                        folds.push(FoldRange::new(start_line, end_line));
+    let parsed = lucid_syntax::parse(text);
+    for element in parsed.syntax_node().descendants_with_tokens() {
+        match element {
+            SyntaxElement::Token(token) => {
+                let range = token.text_range();
+                let start = usize::from(range.start());
+                let end = usize::from(range.end());
+                match token.kind() {
+                    Kind::L_BRACE | Kind::C_OPEN | Kind::X_OPEN => {
+                        stack.push(line_for_offset(&starts, start))
                     }
+                    Kind::R_BRACE => {
+                        if let Some(start_line) = stack.pop() {
+                            let end_line = line_for_offset(&starts, start);
+                            if end_line.saturating_sub(start_line) >= 2 {
+                                folds.push(FoldRange::new(start_line, end_line));
+                            }
+                        }
+                    }
+                    Kind::BLOCK_COMMENT => {
+                        let start_line = line_for_offset(&starts, start);
+                        let end_line = line_for_offset(&starts, end.saturating_sub(1));
+                        if end_line.saturating_sub(start_line) >= 2 {
+                            folds.push(FoldRange::new(start_line, end_line));
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Kind::BLOCK_COMMENT => {
-                let start_line = line_for_offset(&starts, start);
-                let end_line = line_for_offset(&starts, offset.saturating_sub(1));
-                if end_line.saturating_sub(start_line) >= 2 {
+            SyntaxElement::Node(node)
+                if matches!(
+                    node.kind(),
+                    Kind::PARAM_LIST | Kind::PORT_LIST | Kind::INST_CONS
+                ) =>
+            {
+                let range = node.text_range();
+                let start_line = line_for_offset(&starts, usize::from(range.start()));
+                let end_line = line_for_offset(&starts, usize::from(range.end()).saturating_sub(1));
+                if end_line > start_line {
                     folds.push(FoldRange::new(start_line, end_line));
                 }
             }
-            _ => {}
-        }
-    }
-    // Fold parenthesized sections spanning multiple lines: the parameter list
-    // (e.g. `#( W = 8 )`) and port declaration list of each module, and the port
-    // connection list of each instantiation (`mig_wrapper mig ( .ddr3_dq(...) ... )`).
-    let parsed = lucid_syntax::parse(text);
-    for node in parsed.syntax_node().descendants() {
-        if matches!(
-            node.kind(),
-            Kind::PARAM_LIST | Kind::PORT_LIST | Kind::INST_CONS
-        ) {
-            let range = node.text_range();
-            let start_line = line_for_offset(&starts, usize::from(range.start()));
-            let end_line = line_for_offset(&starts, usize::from(range.end()).saturating_sub(1));
-            if end_line > start_line {
-                folds.push(FoldRange::new(start_line, end_line));
-            }
+            SyntaxElement::Node(_) => {}
         }
     }
     folds.sort_by_key(|fold| fold.start_line);

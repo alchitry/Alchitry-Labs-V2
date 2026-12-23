@@ -643,6 +643,15 @@ pub fn save_project_as(
 /// Incompatible or newer versions fail immediately with [`io::ErrorKind::InvalidData`]
 /// without modifying any files on disk.
 pub fn upgrade_project(project_path: impl AsRef<Path>) -> io::Result<Option<ProjectVersion>> {
+    upgrade_project_and_read(project_path).map(|(_, _, version)| version)
+}
+
+/// Validates and upgrades an `.alp` project if needed, returning the canonical
+/// project path, its latest `.alp` JSON text, and the previous version if an
+/// upgrade was performed.
+pub fn upgrade_project_and_read(
+    project_path: impl AsRef<Path>,
+) -> io::Result<(PathBuf, String, Option<ProjectVersion>)> {
     let project_path = project_file_path(project_path.as_ref())?;
     let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
         io::Error::new(
@@ -650,14 +659,16 @@ pub fn upgrade_project(project_path: impl AsRef<Path>) -> io::Result<Option<Proj
             "Project file has no parent directory.",
         )
     })?)?;
-    let mut json = read_project_json(&project_path)?;
+    let contents = fs::read_to_string(&project_path)?;
+    let mut json: Value = serde_json::from_str(&contents)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let version = {
         let project = project_data_mut(&mut json)?;
         check_project_version(project)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
     };
     if version.is_latest() {
-        return Ok(None);
+        return Ok((project_path, contents, None));
     }
 
     let project = project_data_mut(&mut json)?;
@@ -671,7 +682,8 @@ pub fn upgrade_project(project_path: impl AsRef<Path>) -> io::Result<Option<Proj
         upgrade_v1_2_to_v1_3(project);
     }
     write_project_json(&project_path, &mut json)?;
-    Ok(Some(version))
+    let upgraded_text = fs::read_to_string(&project_path)?;
+    Ok((project_path, upgraded_text, Some(version)))
 }
 
 fn upgrade_v1_1_to_v1_2(project: &mut Map<String, Value>, project_root: &Path) -> io::Result<()> {

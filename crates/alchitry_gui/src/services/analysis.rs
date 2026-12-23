@@ -10,7 +10,9 @@ use std::{
 };
 
 use alchitry_diagnostics::{Diagnostic, FileId};
-use alchitry_project::{FileRole, Workspace, WorkspaceCompletion, WorkspaceHover};
+use alchitry_project::{
+    FileRole, Language, PythonChecker, Workspace, WorkspaceCompletion, WorkspaceHover,
+};
 use text_size::{TextRange, TextSize};
 
 pub(crate) struct AnalysisController {
@@ -41,6 +43,10 @@ pub(crate) struct DefinitionTarget {
 enum AnalysisRequest {
     Refresh {
         sequence: u64,
+    },
+    InitialRefresh {
+        sequence: u64,
+        python_checker: Option<Box<dyn PythonChecker>>,
     },
     Update {
         file: FileId,
@@ -135,6 +141,21 @@ impl AnalysisController {
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         self.sender
             .send(AnalysisRequest::Refresh { sequence })
+            .map_err(|error| error.to_string())?;
+        Ok(sequence)
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn refresh_initial(
+        &self,
+        python_checker: Option<Box<dyn PythonChecker>>,
+    ) -> Result<u64, String> {
+        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sender
+            .send(AnalysisRequest::InitialRefresh {
+                sequence,
+                python_checker,
+            })
             .map_err(|error| error.to_string())?;
         Ok(sequence)
     }
@@ -247,6 +268,39 @@ fn run_worker(
                     diagnostics: latest_diagnostics,
                     error: None,
                 });
+            }
+            AnalysisRequest::InitialRefresh {
+                sequence: request_sequence,
+                python_checker,
+            } => {
+                let latest_diagnostics = workspace.diagnostics();
+                if let Ok(mut current) = diagnostics.lock() {
+                    *current = latest_diagnostics.clone();
+                }
+                let _ = events.send_blocking(AnalysisEvent {
+                    generation,
+                    sequence: request_sequence,
+                    diagnostics: latest_diagnostics,
+                    error: None,
+                });
+                if let Some(checker) = python_checker {
+                    workspace.set_python_checker_boxed(checker);
+                    if workspace
+                        .files()
+                        .any(|file| file.language == Language::Python)
+                    {
+                        let latest_diagnostics = workspace.diagnostics();
+                        if let Ok(mut current) = diagnostics.lock() {
+                            *current = latest_diagnostics.clone();
+                        }
+                        let _ = events.send_blocking(AnalysisEvent {
+                            generation,
+                            sequence: request_sequence,
+                            diagnostics: latest_diagnostics,
+                            error: None,
+                        });
+                    }
+                }
             }
             AnalysisRequest::Update {
                 file,
@@ -453,5 +507,56 @@ mod tests {
                 .unwrap()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn worker_initial_refresh_emits_fast_diagnostics_then_python_diagnostics() {
+        use alchitry_diagnostics::{Diagnostic, Origin, Severity};
+        use alchitry_project::{PythonChecker, PythonSource};
+        use text_size::TextRange;
+
+        struct StubPythonChecker;
+        impl PythonChecker for StubPythonChecker {
+            fn check(&mut self, files: &[PythonSource]) -> Vec<Diagnostic> {
+                files
+                    .iter()
+                    .map(|file| Diagnostic {
+                        severity: Severity::Warning,
+                        code: "PYSTUB",
+                        message: "stub python warning".to_owned(),
+                        file: file.id,
+                        range: TextRange::empty(TextSize::from(0)),
+                        labels: Vec::new(),
+                        notes: Vec::new(),
+                        origin: Origin::Project,
+                    })
+                    .collect()
+            }
+        }
+
+        let mut workspace = Workspace::new_empty();
+        let lucid = workspace
+            .upsert_file("top.luc", "module top () { always {} }\n", FileRole::Source)
+            .unwrap();
+        let py = workspace
+            .upsert_file(
+                "tests/test_top.py",
+                "def helper():\n    pass\n",
+                FileRole::Test,
+            )
+            .unwrap();
+        let mut controller = AnalysisController::new(workspace, [lucid, py], Vec::new());
+        let events = controller.take_events().unwrap();
+
+        let sequence = controller
+            .refresh_initial(Some(Box::new(StubPythonChecker)))
+            .unwrap();
+        let first = events.recv_blocking().unwrap();
+        assert_eq!(first.sequence, sequence);
+        assert!(first.diagnostics.iter().all(|diag| diag.code != "PYSTUB"));
+
+        let second = events.recv_blocking().unwrap();
+        assert_eq!(second.sequence, sequence);
+        assert!(second.diagnostics.iter().any(|diag| diag.code == "PYSTUB"));
     }
 }

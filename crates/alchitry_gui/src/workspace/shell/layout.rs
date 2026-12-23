@@ -137,8 +137,18 @@ impl WorkspaceShell {
         if let Some(height) = self.vertical_resizable.read(cx).sizes().get(1) {
             layout.output_panel_height = Some(f32::from(*height));
         }
-        self.settings_store.set_workspace_layout(layout);
-        self.save_editor_layout(cx);
+        let editor_layout = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+            .map(|project_path| {
+                let captured = self.capture_editor_layout(cx);
+                (project_path, captured)
+            });
+        self.settings_store
+            .set_workspace_and_editor_layout(layout, editor_layout);
     }
 
     fn restore_saved_pane(

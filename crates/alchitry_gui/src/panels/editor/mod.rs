@@ -547,6 +547,31 @@ impl EditorTabPanel {
             return;
         }
         self.last_bracket_state = Some((cursor, revision, is_dark));
+        let touches_bracket = {
+            let state = self.editor.read(cx);
+            let rope = state.text();
+            let len = rope.len();
+            let win_start = cursor.saturating_sub(1).min(len);
+            let win_end = (cursor + 2).min(len);
+            let mut slice_start = win_start;
+            while slice_start > 0 && !rope.is_char_boundary(slice_start) {
+                slice_start -= 1;
+            }
+            let mut slice_end = win_end;
+            while slice_end < len && !rope.is_char_boundary(slice_end) {
+                slice_end += 1;
+            }
+            let window_text = rope.slice(slice_start..slice_end).to_string();
+            language::cursor_touches_bracket(
+                self.language_id,
+                &window_text,
+                cursor.saturating_sub(slice_start),
+            )
+        };
+        if !touches_bracket {
+            self.bracket_decorations.clear(cx);
+            return;
+        }
         let text = self.editor.read(cx).value().to_string();
         let Some((left, right)) = matching_bracket_pair(self.language_id, &text, cursor) else {
             self.bracket_decorations.clear(cx);

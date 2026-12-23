@@ -694,6 +694,7 @@ mod tests {
             info,
             component_library: ComponentLibrary::default(),
             diagnostic_count: 8,
+            diagnostics_pending: false,
         };
 
         let problems = collect_summary_problems(&session, &documents);

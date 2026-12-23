@@ -26,6 +26,10 @@ impl Scope {
         self.locals.insert(path, value);
     }
 
+    pub fn remove_local(&mut self, path: &[String]) -> Option<ExprInfo> {
+        self.locals.remove(path)
+    }
+
     pub fn add_param(&mut self, name: impl Into<String>, value: ExprInfo) {
         self.params.insert(name.into(), value);
     }

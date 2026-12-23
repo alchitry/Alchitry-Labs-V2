@@ -36,6 +36,8 @@ pub struct ProjectSession {
     pub info: ProjectInfo,
     pub component_library: ComponentLibrary,
     pub diagnostic_count: usize,
+    #[cfg_attr(test, allow(dead_code))]
+    pub diagnostics_pending: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -55,13 +57,39 @@ impl ProjectSession {
         path: impl AsRef<Path>,
         component_library: &ComponentLibrary,
     ) -> Result<Self, String> {
-        alchitry_project::upgrade_project(path.as_ref()).map_err(|error| error.to_string())?;
-        let (mut workspace, info) =
-            load_saved_workspace_without_python_checker(path, component_library)?;
-        let diagnostics: Vec<Diagnostic> = workspace.diagnostics();
+        Self::open_with_library_mode(path, component_library, true)
+    }
+
+    /// Opens a project without running full workspace diagnostics synchronously.
+    /// The background [`AnalysisController`] worker runs the initial diagnostic
+    /// pass immediately and delivers results asynchronously via [`AnalysisEvent`].
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn open_with_library_deferred(
+        path: impl AsRef<Path>,
+        component_library: &ComponentLibrary,
+    ) -> Result<Self, String> {
+        Self::open_with_library_mode(path, component_library, false)
+    }
+
+    fn open_with_library_mode(
+        path: impl AsRef<Path>,
+        component_library: &ComponentLibrary,
+        compute_initial_diagnostics: bool,
+    ) -> Result<Self, String> {
+        let (canonical_path, text, _) = alchitry_project::upgrade_project_and_read(path.as_ref())
+            .map_err(|error| error.to_string())?;
+        let mut workspace = Workspace::new_empty();
+        let info = workspace.load_project(canonical_path, text, component_library);
+        let diagnostics: Vec<Diagnostic> = if compute_initial_diagnostics {
+            workspace.diagnostics()
+        } else {
+            Vec::new()
+        };
         let diagnostic_count = diagnostics.len();
         let documents = DocumentStore::from_project(&workspace, &info);
-        workspace.set_python_checker(TyChecker::new());
+        if compute_initial_diagnostics {
+            workspace.set_python_checker(TyChecker::new());
+        }
         let analysis = AnalysisController::new(
             workspace,
             info.files.iter().map(|file| file.id),
@@ -73,6 +101,7 @@ impl ProjectSession {
             info,
             component_library: component_library.clone(),
             diagnostic_count,
+            diagnostics_pending: !compute_initial_diagnostics,
         })
     }
 
@@ -195,7 +224,7 @@ fn load_saved_workspace_without_python_checker(
     let path =
         alchitry_toolchain::canonicalize_path(path.as_ref()).map_err(|error| error.to_string())?;
     let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    let mut workspace = Workspace::new();
+    let mut workspace = Workspace::new_empty();
     let info = workspace.load_project(path, text, component_library);
     Ok((workspace, info))
 }

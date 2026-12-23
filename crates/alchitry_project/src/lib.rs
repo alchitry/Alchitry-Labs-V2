@@ -20,7 +20,7 @@ pub use project_ops::{
     CONSTRAINT_DIR, CORES_DIR, IpCoreScan, NewFileKind, SOURCE_DIR, TEST_DIR,
     add_project_components, create_project_file, delete_project_file, delete_project_ip_core,
     register_project_file, rename_project_file, save_project_as, set_project_bitstream_xdc,
-    set_project_board, sync_project_ip_cores, upgrade_project,
+    set_project_board, sync_project_ip_cores, upgrade_project, upgrade_project_and_read,
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use symbols::{SymbolKey, SymbolOccurrence};
@@ -29,4 +29,7 @@ pub use testbench::{
     python_testbench_template, system_verilog_testbench_template,
 };
 pub use version::{ProjectVersion, ProjectVersionError, check_project_version};
-pub use workspace::{BuildInputs, FileRole, Language, SimInterface, Workspace, WorkspaceFile};
+pub use workspace::{
+    BuildInputs, FileRole, Language, SimInterface, Workspace, WorkspaceFile,
+    warm_primitive_sv_cache,
+};
