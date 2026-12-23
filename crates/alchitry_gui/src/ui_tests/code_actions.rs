@@ -1,10 +1,10 @@
 use std::fs;
 
 use gpui_kit::{
-    Action, AppContext, Entity, Focusable, TestAppContext, WindowHandle,
+    Action, AppContext, Entity, Focusable, MouseButton, TestAppContext, WindowHandle,
     base::Root,
     component::input::EditorState,
-    test::{TestEventExt, TestWindowExt},
+    test::{TestEventExt, TestQueryExt, TestWindowExt},
 };
 
 use crate::{
@@ -404,4 +404,74 @@ fn lightbulb_opens_fsm_case_code_actions_and_inserts_missing_branches(cx: &mut T
             "generated case branches must parse cleanly:\n{text}"
         );
     });
+}
+
+#[gpui_kit::test]
+fn right_click_menu_has_single_code_actions_entry_and_opens_popover(cx: &mut TestAppContext) {
+    let (_directory, window_handle, _shell, panel, editor, _events) =
+        open_top_fixture(cx, MISSING_CLK_SOURCE);
+
+    let counter_point = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let offset = MISSING_CLK_SOURCE.find("counter[8]").unwrap() + 2;
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(offset..offset, cx);
+            });
+            let focus = editor.focus_handle(cx);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            editor
+                .read(cx)
+                .range_to_bounds(&(offset..offset + 1))
+                .unwrap()
+                .center()
+        })
+        .unwrap();
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.pointer_move(counter_point, None, cx);
+            window.pointer_down(counter_point, MouseButton::Right, cx);
+            window.pointer_up(counter_point, MouseButton::Right, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Quick Fix / Code Actions…")
+                    .is_none(),
+                "expected redundant Quick Fix / Code Actions… entry to be absent"
+            );
+            let show_code_actions = window.find_by_label("Show Code Actions");
+            window.click(show_code_actions.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let _ = counter_point;
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.dispatch_action(gpui_kit::base::input::ToggleCodeActions.boxed_clone(), cx);
+        })
+        .unwrap();
+    }
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel.read(cx).code_actions_menu().is_some()
+    });
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let menu = panel
+            .read(cx)
+            .code_actions_menu()
+            .expect("expected code actions popover to open from right-click menu");
+        assert_eq!(menu.actions[0].title, "Connect missing .clk(clk)");
+        let _ = window.find("code-actions-popover");
+    })
+    .unwrap();
 }

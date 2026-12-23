@@ -900,8 +900,7 @@ impl Render for EditorTabPanel {
                     let menu = if read_only {
                         menu
                     } else {
-                        menu.menu("Quick Fix / Code Actions…", Box::new(ShowCodeActions))
-                            .menu("Format Code", Box::new(FormatDocument))
+                        menu.menu("Format Code", Box::new(FormatDocument))
                     };
                     let menu = if let Some(module) = module {
                         menu.menu(
