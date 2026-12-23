@@ -1001,3 +1001,65 @@ fn interactive_simulator_clock_rate_input_dispatches_set_rate_and_validates(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn testbench_and_simulation_toolbars_share_padding_and_height(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let created_py = create_project_file(
+        &project_path,
+        "testbench/test_demo.py",
+        NewFileKind::PythonTest,
+        "import cocotb\n\n@cocotb.test()\nasync def first_case(dut):\n    pass\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        let tb_id = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|doc| doc.path == created_py)
+            .map(|doc| doc.id)
+            .expect("testbench document loaded");
+        shell.update(cx, |shell, cx| {
+            shell.open_file(tb_id, window, cx);
+        });
+        window.render_frame(cx);
+
+        let tb_bar = window.find("editor-testbench-bar").bounds();
+        let tb_btn = window.find("editor-run-testbench-file").bounds();
+
+        shell.update(cx, |shell, cx| {
+            shell.open_simulation_panel(window, cx);
+        });
+        window.render_frame(cx);
+
+        let sim_bar = window.find("simulation-header").bounds();
+        let sim_btn = window.find("sim-panel-run-all").bounds();
+
+        let tb_pad_top = tb_btn.top() - tb_bar.top();
+        let sim_pad_top = sim_btn.top() - sim_bar.top();
+        let tb_pad_left = tb_btn.left() - tb_bar.left();
+        let sim_pad_left = sim_btn.left() - sim_bar.left();
+
+        assert!(
+            (tb_bar.size.height - sim_bar.size.height).abs() <= gpui_kit::px(1.0),
+            "expected matching toolbar height: testbench={tb_bar:?}, simulation={sim_bar:?}"
+        );
+        assert!(
+            (tb_pad_top - sim_pad_top).abs() <= gpui_kit::px(1.0),
+            "expected matching top padding: testbench={tb_pad_top:?}, simulation={sim_pad_top:?}"
+        );
+        assert!(
+            (tb_pad_left - sim_pad_left).abs() <= gpui_kit::px(1.0),
+            "expected matching left padding: testbench={tb_pad_left:?}, simulation={sim_pad_left:?}"
+        );
+    })
+    .unwrap();
+}

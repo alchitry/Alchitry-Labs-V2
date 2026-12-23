@@ -39,7 +39,7 @@ use gpui_kit::{
 use crate::{
     services::jobs::SimulationJobConfig,
     ui::{
-        SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
+        PanelToolbar, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
         fading_tab_close_button, sash_handle_appearance, tab_close_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -636,19 +636,9 @@ impl SimulationPanel {
                 .into_any_element()
         };
 
-        div()
-            .id("simulation-header")
-            .test_support()
-            .flex()
-            .flex_wrap()
-            .items_center()
+        PanelToolbar::new("simulation-header")
             .justify_between()
             .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
             .child(
                 div()
                     .flex()

@@ -28,7 +28,7 @@ use gpui_kit::{
 
 use crate::{
     services::project::load_saved_workspace_with_library,
-    ui::{fading_tab_close_button, svg_image::ScalableSvgLayer, tab_close_button},
+    ui::{PanelToolbar, fading_tab_close_button, svg_image::ScalableSvgLayer, tab_close_button},
     workspace::WorkspaceShell,
 };
 
@@ -671,19 +671,9 @@ impl BoardSimulationPanel {
             None
         };
 
-        div()
-            .id("board-sim-controller-bar")
-            .test_support()
-            .flex()
-            .flex_wrap()
-            .items_center()
+        PanelToolbar::new("board-sim-controller-bar")
             .justify_between()
             .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
             .child(
                 div()
                     .flex()

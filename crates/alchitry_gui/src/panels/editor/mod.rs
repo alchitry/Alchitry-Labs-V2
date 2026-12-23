@@ -52,7 +52,7 @@ use crate::{
         settings::ScrollbarStyle,
     },
     ui::{
-        EditorChrome, EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll,
+        EditorChrome, EditorSearchBar, Minimap, MinimapState, PanelToolbar, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
         horizontal_only_scrollbar_renderer, tab_close_button,
     },
@@ -1344,20 +1344,7 @@ impl EditorTabPanel {
 
         let shell_for_results = self.shell.clone();
         Some(
-            div()
-                .id("editor-testbench-bar")
-                .test_support()
-                .flex_none()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .px_2p5()
-                .py_1()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.title_bar)
-                .font_family(theme.font_family.clone())
+            PanelToolbar::new("editor-testbench-bar")
                 .child(
                     Button::new("editor-run-testbench-file")
                         .primary()

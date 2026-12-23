@@ -13,6 +13,7 @@ pub(crate) mod editor;
 pub(crate) mod expand_shrink;
 pub(crate) mod frame_rate;
 pub(crate) mod multi_slider;
+pub(crate) mod panel_toolbar;
 pub(crate) mod smooth_scroll;
 pub mod svg_image;
 pub(crate) mod tree_view;
@@ -45,6 +46,7 @@ pub(crate) use editor::{
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
 pub(crate) use multi_slider::{MultiSliderOption, multi_slider};
+pub(crate) use panel_toolbar::PanelToolbar;
 pub(crate) use smooth_scroll::{
     SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
     smooth_vertical_scroll_region,
