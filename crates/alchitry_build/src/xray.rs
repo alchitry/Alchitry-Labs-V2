@@ -11,7 +11,9 @@ use alchitry_toolchain::{
     Platform, Profile, Tool, Toolchain, process, require, supported_profiles,
 };
 
-use crate::{BuildError, PreparedBuild, board_bin_path, freshness::build_meta_path};
+use crate::{
+    BuildError, PreparedBuild, board_bin_path, board_bitstream_path, freshness::build_meta_path,
+};
 
 const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
 
@@ -67,7 +69,9 @@ pub(crate) fn build(
     let xdc = prepared.directory.join("alchitry_nextpnr.xdc");
     let fasm = prepared.directory.join("alchitry.fasm");
     let frames = prepared.directory.join("alchitry.frames");
-    let bitstream = prepared.directory.join("alchitry.bit");
+    let legacy_bit = prepared.directory.join("alchitry.bit");
+    let legacy_bin = prepared.directory.join("alchitry.bin");
+    let board_bitstream = board_bitstream_path(&prepared.directory, prepared.board);
     let board_bin = board_bin_path(&prepared.directory, prepared.board);
     let build_meta = build_meta_path(&prepared.directory, prepared.board);
     for path in [
@@ -77,7 +81,9 @@ pub(crate) fn build(
         &xdc,
         &fasm,
         &frames,
-        &bitstream,
+        &legacy_bit,
+        &legacy_bin,
+        &board_bitstream,
         &board_bin,
         &build_meta,
     ] {
@@ -165,7 +171,7 @@ pub(crate) fn build(
         .args(["--part_name", prepared.board.fpga_part(), "--frm_file"])
         .arg(&frames)
         .args(["--output_file"])
-        .arg(&bitstream)
+        .arg(&board_bitstream)
         .current_dir(&prepared.directory);
     let status = run_tool(
         &mut frames2bit,
@@ -175,15 +181,6 @@ pub(crate) fn build(
         output,
     )?;
     ensure_success(status, "xc7frames2bit")?;
-
-    let bit_data = fs::read(&bitstream)?;
-    fs::write(
-        &board_bin,
-        extract_bit_payload(&bit_data).map_err(|message| BuildError::MissingTool {
-            tool: "xc7frames2bit output".to_owned(),
-            detail: format!("Could not extract the raw FPGA bitstream: {message}"),
-        })?,
-    )?;
     Ok(status)
 }
 
@@ -480,59 +477,6 @@ fn nextpnr_args(
     ]
 }
 
-fn extract_bit_payload(bitstream: &[u8]) -> Result<&[u8], &'static str> {
-    let prefix_size = bitstream
-        .get(..2)
-        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]) as usize)
-        .ok_or("truncated Xilinx bitstream header")?;
-    let mut offset = 2usize
-        .checked_add(prefix_size)
-        .ok_or("invalid Xilinx bitstream header length")?;
-    if offset > bitstream.len() {
-        return Err("truncated Xilinx bitstream preamble");
-    }
-    loop {
-        let tag =
-            if offset == 2 + prefix_size && bitstream.get(offset..offset + 3) == Some(b"\0\x01a") {
-                offset += 3;
-                b'a'
-            } else {
-                let tag = *bitstream
-                    .get(offset)
-                    .ok_or("missing Xilinx bitstream payload tag")?;
-                offset += 1;
-                tag
-            };
-        if tag == b'e' {
-            let length_bytes = bitstream
-                .get(offset..offset + 4)
-                .ok_or("truncated Xilinx bitstream payload length")?;
-            let length = u32::from_be_bytes(length_bytes.try_into().unwrap()) as usize;
-            offset += 4;
-            let end = offset
-                .checked_add(length)
-                .ok_or("invalid Xilinx bitstream payload length")?;
-            return bitstream
-                .get(offset..end)
-                .ok_or("truncated Xilinx bitstream payload");
-        }
-        if !matches!(tag, b'a'..=b'd') {
-            return Err("invalid Xilinx bitstream header field");
-        }
-        let length_bytes = bitstream
-            .get(offset..offset + 2)
-            .ok_or("truncated Xilinx bitstream header field")?;
-        let length = u16::from_be_bytes(length_bytes.try_into().unwrap()) as usize;
-        offset += 2;
-        offset = offset
-            .checked_add(length)
-            .ok_or("invalid Xilinx bitstream header field length")?;
-        if offset > bitstream.len() {
-            return Err("truncated Xilinx bitstream header field value");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -544,8 +488,8 @@ mod tests {
     use alchitry_boards::Board;
 
     use super::{
-        chipdb_path, extract_bit_payload, merged_xdc, nextpnr_args, remove_stale_vivado_reports,
-        sanitize_xdc, source_files, unbrace_single_tokens, yosys_script,
+        chipdb_path, merged_xdc, nextpnr_args, remove_stale_vivado_reports, sanitize_xdc,
+        source_files, unbrace_single_tokens, yosys_script,
     };
 
     struct TempDir(PathBuf);
@@ -641,32 +585,6 @@ mod tests {
                 .unwrap(),
             "chipdb-xc7a200t.bin"
         );
-    }
-
-    #[test]
-    fn extract_bit_payload_parses_multi_tlv_and_rejects_malformed_inputs() {
-        let mut bitstream = vec![0, 9, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f];
-        bitstream.extend_from_slice(b"\0\x01a\0\x03top");
-        bitstream.extend_from_slice(b"b\0\x04part");
-        bitstream.extend_from_slice(b"c\0\x04date");
-        bitstream.extend_from_slice(b"d\0\x04time");
-        bitstream.extend_from_slice(b"e\0\0\0\x03\x11\x22\x33");
-        assert_eq!(extract_bit_payload(&bitstream).unwrap(), [0x11, 0x22, 0x33]);
-
-        // Truncated payload.
-        assert!(extract_bit_payload(&bitstream[..bitstream.len() - 1]).is_err());
-        // Fewer than 2 bytes.
-        assert!(extract_bit_payload(&[]).is_err());
-        assert!(extract_bit_payload(&[0]).is_err());
-        // Truncated preamble.
-        assert!(extract_bit_payload(&[0, 10, 1, 2]).is_err());
-        // Bad tag.
-        assert!(extract_bit_payload(&[0, 0, b'z', 0, 1, 0]).is_err());
-        // Truncated TLV field length / value.
-        assert!(extract_bit_payload(&[0, 0, b'a', 0]).is_err());
-        assert!(extract_bit_payload(&[0, 0, b'a', 0, 5, 1, 2]).is_err());
-        // Truncated payload length.
-        assert!(extract_bit_payload(&[0, 0, b'e', 0, 0]).is_err());
     }
 
     #[test]

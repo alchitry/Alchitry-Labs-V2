@@ -1,4 +1,5 @@
 pub mod alchitry_ft;
+pub mod bitstream;
 pub mod board;
 pub mod error;
 pub mod log;
@@ -7,6 +8,10 @@ pub mod usb;
 
 pub use alchitry_boards::{BOARDS, Board, FpgaFamily};
 pub use alchitry_ft::{AlchitryFt, FtType};
+pub use bitstream::{
+    ParsedBitFile, PreparedBitstream, XilinxBitHeader, bit_part_matches_board, is_bit_path,
+    is_xilinx_bit, normalize_xilinx_part, parse_xilinx_bit, prepare_bitstream,
+};
 pub use board::{ALL_BOARDS, BoardHardwareExt, UsbDescriptor};
 pub use error::{D2xxStatus, D3xxStatus, InterfaceError, Result};
 pub use log::{

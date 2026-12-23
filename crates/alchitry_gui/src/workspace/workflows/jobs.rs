@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_build::{
-    Artix7Backend, BitstreamStatus, BuildConfig, Ice40Backend, bitstream_status, board_bin_path,
+    Artix7Backend, BitstreamStatus, BuildConfig, Ice40Backend, bitstream_status,
+    board_bitstream_path,
 };
 use alchitry_sim::Simulator;
 
@@ -318,7 +319,7 @@ impl WorkspaceShell {
                             }
                             StaleBuildBehavior::Skip => {}
                             StaleBuildBehavior::Ask => {
-                                let bin_name = board_bin_path(&build_dir, board)
+                                let bitstream_name = board_bitstream_path(&build_dir, board)
                                     .file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| "bitstream".to_owned());
@@ -326,7 +327,7 @@ impl WorkspaceShell {
                                 shell.open_stale_build_dialog(
                                     "Built file is stale",
                                     StaleBuildPrompt::new(format!(
-                                        "The built file ({bin_name}) is older than the project files. Would you like to rebuild the project before loading, or load the stale file?"
+                                        "The built file ({bitstream_name}) is older than the project files. Would you like to rebuild the project before loading, or load the stale file?"
                                     )),
                                     window,
                                     cx,

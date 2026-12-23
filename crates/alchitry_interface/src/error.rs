@@ -248,6 +248,9 @@ pub enum InterfaceError {
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
 
+    #[error("Invalid bitstream: {0}")]
+    InvalidBitstream(String),
+
     #[error("Invalid Base64 EEPROM image: {0}")]
     Base64(#[from] base64::DecodeError),
 }

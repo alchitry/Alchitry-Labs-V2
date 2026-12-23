@@ -7,7 +7,7 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_build::{TimingSummary, board_bin_path};
+use alchitry_build::{TimingSummary, board_bitstream_path};
 use alchitry_project::set_project_board;
 use gpui_kit::{
     AppContext, Entity, TestAppContext, WindowHandle,
@@ -354,10 +354,10 @@ fn set_mtime(path: &Path, secs: u64) {
 
 fn write_test_bin(project_path: &Path, board: Board, mtime_secs: u64) {
     let build_dir = project_path.parent().unwrap().join("build");
-    let bin = board_bin_path(build_dir, board);
-    fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    fs::write(&bin, b"dummy bitstream").unwrap();
-    set_mtime(&bin, mtime_secs);
+    let bitstream = board_bitstream_path(build_dir, board);
+    fs::create_dir_all(bitstream.parent().unwrap()).unwrap();
+    fs::write(&bitstream, b"dummy bitstream").unwrap();
+    set_mtime(&bitstream, mtime_secs);
 }
 
 fn settle_fit_dialog(cx: &mut TestAppContext, dialog: gpui_kit::AnyWindowHandle) {

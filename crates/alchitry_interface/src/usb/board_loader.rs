@@ -2,6 +2,7 @@ use std::path::Path;
 
 use alchitry_boards::Board;
 
+use crate::bitstream::{PreparedBitstream, prepare_bitstream};
 use crate::board::BoardHardwareExt;
 use crate::error::Result;
 use crate::log::Log;
@@ -26,6 +27,12 @@ pub fn create_loader(board: Board, ftdi: Box<dyn Ftdi>) -> Result<Box<dyn BoardL
         Ok(Box::new(XilinxJtag::init(ftdi, board)?))
     } else {
         Ok(Box::new(LatticeSpi::init(ftdi)?))
+    }
+}
+
+fn log_prepared_header(prepared: &PreparedBitstream<'_>) {
+    if let Some(summary) = prepared.header.as_ref().and_then(|h| h.summary()) {
+        Log::println(format!("Parsed .bit header ({summary})"));
     }
 }
 
@@ -60,8 +67,11 @@ pub fn erase_with_backend(board: Board, board_idx: usize, backend: UsbBackend) -
 }
 
 pub fn load_file(board: Board, board_idx: usize, bin_file: &Path, flash: bool) -> Result<bool> {
+    let data = std::fs::read(bin_file)?;
+    let prepared = prepare_bitstream(board, &data, Some(bin_file))?;
     with_loader(board, board_idx, None, |loader| {
-        loader.write_bin_file(bin_file, flash)
+        log_prepared_header(&prepared);
+        loader.write_bin(prepared.payload, flash)
     })
 }
 
@@ -72,14 +82,19 @@ pub fn load_file_with_backend(
     flash: bool,
     backend: UsbBackend,
 ) -> Result<bool> {
+    let data = std::fs::read(bin_file)?;
+    let prepared = prepare_bitstream(board, &data, Some(bin_file))?;
     with_loader(board, board_idx, Some(backend), |loader| {
-        loader.write_bin_file(bin_file, flash)
+        log_prepared_header(&prepared);
+        loader.write_bin(prepared.payload, flash)
     })
 }
 
 pub fn load_bytes(board: Board, board_idx: usize, bin_data: &[u8], flash: bool) -> Result<bool> {
+    let prepared = prepare_bitstream(board, bin_data, None)?;
     with_loader(board, board_idx, None, |loader| {
-        loader.write_bin(bin_data, flash)
+        log_prepared_header(&prepared);
+        loader.write_bin(prepared.payload, flash)
     })
 }
 
@@ -90,7 +105,9 @@ pub fn load_bytes_with_backend(
     flash: bool,
     backend: UsbBackend,
 ) -> Result<bool> {
+    let prepared = prepare_bitstream(board, bin_data, None)?;
     with_loader(board, board_idx, Some(backend), |loader| {
-        loader.write_bin(bin_data, flash)
+        log_prepared_header(&prepared);
+        loader.write_bin(prepared.payload, flash)
     })
 }

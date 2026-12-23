@@ -829,3 +829,126 @@ fn lattice_flash_load_emits_structured_stages_and_flash_id() {
     );
     assert!(*progress_calls.lock().unwrap() > 0);
 }
+
+fn make_test_bit_file(part: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![
+        0x00, 0x09, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x00, 0x00, 0x01,
+    ];
+    let design = b"alchitry_top\0";
+    out.push(b'a');
+    out.extend_from_slice(&(design.len() as u16).to_be_bytes());
+    out.extend_from_slice(design);
+
+    let mut part_bytes = part.as_bytes().to_vec();
+    part_bytes.push(0);
+    out.push(b'b');
+    out.extend_from_slice(&(part_bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(&part_bytes);
+
+    out.push(b'e');
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn xilinx_bit_ram_and_flash_load_strip_header_and_use_payload_lengths() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    set_log_listener(Some(Arc::new(StageRecorder {
+        stages: Arc::clone(&stages),
+        flash_ids: Arc::new(Mutex::new(Vec::new())),
+        warnings: Arc::new(Mutex::new(Vec::new())),
+        progress_calls: Arc::new(Mutex::new(0)),
+    })));
+
+    // RAM load via .bit bytes strips header and bit-reverses only the payload.
+    let payload = [0xA5, 0x5A, 0xF0, 0x0F];
+    let bit_bytes = make_test_bit_file("7a35tftg256", &payload);
+    let (mock_ram, state_ram) = mock_xilinx_ftdi(XilinxMockConfig::default());
+    let mut loader = create_loader(Board::Au, Box::new(mock_ram)).unwrap();
+    loader.write_bin(&bit_bytes, false).unwrap();
+
+    {
+        let st = state_ram.lock().unwrap();
+        assert!(
+            st.writes
+                .iter()
+                .any(|w| w == &[0x19, 0x02, 0x00, 0xA5, 0x5A, 0x0F]),
+            "expected bit-reversed raw payload without .bit header"
+        );
+    }
+    assert!(
+        stages
+            .lock()
+            .unwrap()
+            .contains(&LoadStage::LoadingRam { total_bytes: 4 })
+    );
+
+    // Flash load via .bit file on Au V2 35T sizes 4KB sectors from payload, not total file length.
+    stages.lock().unwrap().clear();
+    let flash_payload = vec![0xAAu8; 4096];
+    let flash_bit = make_test_bit_file("xc7a35tftg256-2", &flash_payload);
+    assert!(flash_bit.len() > 4096);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "alchitry-interface-bit-test-{}.bit",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &flash_bit).unwrap();
+
+    let (mock_flash, _) = mock_xilinx_ftdi(XilinxMockConfig::default());
+    let mut v2_loader = XilinxJtag::init(Box::new(mock_flash), Board::AuV2T35).unwrap();
+    v2_loader.write_bin_file(&tmp_path, true).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    set_log_listener(None);
+
+    let recorded = stages.lock().unwrap().clone();
+    assert!(recorded.contains(&LoadStage::ErasingFlash {
+        sectors: Some(1),
+        sector_size_bytes: Some(4096),
+    }));
+    assert!(recorded.contains(&LoadStage::ProgrammingFlash { total_bytes: 4096 }));
+}
+
+#[test]
+fn xilinx_bit_rejects_part_mismatch_and_corrupt_bit_files_and_lattice_rejects_bit() {
+    let _log_guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_log_listener(Some(Arc::new(NoopLogger)));
+
+    let wrong_part_bit = make_test_bit_file("7a100tfgg484", &[0x11, 0x22, 0x33, 0x44]);
+    let (mock_au, _) = mock_xilinx_ftdi(XilinxMockConfig::default());
+    let mut au_loader = XilinxJtag::init(Box::new(mock_au), Board::Au).unwrap();
+    let err = au_loader.write_bin(&wrong_part_bit, false).unwrap_err();
+    assert!(
+        matches!(err, InterfaceError::InvalidBitstream(ref m) if m.contains("7a100tfgg484")),
+        "unexpected error: {err:?}"
+    );
+
+    // Corrupt .bit file fails strictly via write_bin_file and load_file (without needing USB).
+    let bad_bit_path = std::env::temp_dir().join(format!(
+        "alchitry-interface-bad-bit-{}.bit",
+        std::process::id()
+    ));
+    std::fs::write(&bad_bit_path, [0x11, 0x22, 0x33, 0x44]).unwrap();
+    let err = au_loader.write_bin_file(&bad_bit_path, false).unwrap_err();
+    assert!(matches!(err, InterfaceError::InvalidBitstream(_)));
+    let err = alchitry_interface::load_file(Board::Au, 0, &bad_bit_path, false).unwrap_err();
+    assert!(matches!(err, InterfaceError::InvalidBitstream(_)));
+
+    // Mismatched part via load_bytes also fails before touching USB.
+    let err = alchitry_interface::load_bytes(Board::Au, 0, &wrong_part_bit, false).unwrap_err();
+    assert!(matches!(err, InterfaceError::InvalidBitstream(_)));
+
+    // LatticeSpi rejects both .bit extension and .bit header bytes.
+    let (mock_cu, _) = mock_lattice_ftdi([0xEF, 0x40, 0x16], 0x40);
+    let mut spi = LatticeSpi::init(Box::new(mock_cu)).unwrap();
+    let err = spi.write_bin(&wrong_part_bit, true).unwrap_err();
+    assert!(matches!(err, InterfaceError::Unsupported(_)));
+    let err = spi.write_bin_file(&bad_bit_path, true).unwrap_err();
+    assert!(matches!(err, InterfaceError::Unsupported(_)));
+    let err = alchitry_interface::load_file(Board::Cu, 0, &bad_bit_path, true).unwrap_err();
+    assert!(matches!(err, InterfaceError::Unsupported(_)));
+
+    let _ = std::fs::remove_file(&bad_bit_path);
+    set_log_listener(None);
+}

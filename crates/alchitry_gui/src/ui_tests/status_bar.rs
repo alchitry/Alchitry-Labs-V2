@@ -55,7 +55,7 @@ fn send_flash_progress_events(tx: &async_channel::Sender<JobEvent>) {
     tx.send_blocking(JobEvent::Load(LoadEvent::Started {
         board: Some(Board::AuV2T35),
         target: LoadTarget::Flash,
-        file_name: Some("alchitry_au_v2_35t.bin".to_owned()),
+        file_name: Some("alchitry_au_v2_35t.bit".to_owned()),
         total_bytes: Some(1024 * 1024),
     }))
     .unwrap();

@@ -30,7 +30,7 @@ pub use ip::{
     ip_regeneration_script, mig_core_script, open_ip_catalog, regenerate_ip_cores,
     render_initial_ip_script,
 };
-pub use runner::{BuildReports, board_bin_path, read_build_reports};
+pub use runner::{BuildReports, board_bin_path, board_bitstream_path, read_build_reports};
 pub use stage::stage_sources;
 pub use timing::{
     ClockTiming, TimingSummary, parse_icecube_timing, parse_nextpnr_report, parse_vivado_timing,
