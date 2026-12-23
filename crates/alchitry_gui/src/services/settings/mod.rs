@@ -118,6 +118,7 @@ mod tests {
                 ("build.build_project".to_owned(), Some("f7".to_owned())),
                 ("file.open_project".to_owned(), None),
             ]),
+            show_fps: true,
             send_analytics: Some(true),
             send_crash_reports: Some(false),
         };

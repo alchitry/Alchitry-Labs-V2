@@ -134,6 +134,7 @@ pub(crate) struct SettingsWindow {
     _shortcut_search_subscription: Subscription,
     _shortcut_keystroke_interceptor: Subscription,
     stale_build_behavior: StaleBuildBehavior,
+    pub(super) show_fps: bool,
     pub(super) send_analytics: Option<bool>,
     pub(super) send_crash_reports: Option<bool>,
     pub(super) project_bitstream: Option<ProjectBitstreamState>,
@@ -440,6 +441,7 @@ impl SettingsWindow {
             _shortcut_search_subscription: shortcut_search_subscription,
             _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
             stale_build_behavior: settings.stale_build_behavior,
+            show_fps: settings.show_fps,
             send_analytics: settings.send_analytics,
             send_crash_reports: settings.send_crash_reports,
             project_bitstream,
@@ -995,6 +997,7 @@ impl SettingsWindow {
             editor_font_size,
             keymap: self.keymap,
             shortcuts: self.shortcuts.clone(),
+            show_fps: self.show_fps,
             send_analytics: self.send_analytics,
             send_crash_reports: self.send_crash_reports,
             ..self.base_settings.clone()

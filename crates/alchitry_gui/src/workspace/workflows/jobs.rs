@@ -37,11 +37,17 @@ impl WorkspaceShell {
         });
     }
 
-    fn focus_summary_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::workspace) fn focus_summary_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let summary_id = PanelId::from(self.summary_panel.entity_id());
         self.output_dock_area.update(cx, |area, cx| {
             area.select_panel(summary_id, window, cx);
         });
+        let focus_handle = self.summary_panel.read(cx).focus_handle.clone();
+        focus_handle.focus(window, cx);
     }
 
     pub(in crate::workspace) fn start_build(

@@ -572,17 +572,40 @@ impl WorkspaceShell {
         let Some(file) = find_document_by_path(&self.shared, path) else {
             return;
         };
+        self.open_file_at_line_col(file, line_1_based, None, window, cx);
+    }
+
+    pub(crate) fn open_file_at_line_col(
+        &mut self,
+        file: FileId,
+        line_1_based: u32,
+        col_1_based: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(panel) = self.open_file(file, window, cx) {
             let editor = panel.read(cx).editor.clone();
             editor.update(cx, |state, cx| {
                 let text = state.value().to_string();
                 let target_line = line_1_based.saturating_sub(1) as usize;
                 let mut offset = 0usize;
+                let mut target_line_text = "";
                 for (idx, line) in text.split('\n').enumerate() {
                     if idx == target_line {
+                        target_line_text = line;
                         break;
                     }
                     offset += line.len() + 1;
+                }
+                if let Some(col_1_based) = col_1_based {
+                    let target_col = col_1_based.saturating_sub(1) as usize;
+                    let col_bytes: usize = target_line_text
+                        .trim_end_matches('\r')
+                        .chars()
+                        .take(target_col)
+                        .map(char::len_utf8)
+                        .sum();
+                    offset += col_bytes;
                 }
                 let offset = offset.min(state.text().len());
                 state.set_selected_range(offset..offset, cx);

@@ -213,13 +213,10 @@ impl WorkspaceShell {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
         });
-        let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
-        let summary_panel = cx.new(|cx| ProjectSummaryPanel {
-            focus_handle: cx.focus_handle(),
-            shared: shared.clone(),
-            shell: shell_weak,
-            scroll: SmoothScrollHandle::default(),
-        });
+        let output_panel =
+            cx.new(|cx| OutputPanel::new(shared.clone(), shell_weak.clone(), window, cx));
+        let summary_panel =
+            cx.new(|cx| ProjectSummaryPanel::new(shared.clone(), shell_weak, window, cx));
         let tab_hover_handler: TabHoverHandler = Rc::new(|panel, is_hovered, window, cx| {
             let changed = if let Some(tab) = PanelHandle::of(panel)
                 .and_then(|handle| handle.view().downcast::<EditorTabPanel>().ok())
@@ -395,6 +392,9 @@ impl WorkspaceShell {
                     .await;
                 let updated = fps_window.update(cx, |_, window, cx| {
                     weak_shell.update(cx, |shell, cx| {
+                        if !shell.settings_store.settings().show_fps {
+                            return;
+                        }
                         let sample = shell.frame_rate.sample(window, cx);
                         if sample != shell.displayed_fps {
                             shell.displayed_fps = sample;

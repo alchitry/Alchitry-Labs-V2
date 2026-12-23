@@ -14,8 +14,19 @@ use super::support::{
 
 #[gpui_kit::test]
 fn frame_rate_indicator_is_right_aligned_in_the_status_bar(cx: &mut TestAppContext) {
-    let (window_handle, _) = workspace(cx);
+    let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("frame-rate-indicator").is_none(),
+            "FPS indicator should be opt-in and hidden by default"
+        );
+        shell.update(cx, |shell, cx| {
+            let mut settings = shell.settings_store.settings().clone();
+            settings.show_fps = true;
+            shell.settings_store.update(settings).unwrap();
+            cx.notify();
+        });
         window.render_frame(cx);
         let status_bar = window.find("workspace-status-bar").bounds();
         let indicator = window.find("frame-rate-indicator");
@@ -38,6 +49,12 @@ fn status_bar_keeps_long_multiline_status_within_its_bounds(cx: &mut TestAppCont
     let (window_handle, shell) = workspace(cx);
     let baseline_height = cx
         .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                let mut settings = shell.settings_store.settings().clone();
+                settings.show_fps = true;
+                shell.settings_store.update(settings).unwrap();
+                cx.notify();
+            });
             window.render_frame(cx);
             window.find("workspace-status-bar").bounds().size.height
         })

@@ -88,6 +88,7 @@ pub(crate) struct EditorTabPanel {
     pub(crate) diagnostic_text_decorations: TextDecorationCollection,
     bracket_decorations: RangeDecorationCollection,
     last_bracket_state: Option<(usize, u64, bool)>,
+    last_cursor_state: Option<(usize, usize, usize)>,
     pub(crate) symbol_hover: Option<SymbolHover>,
     synced_revision: u64,
     shell: WeakEntity<WorkspaceShell>,
@@ -136,9 +137,16 @@ impl BasePanel for EditorTabPanel {
         false
     }
 
-    fn set_active(&mut self, active: bool, _: &mut Window, _: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
         if active {
+            let changed = *self.shared.active_file.borrow() != Some(self.file);
             *self.shared.active_file.borrow_mut() = Some(self.file);
+            if changed {
+                let shell = self.shell.clone();
+                cx.defer(move |cx| {
+                    let _ = shell.update(cx, |_, cx| cx.notify());
+                });
+            }
         }
     }
 
@@ -310,6 +318,7 @@ impl EditorTabPanel {
         });
         let cursor_observer = cx.observe(&editor, move |this, _, cx| {
             this.update_bracket_highlights(cx);
+            this.notify_cursor_position_if_changed(cx);
         });
         let editor_focus_handle = editor.focus_handle(cx);
         let focus_out_subscription =
@@ -340,6 +349,7 @@ impl EditorTabPanel {
             diagnostic_text_decorations,
             bracket_decorations,
             last_bracket_state: None,
+            last_cursor_state: None,
             symbol_hover: None,
             synced_revision: initial_revision,
             shell,
@@ -354,7 +364,36 @@ impl EditorTabPanel {
         let initial_diagnostics = panel.shared.diagnostics.borrow().clone();
         panel.apply_diagnostics(&initial_diagnostics, cx);
         panel.update_bracket_highlights(cx);
+        panel.last_cursor_state = Some(panel.cursor_status(cx));
         Some(panel)
+    }
+
+    /// Returns `(line_1_based, col_1_based, selected_chars)`.
+    pub(crate) fn cursor_status(&self, cx: &App) -> (usize, usize, usize) {
+        let state = self.editor.read(cx);
+        let pos = state.cursor_position();
+        let selected_chars = if state.selected_range().is_empty() {
+            0
+        } else {
+            state.selected_value().chars().count()
+        };
+        (
+            pos.line as usize + 1,
+            pos.character as usize + 1,
+            selected_chars,
+        )
+    }
+
+    fn notify_cursor_position_if_changed(&mut self, cx: &mut Context<Self>) {
+        let status = self.cursor_status(cx);
+        if self.last_cursor_state == Some(status) {
+            return;
+        }
+        self.last_cursor_state = Some(status);
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |_, cx| cx.notify());
+        });
     }
 
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {

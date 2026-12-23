@@ -320,6 +320,9 @@ fn board_pill_position_stays_stable_across_fps_digit_widths(cx: &mut TestAppCont
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
+            let mut settings = shell.settings_store.settings().clone();
+            settings.show_fps = true;
+            shell.settings_store.update(settings).unwrap();
             open_project_for_ui_test(shell, project_path, window, cx);
         });
         window.render_frame(cx);
@@ -520,6 +523,158 @@ fn backend_pill_switches_artix7_and_ice40_backends_independently_and_persists(
                 .settings()
                 .cu_open_source_build
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn status_bar_shows_live_cursor_position_and_active_language_pill(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("status-bar-cursor-position").is_none());
+        assert!(window.try_find("status-bar-language-pill").is_none());
+
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find("status-bar-cursor-position").label(),
+            Some("Cursor position: Ln 1, Col 1")
+        );
+        assert_eq!(
+            window.find("status-bar-language-pill").label(),
+            Some("Language: Lucid")
+        );
+
+        // Moving the cursor in the active editor updates Ln/Col cleanly.
+        let editor = shell.read(cx).editor_panels[0]
+            .panel
+            .read(cx)
+            .editor
+            .clone();
+        let text = editor.read(cx).value().to_string();
+        let line2_start = text.find('\n').expect("multiline top file") + 1;
+        let target_offset = (line2_start + 4).min(text.len());
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(target_offset..target_offset, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status-bar-cursor-position").label(),
+            Some("Cursor position: Ln 2, Col 5")
+        );
+
+        // Switching to a constraint (.acf) file updates the language pill to ACF.
+        let acf_id = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|doc| doc.language == alchitry_project::Language::Acf)
+            .map(|doc| doc.id)
+            .expect("base project should include an ACF constraint file");
+        shell.update(cx, |shell, cx| {
+            shell.open_file(acf_id, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("status-bar-language-pill").label(),
+            Some("Language: ACF")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn status_bar_diagnostics_pill_displays_counts_and_focuses_project_summary(
+    cx: &mut TestAppContext,
+) {
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        "module alchitry_top (input clk, output led[8]) {\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        led = 8b0\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        // Switch bottom dock to Build Log so clicking diagnostics pill must focus Project Summary.
+        let output_id =
+            gpui_kit::component::dock::PanelId::from(shell.read(cx).output_panel.entity_id());
+        let output_dock = shell.read(cx).output_dock_area.clone();
+        output_dock.update(cx, |area, cx| {
+            area.select_panel(output_id, window, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(window.try_find("project-summary").is_none());
+        let pill = window.find("status-bar-diagnostics-pill");
+        assert!(pill.visible());
+        let label = pill.label().unwrap();
+        assert!(
+            label.contains("error") && label.contains("warning") && !label.contains("0 errors"),
+            "unexpected diagnostics pill label: {label}"
+        );
+
+        window.click("status-bar-diagnostics-pill", cx);
+        window.render_frame(cx);
+        assert!(window.find("project-summary").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn status_bar_fps_indicator_is_opt_in_via_settings(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt;
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("frame-rate-indicator").is_none(),
+            "FPS indicator must be hidden by default"
+        );
+        window.click("application-menu", cx);
+        let item = window.find_by_label("Settings…");
+        window.click(item.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let settings_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("settings dialog should open");
+    cx.update_window(settings_window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-theme", cx);
+        window.render_frame(cx);
+        window.click("settings-show-fps", cx);
+        window.click("save-settings", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).settings_store.settings().show_fps);
+        let fps = window.find("frame-rate-indicator");
+        assert!(fps.visible());
+        assert!(fps.label().unwrap().ends_with(" fps"));
     })
     .unwrap();
 }

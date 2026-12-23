@@ -55,6 +55,8 @@ pub(crate) struct ToolSettings {
     #[serde(default)]
     pub shortcuts: BTreeMap<String, Option<String>>,
     #[serde(default)]
+    pub show_fps: bool,
+    #[serde(default)]
     pub send_analytics: Option<bool>,
     #[serde(default)]
     pub send_crash_reports: Option<bool>,
@@ -83,6 +85,7 @@ impl Default for ToolSettings {
             editor_layouts: BTreeMap::new(),
             keymap: KeymapPreset::default(),
             shortcuts: BTreeMap::new(),
+            show_fps: false,
             send_analytics: None,
             send_crash_reports: None,
         }

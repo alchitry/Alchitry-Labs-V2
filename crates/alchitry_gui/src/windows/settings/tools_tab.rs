@@ -620,6 +620,42 @@ impl SettingsWindow {
                                         }
                                     })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_base().font_semibold().child("Status Bar"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        Checkbox::new("settings-show-fps")
+                                            .label("Show frame rate (FPS) indicator")
+                                            .checked(self.show_fps)
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    this.show_fps = *checked;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Displays the live rendering frame rate in the right corner of the status bar.",
+                                            ),
+                                    ),
+                            ),
                     );
             }
             SettingsSection::UiScale => {
