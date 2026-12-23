@@ -11,10 +11,12 @@ use std::{
 
 use alchitry_diagnostics::{Diagnostic, FileId};
 use alchitry_project::{
-    FileRole, Language, PythonChecker, Workspace, WorkspaceCodeAction, WorkspaceCompletion,
-    WorkspaceHover,
+    FileRole, Language, PythonChecker, RenameTarget, Workspace, WorkspaceCodeAction,
+    WorkspaceCompletion, WorkspaceHover,
 };
 use text_size::{TextRange, TextSize};
+
+pub(crate) type WorkspaceTextEdit = (FileId, TextRange, String);
 
 pub(crate) struct AnalysisController {
     sender: mpsc::Sender<AnalysisRequest>,
@@ -85,6 +87,25 @@ enum AnalysisRequest {
         range: TextRange,
         revision: u64,
         reply: async_channel::Sender<Result<Vec<WorkspaceCodeAction>, String>>,
+    },
+    DocumentHighlights {
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+        reply: async_channel::Sender<Result<Vec<TextRange>, String>>,
+    },
+    PrepareRename {
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+        reply: async_channel::Sender<Result<RenameTarget, String>>,
+    },
+    Rename {
+        file: FileId,
+        offset: TextSize,
+        new_name: String,
+        revision: u64,
+        reply: async_channel::Sender<Result<Vec<WorkspaceTextEdit>, String>>,
     },
 }
 
@@ -251,16 +272,6 @@ impl AnalysisController {
         receiver
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn code_actions(
-        &self,
-        file: FileId,
-        offset: TextSize,
-        revision: u64,
-    ) -> async_channel::Receiver<Result<Vec<WorkspaceCodeAction>, String>> {
-        self.code_actions_in_range(file, TextRange::empty(offset), revision)
-    }
-
     pub fn code_actions_in_range(
         &self,
         file: FileId,
@@ -271,6 +282,56 @@ impl AnalysisController {
         let _ = self.sender.send(AnalysisRequest::CodeActions {
             file,
             range,
+            revision,
+            reply,
+        });
+        receiver
+    }
+
+    pub fn document_highlights(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Vec<TextRange>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::DocumentHighlights {
+            file,
+            offset,
+            revision,
+            reply,
+        });
+        receiver
+    }
+
+    pub fn prepare_rename(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<RenameTarget, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::PrepareRename {
+            file,
+            offset,
+            revision,
+            reply,
+        });
+        receiver
+    }
+
+    pub fn rename(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        new_name: String,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Vec<WorkspaceTextEdit>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::Rename {
+            file,
+            offset,
+            new_name,
             revision,
             reply,
         });
@@ -443,6 +504,47 @@ fn run_worker(
                 let result = workspace.code_actions(file, range);
                 let _ = reply.send_blocking(Ok(result));
             }
+            AnalysisRequest::DocumentHighlights {
+                file,
+                offset,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace
+                    .document_highlights(file, offset)
+                    .into_iter()
+                    .map(|occurrence| occurrence.range)
+                    .collect();
+                let _ = reply.send_blocking(Ok(result));
+            }
+            AnalysisRequest::PrepareRename {
+                file,
+                offset,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace.prepare_rename(file, offset);
+                let _ = reply.send_blocking(result);
+            }
+            AnalysisRequest::Rename {
+                file,
+                offset,
+                new_name,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace.rename(file, offset, &new_name);
+                let _ = reply.send_blocking(result);
+            }
         }
     }
 }
@@ -498,6 +600,16 @@ mod tests {
                 ..u32::from(definition.range.end()) as usize],
             "ready"
         );
+
+        let highlights = controller
+            .document_highlights(file, TextSize::from(offset as u32), 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert_eq!(highlights.len(), 3);
+        assert!(highlights.iter().all(|range| {
+            &text[usize::from(range.start())..usize::from(range.end())] == "ready"
+        }));
     }
 
     #[test]

@@ -93,6 +93,15 @@ pub struct SimInterface {
     pub sv_module: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenameTarget {
+    pub range: TextRange,
+    pub current_name: String,
+    pub kind_label: &'static str,
+    pub occurrence_count: usize,
+    pub file_count: usize,
+}
+
 pub struct Workspace {
     pub(crate) db: AnalysisDatabase,
     pub(crate) project: Project,
@@ -715,22 +724,30 @@ impl Workspace {
             .or(self.project_default_top.as_deref())
     }
 
-    pub fn symbol_occurrences(&mut self) -> Vec<SymbolOccurrence> {
-        let _ = self.diagnostics();
+    fn ensure_symbols(&mut self) -> &[SymbolOccurrence] {
         if self.cached_symbols.is_none() {
+            self.refresh_sv_analysis();
+            let externals = self.sync_external_modules();
+            self.sync_lucid_project_inputs(externals);
             self.cached_symbols = Some(symbols::collect(self));
         }
-        self.cached_symbols.clone().unwrap_or_default()
+        self.cached_symbols.as_deref().unwrap_or(&[])
+    }
+
+    pub fn symbol_occurrences(&mut self) -> Vec<SymbolOccurrence> {
+        let _ = self.diagnostics();
+        self.ensure_symbols().to_vec()
     }
 
     pub fn occurrence_at(&mut self, file: FileId, offset: TextSize) -> Option<SymbolOccurrence> {
-        self.symbol_occurrences()
-            .into_iter()
+        self.ensure_symbols()
+            .iter()
             .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))
+            .cloned()
     }
 
     pub fn references(&mut self, file: FileId, offset: TextSize) -> Vec<SymbolOccurrence> {
-        let occurrences = self.symbol_occurrences();
+        let occurrences = self.ensure_symbols();
         let Some(target) = occurrences
             .iter()
             .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))
@@ -739,21 +756,140 @@ impl Workspace {
         };
         let key = target.key.clone();
         occurrences
-            .into_iter()
+            .iter()
             .filter(|occurrence| occurrence.key == key)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all occurrences in `file` of the symbol at `offset`, matching
+    /// both offsets inside a symbol token and an offset sitting right at the
+    /// token's end boundary (caret immediately after an identifier).
+    pub fn document_highlights(&mut self, file: FileId, offset: TextSize) -> Vec<SymbolOccurrence> {
+        let occurrences = self.ensure_symbols();
+        let Some(target) = find_occurrence_at(occurrences, file, offset) else {
+            return Vec::new();
+        };
+        let key = target.key.clone();
+        let mut seen = HashSet::new();
+        occurrences
+            .iter()
+            .filter(|occurrence| {
+                occurrence.file == file && occurrence.key == key && seen.insert(occurrence.range)
+            })
+            .cloned()
             .collect()
     }
 
     pub fn definition(&mut self, file: FileId, offset: TextSize) -> Option<SymbolOccurrence> {
-        let occurrences = self.symbol_occurrences();
+        let occurrences = self.ensure_symbols();
         let key = occurrences
             .iter()
             .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))?
             .key
             .clone();
         occurrences
-            .into_iter()
+            .iter()
             .find(|occurrence| occurrence.key == key && occurrence.decl)
+            .cloned()
+    }
+
+    pub fn prepare_rename(
+        &mut self,
+        file: FileId,
+        offset: TextSize,
+    ) -> Result<RenameTarget, String> {
+        let (target_range, key, matching) = {
+            let occurrences = self.ensure_symbols();
+            let Some(target) = find_occurrence_at(occurrences, file, offset) else {
+                return Err("no renameable symbol at this position".to_owned());
+            };
+            let key = target.key.clone();
+            let target_range = target.range;
+            let matching: Vec<SymbolOccurrence> = occurrences
+                .iter()
+                .filter(|occurrence| occurrence.key == key)
+                .cloned()
+                .collect();
+            (target_range, key, matching)
+        };
+        if !matching.iter().any(|occurrence| occurrence.decl) {
+            return Err("symbol declaration is outside the workspace".to_owned());
+        }
+        if matching.iter().any(|occurrence| {
+            self.file(occurrence.file).is_some_and(|file| {
+                matches!(
+                    file.role,
+                    FileRole::Library | FileRole::IpStub | FileRole::IpCore
+                )
+            })
+        }) {
+            return Err("symbol is used by a read-only component or IP core file".to_owned());
+        }
+        let current_name = self
+            .file(file)
+            .and_then(|source| {
+                source
+                    .text
+                    .get(usize::from(target_range.start())..usize::from(target_range.end()))
+            })
+            .ok_or_else(|| "no renameable symbol at this position".to_owned())?
+            .to_owned();
+        let mut unique_ranges = HashSet::new();
+        let mut unique_files = HashSet::new();
+        for occurrence in &matching {
+            if unique_ranges.insert((occurrence.file, occurrence.range)) {
+                unique_files.insert(occurrence.file);
+            }
+        }
+        let kind_label = self.rename_kind_label(&key);
+        Ok(RenameTarget {
+            range: target_range,
+            current_name,
+            kind_label,
+            occurrence_count: unique_ranges.len(),
+            file_count: unique_files.len(),
+        })
+    }
+
+    fn rename_kind_label(&self, key: &crate::SymbolKey) -> &'static str {
+        match key {
+            crate::SymbolKey::Module(_) => "module",
+            crate::SymbolKey::Port(_, _) => "port",
+            crate::SymbolKey::Param(_, _) => "parameter",
+            crate::SymbolKey::Global(_, _) => "global symbol",
+            crate::SymbolKey::GlobalEnumVariant(_, _, _) => "enum variant",
+            crate::SymbolKey::LocalStructMember(_, _)
+            | crate::SymbolKey::GlobalStructMember(_, _, _) => "struct member",
+            crate::SymbolKey::SvLocal(_, _) => "signal",
+            crate::SymbolKey::LucidLocal(decl_file, decl_range) => {
+                self.lucid_local_kind_label(*decl_file, *decl_range)
+            }
+        }
+    }
+
+    fn lucid_local_kind_label(&self, file: FileId, decl_range: TextRange) -> &'static str {
+        let Some(source) = self.file(file) else {
+            return "signal";
+        };
+        let parsed = parse_file(&self.db, source.source);
+        let root = parsed.syntax_node();
+        let Some(token) = root.token_at_offset(decl_range.start()).right_biased() else {
+            return "signal";
+        };
+        for ancestor in token.parent_ancestors() {
+            match ancestor.kind() {
+                lucid_syntax::SyntaxKind::SIG_DEC => return "signal",
+                lucid_syntax::SyntaxKind::DFF_DEC => return "dff",
+                lucid_syntax::SyntaxKind::CONST_DEC => return "constant",
+                lucid_syntax::SyntaxKind::MODULE_INST => return "module instance",
+                lucid_syntax::SyntaxKind::STRUCT_DEC => return "struct",
+                lucid_syntax::SyntaxKind::ENUM_DEC => return "enum",
+                lucid_syntax::SyntaxKind::REPEAT_STAT => return "repeat variable",
+                _ => {}
+            }
+        }
+        "signal"
     }
 
     pub fn rename(
@@ -762,17 +898,15 @@ impl Workspace {
         offset: TextSize,
         new_name: &str,
     ) -> Result<Vec<(FileId, TextRange, String)>, String> {
-        let occurrences = self.symbol_occurrences();
-        let Some(target) = occurrences
-            .iter()
-            .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))
-        else {
+        let occurrences = self.ensure_symbols();
+        let Some(target) = find_occurrence_at(occurrences, file, offset) else {
             return Err("no renameable symbol at this position".to_owned());
         };
         let key = target.key.clone();
         let occurrences: Vec<_> = occurrences
-            .into_iter()
+            .iter()
             .filter(|occurrence| occurrence.key == key)
+            .cloned()
             .collect();
         if !occurrences.iter().any(|occurrence| occurrence.decl) {
             return Err("symbol declaration is outside the workspace".to_owned());
@@ -924,6 +1058,21 @@ impl Workspace {
             self.project.set_externals(&mut self.db).to(externals);
         }
     }
+}
+
+fn find_occurrence_at(
+    occurrences: &[SymbolOccurrence],
+    file: FileId,
+    offset: TextSize,
+) -> Option<&SymbolOccurrence> {
+    occurrences
+        .iter()
+        .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))
+        .or_else(|| {
+            occurrences.iter().find(|occurrence| {
+                occurrence.file == file && occurrence.range.contains_inclusive(offset)
+            })
+        })
 }
 
 fn language_for_path(path: &Path) -> Result<Language, Error> {

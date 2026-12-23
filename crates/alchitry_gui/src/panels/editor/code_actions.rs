@@ -2,13 +2,10 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use alchitry_diagnostics::FileId;
-use alchitry_project::WorkspaceCodeAction;
+use alchitry_project::{CodeActionKind, RenameTarget, WorkspaceCodeAction};
 use gpui_kit::{
-    base::{
-        StyledExt, TestSupportExt,
-        input::{CodeActionProvider, RopeExt as _},
-    },
-    component::{ActiveTheme, input::EditorState},
+    base::input::{CodeActionProvider, RopeExt as _},
+    component::input::EditorState,
     *,
 };
 use lsp_types::CodeAction;
@@ -19,11 +16,49 @@ use crate::ui::{CodeActionRow, CodeActionsPopover};
 use super::EditorTabPanel;
 
 #[derive(Clone, Debug)]
+pub(crate) enum CodeActionMenuItem {
+    Workspace(WorkspaceCodeAction),
+    RenameSymbol(RenameTarget),
+}
+
+impl CodeActionMenuItem {
+    pub(crate) fn title(&self) -> String {
+        match self {
+            Self::Workspace(action) => action.title.clone(),
+            Self::RenameSymbol(target) => {
+                format!("Rename {} '{}'…", target.kind_label, target.current_name)
+            }
+        }
+    }
+
+    pub(crate) fn kind(&self) -> CodeActionKind {
+        match self {
+            Self::Workspace(action) => action.kind,
+            Self::RenameSymbol(_) => CodeActionKind::Refactor,
+        }
+    }
+
+    pub(crate) fn is_preferred(&self) -> bool {
+        match self {
+            Self::Workspace(action) => action.is_preferred,
+            Self::RenameSymbol(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct CodeActionsMenu {
     pub(crate) anchor_range: Range<usize>,
-    pub(crate) actions: Vec<WorkspaceCodeAction>,
+    pub(crate) items: Vec<CodeActionMenuItem>,
     pub(crate) selected_index: usize,
     pub(crate) revision: u64,
+}
+
+#[cfg(test)]
+impl CodeActionsMenu {
+    pub(crate) fn titles(&self) -> Vec<String> {
+        self.items.iter().map(CodeActionMenuItem::title).collect()
+    }
 }
 
 /// Bridges `gpui_kit`'s `ToggleCodeActions` shortcut (`Alt+Enter`, `Cmd+.`,
@@ -73,11 +108,6 @@ impl EditorTabPanel {
         self.code_actions_menu.as_ref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn line_code_actions(&self) -> &[WorkspaceCodeAction] {
-        &self.line_code_actions
-    }
-
     pub(crate) fn open_code_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let range = self.editor.read(cx).selected_range();
         self.open_code_actions_for_range(range, window, cx);
@@ -105,14 +135,22 @@ impl EditorTabPanel {
             TextSize::from(start.min(u32::MAX as usize) as u32),
             TextSize::from(end.min(u32::MAX as usize) as u32),
         );
-        let receiver = {
+        let cursor = self.editor.read(cx).cursor().min(text_len);
+        let (actions_receiver, rename_receiver) = {
             let session_ref = self.shared.session.borrow();
             let Some(session) = session_ref.as_ref() else {
                 return;
             };
-            session
-                .analysis
-                .code_actions_in_range(self.file, text_range, document.revision)
+            (
+                session
+                    .analysis
+                    .code_actions_in_range(self.file, text_range, document.revision),
+                session.analysis.prepare_rename(
+                    self.file,
+                    TextSize::from(cursor.min(u32::MAX as usize) as u32),
+                    document.revision,
+                ),
+            )
         };
         let expected_revision = document.revision;
         let expected_generation = self.shared.generation.get();
@@ -122,10 +160,18 @@ impl EditorTabPanel {
         let panel = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let actions = match receiver.recv().await {
+                let actions = match actions_receiver.recv().await {
                     Ok(Ok(actions)) => actions,
                     _ => return,
                 };
+                let rename_target = rename_receiver.recv().await.ok().and_then(Result::ok);
+                let mut items: Vec<CodeActionMenuItem> = actions
+                    .into_iter()
+                    .map(CodeActionMenuItem::Workspace)
+                    .collect();
+                if let Some(target) = rename_target {
+                    items.push(CodeActionMenuItem::RenameSymbol(target));
+                }
                 let _ = cx.update(|window, cx| {
                     if shared.generation.get() != expected_generation {
                         return;
@@ -138,7 +184,7 @@ impl EditorTabPanel {
                     let _ = panel.update(cx, |panel, cx| {
                         panel.present_code_actions(
                             anchor_range,
-                            actions,
+                            items,
                             expected_revision,
                             window,
                             cx,
@@ -152,13 +198,14 @@ impl EditorTabPanel {
     fn present_code_actions(
         &mut self,
         anchor_range: Range<usize>,
-        actions: Vec<WorkspaceCodeAction>,
+        items: Vec<CodeActionMenuItem>,
         revision: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_symbol_hover(cx);
-        if actions.is_empty() {
+        self.dismiss_rename_symbol(None, cx);
+        if items.is_empty() {
             self.code_actions_menu = None;
             *self.shared.status.borrow_mut() =
                 "No quick fixes or code actions available.".to_owned();
@@ -167,7 +214,7 @@ impl EditorTabPanel {
         }
         self.code_actions_menu = Some(CodeActionsMenu {
             anchor_range,
-            actions,
+            items,
             selected_index: 0,
             revision,
         });
@@ -193,7 +240,7 @@ impl EditorTabPanel {
         let Some(menu) = self.code_actions_menu.as_mut() else {
             return;
         };
-        let len = menu.actions.len();
+        let len = menu.items.len();
         if len == 0 {
             return;
         }
@@ -206,7 +253,7 @@ impl EditorTabPanel {
 
     fn set_code_action_selection(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(menu) = self.code_actions_menu.as_mut()
-            && index < menu.actions.len()
+            && index < menu.items.len()
             && menu.selected_index != index
         {
             menu.selected_index = index;
@@ -235,12 +282,18 @@ impl EditorTabPanel {
             cx.notify();
             return;
         }
-        if let Some(action) = menu.actions.into_iter().nth(index) {
-            self.apply_code_action(action, window, cx);
-        } else {
-            let focus_handle = self.editor.focus_handle(cx);
-            window.focus(&focus_handle, cx);
-            cx.notify();
+        match menu.items.into_iter().nth(index) {
+            Some(CodeActionMenuItem::Workspace(action)) => {
+                self.apply_code_action(action, window, cx);
+            }
+            Some(CodeActionMenuItem::RenameSymbol(target)) => {
+                self.present_rename_symbol(target, menu.revision, window, cx);
+            }
+            None => {
+                let focus_handle = self.editor.focus_handle(cx);
+                window.focus(&focus_handle, cx);
+                cx.notify();
+            }
         }
     }
 
@@ -250,11 +303,23 @@ impl EditorTabPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let status = format!("Applied: {}", action.title);
+        self.apply_workspace_edits(action.edits, status, window, cx);
+    }
+
+    pub(crate) fn apply_workspace_edits(
+        &mut self,
+        edits: Vec<(FileId, TextRange, String)>,
+        status: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.code_actions_menu = None;
         self.dismiss_symbol_hover(cx);
+        self.dismiss_rename_symbol(None, cx);
 
         let mut edits_by_file: BTreeMap<FileId, Vec<(TextRange, String)>> = BTreeMap::new();
-        for (file, range, replacement) in action.edits {
+        for (file, range, replacement) in edits {
             edits_by_file
                 .entry(file)
                 .or_default()
@@ -334,88 +399,12 @@ impl EditorTabPanel {
 
         let focus_handle = self.editor.focus_handle(cx);
         window.focus(&focus_handle, cx);
-        *self.shared.status.borrow_mut() = format!("Applied: {}", action.title);
-        self.line_code_actions.clear();
-        self.last_line_actions_state = None;
+        *self.shared.status.borrow_mut() = status;
         let shell = self.shell.clone();
         window.defer(cx, move |_, cx| {
             let _ = shell.update(cx, |_, cx| cx.notify());
         });
         cx.notify();
-    }
-
-    pub(crate) fn refresh_line_code_actions(&mut self, cx: &mut Context<Self>) {
-        let Some((revision, read_only, is_lucid)) =
-            self.shared.documents.borrow().get(self.file).map(|doc| {
-                (
-                    doc.revision,
-                    doc.read_only,
-                    doc.language == alchitry_project::Language::Lucid,
-                )
-            })
-        else {
-            return;
-        };
-        if read_only || !is_lucid {
-            if !self.line_code_actions.is_empty() {
-                self.line_code_actions.clear();
-                cx.notify();
-            }
-            return;
-        }
-        let cursor = self.editor.read(cx).cursor();
-        let line = self.editor.read(cx).text().offset_to_position(cursor).line as usize;
-        let diag_count = self
-            .shared
-            .diagnostics
-            .borrow()
-            .iter()
-            .filter(|d| d.file == self.file)
-            .count();
-        let state_key = (line, revision, diag_count);
-        if self.last_line_actions_state == Some(state_key) {
-            return;
-        }
-        self.last_line_actions_state = Some(state_key);
-
-        let receiver = {
-            let session_ref = self.shared.session.borrow();
-            let Some(session) = session_ref.as_ref() else {
-                return;
-            };
-            session.analysis.code_actions(
-                self.file,
-                TextSize::from(cursor.min(u32::MAX as usize) as u32),
-                revision,
-            )
-        };
-        let expected_generation = self.shared.generation.get();
-        let shared = self.shared.clone();
-        let file = self.file;
-        let panel = cx.entity().downgrade();
-        self._line_actions_task = Some(cx.spawn(async move |_, cx| {
-            let actions = match receiver.recv().await {
-                Ok(Ok(actions)) => actions,
-                _ => return,
-            };
-            cx.update(|cx| {
-                if shared.generation.get() != expected_generation {
-                    return;
-                }
-                let current_revision = shared.documents.borrow().get(file).map(|doc| doc.revision);
-                if current_revision != Some(revision) {
-                    return;
-                }
-                let _ = panel.update(cx, |panel, cx| {
-                    if panel.last_line_actions_state == Some(state_key)
-                        && panel.line_code_actions != actions
-                    {
-                        panel.line_code_actions = actions;
-                        cx.notify();
-                    }
-                });
-            });
-        }));
     }
 
     pub(crate) fn render_code_actions_popover(
@@ -436,12 +425,12 @@ impl EditorTabPanel {
                 state.row_bounds(row)
             })?;
         let items: Vec<CodeActionRow> = menu
-            .actions
+            .items
             .iter()
-            .map(|action| CodeActionRow {
-                title: action.title.clone().into(),
-                kind: action.kind,
-                is_preferred: action.is_preferred,
+            .map(|item| CodeActionRow {
+                title: item.title().into(),
+                kind: item.kind(),
+                is_preferred: item.is_preferred(),
             })
             .collect();
         let panel_select = cx.entity().downgrade();
@@ -476,63 +465,6 @@ impl EditorTabPanel {
                 },
             )
             .render(window, cx),
-        )
-    }
-
-    pub(crate) fn render_code_actions_lightbulb(
-        &self,
-        read_only: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if read_only || self.code_actions_menu.is_some() || self.line_code_actions.is_empty() {
-            return None;
-        }
-        let state = self.editor.read(cx);
-        let row = state.text().offset_to_position(state.cursor()).line as usize;
-        let row_bounds = state.row_bounds(row)?;
-        let input_bounds = state.input_bounds();
-        if row_bounds.bottom() <= input_bounds.top() || row_bounds.top() >= input_bounds.bottom() {
-            return None;
-        }
-        let theme = cx.theme();
-        let panel = cx.entity().downgrade();
-        let lightbulb = div()
-            .id("code-actions-lightbulb")
-            .test_support()
-            .occlude()
-            .ml(px(2.))
-            .w(px(16.))
-            .h(row_bounds.size.height.min(px(20.)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .cursor_pointer()
-            .bg(theme.warning.alpha(0.16))
-            .text_color(theme.warning)
-            .hover(|style| style.bg(theme.warning.alpha(0.28)))
-            .text_xs()
-            .font_semibold()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.open_code_actions(window, cx);
-                });
-            })
-            .child("✦");
-
-        Some(
-            deferred(
-                anchored()
-                    .attach(row_bounds, Anchor::TopLeft)
-                    .anchor(Anchor::TopLeft)
-                    .child(lightbulb),
-            )
-            .with_priority(1)
-            .into_any_element(),
         )
     }
 }

@@ -785,3 +785,162 @@ fn ctrl_click_on_struct_member_navigates_to_declaration_file(cx: &mut TestAppCon
         );
     });
 }
+
+const SYMBOL_HIGHLIGHT_SOURCE: &str = "module helper (input din, output dout) {\n    always { dout = din }\n}\nmodule alchitry_top (input clk, output led[8]) {\n    sig counter[8]\n    helper inst1 (.din(clk))\n    helper inst2 (.din(inst1.dout))\n    always {\n        counter = 8b0\n        led = counter + inst2.dout\n    }\n}\n";
+
+#[gpui_kit::test]
+fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    fs::write(&top_path, SYMBOL_HIGHLIGHT_SOURCE).unwrap();
+    let (window_handle, shell) = workspace(cx);
+    let (panel, editor) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            let panel = shell.read(cx).editor_panels[0].panel.clone();
+            let editor = panel.read(cx).editor.clone();
+            (panel, editor)
+        })
+        .unwrap();
+
+    let highlighted_texts = |cx: &mut gpui_kit::App| -> Vec<String> {
+        let text = editor.read(cx).value().to_string();
+        panel
+            .read(cx)
+            .symbol_highlight_ranges(cx)
+            .into_iter()
+            .map(|range| text[range].to_owned())
+            .collect()
+    };
+
+    // Placing the caret inside a signal highlights its declaration and all uses.
+    let counter_use = SYMBOL_HIGHLIGHT_SOURCE.find("counter = 8b0").unwrap() + 3;
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(counter_use..counter_use, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_highlight_ranges(cx).len() == 3
+    });
+    cx.update(|cx| {
+        assert_eq!(highlighted_texts(cx), vec!["counter", "counter", "counter"]);
+    });
+
+    // Placing the caret right at the end boundary of the signal still highlights all uses.
+    let counter_end = SYMBOL_HIGHLIGHT_SOURCE.find("counter = 8b0").unwrap() + "counter".len();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(counter_end..counter_end, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(highlighted_texts(cx), vec!["counter", "counter", "counter"]);
+    });
+
+    // Moving the caret onto a module name highlights its declaration and all instantiations.
+    let helper_inst = SYMBOL_HIGHLIGHT_SOURCE.find("helper inst1").unwrap() + 2;
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(helper_inst..helper_inst, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_highlight_ranges(cx).len() == 3
+            && highlighted_texts(cx).iter().all(|text| text == "helper")
+    });
+    cx.update(|cx| {
+        assert_eq!(highlighted_texts(cx), vec!["helper", "helper", "helper"]);
+    });
+
+    // Moving the caret onto a module instance highlights its declaration and member uses.
+    let inst1_use = SYMBOL_HIGHLIGHT_SOURCE.find("inst1.dout").unwrap() + 1;
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(inst1_use..inst1_use, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_highlight_ranges(cx).len() == 2
+    });
+    cx.update(|cx| {
+        assert_eq!(highlighted_texts(cx), vec!["inst1", "inst1"]);
+    });
+
+    // Selecting a single identifier keeps its highlights, while a multi-token selection clears them.
+    let counter_start = SYMBOL_HIGHLIGHT_SOURCE.find("counter = 8b0").unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(counter_start..counter_end, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_highlight_ranges(cx).len() == 3
+    });
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(counter_start..(counter_end + 4), cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            panel.read(cx).symbol_highlight_ranges(cx).is_empty(),
+            "multi-token selection must clear symbol highlights"
+        );
+    });
+
+    // Moving the caret onto a keyword or whitespace clears highlights.
+    let always_offset = SYMBOL_HIGHLIGHT_SOURCE.find("always {").unwrap() + 2;
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(always_offset..always_offset, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            panel.read(cx).symbol_highlight_ranges(cx).is_empty(),
+            "keyword must not produce symbol highlights"
+        );
+    });
+
+    // Editing the buffer updates symbol highlights for the new revision.
+    let insert_at = SYMBOL_HIGHLIGHT_SOURCE.find("led = counter").unwrap() + "led = counter".len();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+        editor.update(cx, |state, cx| {
+            state.replace_text_in_range(Some(insert_at..insert_at), " + counter", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
+        panel.read(cx).symbol_highlight_ranges(cx).len() == 4
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            highlighted_texts(cx),
+            vec!["counter", "counter", "counter", "counter"]
+        );
+    });
+}

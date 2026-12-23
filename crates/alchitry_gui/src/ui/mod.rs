@@ -38,7 +38,8 @@ pub(crate) use drag_reorder::{
 };
 pub(crate) use editor::{
     CodeActionRow, CodeActionsPopover, EditorChrome, EditorSearchBar, HoverQuickFix,
-    MarkdownHoverPopover, Minimap, MinimapState, horizontal_only_scrollbar_renderer,
+    MarkdownHoverPopover, Minimap, MinimapState, RenameSymbolPopover,
+    horizontal_only_scrollbar_renderer,
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
 pub(crate) use multi_slider::{MultiSliderOption, multi_slider};

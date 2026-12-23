@@ -264,4 +264,15 @@ impl WorkspaceShell {
         };
         panel.update(cx, |panel, cx| panel.open_code_actions(window, cx));
     }
+
+    pub(crate) fn rename_symbol_in_active_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.active_editor_panel(window, cx) else {
+            return;
+        };
+        panel.update(cx, |panel, cx| panel.open_rename_symbol(window, cx));
+    }
 }

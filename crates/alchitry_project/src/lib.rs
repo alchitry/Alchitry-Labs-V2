@@ -32,6 +32,6 @@ pub use testbench::{
 };
 pub use version::{ProjectVersion, ProjectVersionError, check_project_version};
 pub use workspace::{
-    BuildInputs, FileRole, Language, SimInterface, Workspace, WorkspaceFile,
+    BuildInputs, FileRole, Language, RenameTarget, SimInterface, Workspace, WorkspaceFile,
     warm_primitive_sv_cache,
 };

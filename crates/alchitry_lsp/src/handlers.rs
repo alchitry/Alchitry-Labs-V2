@@ -66,13 +66,10 @@ pub(crate) fn prepare_rename(
     let Some(offset) = from_lsp_position(&index, params.position) else {
         return Ok(Value::Null);
     };
-    let Some(occurrence) = state.workspace.occurrence_at(file_id, offset) else {
+    let Ok(target) = state.workspace.prepare_rename(file_id, offset) else {
         return Ok(Value::Null);
     };
-    if state.workspace.definition(file_id, offset).is_none() {
-        return Ok(Value::Null);
-    }
-    serde_json::to_value(to_lsp_range(&index, occurrence.range)).map_err(ServerError::internal)
+    serde_json::to_value(to_lsp_range(&index, target.range)).map_err(ServerError::internal)
 }
 
 #[allow(clippy::mutable_key_type)]
@@ -241,9 +238,8 @@ pub(crate) fn document_highlight(
     };
     let highlights: Vec<_> = state
         .workspace
-        .references(file_id, offset)
+        .document_highlights(file_id, offset)
         .into_iter()
-        .filter(|occurrence| occurrence.file == file_id)
         .filter_map(|occurrence| {
             let file = state.workspace.file(file_id)?;
             let highlight_index = LineIndex::new(&file.text);

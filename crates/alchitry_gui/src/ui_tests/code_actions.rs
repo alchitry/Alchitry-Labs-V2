@@ -172,12 +172,12 @@ fn keyboard_shortcut_opens_quick_fix_popover_navigates_and_applies_missing_clk(
             .read(cx)
             .code_actions_menu()
             .expect("expected code actions popover to open on alt-enter");
+        let titles = menu.titles();
         assert!(
-            menu.actions.len() >= 2,
-            "expected at least 2 code actions, got {:?}",
-            menu.actions
+            titles.len() >= 2,
+            "expected at least 2 code actions, got {titles:?}"
         );
-        assert_eq!(menu.actions[0].title, "Connect missing .clk(clk)");
+        assert_eq!(titles[0], "Connect missing .clk(clk)");
         assert_eq!(menu.selected_index, 0);
         let _ = window.find("code-actions-popover");
 
@@ -330,8 +330,12 @@ fn diagnostic_hover_popover_exposes_quick_fix_button_and_resolves_error(cx: &mut
         assert!(panel.read(cx).symbol_hover().is_none());
         let text = editor.read(cx).value().to_string();
         assert!(
-            text.contains("led = 0;"),
-            "expected hover quick fix to assign default value:\n{text}"
+            text.contains("led = 0\n"),
+            "expected hover quick fix to assign default value without optional semicolon:\n{text}"
+        );
+        assert!(
+            !text.contains("led = 0;"),
+            "expected hover quick fix not to insert an optional semicolon:\n{text}"
         );
     });
 
@@ -351,7 +355,7 @@ fn diagnostic_hover_popover_exposes_quick_fix_button_and_resolves_error(cx: &mut
 }
 
 #[gpui_kit::test]
-fn lightbulb_opens_fsm_case_code_actions_and_inserts_missing_branches(cx: &mut TestAppContext) {
+fn gutter_has_no_code_actions_button_and_shortcut_inserts_fsm_branches(cx: &mut TestAppContext) {
     let (_directory, window_handle, _shell, panel, editor, _events) =
         open_top_fixture(cx, FSM_CASE_SOURCE);
 
@@ -363,16 +367,11 @@ fn lightbulb_opens_fsm_case_code_actions_and_inserts_missing_branches(cx: &mut T
         let focus = editor.focus_handle(cx);
         window.focus(&focus, cx);
         window.render_frame(cx);
-    })
-    .unwrap();
-
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        !panel.read(cx).line_code_actions().is_empty()
-    });
-
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.click("code-actions-lightbulb", cx);
+        assert!(
+            window.try_find("code-actions-lightbulb").is_none(),
+            "gutter button for code actions must not be rendered"
+        );
+        window.press("alt-enter", cx);
     })
     .unwrap();
 
@@ -383,12 +382,12 @@ fn lightbulb_opens_fsm_case_code_actions_and_inserts_missing_branches(cx: &mut T
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let menu = panel.read(cx).code_actions_menu().unwrap();
+        let titles = menu.titles();
         assert!(
-            menu.actions
+            titles
                 .iter()
-                .any(|action| action.title == "Add missing FSM/enum case branches"),
-            "expected FSM case branch action, got: {:?}",
-            menu.actions
+                .any(|title| title == "Add missing FSM/enum case branches"),
+            "expected FSM case branch action, got: {titles:?}"
         );
         window.click(("code-action-item", 0usize), cx);
         window.render_frame(cx);
@@ -470,8 +469,206 @@ fn right_click_menu_has_single_code_actions_entry_and_opens_popover(cx: &mut Tes
             .read(cx)
             .code_actions_menu()
             .expect("expected code actions popover to open from right-click menu");
-        assert_eq!(menu.actions[0].title, "Connect missing .clk(clk)");
+        assert_eq!(menu.titles()[0], "Connect missing .clk(clk)");
         let _ = window.find("code-actions-popover");
     })
     .unwrap();
+}
+
+const RENAME_FIXTURE_SOURCE: &str = "\
+module helper (input din, output dout) {
+    always {
+        dout = din
+    }
+}
+module alchitry_top (input clk, output led[8]) {
+    sig count[8]
+    helper inst1 (.din(count[0]))
+    always {
+        count = 8b0
+        led = count + inst1.dout
+    }
+}
+";
+
+#[gpui_kit::test]
+fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut TestAppContext) {
+    let (_directory, window_handle, _shell, panel, editor, _events) =
+        open_top_fixture(cx, RENAME_FIXTURE_SOURCE);
+
+    // 1. Rename signal `count` from a usage site (`led = count + ...`) using Shift+F6.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let offset = RENAME_FIXTURE_SOURCE.find("led = count").unwrap() + "led = ".len() + 2;
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(offset..offset, cx);
+        });
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("shift-f6", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel.read(cx).rename_session().is_some()
+    });
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let session = panel.read(cx).rename_session().unwrap();
+        assert_eq!(session.target.current_name, "count");
+        assert_eq!(session.target.kind_label, "signal");
+        assert_eq!(session.target.occurrence_count, 4);
+        let _ = window.find("rename-symbol-popover");
+
+        // Reject invalid identifier inline without closing popover.
+        let rename_input = panel.read(cx).rename_input.clone();
+        rename_input.update(cx, |input, cx| {
+            input.set_value("always", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel
+            .read(cx)
+            .rename_session()
+            .is_some_and(|session| session.error.is_some())
+    });
+
+    // Enter valid identifier and submit.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let _ = window.find("rename-symbol-error");
+        let rename_input = panel.read(cx).rename_input.clone();
+        rename_input.update(cx, |input, cx| {
+            input.set_value("total", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel.read(cx).rename_session().is_none()
+    });
+
+    cx.update(|cx| {
+        let text = editor.read(cx).value().to_string();
+        assert!(!text.contains("count"), "{text}");
+        assert!(text.contains("sig total[8]"), "{text}");
+        assert!(text.contains(".din(total[0])"), "{text}");
+        assert!(text.contains("total = 8b0"), "{text}");
+        assert!(text.contains("led = total + inst1.dout"), "{text}");
+    });
+
+    // 2. Rename module instance `inst1` from its member usage (`inst1.dout`) via Alt+Enter.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let text = editor.read(cx).value().to_string();
+        let offset = text.find("inst1.dout").unwrap() + 2;
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(offset..offset, cx);
+        });
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("alt-enter", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel.read(cx).code_actions_menu().is_some()
+    });
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let menu = panel.read(cx).code_actions_menu().unwrap();
+        let rename_idx = menu
+            .titles()
+            .iter()
+            .position(|title| title == "Rename module instance 'inst1'…")
+            .expect("expected Rename module instance action in Alt+Enter menu");
+        window.click(("code-action-item", rename_idx), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let session = panel
+            .read(cx)
+            .rename_session()
+            .expect("expected rename popover for module instance");
+        assert_eq!(session.target.current_name, "inst1");
+        assert_eq!(session.target.kind_label, "module instance");
+        let rename_input = panel.read(cx).rename_input.clone();
+        rename_input.update(cx, |input, cx| {
+            input.set_value("u_helper", window, cx);
+        });
+        let pop_bounds = window.find("rename-symbol-popover").bounds();
+        let btn_bounds = window.find("rename-symbol-submit").bounds();
+        assert!(
+            btn_bounds.right() <= pop_bounds.right(),
+            "Rename submit button must stay inside popover bounds: btn={btn_bounds:?}, pop={pop_bounds:?}"
+        );
+        window.click("rename-symbol-submit", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel.read(cx).rename_session().is_none()
+    });
+
+    cx.update(|cx| {
+        let text = editor.read(cx).value().to_string();
+        assert!(!text.contains("inst1"), "{text}");
+        assert!(text.contains("helper u_helper (.din(total[0]))"), "{text}");
+        assert!(text.contains("led = total + u_helper.dout"), "{text}");
+    });
+
+    // 3. Rename port `dout` from its instance member usage (`u_helper.dout`) via Shift+F6.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let text = editor.read(cx).value().to_string();
+        let offset = text.find("u_helper.dout").unwrap() + "u_helper.".len() + 1;
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(offset..offset, cx);
+        });
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("shift-f6", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel.read(cx).rename_session().is_some()
+    });
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let session = panel.read(cx).rename_session().unwrap();
+        assert_eq!(session.target.current_name, "dout");
+        assert_eq!(session.target.kind_label, "port");
+        assert_eq!(session.target.occurrence_count, 3);
+        let rename_input = panel.read(cx).rename_input.clone();
+        rename_input.update(cx, |input, cx| {
+            input.set_value("data_out", window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
+        panel.read(cx).rename_session().is_none()
+    });
+
+    cx.update(|cx| {
+        let text = editor.read(cx).value().to_string();
+        assert!(!text.contains("dout"), "{text}");
+        assert!(text.contains("output data_out"), "{text}");
+        assert!(text.contains("data_out = din"), "{text}");
+        assert!(text.contains("led = total + u_helper.data_out"), "{text}");
+        assert!(
+            lucid_syntax::parse(&text).errors().is_empty(),
+            "renamed buffer must parse cleanly:\n{text}"
+        );
+    });
 }

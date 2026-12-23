@@ -1161,7 +1161,7 @@ fn insert_default_assignment_edit(
         let always_indent = line_indent(text, usize::from(always.syntax().text_range().start()));
         let inside = text.get(l_end..r_start)?;
         let is_multiline = inside.contains('\n');
-        let stmt = format!("{target} = {default_expr};");
+        let stmt = format!("{target} = {default_expr}");
 
         if !is_multiline {
             if block.statements().next().is_none() {
@@ -1174,9 +1174,10 @@ fn insert_default_assignment_edit(
                     format!("\n{body_indent}{stmt}\n{always_indent}"),
                 ));
             }
+            // A semicolon is strictly required when another statement follows on the same line.
             return Some((
                 TextRange::empty(TextSize::from(u32::try_from(l_end).ok()?)),
-                format!(" {stmt}"),
+                format!(" {stmt};"),
             ));
         }
 
@@ -1192,9 +1193,17 @@ fn insert_default_assignment_edit(
             })
             .unwrap_or_else(|| format!("{always_indent}{unit}"));
 
+        let first_line_end = inside.find('\n').unwrap_or(inside.len());
+        let first_line_rest = inside[..first_line_end].trim();
+        let trailing = if !first_line_rest.is_empty() && !first_line_rest.starts_with("//") {
+            format!("\n{body_indent}")
+        } else {
+            String::new()
+        };
+
         return Some((
             TextRange::empty(TextSize::from(u32::try_from(l_end).ok()?)),
-            format!("\n{body_indent}{stmt}"),
+            format!("\n{body_indent}{stmt}{trailing}"),
         ));
     }
 
@@ -1205,7 +1214,7 @@ fn insert_default_assignment_edit(
     let member_indent = format!("{mod_indent}{unit}");
     let body_indent = format!("{member_indent}{unit}");
     let block_text = format!(
-        "{member_indent}always {{\n{body_indent}{target} = {default_expr};\n{member_indent}}}\n"
+        "{member_indent}always {{\n{body_indent}{target} = {default_expr}\n{member_indent}}}\n"
     );
 
     let r_line_start = line_start_offset(text, r_start);
@@ -1892,7 +1901,7 @@ module top (input clk, output led[8]) {
             .upsert_file("top.luc", source, FileRole::Source)
             .unwrap();
 
-        // Undriven output `led` -> inserts `led = 0;` into `always`.
+        // Undriven output `led` -> inserts `led = 0` into `always` without an optional semicolon.
         let led_actions = workspace.code_actions(file, offset_of(source, "led[8]"));
         let led_fix = led_actions
             .iter()
@@ -1901,9 +1910,10 @@ module top (input clk, output led[8]) {
         assert_eq!(led_fix.diagnostic_code.as_deref(), Some("L0502"));
         let updated = apply_edits(source, file, led_fix);
         assert!(
-            updated.contains("    always {\n        led = 0;\n"),
+            updated.contains("    always {\n        led = 0\n"),
             "{updated}"
         );
+        assert!(!updated.contains("led = 0;"), "{updated}");
         assert!(
             lucid_syntax::parse(&updated).errors().is_empty(),
             "{updated}"
@@ -1962,9 +1972,10 @@ module top (input clk, output led[8]) {
 
         let updated = apply_edits(source, file, fix);
         assert!(
-            updated.contains("    always {\n        count.d = 0;\n    }\n"),
+            updated.contains("    always {\n        count.d = 0\n    }\n"),
             "{updated}"
         );
+        assert!(!updated.contains("count.d = 0;"), "{updated}");
         assert!(
             lucid_syntax::parse(&updated).errors().is_empty(),
             "{updated}"
@@ -2230,6 +2241,26 @@ module top (output out) {
                 .all(|d| !(d.file == file && d.code == "L0512")),
             "expected multiple drivers resolved: {:?}",
             workspace.diagnostics()
+        );
+    }
+
+    #[test]
+    fn quick_fix_only_inserts_semicolon_for_inline_single_line_always_block() {
+        let source = "module top (output a, output b) {\n    always { a = 1 }\n}\n";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+        let actions = workspace.code_actions(file, offset_of(source, "output b"));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Assign default value (0) to 'b'")
+            .expect("expected undriven output quick fix");
+        let updated = apply_edits(source, file, fix);
+        assert!(updated.contains("always { b = 0; a = 1 }"), "{updated}");
+        assert!(
+            lucid_syntax::parse(&updated).errors().is_empty(),
+            "{updated}"
         );
     }
 }
