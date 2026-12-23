@@ -6,8 +6,12 @@ use alchitry_library::ComponentLibrary;
 use alchitry_sim::Simulator;
 use gpui_kit::{
     base::{Placement, dock::PanelInfo},
-    component::dock::{
-        DockLayout, DockPlacement, InsertTarget, NodeId, PaneRef, PanelId, PanelState, panel_handle,
+    component::{
+        dock::{
+            DockArea, DockLayout, DockPlacement, InsertTarget, NodeId, PaneRef, PanelId,
+            PanelState, panel_handle,
+        },
+        menu::{PopupMenu, PopupMenuItem},
     },
     *,
 };
@@ -22,6 +26,28 @@ use crate::{
 };
 
 use super::{EditorTabEntry, WorkspaceShell, saved_window_bounds};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabCloseScope {
+    Single,
+    Others,
+    All,
+    Left,
+    Right,
+}
+
+fn select_tabs_to_close(panels: &[PanelId], target: PanelId, scope: TabCloseScope) -> Vec<PanelId> {
+    let Some(target_ix) = panels.iter().position(|id| *id == target) else {
+        return Vec::new();
+    };
+    match scope {
+        TabCloseScope::Single => vec![target],
+        TabCloseScope::Others => panels.iter().copied().filter(|id| *id != target).collect(),
+        TabCloseScope::All => panels.to_vec(),
+        TabCloseScope::Left => panels[..target_ix].to_vec(),
+        TabCloseScope::Right => panels[target_ix + 1..].to_vec(),
+    }
+}
 
 impl WorkspaceShell {
     pub(crate) fn prune_closed_editor_panels(&mut self, cx: &App) {
@@ -418,6 +444,167 @@ impl WorkspaceShell {
             }
         });
         self.ensure_editor_placeholder(window, cx);
+    }
+
+    fn is_closable_tab_panel(&self, panel_id: PanelId) -> bool {
+        self.editor_panels
+            .iter()
+            .any(|entry| PanelId::from(entry.panel.entity_id()) == panel_id)
+            || self
+                .serial_terminals
+                .iter()
+                .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            || self
+                .register_interfaces
+                .iter()
+                .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            || self
+                .simulation_panels
+                .iter()
+                .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            || self
+                .board_simulations
+                .iter()
+                .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
+    }
+
+    fn closable_panels_in_group(&self, node_id: NodeId, cx: &App) -> Vec<PanelId> {
+        let area = self.dock_area.read(cx);
+        let Some(tree) = area.layout(DockPlacement::Center) else {
+            return Vec::new();
+        };
+        let Some(node) = tree.find_node(node_id) else {
+            return Vec::new();
+        };
+        let PaneRef::Tabs { panels, .. } = node.kind() else {
+            return Vec::new();
+        };
+        panels
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.is_closable_tab_panel(*id)
+                    && area.panel(*id).is_some_and(|panel| panel.visible(cx))
+            })
+            .collect()
+    }
+
+    fn remove_closable_tab_panel(
+        &self,
+        area: &mut DockArea,
+        panel_id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<DockArea>,
+    ) {
+        if let Some(panel) = self
+            .editor_panels
+            .iter()
+            .find(|entry| PanelId::from(entry.panel.entity_id()) == panel_id)
+            .map(|entry| entry.panel.clone())
+        {
+            area.remove_panel(panel, window, cx);
+        } else if let Some(panel) = self
+            .serial_terminals
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            .cloned()
+        {
+            area.remove_panel(panel, window, cx);
+        } else if let Some(panel) = self
+            .register_interfaces
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            .cloned()
+        {
+            area.remove_panel(panel, window, cx);
+        } else if let Some(panel) = self
+            .simulation_panels
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            .cloned()
+        {
+            area.remove_panel(panel, window, cx);
+        } else if let Some(panel) = self
+            .board_simulations
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            .cloned()
+        {
+            area.remove_panel(panel, window, cx);
+        }
+    }
+
+    pub(crate) fn close_tabs_in_group(
+        &mut self,
+        node_id: NodeId,
+        target_panel: PanelId,
+        scope: TabCloseScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prune_closed_editor_panels(cx);
+        let group_panels = self.closable_panels_in_group(node_id, cx);
+        let panels_to_close = select_tabs_to_close(&group_panels, target_panel, scope);
+        if panels_to_close.is_empty() {
+            return;
+        }
+        let dock_area = self.dock_area.clone();
+        dock_area.update(cx, |area, cx| {
+            for panel_id in panels_to_close {
+                self.remove_closable_tab_panel(area, panel_id, window, cx);
+            }
+        });
+        self.reconcile_dock_layout(window, cx);
+        self.notify_panels(cx);
+    }
+
+    pub(super) fn build_tab_context_menu(
+        &self,
+        node_id: NodeId,
+        target_panel: PanelId,
+        menu: PopupMenu,
+        shell: WeakEntity<Self>,
+        cx: &App,
+    ) -> PopupMenu {
+        let group_panels = self.closable_panels_in_group(node_id, cx);
+        let Some(target_ix) = group_panels.iter().position(|id| *id == target_panel) else {
+            return menu;
+        };
+        let has_left = target_ix > 0;
+        let has_right = target_ix + 1 < group_panels.len();
+        let has_others = group_panels.len() > 1;
+
+        let item = |label: &'static str, scope: TabCloseScope, disabled: bool| {
+            let shell = shell.clone();
+            PopupMenuItem::new(label)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    let shell = shell.clone();
+                    // Defer closing until after PopupMenu::dismiss finishes so
+                    // focus handoff runs against the restored panel rather than
+                    // being overwritten by the dismissed menu.
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| {
+                            shell.close_tabs_in_group(node_id, target_panel, scope, window, cx);
+                        });
+                    });
+                })
+        };
+
+        menu.item(item("Close", TabCloseScope::Single, false))
+            .item(item("Close Other Tabs", TabCloseScope::Others, !has_others))
+            .item(item("Close All Tabs", TabCloseScope::All, false))
+            .separator()
+            .item(item(
+                "Close Tabs to the Left",
+                TabCloseScope::Left,
+                !has_left,
+            ))
+            .item(item(
+                "Close Tabs to the Right",
+                TabCloseScope::Right,
+                !has_right,
+            ))
     }
 
     pub(crate) fn open_board_simulation_panel(
@@ -1299,5 +1486,43 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn select_tabs_to_close_handles_all_scopes_and_edge_positions() {
+        use gpui_kit::component::dock::PanelId;
+
+        use super::{TabCloseScope, select_tabs_to_close};
+
+        let a = PanelId::from_u64(1);
+        let b = PanelId::from_u64(2);
+        let c = PanelId::from_u64(3);
+        let d = PanelId::from_u64(4);
+        let missing = PanelId::from_u64(99);
+        let tabs = [a, b, c, d];
+
+        assert_eq!(
+            select_tabs_to_close(&tabs, b, TabCloseScope::Single),
+            vec![b]
+        );
+        assert_eq!(
+            select_tabs_to_close(&tabs, b, TabCloseScope::Others),
+            vec![a, c, d]
+        );
+        assert_eq!(
+            select_tabs_to_close(&tabs, b, TabCloseScope::All),
+            vec![a, b, c, d]
+        );
+        assert_eq!(select_tabs_to_close(&tabs, b, TabCloseScope::Left), vec![a]);
+        assert_eq!(
+            select_tabs_to_close(&tabs, b, TabCloseScope::Right),
+            vec![c, d]
+        );
+
+        assert!(select_tabs_to_close(&tabs, a, TabCloseScope::Left).is_empty());
+        assert!(select_tabs_to_close(&tabs, d, TabCloseScope::Right).is_empty());
+        assert!(select_tabs_to_close(&[a], a, TabCloseScope::Others).is_empty());
+        assert_eq!(select_tabs_to_close(&[a], a, TabCloseScope::All), vec![a]);
+        assert!(select_tabs_to_close(&tabs, missing, TabCloseScope::All).is_empty());
     }
 }

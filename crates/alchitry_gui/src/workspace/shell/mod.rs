@@ -34,7 +34,7 @@ use crate::{
     },
     ui::{
         AlchitryDockRenderer, FrameRateMonitor, FrameRateSample, SmoothScrollHandle,
-        TabHoverHandler, modal_backdrop, sash_handle_appearance,
+        TabContextMenuHandler, TabHoverHandler, modal_backdrop, sash_handle_appearance,
     },
     workspace::{SharedWorkspace, load_status::LoadUiState, shortcuts::apply_keybindings},
 };
@@ -217,7 +217,7 @@ impl WorkspaceShell {
         let summary_panel = cx.new(|cx| ProjectSummaryPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
-            shell: shell_weak,
+            shell: shell_weak.clone(),
             scroll: SmoothScrollHandle::default(),
         });
         let tab_hover_handler: TabHoverHandler = Rc::new(|panel, is_hovered, window, cx| {
@@ -248,10 +248,25 @@ impl WorkspaceShell {
                 window.refresh();
             }
         });
-        let (dock_area, dock_skin) = AlchitryDockRenderer::dock_area_with_tab_hover(
+        let tab_context_menu_handler: TabContextMenuHandler =
+            Rc::new(move |node_id, panel, menu, _window, cx| {
+                let Some(shell) = shell_weak.upgrade() else {
+                    return menu;
+                };
+                let panel_id = panel.panel_id(cx);
+                shell.read(cx).build_tab_context_menu(
+                    node_id,
+                    panel_id,
+                    menu,
+                    shell_weak.clone(),
+                    cx,
+                )
+            });
+        let (dock_area, dock_skin) = AlchitryDockRenderer::dock_area_with_tab_handlers(
             "alchitry-editors",
             Some(1),
             Some(tab_hover_handler),
+            Some(tab_context_menu_handler),
             window,
             cx,
         );

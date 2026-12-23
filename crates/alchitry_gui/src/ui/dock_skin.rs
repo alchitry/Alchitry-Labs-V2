@@ -12,6 +12,7 @@ use gpui_kit::{
             DockSkin, DragPanel, DropIndicator, NodeId, PanelHandle, PanelState, TabGroupContext,
             TabGroupRenderer,
         },
+        menu::{ContextMenuExt, PopupMenu},
     },
     prelude::FluentBuilder,
     *,
@@ -23,6 +24,19 @@ const TAB_SELECTOR: &str = "dock-tab";
 
 /// Optional callback invoked when pointer hover enters or leaves a dock tab.
 pub(crate) type TabHoverHandler = Rc<dyn Fn(&Arc<dyn BasePanelView>, bool, &mut Window, &mut App)>;
+
+/// Optional callback invoked to build a context menu when right-clicking a dock tab.
+///
+/// Returning an empty [`PopupMenu`] suppresses the context menu for that tab.
+pub(crate) type TabContextMenuHandler = Rc<
+    dyn Fn(
+        NodeId,
+        &Arc<dyn BasePanelView>,
+        PopupMenu,
+        &mut Window,
+        &mut Context<PopupMenu>,
+    ) -> PopupMenu,
+>;
 
 struct DragTabPreview {
     panel: Arc<dyn BasePanelView>,
@@ -52,6 +66,7 @@ impl Render for DragTabPreview {
 pub(crate) struct AlchitryDockRenderer {
     inner: Rc<DockSkin>,
     on_tab_hover: Option<TabHoverHandler>,
+    on_tab_context_menu: Option<TabContextMenuHandler>,
 }
 
 impl AlchitryDockRenderer {
@@ -61,13 +76,14 @@ impl AlchitryDockRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> (Entity<DockArea>, Rc<DockSkin>) {
-        Self::dock_area_with_tab_hover(id, version, None, window, cx)
+        Self::dock_area_with_tab_handlers(id, version, None, None, window, cx)
     }
 
-    pub(crate) fn dock_area_with_tab_hover(
+    pub(crate) fn dock_area_with_tab_handlers(
         id: impl Into<SharedString>,
         version: Option<usize>,
         on_tab_hover: Option<TabHoverHandler>,
+        on_tab_context_menu: Option<TabContextMenuHandler>,
         window: &mut Window,
         cx: &mut App,
     ) -> (Entity<DockArea>, Rc<DockSkin>) {
@@ -78,6 +94,7 @@ impl AlchitryDockRenderer {
             DockArea::new(id, version, window, cx).with_renderer(Rc::new(Self {
                 inner: base,
                 on_tab_hover,
+                on_tab_context_menu,
             }))
         });
         (
@@ -144,6 +161,7 @@ impl DockAreaRenderer for AlchitryDockRenderer {
             scroll: SmoothScrollHandle::default(),
             last_active_ix: Rc::new(Cell::new(None)),
             on_tab_hover: self.on_tab_hover.clone(),
+            on_tab_context_menu: self.on_tab_context_menu.clone(),
         })
     }
 }
@@ -153,6 +171,7 @@ struct AlchitryTabGroupRenderer {
     scroll: SmoothScrollHandle,
     last_active_ix: Rc<Cell<Option<usize>>>,
     on_tab_hover: Option<TabHoverHandler>,
+    on_tab_context_menu: Option<TabContextMenuHandler>,
 }
 
 impl TabGroupRenderer for AlchitryTabGroupRenderer {
@@ -250,7 +269,7 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                         };
                         let selected = !collapsed && Some(ix) == displayed_ix;
 
-                        div()
+                        let tab = div()
                             .id((TAB_SELECTOR, ix))
                             .test_support()
                             .debug_selector(move || format!("{TAB_SELECTOR}-{ix}"))
@@ -339,7 +358,18 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
                                         }
                                     })
                                 })
+                            });
+
+                        if let Some(on_tab_context_menu) = self.on_tab_context_menu.clone() {
+                            let node = group.node();
+                            let panel = panel.clone();
+                            tab.context_menu(move |menu, window, cx| {
+                                on_tab_context_menu(node, &panel, menu, window, cx)
                             })
+                            .into_any_element()
+                        } else {
+                            tab.into_any_element()
+                        }
                     }))
                     .child(
                         div()
