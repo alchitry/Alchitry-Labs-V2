@@ -8,8 +8,9 @@ use std::{
 use alchitry_toolchain::{GitBinary, locate_git};
 
 const DEFAULT_GITIGNORE: &str = "\
-# Alchitry Labs build artifacts
+# Alchitry Labs build artifacts and workspace state
 build/
+workspace.json
 
 # OS and FPGA tool temporary files
 .DS_Store
@@ -1088,7 +1089,15 @@ mod tests {
         let temp = TempDir::new("lifecycle");
         init_repo(&temp.0, &binary).unwrap();
         assert!(temp.0.join(".git").exists());
-        assert!(temp.0.join(".gitignore").is_file());
+        let gitignore_path = temp.0.join(".gitignore");
+        assert!(gitignore_path.is_file());
+        let gitignore = fs::read_to_string(&gitignore_path).unwrap();
+        assert!(
+            gitignore
+                .lines()
+                .any(|line| line.trim() == "workspace.json"),
+            "default .gitignore should ignore workspace.json, got:\n{gitignore}"
+        );
 
         // Configure repo-local author identity for deterministic test commits.
         assert!(
@@ -1112,10 +1121,16 @@ mod tests {
 
         let top = temp.0.join("top.luc");
         fs::write(&top, "module top () {\n}\n").unwrap();
+        fs::write(temp.0.join("workspace.json"), "{}\n").unwrap();
 
         let snap = load_snapshot(Some(&temp.0), Some(&binary));
         assert!(snap.is_repo());
         assert!(!snap.has_commits);
+        assert!(
+            !snap.files.iter().any(|f| f.path == "workspace.json"),
+            "workspace.json should be gitignored, got: {:?}",
+            snap.files
+        );
         let top_entry = snap.files.iter().find(|f| f.path == "top.luc").unwrap();
         assert!(top_entry.is_untracked());
 

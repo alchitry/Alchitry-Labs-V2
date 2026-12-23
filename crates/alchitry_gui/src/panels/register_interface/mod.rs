@@ -1,9 +1,13 @@
+mod bitfield;
+mod export;
 mod graph;
 mod number;
+mod persistence;
 mod worker;
 
 use std::{
     cell::{Cell, RefCell},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -20,7 +24,7 @@ use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
     base::{Disableable, Selectable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Colorize, Icon,
+        ActiveTheme, Colorize, Icon, Sizable as _,
         button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
@@ -30,19 +34,27 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+use rfd::AsyncFileDialog;
 
 use crate::{
+    services::settings::{load_project_workspace, update_project_workspace},
     ui::{
         ActiveReorderDrag, BoundsObserver, DragSessionListener, MultiSliderOption,
         ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, VisibilityTransition,
         animated_visibility, fading_tab_close_button, multi_slider, tab_close_button,
         toggle_button, toggle_icon_button, waveform_graph::DragPanInteraction,
     },
-    workspace::WorkspaceShell,
+    workspace::{SharedWorkspace, WorkspaceShell},
 };
 
+use bitfield::render_bitfield_strip;
+use export::{CsvExportSeries, default_csv_filename, write_all_graphs_csv, write_row_samples_csv};
 pub(crate) use graph::{GraphLinkState, RealtimeGraphCanvas, RealtimeGraphData};
 pub(crate) use number::{MAX_FRACTIONAL_BITS, NumberFieldState, Radix};
+pub(crate) use persistence::{
+    REGISTER_MAP_VERSION, RegisterMapFile, SavedRegisterEntry, normalize_register_map,
+};
+use persistence::{load_register_map_from_path, save_register_map_to_path};
 use worker::{RegisterCommand, RegisterEvent, register_worker};
 
 #[cfg(test)]
@@ -56,6 +68,7 @@ pub(crate) fn test_switch_colors(
 
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;
 const GRAPH_HEIGHT_PX: f32 = 160.0;
+const GRAPH_HEADER_HEIGHT_PX: f32 = 28.0;
 
 #[cfg(test)]
 pub(crate) type TestRegisterConnectHook = Rc<
@@ -88,9 +101,11 @@ struct TestWorkerHarness {
 
 struct RowRenderSnapshot {
     address: u32,
+    label: String,
     label_input: Entity<InputState>,
     value_input: Entity<InputState>,
     frac_bits_input: Entity<InputState>,
+    raw_value: i32,
     radix: Radix,
     signed: bool,
     frac_bits: u32,
@@ -99,12 +114,14 @@ struct RowRenderSnapshot {
     running: bool,
     watching: bool,
     show_graph: bool,
+    show_bits: bool,
     graph_data: Rc<RefCell<RealtimeGraphData>>,
     graph_interaction: Rc<RefCell<DragPanInteraction>>,
 }
 
 pub(crate) struct RegisterRowState {
     pub(crate) address: u32,
+    pub(crate) label: String,
     pub(crate) label_input: Entity<InputState>,
     pub(crate) value_input: Entity<InputState>,
     pub(crate) frac_bits_input: Entity<InputState>,
@@ -113,6 +130,7 @@ pub(crate) struct RegisterRowState {
     pub(crate) running: bool,
     pub(crate) watching: bool,
     pub(crate) show_graph: bool,
+    pub(crate) show_bits: bool,
     pub(crate) graph_data: Rc<RefCell<RealtimeGraphData>>,
     pub(crate) graph_interaction: Rc<RefCell<DragPanInteraction>>,
     needs_value_sync: bool,
@@ -122,6 +140,8 @@ pub(crate) struct RegisterRowState {
 
 pub(crate) struct RegisterInterfacePanel {
     focus_handle: FocusHandle,
+    shared: SharedWorkspace,
+    loaded_project_root: Option<PathBuf>,
     shell: WeakEntity<WorkspaceShell>,
     baud_input: Entity<InputState>,
     address_input: Entity<InputState>,
@@ -237,6 +257,7 @@ impl Panel for RegisterInterfacePanel {
 
 impl RegisterInterfacePanel {
     pub(crate) fn new(
+        shared: SharedWorkspace,
         shell: WeakEntity<WorkspaceShell>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -280,8 +301,11 @@ impl RegisterInterfacePanel {
             },
         );
 
+        let initial_project_root = project_root_from_shared(&shared);
         let mut panel = Self {
             focus_handle: cx.focus_handle(),
+            shared,
+            loaded_project_root: initial_project_root.clone(),
             shell,
             baud_input,
             address_input,
@@ -310,6 +334,19 @@ impl RegisterInterfacePanel {
             test_connect_hook: None,
         };
         panel.refresh_devices(cx);
+        if let Some(root) = initial_project_root {
+            match load_project_workspace(&root) {
+                Ok(Some(workspace)) => {
+                    if let Some(map) = workspace.register_interface {
+                        panel.apply_register_map(map, false, window, cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    panel.status = format!("Failed to load workspace settings: {error}");
+                }
+            }
+        }
         panel
     }
 
@@ -855,19 +892,66 @@ impl RegisterInterfacePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_register_entry(SavedRegisterEntry::new(address), true, window, cx);
+    }
+
+    fn add_register_entry(
+        &mut self,
+        entry: SavedRegisterEntry,
+        auto_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let address = entry.address;
         if self.rows.iter().any(|row| row.address == address) {
             return;
         }
+        let initial_label = entry.label;
         let label_input = cx.new(|cx| InputState::new(window, cx).placeholder("Label"));
-        let value_state = NumberFieldState::new(0, 0, false, Radix::Decimal);
+        if !initial_label.is_empty() {
+            label_input.update(cx, |input, cx| {
+                input.set_value(initial_label.clone(), window, cx);
+            });
+        }
+
+        let frac_bits = entry.frac_bits.min(MAX_FRACTIONAL_BITS);
+        let value_state = NumberFieldState::new(0, frac_bits, entry.signed, entry.radix);
         let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
         value_input.update(cx, |input, cx| {
             input.set_value(value_state.text.clone(), window, cx);
         });
         let frac_bits_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
         frac_bits_input.update(cx, |input, cx| {
-            input.set_value("0", window, cx);
+            input.set_value(frac_bits.to_string(), window, cx);
         });
+
+        let label_sub = cx.subscribe_in(
+            &label_input,
+            window,
+            move |this, input, event: &InputEvent, _, cx| {
+                let changed = {
+                    let Some(row) = this.rows.iter_mut().find(|row| row.address == address) else {
+                        return;
+                    };
+                    match event {
+                        InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            let raw = input.read(cx).value().to_string();
+                            if raw != row.label {
+                                row.label = raw;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        InputEvent::Focus => false,
+                    }
+                };
+                if changed {
+                    this.auto_save_project_map(cx);
+                    cx.notify();
+                }
+            },
+        );
 
         let val_sub = cx.subscribe_in(
             &value_input,
@@ -901,54 +985,71 @@ impl RegisterInterfacePanel {
             &frac_bits_input,
             window,
             move |this, input, event: &InputEvent, _, cx| {
-                let Some(row) = this.rows.iter_mut().find(|row| row.address == address) else {
-                    return;
-                };
-                match event {
-                    InputEvent::Change => {
-                        let raw = input.read(cx).value().to_string();
-                        match raw.trim().parse::<u32>() {
-                            Ok(bits) if bits <= MAX_FRACTIONAL_BITS => {
-                                row.frac_bits_valid = true;
-                                if bits != row.value_state.fractional_bits {
-                                    row.value_state.set_fractional_bits(bits);
-                                    row.needs_value_sync = true;
+                let (changed, should_notify) = {
+                    let Some(row) = this.rows.iter_mut().find(|row| row.address == address) else {
+                        return;
+                    };
+                    match event {
+                        InputEvent::Change => {
+                            let raw = input.read(cx).value().to_string();
+                            let mut changed = false;
+                            match raw.trim().parse::<u32>() {
+                                Ok(bits) if bits <= MAX_FRACTIONAL_BITS => {
+                                    row.frac_bits_valid = true;
+                                    if bits != row.value_state.fractional_bits {
+                                        row.value_state.set_fractional_bits(bits);
+                                        row.needs_value_sync = true;
+                                        changed = true;
+                                    }
+                                }
+                                _ => {
+                                    row.frac_bits_valid = false;
                                 }
                             }
-                            _ => {
-                                row.frac_bits_valid = false;
+                            (changed, true)
+                        }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            if !row.frac_bits_valid {
+                                row.frac_bits_valid = true;
+                                row.needs_frac_sync = true;
+                                (false, true)
+                            } else {
+                                (false, false)
                             }
                         }
-                        cx.notify();
+                        InputEvent::Focus => (false, false),
                     }
-                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                        if !row.frac_bits_valid {
-                            row.frac_bits_valid = true;
-                            row.needs_frac_sync = true;
-                            cx.notify();
-                        }
-                    }
-                    InputEvent::Focus => {}
+                };
+                if changed {
+                    this.auto_save_project_map(cx);
+                }
+                if should_notify {
+                    cx.notify();
                 }
             },
         );
 
         self.rows.push(RegisterRowState {
             address,
+            label: initial_label,
             label_input,
             value_input,
             frac_bits_input,
             value_state,
             frac_bits_valid: true,
             running: false,
-            watching: false,
-            show_graph: false,
+            watching: entry.watching,
+            show_graph: entry.show_graph,
+            show_bits: entry.show_bits,
             graph_data: Rc::new(RefCell::new(RealtimeGraphData::default())),
             graph_interaction: Rc::new(RefCell::new(DragPanInteraction::default())),
             needs_value_sync: false,
             needs_frac_sync: false,
-            _subscriptions: vec![val_sub, frac_sub],
+            _subscriptions: vec![label_sub, val_sub, frac_sub],
         });
+        if auto_save {
+            self.auto_save_project_map(cx);
+        }
         cx.notify();
     }
 
@@ -963,6 +1064,20 @@ impl RegisterInterfacePanel {
             self.collecting_values = false;
         }
         self.sync_watch_state();
+        self.auto_save_project_map(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_all_registers(&mut self, cx: &mut Context<Self>) {
+        self.drag = None;
+        self.rows.clear();
+        self.drag_bounds.rows.borrow_mut().clear();
+        self.drag_bounds.clear_slots();
+        self.graph_link.borrow_mut().clear();
+        self.collecting_values = false;
+        self.sync_watch_state();
+        self.auto_save_project_map(cx);
+        self.status = "Cleared all registers".to_owned();
         cx.notify();
     }
 
@@ -982,6 +1097,7 @@ impl RegisterInterfacePanel {
         let row = self.rows.remove(from_index);
         let insert_at = target_index.min(self.rows.len());
         self.rows.insert(insert_at, row);
+        self.auto_save_project_map(cx);
         cx.notify();
     }
 
@@ -1115,6 +1231,7 @@ impl RegisterInterfacePanel {
             self.collecting_values = false;
         }
         self.sync_watch_state();
+        self.auto_save_project_map(cx);
         cx.notify();
     }
 
@@ -1126,6 +1243,52 @@ impl RegisterInterfacePanel {
         if !row.show_graph {
             self.graph_link.borrow_mut().remove_data_range(address);
         }
+        self.auto_save_project_map(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_bits(&mut self, address: u32, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter_mut().find(|row| row.address == address) else {
+            return;
+        };
+        row.show_bits = !row.show_bits;
+        self.auto_save_project_map(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_register_bit(&mut self, address: u32, bit: u32, cx: &mut Context<Self>) {
+        if bit >= 32 {
+            return;
+        }
+        let updated = {
+            let Some(row) = self.rows.iter_mut().find(|row| row.address == address) else {
+                return;
+            };
+            if row.running {
+                return;
+            }
+            row.value_state.toggle_bit(bit);
+            row.needs_value_sync = true;
+            true
+        };
+        if updated {
+            if self.connection.is_some() {
+                self.trigger_write(address, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_labels(&mut self, cx: &mut Context<Self>) {
+        self.show_labels = !self.show_labels;
+        self.auto_save_project_map(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_config(&mut self, cx: &mut Context<Self>) {
+        self.show_config = !self.show_config;
+        self.auto_save_project_map(cx);
         cx.notify();
     }
 
@@ -1149,23 +1312,374 @@ impl RegisterInterfacePanel {
     fn set_address_radix(&mut self, radix: Radix, cx: &mut Context<Self>) {
         self.address_state.set_radix(radix);
         self.needs_address_sync = true;
+        self.auto_save_project_map(cx);
         cx.notify();
     }
 
     fn set_row_radix(&mut self, address: u32, radix: Radix, cx: &mut Context<Self>) {
-        if let Some(row) = self.rows.iter_mut().find(|row| row.address == address) {
+        let changed = if let Some(row) = self.rows.iter_mut().find(|row| row.address == address) {
             row.value_state.set_radix(radix);
             row.needs_value_sync = true;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.auto_save_project_map(cx);
             cx.notify();
         }
     }
 
     fn set_row_signed(&mut self, address: u32, signed: bool, cx: &mut Context<Self>) {
-        if let Some(row) = self.rows.iter_mut().find(|row| row.address == address) {
+        let changed = if let Some(row) = self.rows.iter_mut().find(|row| row.address == address) {
             row.value_state.set_signed(signed);
             row.needs_value_sync = true;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.auto_save_project_map(cx);
             cx.notify();
         }
+    }
+
+    fn current_project_root(&self) -> Option<PathBuf> {
+        project_root_from_shared(&self.shared)
+    }
+
+    pub(crate) fn snapshot_register_map(&self, cx: &App) -> RegisterMapFile {
+        let registers = self
+            .rows
+            .iter()
+            .map(|row| SavedRegisterEntry {
+                address: row.address,
+                label: row.label_input.read(cx).value().to_string(),
+                radix: row.value_state.radix,
+                signed: row.value_state.signed,
+                frac_bits: row.value_state.fractional_bits,
+                watching: row.watching,
+                show_graph: row.show_graph,
+                show_bits: row.show_bits,
+            })
+            .collect();
+        RegisterMapFile {
+            version: persistence::REGISTER_MAP_VERSION,
+            show_labels: self.show_labels,
+            show_config: self.show_config,
+            address_radix: self.address_state.radix,
+            registers,
+        }
+    }
+
+    fn auto_save_project_map(&mut self, cx: &App) {
+        let Some(root) = self.current_project_root() else {
+            return;
+        };
+        let map = self.snapshot_register_map(cx);
+        if let Err(error) = update_project_workspace(&root, |workspace| {
+            workspace.register_interface = Some(map);
+        }) {
+            self.status = error;
+        }
+    }
+
+    fn apply_register_map(
+        &mut self,
+        map: RegisterMapFile,
+        auto_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag = None;
+        self.rows.clear();
+        self.drag_bounds.rows.borrow_mut().clear();
+        self.drag_bounds.clear_slots();
+        self.graph_link.borrow_mut().clear();
+        self.show_labels = map.show_labels;
+        self.show_config = map.show_config;
+        self.address_state.set_radix(map.address_radix);
+        self.needs_address_sync = true;
+        for entry in map.registers {
+            self.add_register_entry(entry, false, window, cx);
+        }
+        self.collecting_values = self.rows.iter().any(|row| row.watching);
+        self.sync_watch_state();
+        if auto_save {
+            self.auto_save_project_map(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_for_current_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_root = self.current_project_root();
+        if current_root == self.loaded_project_root {
+            return;
+        }
+        self.loaded_project_root = current_root.clone();
+        if let Some(root) = current_root {
+            match load_project_workspace(&root) {
+                Ok(Some(workspace)) => {
+                    self.apply_register_map(
+                        workspace.register_interface.unwrap_or_default(),
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+                Ok(None) => {
+                    self.apply_register_map(RegisterMapFile::default(), false, window, cx);
+                }
+                Err(error) => {
+                    self.status = format!("Failed to load workspace settings: {error}");
+                    cx.notify();
+                }
+            }
+        } else {
+            self.apply_register_map(RegisterMapFile::default(), false, window, cx);
+        }
+    }
+
+    pub(crate) fn save_map_to_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let map = self.snapshot_register_map(cx);
+        let result = save_register_map_to_path(path, &map);
+        match &result {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.status = format!("Saved register map to {name}");
+            }
+            Err(error) => {
+                self.status = error.clone();
+            }
+        }
+        cx.notify();
+        result
+    }
+
+    pub(crate) fn load_map_from_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let map = match load_register_map_from_path(path) {
+            Ok(map) => map,
+            Err(error) => {
+                self.status = error.clone();
+                cx.notify();
+                return Err(error);
+            }
+        };
+        let count = map.registers.len();
+        self.apply_register_map(map, true, window, cx);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.status = format!("Loaded {count} register(s) from {name}");
+        cx.notify();
+        Ok(())
+    }
+
+    fn prompt_save_map_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_dir = self.current_project_root();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = AsyncFileDialog::new()
+                .set_title("Save Register Map")
+                .set_file_name("registers.json")
+                .add_filter("Register Map (JSON)", &["json"]);
+            if let Some(dir) = default_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(file) = dialog.save_file().await else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let _ = this.update(cx, |panel, cx| {
+                let _ = panel.save_map_to_path(&path, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_load_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_dir = self.current_project_root();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = AsyncFileDialog::new()
+                .set_title("Load Register Map")
+                .add_filter("Register Map (JSON)", &["json"]);
+            if let Some(dir) = default_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(file) = dialog.pick_file().await else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let _ = this.update_in(cx, |panel, window, cx| {
+                let _ = panel.load_map_from_path(&path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn has_any_graph_samples(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| !row.graph_data.borrow().is_empty())
+    }
+
+    pub(crate) fn export_row_csv_to_path(
+        &mut self,
+        address: u32,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let Some(row) = self.rows.iter().find(|row| row.address == address) else {
+            let error = format!("Register at address {address} not found");
+            self.status = error.clone();
+            cx.notify();
+            return Err(error);
+        };
+        let data = row.graph_data.borrow();
+        let result = write_row_samples_csv(
+            path,
+            data.points(),
+            row.value_state.fractional_bits,
+            row.value_state.signed,
+            row.value_state.radix,
+        );
+        drop(data);
+        match &result {
+            Ok(count) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.status = format!("Exported {count} sample(s) to {name}");
+            }
+            Err(error) => {
+                self.status = error.clone();
+            }
+        }
+        cx.notify();
+        result
+    }
+
+    pub(crate) fn export_all_graphs_csv_to_path(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let owned: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let points = row.graph_data.borrow().points().to_vec();
+                if points.is_empty() {
+                    return None;
+                }
+                let label = row.label_input.read(cx).value().to_string();
+                Some((
+                    row.address,
+                    label,
+                    points,
+                    row.value_state.fractional_bits,
+                    row.value_state.signed,
+                    row.value_state.radix,
+                ))
+            })
+            .collect();
+        let series: Vec<CsvExportSeries<'_>> = owned
+            .iter()
+            .map(
+                |(address, label, points, fractional_bits, signed, radix)| CsvExportSeries {
+                    address: *address,
+                    label: label.as_str(),
+                    points: points.as_slice(),
+                    fractional_bits: *fractional_bits,
+                    signed: *signed,
+                    radix: *radix,
+                },
+            )
+            .collect();
+        let result = write_all_graphs_csv(path, &series);
+        match &result {
+            Ok(count) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.status = format!("Exported {count} sample(s) to {name}");
+            }
+            Err(error) => {
+                self.status = error.clone();
+            }
+        }
+        cx.notify();
+        result
+    }
+
+    fn prompt_export_row_csv(&mut self, address: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter().find(|row| row.address == address) else {
+            return;
+        };
+        if row.graph_data.borrow().is_empty() {
+            return;
+        }
+        let filename = default_csv_filename(address, row.label_input.read(cx).value().as_ref());
+        let default_dir = self.current_project_root();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = AsyncFileDialog::new()
+                .set_title("Export Register Graph to CSV")
+                .set_file_name(filename)
+                .add_filter("CSV", &["csv"]);
+            if let Some(dir) = default_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(file) = dialog.save_file().await else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let _ = this.update(cx, |panel, cx| {
+                let _ = panel.export_row_csv_to_path(address, &path, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prompt_export_all_graphs_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_any_graph_samples() {
+            return;
+        }
+        let default_dir = self.current_project_root();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = AsyncFileDialog::new()
+                .set_title("Export All Register Graphs to CSV")
+                .set_file_name("register_graphs.csv")
+                .add_filter("CSV", &["csv"]);
+            if let Some(dir) = default_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(file) = dialog.save_file().await else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            let _ = this.update(cx, |panel, cx| {
+                let _ = panel.export_all_graphs_csv_to_path(&path, cx);
+            });
+        })
+        .detach();
     }
 
     fn synchronize_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1218,6 +1732,14 @@ fn collect_detected_devices(
         .collect::<Vec<_>>();
     devices.sort_by_key(|(board, index)| (board.name(), *index));
     devices
+}
+
+fn project_root_from_shared(shared: &SharedWorkspace) -> Option<PathBuf> {
+    shared
+        .session
+        .borrow()
+        .as_ref()
+        .and_then(|session| session.info.path.parent().map(Path::to_path_buf))
 }
 
 impl Drop for RegisterInterfacePanel {
@@ -1449,9 +1971,11 @@ impl RegisterInterfacePanel {
     ) -> AnyElement {
         let RowRenderSnapshot {
             address,
+            label: row_label,
             label_input,
             value_input,
             frac_bits_input,
+            raw_value,
             radix: row_radix,
             signed: row_signed,
             frac_bits: row_frac_bits,
@@ -1460,6 +1984,7 @@ impl RegisterInterfacePanel {
             running,
             watching,
             show_graph,
+            show_bits,
             graph_data,
             graph_interaction,
         } = snapshot;
@@ -1627,45 +2152,132 @@ impl RegisterInterfacePanel {
             )
         };
 
+        let bitfield_slot = if is_overlay {
+            show_bits
+                .then(|| render_bitfield_strip(address, raw_value, true, true, cx, |_, _, _| {}))
+        } else {
+            let view = panel_weak.clone();
+            animated_visibility(
+                ("register-row-bits-visibility", address as usize),
+                show_bits,
+                VisibilityTransition::expand_vertically(),
+                window,
+                cx,
+                move |_, cx| {
+                    let view = view.clone();
+                    render_bitfield_strip(
+                        address,
+                        raw_value,
+                        running,
+                        false,
+                        cx,
+                        move |bit, _, cx| {
+                            let _ = view.update(cx, |panel, cx| {
+                                panel.toggle_register_bit(address, bit, cx);
+                            });
+                        },
+                    )
+                },
+            )
+        };
+
         let graph_link = self.graph_link.clone();
         let graph_border = theme.border;
+        let graph_header_bg = theme.muted.alpha(0.32);
+        let graph_header_fg = theme.muted_foreground;
+        let graph_header_font = theme.mono_font_family.clone();
+        let sample_count = graph_data.borrow().points().len();
+        let graph_title = {
+            let samples_text = if sample_count == 1 {
+                "1 sample".to_owned()
+            } else {
+                format!("{sample_count} samples")
+            };
+            let trimmed_label = row_label.trim();
+            if trimmed_label.is_empty() {
+                format!("Address {address} (0x{address:08X}) · {samples_text}")
+            } else {
+                format!("{trimmed_label} · 0x{address:08X} ({samples_text})")
+            }
+        };
         let on_graph_change: Rc<dyn Fn(&mut App)> = {
             let view = panel_weak.clone();
             Rc::new(move |cx| {
                 let _ = view.update(cx, |_, cx| cx.notify());
             })
         };
+        let graph_total_height = GRAPH_HEIGHT_PX + GRAPH_HEADER_HEIGHT_PX;
         let graph_slot = if is_overlay {
             show_graph.then(|| {
                 div()
                     .w_full()
-                    .h(px(GRAPH_HEIGHT_PX))
+                    .h(px(graph_total_height))
                     .pr_3()
                     .pb_2p5()
                     .child(
                         div()
                             .size_full()
+                            .flex()
+                            .flex_col()
                             .rounded_sm()
                             .overflow_hidden()
                             .border_1()
                             .border_color(graph_border)
-                            .child(RealtimeGraphCanvas {
-                                id: ElementId::Name(
-                                    format!("overlay-register-graph-canvas-{address}").into(),
-                                ),
-                                address,
-                                data: graph_data,
-                                link: graph_link,
-                                interaction: graph_interaction,
-                                radix: row_radix,
-                                signed: row_signed,
-                                fractional_bits: row_frac_bits,
-                                on_change: on_graph_change,
-                            }),
+                            .child(
+                                div()
+                                    .h(px(GRAPH_HEADER_HEIGHT_PX))
+                                    .flex_none()
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(graph_header_bg)
+                                    .border_b_1()
+                                    .border_color(graph_border)
+                                    .child(
+                                        div()
+                                            .font_family(graph_header_font.clone())
+                                            .text_xs()
+                                            .text_color(graph_header_fg)
+                                            .child(graph_title.clone()),
+                                    )
+                                    .child(
+                                        Button::new((
+                                            "overlay-register-graph-export-csv",
+                                            address as usize,
+                                        ))
+                                        .xsmall()
+                                        .outline()
+                                        .icon(Icon::default().path("alchitry/icons/download.svg"))
+                                        .label("Export CSV")
+                                        .disabled(true),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(RealtimeGraphCanvas {
+                                        id: ElementId::Name(
+                                            format!("overlay-register-graph-canvas-{address}")
+                                                .into(),
+                                        ),
+                                        address,
+                                        data: graph_data,
+                                        link: graph_link,
+                                        interaction: graph_interaction,
+                                        radix: row_radix,
+                                        signed: row_signed,
+                                        fractional_bits: row_frac_bits,
+                                        on_change: on_graph_change,
+                                    }),
+                            ),
                     )
                     .into_any_element()
             })
         } else {
+            let export_view = panel_weak.clone();
             animated_visibility(
                 ("register-row-graph-visibility", address as usize),
                 show_graph,
@@ -1673,33 +2285,77 @@ impl RegisterInterfacePanel {
                 window,
                 cx,
                 move |_, _| {
+                    let export_view = export_view.clone();
                     div()
                         .id(("register-graph-container", address as usize))
                         .test_support()
                         .w_full()
-                        .h(px(GRAPH_HEIGHT_PX))
+                        .h(px(graph_total_height))
                         .pr_3()
                         .pb_2p5()
                         .child(
                             div()
                                 .size_full()
+                                .flex()
+                                .flex_col()
                                 .rounded_sm()
                                 .overflow_hidden()
                                 .border_1()
                                 .border_color(graph_border)
-                                .child(RealtimeGraphCanvas {
-                                    id: ElementId::Name(
-                                        format!("register-graph-canvas-{address}").into(),
-                                    ),
-                                    address,
-                                    data: graph_data,
-                                    link: graph_link,
-                                    interaction: graph_interaction,
-                                    radix: row_radix,
-                                    signed: row_signed,
-                                    fractional_bits: row_frac_bits,
-                                    on_change: on_graph_change,
-                                }),
+                                .child(
+                                    div()
+                                        .h(px(GRAPH_HEADER_HEIGHT_PX))
+                                        .flex_none()
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(graph_header_bg)
+                                        .border_b_1()
+                                        .border_color(graph_border)
+                                        .child(
+                                            div()
+                                                .font_family(graph_header_font.clone())
+                                                .text_xs()
+                                                .text_color(graph_header_fg)
+                                                .child(graph_title.clone()),
+                                        )
+                                        .child(
+                                            Button::new((
+                                                "register-graph-export-csv",
+                                                address as usize,
+                                            ))
+                                            .xsmall()
+                                            .outline()
+                                            .icon(
+                                                Icon::default().path("alchitry/icons/download.svg"),
+                                            )
+                                            .label("Export CSV")
+                                            .tooltip("Export captured graph samples to CSV")
+                                            .disabled(sample_count == 0)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = export_view.update(cx, |panel, cx| {
+                                                    panel
+                                                        .prompt_export_row_csv(address, window, cx);
+                                                });
+                                            }),
+                                        ),
+                                )
+                                .child(div().flex_1().min_h_0().w_full().child(
+                                    RealtimeGraphCanvas {
+                                        id: ElementId::Name(
+                                            format!("register-graph-canvas-{address}").into(),
+                                        ),
+                                        address,
+                                        data: graph_data,
+                                        link: graph_link,
+                                        interaction: graph_interaction,
+                                        radix: row_radix,
+                                        signed: row_signed,
+                                        fractional_bits: row_frac_bits,
+                                        on_change: on_graph_change,
+                                    },
+                                )),
                         )
                 },
             )
@@ -1812,6 +2468,27 @@ impl RegisterInterfacePanel {
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_graph(address, cx);
+            }))
+        });
+
+        let bits_btn = register_wide_toggle_button(
+            (
+                if is_overlay {
+                    "overlay-register-bits"
+                } else {
+                    "register-bits"
+                },
+                address as usize,
+            ),
+            Icon::default().path("alchitry/icons/bits.svg"),
+            "Show Bitfield",
+            show_bits,
+            cx,
+        )
+        .disabled(is_overlay)
+        .when(!is_overlay, |btn| {
+            btn.on_click(cx.listener(move |panel, _, _, cx| {
+                panel.toggle_bits(address, cx);
             }))
         });
 
@@ -1933,11 +2610,13 @@ impl RegisterInterfacePanel {
                                     .child(read_btn)
                                     .child(write_btn)
                                     .child(watch_btn)
-                                    .child(graph_btn),
+                                    .child(graph_btn)
+                                    .child(bits_btn),
                             )
                             .child(div().flex_1().min_w(px(12.)))
                             .child(remove_btn),
                     )
+                    .children(bitfield_slot)
                     .children(graph_slot),
             )
             .into_any_element()
@@ -1993,6 +2672,8 @@ impl Render for RegisterInterfacePanel {
         let duplicate_address = self.address_state.valid && !can_add;
         let addr_value = self.address_state.value as u32;
         let any_watching = self.rows.iter().any(|row| row.watching);
+        let any_graph_samples = self.has_any_graph_samples();
+        let rows_empty = self.rows.is_empty();
         let collecting = self.collecting_values;
         let show_labels = self.show_labels;
         let show_config = self.show_config;
@@ -2024,6 +2705,51 @@ impl Render for RegisterInterfacePanel {
         if duplicate_address {
             add_btn = add_btn.tooltip(format!("Address \"{addr_value}\" is already in use."));
         }
+
+        let map_menu_entity = panel_entity.clone();
+        let map_menu_btn = Button::new("register-map-menu")
+            .label("Map")
+            .outline()
+            .flex_shrink_0()
+            .tooltip("Save, load, export, or clear register maps")
+            .dropdown_menu(move |menu, window, _cx| {
+                let save_view = map_menu_entity.clone();
+                let load_view = map_menu_entity.clone();
+                let export_view = map_menu_entity.clone();
+                let clear_view = map_menu_entity.clone();
+                menu.item(
+                    PopupMenuItem::new("Save Map As…").on_click(window.listener_for(
+                        &save_view,
+                        |panel, _, window, cx| {
+                            panel.prompt_save_map_as(window, cx);
+                        },
+                    )),
+                )
+                .item(
+                    PopupMenuItem::new("Load Map…").on_click(window.listener_for(
+                        &load_view,
+                        |panel, _, window, cx| {
+                            panel.prompt_load_map(window, cx);
+                        },
+                    )),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Export All Graphs CSV…")
+                        .disabled(!any_graph_samples)
+                        .on_click(window.listener_for(&export_view, |panel, _, window, cx| {
+                            panel.prompt_export_all_graphs_csv(window, cx);
+                        })),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Clear All Registers")
+                        .disabled(rows_empty)
+                        .on_click(window.listener_for(&clear_view, |panel, _, _, cx| {
+                            panel.clear_all_registers(cx);
+                        })),
+                )
+            });
 
         let watch_toolbar_controls = animated_visibility(
             "register-toolbar-watch-visibility",
@@ -2185,6 +2911,7 @@ impl Render for RegisterInterfacePanel {
                 cx,
             ))
             .child(add_btn)
+            .child(map_menu_btn)
             .child(
                 div()
                     .flex_none()
@@ -2206,8 +2933,7 @@ impl Render for RegisterInterfacePanel {
                                 )
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
-                                        panel.show_labels = !panel.show_labels;
-                                        cx.notify();
+                                        panel.toggle_labels(cx);
                                     },
                                 )),
                             )
@@ -2221,11 +2947,26 @@ impl Render for RegisterInterfacePanel {
                                 )
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
-                                        panel.show_config = !panel.show_config;
-                                        cx.notify();
+                                        panel.toggle_config(cx);
                                     },
                                 )),
-                            ),
+                            )
+                            .when(any_graph_samples, |this| {
+                                this.child(
+                                    toggle_icon_button(
+                                        "register-export-all-csv",
+                                        Icon::default().path("alchitry/icons/download.svg"),
+                                        "Export All Graphs CSV",
+                                        false,
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(
+                                        |panel, _, window, cx| {
+                                            panel.prompt_export_all_graphs_csv(window, cx);
+                                        },
+                                    )),
+                                )
+                            }),
                     )
                     .children(watch_toolbar_controls),
             )
@@ -2274,9 +3015,11 @@ impl Render for RegisterInterfacePanel {
             .iter()
             .map(|row| RowRenderSnapshot {
                 address: row.address,
+                label: row.label.clone(),
                 label_input: row.label_input.clone(),
                 value_input: row.value_input.clone(),
                 frac_bits_input: row.frac_bits_input.clone(),
+                raw_value: row.value_state.value,
                 radix: row.value_state.radix,
                 signed: row.value_state.signed,
                 frac_bits: row.value_state.fractional_bits,
@@ -2285,6 +3028,7 @@ impl Render for RegisterInterfacePanel {
                 running: row.running,
                 watching: row.watching,
                 show_graph: row.show_graph,
+                show_bits: row.show_bits,
                 graph_data: row.graph_data.clone(),
                 graph_interaction: row.graph_interaction.clone(),
             })

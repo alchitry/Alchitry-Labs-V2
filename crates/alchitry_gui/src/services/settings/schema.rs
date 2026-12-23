@@ -59,10 +59,6 @@ pub(crate) struct ToolSettings {
     pub editor_scrollbar: ScrollbarStyle,
     pub build_log_scrollbar: ScrollbarStyle,
     #[serde(default)]
-    pub layout: WorkspaceLayout,
-    #[serde(default)]
-    pub editor_layouts: BTreeMap<PathBuf, EditorLayout>,
-    #[serde(default)]
     pub keymap: KeymapPreset,
     #[serde(default)]
     pub shortcuts: BTreeMap<String, Option<String>>,
@@ -102,8 +98,6 @@ impl Default for ToolSettings {
             build_log_line_wrap: true,
             editor_scrollbar: ScrollbarStyle::Minimap,
             build_log_scrollbar: ScrollbarStyle::Minimap,
-            layout: WorkspaceLayout::default(),
-            editor_layouts: BTreeMap::new(),
             keymap: KeymapPreset::default(),
             shortcuts: BTreeMap::new(),
             show_fps: false,

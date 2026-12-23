@@ -28,7 +28,10 @@ use crate::{
     },
     services::{
         search::{ProjectSearchOptions, replace_all_in_documents},
-        settings::{EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab},
+        settings::{
+            EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab, WorkspaceLayout,
+            update_project_workspace,
+        },
     },
     workspace::command_palette::PaletteMode,
 };
@@ -58,6 +61,30 @@ fn select_tabs_to_close(panels: &[PanelId], target: PanelId, scope: TabCloseScop
 }
 
 impl WorkspaceShell {
+    pub(super) fn current_project_root(&self) -> Option<PathBuf> {
+        self.shared
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|session| session.info.path.parent().map(Path::to_path_buf))
+    }
+
+    pub(super) fn apply_workspace_layout(
+        &mut self,
+        layout: WorkspaceLayout,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_layout = layout;
+        self.horizontal_resizable.update(cx, |state, cx| {
+            *state = gpui_kit::component::resizable::ResizableState::default();
+            cx.notify();
+        });
+        self.vertical_resizable.update(cx, |state, cx| {
+            *state = gpui_kit::component::resizable::ResizableState::default();
+            cx.notify();
+        });
+    }
+
     pub(crate) fn prune_closed_editor_panels(&mut self, cx: &App) {
         let area = self.dock_area.read(cx);
         self.editor_panels
@@ -147,50 +174,74 @@ impl WorkspaceShell {
     }
 
     pub(super) fn save_editor_layout(&mut self, cx: &App) {
-        let project_path = self
-            .shared
-            .session
-            .borrow()
-            .as_ref()
-            .map(|session| session.info.path.clone());
-        if let Some(project_path) = project_path {
-            let layout = self.capture_editor_layout(cx);
-            self.settings_store.set_editor_layout(project_path, layout);
-        }
+        let Some(project_root) = self.current_project_root() else {
+            return;
+        };
+        let layout = self.capture_editor_layout(cx);
+        let _ = update_project_workspace(&project_root, |state| {
+            state.editor_layout = layout;
+        });
     }
 
     pub(super) fn save_panel_sizes(&mut self, cx: &App) {
-        let mut layout = self.settings_store.settings().layout.clone();
-        if let Some(width) = self.horizontal_resizable.read(cx).sizes().first() {
-            layout.project_panel_width = Some(f32::from(*width));
+        if let Some(width) = self
+            .horizontal_resizable
+            .read(cx)
+            .sizes()
+            .first()
+            .map(|size| f32::from(*size))
+            .filter(|size| size.is_finite() && *size > 0.0)
+        {
+            self.workspace_layout.project_panel_width = Some(width);
         }
-        if let Some(height) = self.vertical_resizable.read(cx).sizes().get(1) {
-            layout.output_panel_height = Some(f32::from(*height));
+        if let Some(height) = self
+            .vertical_resizable
+            .read(cx)
+            .sizes()
+            .get(1)
+            .map(|size| f32::from(*size))
+            .filter(|size| size.is_finite() && *size > 0.0)
+        {
+            self.workspace_layout.output_panel_height = Some(height);
         }
-        self.settings_store.set_workspace_layout(layout);
+        if let Some(project_root) = self.current_project_root() {
+            let layout = self.workspace_layout.clone();
+            let _ = update_project_workspace(&project_root, |state| {
+                state.layout = layout;
+            });
+        }
     }
 
     pub(super) fn save_workspace_state(&mut self, window: &Window, cx: &App) {
-        let mut layout = self.settings_store.settings().layout.clone();
-        layout.window = Some(saved_window_bounds(window.window_bounds()));
-        if let Some(width) = self.horizontal_resizable.read(cx).sizes().first() {
-            layout.project_panel_width = Some(f32::from(*width));
+        self.workspace_layout.window = Some(saved_window_bounds(window.window_bounds()));
+        if let Some(width) = self
+            .horizontal_resizable
+            .read(cx)
+            .sizes()
+            .first()
+            .map(|size| f32::from(*size))
+            .filter(|size| size.is_finite() && *size > 0.0)
+        {
+            self.workspace_layout.project_panel_width = Some(width);
         }
-        if let Some(height) = self.vertical_resizable.read(cx).sizes().get(1) {
-            layout.output_panel_height = Some(f32::from(*height));
+        if let Some(height) = self
+            .vertical_resizable
+            .read(cx)
+            .sizes()
+            .get(1)
+            .map(|size| f32::from(*size))
+            .filter(|size| size.is_finite() && *size > 0.0)
+        {
+            self.workspace_layout.output_panel_height = Some(height);
         }
-        let editor_layout = self
-            .shared
-            .session
-            .borrow()
-            .as_ref()
-            .map(|session| session.info.path.clone())
-            .map(|project_path| {
-                let captured = self.capture_editor_layout(cx);
-                (project_path, captured)
+        if let Some(project_root) = self.current_project_root() {
+            let layout = self.workspace_layout.clone();
+            let editor_layout = self.capture_editor_layout(cx);
+            let _ = update_project_workspace(&project_root, |state| {
+                state.layout = layout;
+                state.editor_layout = editor_layout;
             });
-        self.settings_store
-            .set_workspace_and_editor_layout(layout, editor_layout);
+        }
     }
 
     fn restore_saved_pane(
@@ -250,7 +301,9 @@ impl WorkspaceShell {
                         }
                         SavedTab::RegisterInterface => {
                             let shell = cx.entity().downgrade();
-                            let panel = cx.new(|cx| RegisterInterfacePanel::new(shell, window, cx));
+                            let shared = self.shared.clone();
+                            let panel =
+                                cx.new(|cx| RegisterInterfacePanel::new(shared, shell, window, cx));
                             self.register_interfaces.push(panel.clone());
                             Some(panel_handle(panel))
                         }
@@ -1670,7 +1723,8 @@ impl WorkspaceShell {
         }
 
         let shell = cx.entity().downgrade();
-        let panel = cx.new(|cx| RegisterInterfacePanel::new(shell, window, cx));
+        let shared = self.shared.clone();
+        let panel = cx.new(|cx| RegisterInterfacePanel::new(shared, shell, window, cx));
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();

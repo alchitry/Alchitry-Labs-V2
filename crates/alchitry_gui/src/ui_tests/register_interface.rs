@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    fs,
     rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
@@ -17,12 +18,14 @@ use crate::{
     panels::{RegisterInterfacePanel, register_interface::Radix},
     services::{
         jobs::{JobEvent, JobHandle},
-        settings::{SavedPane, SavedTab},
+        settings::{SavedPane, SavedTab, load_project_workspace, project_workspace_path},
     },
     workspace::WorkspaceShell,
 };
 
-use super::support::{open_project_for_ui_test, project, workspace, workspace_with_width};
+use super::support::{
+    TestDirectory, open_project_for_ui_test, project, workspace, workspace_with_width,
+};
 
 struct SharedMockState {
     registers: HashMap<u32, i32>,
@@ -789,7 +792,11 @@ fn register_row_controls_align_and_size_toggle_buttons(cx: &mut TestAppContext) 
             (f32::from(read_height) - f32::from(write_height)).abs() <= 0.5,
             "expected Read ({read_height:?}) and Write ({write_height:?}) to match height"
         );
-        for id in [("register-watch", 0usize), ("register-graph", 0usize)] {
+        for id in [
+            ("register-watch", 0usize),
+            ("register-graph", 0usize),
+            ("register-bits", 0usize),
+        ] {
             let size = window.find(id).bounds().size;
             assert!(
                 (f32::from(size.height) - f32::from(read_height)).abs() <= 0.5,
@@ -1074,4 +1081,400 @@ fn register_interface_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut 
         })
         .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn register_interface_auto_saves_reloads_and_imports_project_register_maps(
+    cx: &mut TestAppContext,
+) {
+    let (_proj1_dir, proj1_path) = project();
+    let proj1_root = proj1_path.parent().unwrap().to_path_buf();
+    let proj1_workspace_path = project_workspace_path(&proj1_root);
+    assert_eq!(proj1_workspace_path, proj1_root.join("workspace.json"));
+    let (_proj2_dir, proj2_path) = project();
+    let export_dir = TestDirectory::new();
+    let shared_map_path = export_dir.0.join("shared_map.json");
+
+    let (window_handle, shell) = workspace(cx);
+    let panel = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, proj1_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            assert!(
+                load_project_workspace(&proj1_root)
+                    .unwrap()
+                    .and_then(|ws| ws.register_interface)
+                    .is_none()
+            );
+
+            window.click("register-interface", cx);
+            window.render_frame(cx);
+            let panel = shell.read(cx).register_interfaces[0].clone();
+
+            // Add registers and edit labels, radix, signedness, fractional bits, watch/graph/bits
+            // flags, and row ordering; every edit should auto-save to `workspace.json`.
+            window.click("register-toggle-labels", cx);
+            panel.update(cx, |panel, cx| {
+                panel.add_register(0, window, cx);
+                panel.add_register(4, window, cx);
+            });
+            window.render_frame(cx);
+
+            window.click("register-row-0-radix-h", cx);
+            window.click(("register-signed", 4usize), cx);
+            let (label0, label1, frac1) = {
+                let state = panel.read(cx);
+                (
+                    state.rows[0].label_input.clone(),
+                    state.rows[1].label_input.clone(),
+                    state.rows[1].frac_bits_input.clone(),
+                )
+            };
+            label0.update(cx, |input, cx| {
+                input.set_value("Control", window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+            label1.update(cx, |input, cx| {
+                input.set_value("PID Gain", window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+            frac1.update(cx, |input, cx| {
+                input.set_value("4", window, cx);
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+            panel
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.toggle_watch(0, cx);
+            panel.toggle_bits(0, cx);
+            panel.toggle_graph(4, cx);
+            panel.reorder_row(4, 0, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            proj1_workspace_path.is_file(),
+            "expected auto-saved project workspace at {}",
+            proj1_workspace_path.display()
+        );
+        let saved_ws = load_project_workspace(&proj1_root)
+            .unwrap()
+            .expect("workspace.json should load cleanly");
+        assert!(
+            saved_ws.editor_layout.is_some(),
+            "IDE editor layout should coexist with register settings in workspace.json"
+        );
+        assert!(
+            saved_ws.register_interface.is_some(),
+            "register interface settings should be persisted in workspace.json"
+        );
+
+        // Close and reopen Register Interface: everything must be restored from `workspace.json`.
+        let panel_id = panel.entity_id();
+        shell.update(cx, |shell, cx| {
+            shell.close_register_interface(panel_id, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(shell.read(cx).register_interfaces.is_empty());
+
+        window.click("register-interface", cx);
+        window.render_frame(cx);
+        let reloaded = shell.read(cx).register_interfaces[0].clone();
+        {
+            let state = reloaded.read(cx);
+            assert!(state.show_labels);
+            assert!(state.show_config);
+            assert_eq!(state.rows.len(), 2);
+
+            assert_eq!(state.rows[0].address, 4);
+            assert_eq!(state.rows[0].label_input.read(cx).value(), "PID Gain");
+            assert_eq!(state.rows[0].value_state.radix, Radix::Decimal);
+            assert!(state.rows[0].value_state.signed);
+            assert_eq!(state.rows[0].value_state.fractional_bits, 4);
+            assert!(state.rows[0].show_graph);
+            assert!(!state.rows[0].watching);
+            assert!(!state.rows[0].show_bits);
+
+            assert_eq!(state.rows[1].address, 0);
+            assert_eq!(state.rows[1].label_input.read(cx).value(), "Control");
+            assert_eq!(state.rows[1].value_state.radix, Radix::Hex);
+            assert!(!state.rows[1].value_state.signed);
+            assert_eq!(state.rows[1].value_state.fractional_bits, 0);
+            assert!(state.rows[1].watching);
+            assert!(!state.rows[1].show_graph);
+            assert!(state.rows[1].show_bits);
+        }
+
+        // Save Map As… to an external path, Clear All Registers, then Load Map… back.
+        reloaded.update(cx, |panel, cx| {
+            panel.save_map_to_path(&shared_map_path, cx).unwrap();
+            panel.clear_all_registers(cx);
+        });
+        window.render_frame(cx);
+        assert!(reloaded.read(cx).rows.is_empty());
+
+        reloaded.update(cx, |panel, cx| {
+            panel
+                .load_map_from_path(&shared_map_path, window, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            reloaded
+                .read(cx)
+                .rows
+                .iter()
+                .map(|r| r.address)
+                .collect::<Vec<_>>(),
+            vec![4, 0]
+        );
+        assert!(reloaded.read(cx).status().contains("Loaded 2 register(s)"));
+
+        // Switching to another project with no saved map resets the open panel cleanly.
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, proj2_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(reloaded.read(cx).rows.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut TestAppContext) {
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+    let (mock_device, mock_state) = MockRegisterSerial::new([(0, 0)], None);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.connect_with_device(Box::new(mock_device), cx);
+            panel.add_register(0, window, cx);
+        });
+        window.render_frame(cx);
+
+        // Switch row 0 to Hex and verify the bitfield strip starts collapsed.
+        window.click("register-row-0-radix-h", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("register-row-bits-visibility", 0usize))
+                .is_none()
+        );
+
+        // Expand the 32-bit bitfield strip by clicking the row's Bits toggle button.
+        window.click(("register-bits", 0usize), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("register-row-bits-visibility", 0usize))
+                .is_some()
+        );
+    })
+    .unwrap();
+
+    // Let the expand animation settle so all 32 bit toggle buttons are laid out.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+
+        assert!(
+            window
+                .try_find(("register-bitfield-strip", 0usize))
+                .is_some()
+        );
+        assert_eq!(window.find("register-bit-0-0").checked(), Some(false));
+        assert_eq!(window.find("register-bit-0-31").checked(), Some(false));
+
+        // Clicking bit 0 flips LSB and writes 0x00000001 to the connected mock device.
+        window.click("register-bit-0-0", cx);
+        window.render_frame(cx);
+        panel.update(cx, |panel, cx| panel.step_test_device(cx));
+        window.render_frame(cx);
+
+        assert_eq!(panel.read(cx).rows[0].value_state.value, 1);
+        assert_eq!(panel.read(cx).rows[0].value_input.read(cx).value(), "1");
+        assert_eq!(mock_state.lock().unwrap().registers.get(&0), Some(&1));
+        assert_eq!(window.find("register-bit-0-0").checked(), Some(true));
+
+        // Clicking bit 31 sets MSB and writes 0x80000001 to the mock device.
+        window.click("register-bit-0-31", cx);
+        window.render_frame(cx);
+        panel.update(cx, |panel, cx| panel.step_test_device(cx));
+        window.render_frame(cx);
+
+        let expected = 0x8000_0001u32 as i32;
+        assert_eq!(panel.read(cx).rows[0].value_state.value, expected);
+        assert_eq!(
+            panel.read(cx).rows[0].value_input.read(cx).value(),
+            "80000001"
+        );
+        assert_eq!(
+            mock_state.lock().unwrap().registers.get(&0),
+            Some(&expected)
+        );
+        assert_eq!(window.find("register-bit-0-31").checked(), Some(true));
+
+        // Clicking bit 0 again clears it and writes 0x80000000.
+        window.click("register-bit-0-0", cx);
+        window.render_frame(cx);
+        panel.update(cx, |panel, cx| panel.step_test_device(cx));
+        window.render_frame(cx);
+
+        let cleared_lsb = 0x8000_0000u32 as i32;
+        assert_eq!(panel.read(cx).rows[0].value_state.value, cleared_lsb);
+        assert_eq!(
+            mock_state.lock().unwrap().registers.get(&0),
+            Some(&cleared_lsb)
+        );
+
+        // When disconnected, flipping bits still updates the local formatted value without writing.
+        panel.update(cx, |panel, cx| panel.disconnect(cx));
+        window.render_frame(cx);
+        window.click("register-bit-0-4", cx);
+        window.render_frame(cx);
+
+        let local_next = 0x8000_0010u32 as i32;
+        assert_eq!(panel.read(cx).rows[0].value_state.value, local_next);
+        assert_eq!(
+            panel.read(cx).rows[0].value_input.read(cx).value(),
+            "80000010"
+        );
+        assert_eq!(
+            mock_state.lock().unwrap().registers.get(&0),
+            Some(&cleared_lsb)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn register_interface_exports_captured_graph_samples_to_csv(cx: &mut TestAppContext) {
+    let export_dir = TestDirectory::new();
+    let row_csv_path = export_dir.0.join("reg0.csv");
+    let all_csv_path = export_dir.0.join("all_regs.csv");
+
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+    let (mock_device, _mock_state) = MockRegisterSerial::new([(0, 16), (1, -4)], Some(0));
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.connect_with_device(Box::new(mock_device), cx);
+            panel.add_register(0, window, cx);
+            panel.add_register(1, window, cx);
+            panel.rows[1].value_state.set_signed(true);
+            panel.toggle_watch(0, cx);
+            panel.toggle_watch(1, cx);
+            panel.toggle_graph(0, cx);
+            panel.toggle_graph(1, cx);
+        });
+        let (label0, frac0, label1) = {
+            let state = panel.read(cx);
+            (
+                state.rows[0].label_input.clone(),
+                state.rows[0].frac_bits_input.clone(),
+                state.rows[1].label_input.clone(),
+            )
+        };
+        label0.update(cx, |input, cx| {
+            input.set_value("Counter", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        frac0.update(cx, |input, cx| {
+            input.set_value("2", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        label1.update(cx, |input, cx| {
+            input.set_value("Offset", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Before capturing samples, per-row Export CSV is disabled and toolbar Export All is hidden.
+        assert_eq!(
+            window
+                .find(("register-graph-export-csv", 0usize))
+                .disabled(),
+            Some(true)
+        );
+        assert!(window.try_find("register-export-all-csv").is_none());
+
+        // Capture 3 live polling batches.
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(2));
+            panel.update(cx, |panel, cx| panel.step_test_device(cx));
+            window.render_frame(cx);
+        }
+
+        // Export CSV buttons become enabled/visible once samples arrive.
+        assert_ne!(
+            window
+                .find(("register-graph-export-csv", 0usize))
+                .disabled(),
+            Some(true)
+        );
+        assert!(window.try_find("register-export-all-csv").is_some());
+
+        // Export single row 0 (fractional_bits = 2: 16 -> 4.0, 17 -> 4.25, 18 -> 4.5).
+        let row_count = panel
+            .update(cx, |panel, cx| {
+                panel.export_row_csv_to_path(0, &row_csv_path, cx)
+            })
+            .unwrap();
+        assert_eq!(row_count, 3);
+        let row_csv = fs::read_to_string(&row_csv_path).unwrap();
+        let row_lines: Vec<&str> = row_csv.lines().collect();
+        assert_eq!(row_lines.len(), 4);
+        assert_eq!(row_lines[0], "time_s,raw_u32,hex,formatted_value");
+        assert!(
+            row_lines[1].ends_with(",16,0x00000010,4.0"),
+            "{}",
+            row_lines[1]
+        );
+        assert!(
+            row_lines[2].ends_with(",17,0x00000011,4.25"),
+            "{}",
+            row_lines[2]
+        );
+        assert!(
+            row_lines[3].ends_with(",18,0x00000012,4.5"),
+            "{}",
+            row_lines[3]
+        );
+
+        // Export all graphs combined.
+        let all_count = panel
+            .update(cx, |panel, cx| {
+                panel.export_all_graphs_csv_to_path(&all_csv_path, cx)
+            })
+            .unwrap();
+        assert_eq!(all_count, 6);
+        let all_csv = fs::read_to_string(&all_csv_path).unwrap();
+        let all_lines: Vec<&str> = all_csv.lines().collect();
+        assert_eq!(all_lines.len(), 7);
+        assert_eq!(
+            all_lines[0],
+            "address,label,time_s,raw_u32,hex,formatted_value"
+        );
+        assert!(all_lines[1].starts_with("0,Counter,"), "{}", all_lines[1]);
+        assert!(
+            all_lines[4].starts_with("1,Offset,")
+                && all_lines[4].ends_with(",4294967292,0xFFFFFFFC,-4"),
+            "{}",
+            all_lines[4]
+        );
+    })
+    .unwrap();
 }

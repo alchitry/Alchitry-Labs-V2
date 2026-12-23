@@ -1393,3 +1393,162 @@ fn non_closable_tabs_do_not_open_tab_context_menu(cx: &mut TestAppContext) {
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn projects_retain_independent_ide_layout_state_in_workspace_json(cx: &mut TestAppContext) {
+    let (_dir_a, path_a) = project();
+    let root_a = path_a.parent().unwrap().to_path_buf();
+    create_project_file(
+        &path_a,
+        "source/helper_a.luc",
+        NewFileKind::Lucid,
+        "module helper_a () {\n}\n",
+    )
+    .unwrap();
+
+    let (_dir_b, path_b) = project();
+    let root_b = path_b.parent().unwrap().to_path_buf();
+
+    let (window_handle, shell) = workspace(cx);
+
+    // Open Project A, customize panel sizes and split editors.
+    let helper_a_path = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path_a.clone(), window, cx);
+            });
+            window.render_frame(cx);
+
+            let (helper_id, helper_path) = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path.ends_with("helper_a.luc"))
+                .map(|doc| (doc.id, doc.path.clone()))
+                .expect("helper_a.luc should be loaded");
+
+            shell.update(cx, |shell, cx| {
+                shell.open_file(helper_id, window, cx);
+                shell.on_split_editor_right(&SplitEditorRight, window, cx);
+            });
+            window.render_frame(cx);
+
+            let horiz = shell.read(cx).horizontal_resizable.clone();
+            let vert = shell.read(cx).vertical_resizable.clone();
+            horiz.update(cx, |state, cx| {
+                state.resize_panel(0, px(340.), window, cx);
+            });
+            vert.update(cx, |state, cx| {
+                state.resize_panel(1, px(180.), window, cx);
+            });
+            window.render_frame(cx);
+            helper_path
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let ws_a_path = crate::services::settings::project_workspace_path(&root_a);
+        assert_eq!(ws_a_path, root_a.join("workspace.json"));
+        assert!(ws_a_path.is_file(), "Project A should write workspace.json");
+
+        // Switch to Project B (fresh project): must reset to defaults, not leak Project A's layout.
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path_b.clone(), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let proj_b_width = window.find("project-region").bounds().size.width;
+        assert!(
+            (f32::from(proj_b_width) - 260.).abs() <= 2.0,
+            "Project B should start at default project panel width (260px), got {proj_b_width:?}"
+        );
+        let layout_b = shell
+            .read(cx)
+            .capture_editor_layout(cx)
+            .expect("Project B should have an editor layout");
+        assert_eq!(saved_tab_groups(&layout_b.center).len(), 1);
+
+        // Customize Project B with a narrower project panel and Serial Terminal tab.
+        let horiz = shell.read(cx).horizontal_resizable.clone();
+        horiz.update(cx, |state, cx| {
+            state.resize_panel(0, px(210.), window, cx);
+        });
+        shell.update(cx, |shell, cx| {
+            shell.open_serial_terminal(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Switch back to Project A: must restore Project A's panel sizes and split editor tabs.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            crate::services::settings::project_workspace_path(&root_b).is_file(),
+            "Project B should write workspace.json"
+        );
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path_a.clone(), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let restored_a_width = window.find("project-region").bounds().size.width;
+        assert!(
+            (f32::from(restored_a_width) - 340.).abs() <= 2.0,
+            "Project A should restore its saved project panel width (340px), got {restored_a_width:?}"
+        );
+        let restored_a_output_height = shell
+            .read(cx)
+            .workspace_layout
+            .output_panel_height
+            .expect("Project A output panel height should be restored");
+        assert!(
+            (restored_a_output_height - 180.).abs() <= 2.0,
+            "Project A should restore output panel height (180px), got {restored_a_output_height}"
+        );
+        let restored_a_layout = shell
+            .read(cx)
+            .capture_editor_layout(cx)
+            .expect("Project A layout should be restored");
+        assert_eq!(saved_tab_groups(&restored_a_layout.center).len(), 2);
+        assert_eq!(
+            restored_a_layout.active_file.as_deref(),
+            Some(helper_a_path.as_path())
+        );
+        assert!(shell.read(cx).serial_terminals.is_empty());
+
+        // Switch back to Project B: must restore Project B's narrower panel and Serial Terminal tab.
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path_b.clone(), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let restored_b_width = window.find("project-region").bounds().size.width;
+        assert!(
+            (f32::from(restored_b_width) - 210.).abs() <= 2.0,
+            "Project B should restore its saved project panel width (210px), got {restored_b_width:?}"
+        );
+        assert_eq!(shell.read(cx).serial_terminals.len(), 1);
+    })
+    .unwrap();
+}
