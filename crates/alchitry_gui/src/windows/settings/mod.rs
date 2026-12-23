@@ -98,8 +98,14 @@ impl SettingsGroup {
     }
 }
 
+#[derive(Clone)]
+enum SettingsHost {
+    Labs(WeakEntity<WorkspaceShell>),
+    Loader(WeakEntity<crate::windows::LoaderWindow>),
+}
+
 pub(crate) struct SettingsWindow {
-    shell: WeakEntity<WorkspaceShell>,
+    host: SettingsHost,
     main_window: AnyWindowHandle,
     focus_handle: FocusHandle,
     content_scroll: SmoothScrollHandle,
@@ -172,8 +178,43 @@ impl SettingsWindow {
         self
     }
 
+    pub(crate) fn new_for_loader(
+        loader: WeakEntity<crate::windows::LoaderWindow>,
+        main_window: AnyWindowHandle,
+        settings: ToolSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_host_and_toolchain(
+            SettingsHost::Loader(loader),
+            main_window,
+            settings,
+            ToolchainManager::new(),
+            window,
+            cx,
+        )
+    }
+
     pub(crate) fn new_with_toolchain(
         shell: WeakEntity<WorkspaceShell>,
+        main_window: AnyWindowHandle,
+        settings: ToolSettings,
+        toolchain_manager: ToolchainManager,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_host_and_toolchain(
+            SettingsHost::Labs(shell),
+            main_window,
+            settings,
+            toolchain_manager,
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_host_and_toolchain(
+        host: SettingsHost,
         main_window: AnyWindowHandle,
         settings: ToolSettings,
         toolchain_manager: ToolchainManager,
@@ -347,57 +388,59 @@ impl SettingsWindow {
             }
         })
         .detach();
-        let project_bitstream = shell
-            .upgrade()
-            .and_then(|shell| {
-                let shell = shell.read(cx);
-                let session = shell.shared.session.borrow();
-                let info = &session.as_ref()?.info;
-                let board = info.board?;
-                if board.family() != FpgaFamily::Artix7 {
-                    return None;
-                }
-                let xdc = info
-                    .bitstream_xdc
-                    .clone()
-                    .unwrap_or_else(|| default_board_bitstream_xdc(board));
-                Some((info.path.clone(), board, xdc))
-            })
-            .map(|(project_path, board, initial)| {
-                let editor = cx.new(|cx| {
-                    EditorState::new(window, cx)
-                        .language("xdc")
-                        .searchable(false)
-                        .line_number(true)
-                        .folding(true)
-                        .indent_guides(true)
-                        .soft_wrap(false)
-                        .tab_size(TabSize {
-                            tab_size: 4,
-                            hard_tabs: false,
-                        })
-                        .default_value(initial.clone())
-                });
-                editor.update(cx, |state, cx| {
-                    state.set_highlighter_factory(highlighter_factory(), cx);
-                    state.set_highlighter("xdc", cx);
-                });
-                let subscription = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.error = None;
-                        cx.notify();
-                    }
-                });
-                let smooth_scroll = SmoothEditorScroll::new(&editor);
-                ProjectBitstreamState {
-                    project_path,
-                    board,
-                    initial,
-                    editor,
-                    smooth_scroll,
-                    _subscription: subscription,
+        let project_bitstream = match &host {
+            SettingsHost::Labs(shell) => shell.upgrade(),
+            SettingsHost::Loader(_) => None,
+        }
+        .and_then(|shell| {
+            let shell = shell.read(cx);
+            let session = shell.shared.session.borrow();
+            let info = &session.as_ref()?.info;
+            let board = info.board?;
+            if board.family() != FpgaFamily::Artix7 {
+                return None;
+            }
+            let xdc = info
+                .bitstream_xdc
+                .clone()
+                .unwrap_or_else(|| default_board_bitstream_xdc(board));
+            Some((info.path.clone(), board, xdc))
+        })
+        .map(|(project_path, board, initial)| {
+            let editor = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("xdc")
+                    .searchable(false)
+                    .line_number(true)
+                    .folding(true)
+                    .indent_guides(true)
+                    .soft_wrap(false)
+                    .tab_size(TabSize {
+                        tab_size: 4,
+                        hard_tabs: false,
+                    })
+                    .default_value(initial.clone())
+            });
+            editor.update(cx, |state, cx| {
+                state.set_highlighter_factory(highlighter_factory(), cx);
+                state.set_highlighter("xdc", cx);
+            });
+            let subscription = cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.error = None;
+                    cx.notify();
                 }
             });
+            let smooth_scroll = SmoothEditorScroll::new(&editor);
+            ProjectBitstreamState {
+                project_path,
+                board,
+                initial,
+                editor,
+                smooth_scroll,
+                _subscription: subscription,
+            }
+        });
         let toolchain_snapshot = toolchain_manager.snapshot();
         let toolchain_events = toolchain_manager.events();
         let settings_entity = cx.entity().downgrade();
@@ -410,7 +453,7 @@ impl SettingsWindow {
         })
         .detach();
         let mut window = Self {
-            shell,
+            host,
             main_window,
             focus_handle: cx.focus_handle(),
             content_scroll: SmoothScrollHandle::default(),
@@ -1008,15 +1051,20 @@ impl SettingsWindow {
             send_crash_reports: self.send_crash_reports,
             ..self.base_settings.clone()
         };
-        let shell = self.shell.clone();
-        match self.main_window.update(cx, |_, main_window, cx| {
-            shell.update(cx, |shell, cx| {
-                if let Some((path, board, xdc)) = bitstream_update {
-                    shell.apply_project_bitstream_xdc(&path, board, xdc, main_window, cx)?;
-                }
-                shell.apply_settings(updated, main_window, cx)
-            })
-        }) {
+        let host = self.host.clone();
+        match self
+            .main_window
+            .update(cx, |_, main_window, cx| match host {
+                SettingsHost::Labs(shell) => shell.update(cx, |shell, cx| {
+                    if let Some((path, board, xdc)) = bitstream_update {
+                        shell.apply_project_bitstream_xdc(&path, board, xdc, main_window, cx)?;
+                    }
+                    shell.apply_settings(updated, main_window, cx)
+                }),
+                SettingsHost::Loader(loader) => loader.update(cx, |loader, cx| {
+                    loader.apply_settings(updated, main_window, cx)
+                }),
+            }) {
             Ok(Ok(Ok(()))) => window.remove_window(),
             Ok(Ok(Err(error))) => {
                 self.error = Some(error);

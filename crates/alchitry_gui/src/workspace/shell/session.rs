@@ -29,6 +29,38 @@ impl WorkspaceShell {
         false
     }
 
+    pub(in crate::workspace) fn switch_to_loader(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_job.is_some() {
+            *self.shared.status.borrow_mut() =
+                "Finish or cancel the active job before switching to Alchitry Loader.".to_owned();
+            cx.notify();
+            return;
+        }
+        self.save_workspace_state(window, cx);
+        self.with_unsaved_confirmation(
+            "switch to Alchitry Loader".to_owned(),
+            true,
+            window,
+            cx,
+            |shell, window, cx| {
+                shell.save_workspace_state(window, cx);
+                shell
+                    .settings_store
+                    .set_window_mode(crate::services::settings::AppWindowMode::Loader);
+                let settings = shell.settings_store.settings().clone();
+                if let Some(dialog_window) = shell.dialog_window.take() {
+                    let _ = dialog_window.update(cx, |_, dialog, _| dialog.remove_window());
+                }
+                crate::windows::open_loader_window(&settings, None, cx);
+                window.remove_window();
+            },
+        );
+    }
+
     pub(crate) fn set_session(
         &mut self,
         session: ProjectSession,

@@ -3,8 +3,8 @@ mod store;
 mod validation;
 
 pub(crate) use schema::{
-    EditorLayout, KeymapPreset, LineWrapTarget, RecentProject, SavedPane, SavedPaneAxis,
-    SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle,
+    AppWindowMode, EditorLayout, KeymapPreset, LineWrapTarget, RecentProject, SavedPane,
+    SavedPaneAxis, SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle,
     StaleBuildBehavior, ThemeMode, ToolSettings,
 };
 #[cfg(test)]
@@ -133,6 +133,19 @@ mod tests {
             ]),
             send_analytics: Some(true),
             send_crash_reports: Some(false),
+            window_mode: super::AppWindowMode::Loader,
+            loader_bin_file: Some(root.join("demo/build/alchitry_top.bin")),
+            loader_recent_files: vec![
+                root.join("demo/build/alchitry_top.bin"),
+                root.join("other/build/top.bin"),
+            ],
+            loader_window: Some(SavedWindowBounds {
+                mode: SavedWindowMode::Windowed,
+                x: 120.0,
+                y: 90.0,
+                width: 660.0,
+                height: 620.0,
+            }),
         };
         store.update(saved.clone()).unwrap();
 

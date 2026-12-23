@@ -331,7 +331,7 @@ impl LoadUiState {
     }
 }
 
-fn initial_stages(board: Option<Board>, target: LoadTarget) -> Vec<LoadStageEntry> {
+pub(crate) fn initial_stages(board: Option<Board>, target: LoadTarget) -> Vec<LoadStageEntry> {
     let stage = |kind: LoadStageKind, label: &str| LoadStageEntry {
         kind,
         label: label.to_owned(),

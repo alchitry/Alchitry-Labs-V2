@@ -14,7 +14,7 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary};
-use alchitry_interface::LoadStage;
+use alchitry_interface::{LoadStage, UsbBackend};
 use alchitry_library::ComponentLibrary;
 
 use build::run_build;
@@ -22,7 +22,7 @@ pub(crate) use build::{BUILD_FAILED, build_completed_status};
 use ip::{
     run_ip_regeneration, run_mig_generation, run_template_ip_initialization, run_vivado_ip_catalog,
 };
-use load::run_load;
+use load::{run_load, run_load_bin};
 pub(crate) use simulation::SimulationJobConfig;
 use simulation::run_simulation;
 
@@ -127,6 +127,13 @@ enum JobKind {
         component_library: ComponentLibrary,
     },
     Load(LoadTarget),
+    LoadBin {
+        board: Board,
+        board_index: usize,
+        bin_path: Option<PathBuf>,
+        target: LoadTarget,
+        backend: Option<UsbBackend>,
+    },
     Simulation {
         config: SimulationJobConfig,
         component_library: ComponentLibrary,
@@ -224,6 +231,25 @@ impl JobHandle {
         Self::start(project, JobKind::Load(target))
     }
 
+    pub fn load_bin(
+        board: Board,
+        board_index: usize,
+        bin_path: Option<PathBuf>,
+        target: LoadTarget,
+        backend: Option<UsbBackend>,
+    ) -> Self {
+        Self::start(
+            PathBuf::new(),
+            JobKind::LoadBin {
+                board,
+                board_index,
+                bin_path,
+                target,
+                backend,
+            },
+        )
+    }
+
     pub fn regenerate_ip_cores(
         project: PathBuf,
         board: Board,
@@ -308,6 +334,7 @@ impl JobHandle {
             JobKind::InitializeTemplateIpCores { .. } => IpRegenerationTarget::All,
             JobKind::Build { .. }
             | JobKind::Load(_)
+            | JobKind::LoadBin { .. }
             | JobKind::Simulation { .. }
             | JobKind::VivadoIpCatalog { .. } => IpRegenerationTarget::None,
         };
@@ -339,6 +366,21 @@ impl JobHandle {
                     JobKind::Load(target) => {
                         run_load(&project, target, &worker_control.cancelled, &sender)
                     }
+                    JobKind::LoadBin {
+                        board,
+                        board_index,
+                        bin_path,
+                        target,
+                        backend,
+                    } => run_load_bin(
+                        board,
+                        board_index,
+                        bin_path.as_deref(),
+                        target,
+                        backend,
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
                     JobKind::Simulation {
                         config,
                         component_library,

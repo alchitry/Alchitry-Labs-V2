@@ -4,7 +4,7 @@ mod shared;
 mod shell;
 pub(crate) mod shortcuts;
 mod status_bar;
-mod toolbar;
+pub(crate) mod toolbar;
 pub(crate) mod workflows;
 
 #[cfg(test)]
@@ -12,5 +12,5 @@ pub(crate) use actions::{
     SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, register_keybindings,
 };
 pub(crate) use shared::{BuildState, SharedWorkspace};
-pub(crate) use shell::{WorkspaceShell, run};
+pub(crate) use shell::{LaunchConfig, WorkspaceShell, open_labs_window, run, saved_window_bounds};
 pub(crate) use shortcuts::validate_shortcut_string;

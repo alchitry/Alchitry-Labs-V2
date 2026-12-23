@@ -673,7 +673,7 @@ impl Render for WorkspaceShell {
     }
 }
 
-pub(super) fn saved_window_bounds(bounds: WindowBounds) -> SavedWindowBounds {
+pub(crate) fn saved_window_bounds(bounds: WindowBounds) -> SavedWindowBounds {
     let (mode, bounds) = match bounds {
         WindowBounds::Windowed(bounds) => (SavedWindowMode::Windowed, bounds),
         WindowBounds::Maximized(bounds) => (SavedWindowMode::Maximized, bounds),
@@ -688,7 +688,91 @@ pub(super) fn saved_window_bounds(bounds: WindowBounds) -> SavedWindowBounds {
     }
 }
 
-pub(crate) fn run(saved_settings: SettingsStore) {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaunchConfig {
+    pub(crate) mode: Option<crate::services::settings::AppWindowMode>,
+    pub(crate) initial_bin: Option<std::path::PathBuf>,
+}
+
+impl LaunchConfig {
+    pub(crate) fn from_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        use crate::services::settings::AppWindowMode;
+
+        let mut config = Self::default();
+        for arg in args {
+            let os = arg.as_ref();
+            if let Some(flag) = os.to_str() {
+                match flag {
+                    "--loader" => {
+                        config.mode = Some(AppWindowMode::Loader);
+                        continue;
+                    }
+                    "--labs" => {
+                        config.mode = Some(AppWindowMode::Labs);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let path = std::path::PathBuf::from(os);
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some(ext) if ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("bit") => {
+                    config.mode = Some(AppWindowMode::Loader);
+                    config.initial_bin = Some(path);
+                }
+                Some(ext) if ext.eq_ignore_ascii_case("alp") => {
+                    config.mode = Some(AppWindowMode::Labs);
+                }
+                _ => {}
+            }
+        }
+        config
+    }
+}
+
+pub(crate) fn open_labs_window(
+    saved_settings: &crate::services::settings::ToolSettings,
+    cx: &mut App,
+) {
+    let mut window_options = TitleBar::window_options();
+    window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
+    if let Some(saved) = saved_settings.layout.window.clone() {
+        let bounds = Bounds::new(
+            point(px(saved.x), px(saved.y)),
+            Size::new(px(saved.width), px(saved.height)),
+        );
+        let visible = cx.displays().iter().any(|display| {
+            let intersection = bounds.intersect(&display.bounds());
+            intersection.size.width > px(0.) && intersection.size.height > px(0.)
+        });
+        if saved.width >= 800. && saved.height >= 600. && visible {
+            window_options.window_bounds = Some(match saved.mode {
+                SavedWindowMode::Windowed => WindowBounds::Windowed(bounds),
+                SavedWindowMode::Maximized => WindowBounds::Maximized(bounds),
+                SavedWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
+            });
+        }
+    }
+    open_window(window_options, cx, |window, cx| {
+        let shell = cx.new(|cx| WorkspaceShell::new(window, cx));
+        let weak_shell = shell.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_shell
+                .update(cx, |shell, cx| shell.request_close(window, cx))
+                .unwrap_or(true)
+        });
+        shell
+    })
+    .detach_and_log_err(cx);
+}
+
+pub(crate) fn run(saved_settings: SettingsStore, launch: LaunchConfig) {
+    use crate::services::settings::AppWindowMode;
+
     application()
         .with_assets(crate::theme::LabsAssets)
         .run(move |cx| {
@@ -699,37 +783,24 @@ pub(crate) fn run(saved_settings: SettingsStore) {
                 &saved_settings.settings().shortcuts,
                 cx,
             );
-            let mut window_options = TitleBar::window_options();
-            window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
-            if let Some(saved) = saved_settings.settings().layout.window.clone() {
-                let bounds = Bounds::new(
-                    point(px(saved.x), px(saved.y)),
-                    Size::new(px(saved.width), px(saved.height)),
-                );
-                let visible = cx.displays().iter().any(|display| {
-                    let intersection = bounds.intersect(&display.bounds());
-                    intersection.size.width > px(0.) && intersection.size.height > px(0.)
-                });
-                if saved.width >= 800. && saved.height >= 600. && visible {
-                    window_options.window_bounds = Some(match saved.mode {
-                        SavedWindowMode::Windowed => WindowBounds::Windowed(bounds),
-                        SavedWindowMode::Maximized => WindowBounds::Maximized(bounds),
-                        SavedWindowMode::Fullscreen => WindowBounds::Fullscreen(bounds),
-                    });
+
+            let mode = launch.mode.unwrap_or(saved_settings.settings().window_mode);
+            match mode {
+                AppWindowMode::Labs => {
+                    crate::windows::warm_component_catalog();
+                    std::thread::Builder::new()
+                        .name("alchitry-primitive-sv-warm".to_owned())
+                        .spawn(alchitry_project::warm_primitive_sv_cache)
+                        .ok();
+                    open_labs_window(saved_settings.settings(), cx);
+                }
+                AppWindowMode::Loader => {
+                    crate::windows::open_loader_window(
+                        saved_settings.settings(),
+                        launch.initial_bin,
+                        cx,
+                    );
                 }
             }
-            let shell_settings = saved_settings.clone();
-            open_window(window_options, cx, move |window, cx| {
-                let shell =
-                    cx.new(|cx| WorkspaceShell::new_with_settings(shell_settings, window, cx));
-                let weak_shell = shell.downgrade();
-                window.on_window_should_close(cx, move |window, cx| {
-                    weak_shell
-                        .update(cx, |shell, cx| shell.request_close(window, cx))
-                        .unwrap_or(true)
-                });
-                shell
-            })
-            .detach_and_log_err(cx);
         });
 }
