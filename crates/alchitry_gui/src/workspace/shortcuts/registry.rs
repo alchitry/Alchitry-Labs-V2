@@ -10,8 +10,9 @@ use crate::{
         LoadToFlash, LoadToRam, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
         NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
         NewXdcFile, NextTab, OpenComponentLibrary, OpenProject, OpenRegisterInterface,
-        OpenSerialTerminal, OpenSettings, PreviousTab, RunSimulation, SaveFiles, SaveProjectCopy,
-        SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, WORKSPACE_CONTEXT,
+        OpenSerialTerminal, OpenSettings, PreviewGeneratedSystemVerilog, PreviousTab,
+        RunSimulation, SaveFiles, SaveProjectCopy, SplitEditorRight, ToggleBuildLogLineWrap,
+        ToggleEditorLineWrap, WORKSPACE_CONTEXT,
     },
 };
 
@@ -387,6 +388,15 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         label: "Split Editor Right",
         category: ShortcutCategory::View,
         action: SplitEditorRight,
+        contexts: &[WORKSPACE_CONTEXT],
+        defaults: PlatformDefaults::NONE,
+        baseline: false,
+    },
+    shortcut_spec! {
+        id: "view.preview_generated_systemverilog",
+        label: "Preview Generated SystemVerilog",
+        category: ShortcutCategory::View,
+        action: PreviewGeneratedSystemVerilog,
         contexts: &[WORKSPACE_CONTEXT],
         defaults: PlatformDefaults::NONE,
         baseline: false,

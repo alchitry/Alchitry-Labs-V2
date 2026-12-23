@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-use alchitry_diagnostics::{Diagnostic, FileId};
+use alchitry_diagnostics::{Diagnostic, FileId, LineIndex, Origin, Severity};
 use alchitry_project::{
     FileRole, Language, PythonChecker, Workspace, WorkspaceCompletion, WorkspaceHover,
 };
@@ -38,6 +38,28 @@ pub(crate) struct DefinitionTarget {
     pub text: String,
     pub range: TextRange,
     pub origin_range: Option<TextRange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SvPreviewModule {
+    pub lucid_name: String,
+    pub sv_name: String,
+    pub sv_file_name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SvPreviewDiagnostic {
+    pub code: &'static str,
+    pub message: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SvPreviewOutput {
+    pub modules: Vec<SvPreviewModule>,
+    pub diagnostics: Vec<SvPreviewDiagnostic>,
 }
 
 enum AnalysisRequest {
@@ -78,6 +100,11 @@ enum AnalysisRequest {
         file: FileId,
         revision: u64,
         reply: async_channel::Sender<Result<String, String>>,
+    },
+    TranslatePreview {
+        file: FileId,
+        revision: u64,
+        reply: async_channel::Sender<Result<SvPreviewOutput, String>>,
     },
 }
 
@@ -243,6 +270,20 @@ impl AnalysisController {
         });
         receiver
     }
+
+    pub fn translate_preview(
+        &self,
+        file: FileId,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<SvPreviewOutput, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::TranslatePreview {
+            file,
+            revision,
+            reply,
+        });
+        receiver
+    }
 }
 
 fn run_worker(
@@ -398,8 +439,151 @@ fn run_worker(
                 let result = workspace.format(file);
                 let _ = reply.send_blocking(result);
             }
+            AnalysisRequest::TranslatePreview {
+                file,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = translate_preview_for_file(&mut workspace, file);
+                let _ = reply.send_blocking(result);
+            }
         }
     }
+}
+
+fn preview_diagnostic(diagnostic: &Diagnostic, line_index: &LineIndex) -> SvPreviewDiagnostic {
+    let (line, column) = line_index.line_col(diagnostic.range.start());
+    SvPreviewDiagnostic {
+        code: diagnostic.code,
+        message: diagnostic.message.clone(),
+        line: line as u32,
+        column: column as u32,
+    }
+}
+
+fn translate_preview_for_file(
+    workspace: &mut Workspace,
+    file: FileId,
+) -> Result<SvPreviewOutput, String> {
+    let (target_path, target_text, language, role) = {
+        let Some(target) = workspace.file(file) else {
+            return Err("File not found in workspace.".to_owned());
+        };
+        (
+            target.path.display().to_string(),
+            target.text.clone(),
+            target.language,
+            target.role,
+        )
+    };
+    if language != Language::Lucid {
+        return Err("SystemVerilog preview is only available for Lucid (.luc) files.".to_owned());
+    }
+    if matches!(
+        role,
+        FileRole::Extern | FileRole::IpStub | FileRole::Primitive
+    ) {
+        return Err(
+            "Header-only extern or primitive Lucid stubs do not generate SystemVerilog.".to_owned(),
+        );
+    }
+
+    let line_index = LineIndex::new(&target_text);
+    let workspace_diagnostics = workspace.diagnostics();
+    let file_errors: Vec<SvPreviewDiagnostic> = workspace_diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.file == file
+                && diagnostic.severity == Severity::Error
+                && matches!(
+                    diagnostic.origin,
+                    Origin::LucidSyntax | Origin::LucidSemantic | Origin::Translator
+                )
+        })
+        .map(|diagnostic| preview_diagnostic(diagnostic, &line_index))
+        .collect();
+    if !file_errors.is_empty() {
+        return Ok(SvPreviewOutput {
+            modules: Vec::new(),
+            diagnostics: file_errors,
+        });
+    }
+
+    let parsed = lucid_syntax::parse(&target_text);
+    let mut declared_modules = Vec::new();
+    let mut has_globals = false;
+    for item in parsed.tree().items() {
+        match item {
+            lucid_syntax::ast::Item::Module(module) => {
+                if let Some(name) = module.name() {
+                    declared_modules.push(name.text());
+                }
+            }
+            lucid_syntax::ast::Item::Global(_) => {
+                has_globals = true;
+            }
+        }
+    }
+
+    let translation = workspace.translate();
+    let translation_errors: Vec<SvPreviewDiagnostic> = translation
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.file == file && diagnostic.severity == Severity::Error)
+        .map(|diagnostic| preview_diagnostic(diagnostic, &line_index))
+        .collect();
+    if !translation_errors.is_empty() {
+        return Ok(SvPreviewOutput {
+            modules: Vec::new(),
+            diagnostics: translation_errors,
+        });
+    }
+
+    let sv_files_by_name: HashMap<&str, &str> = translation
+        .files
+        .iter()
+        .map(|sv_file| (sv_file.name.as_str(), sv_file.text.as_str()))
+        .collect();
+
+    let mut modules: Vec<SvPreviewModule> = translation
+        .name_map
+        .modules
+        .iter()
+        .filter(|entry| entry.lucid_file == target_path)
+        .filter_map(|entry| {
+            let text = sv_files_by_name.get(entry.sv_file.as_str())?;
+            Some(SvPreviewModule {
+                lucid_name: entry.lucid_module.clone(),
+                sv_name: entry.sv_module.clone(),
+                sv_file_name: entry.sv_file.clone(),
+                text: (*text).to_owned(),
+            })
+        })
+        .collect();
+
+    modules.sort_by_key(|module| {
+        declared_modules
+            .iter()
+            .position(|name| name == &module.lucid_name)
+            .unwrap_or(usize::MAX)
+    });
+
+    if has_globals && let Some(text) = sv_files_by_name.get("lucid_globals.sv") {
+        modules.push(SvPreviewModule {
+            lucid_name: "lucid_globals".to_owned(),
+            sv_name: "lucid_globals".to_owned(),
+            sv_file_name: "lucid_globals.sv".to_owned(),
+            text: (*text).to_owned(),
+        });
+    }
+
+    Ok(SvPreviewOutput {
+        modules,
+        diagnostics: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -558,5 +742,135 @@ mod tests {
         let second = events.recv_blocking().unwrap();
         assert_eq!(second.sequence, sequence);
         assert!(second.diagnostics.iter().any(|diag| diag.code == "PYSTUB"));
+    }
+
+    #[test]
+    fn worker_translates_lucid_file_and_updates_on_edit() {
+        let mut workspace = Workspace::new_empty();
+        let initial = "module blink (input clk, output led[8]) {\n    always {\n        led = 8hAA\n    }\n}\n";
+        let file = workspace
+            .upsert_file("source/blink.luc", initial, FileRole::Source)
+            .unwrap();
+        let controller = AnalysisController::new(workspace, [file], Vec::new());
+
+        let preview = controller
+            .translate_preview(file, 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(preview.diagnostics.is_empty());
+        assert_eq!(preview.modules.len(), 1);
+        assert_eq!(preview.modules[0].lucid_name, "blink");
+        assert!(preview.modules[0].text.contains("module blink"));
+        assert!(
+            preview.modules[0].text.contains("8'hAA")
+                || preview.modules[0].text.contains("8'b10101010"),
+            "unexpected SV output:\n{}",
+            preview.modules[0].text
+        );
+
+        let updated = "module blink (input clk, output led[8]) {\n    always {\n        led = 8h55\n    }\n}\n";
+        controller
+            .update_document(
+                file,
+                "source/blink.luc".into(),
+                updated.into(),
+                FileRole::Source,
+                1,
+            )
+            .unwrap();
+
+        // Stale revision 0 should be dropped.
+        assert!(
+            controller
+                .translate_preview(file, 0)
+                .recv_blocking()
+                .is_err()
+        );
+
+        let preview = controller
+            .translate_preview(file, 1)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(preview.diagnostics.is_empty());
+        assert_eq!(preview.modules.len(), 1);
+        assert!(
+            preview.modules[0].text.contains("8'h55")
+                || preview.modules[0].text.contains("8'b01010101"),
+            "unexpected updated SV output:\n{}",
+            preview.modules[0].text
+        );
+    }
+
+    #[test]
+    fn worker_translates_multiple_modules_and_globals_in_source_order() {
+        let mut workspace = Workspace::new_empty();
+        let source = "\
+global Config {
+    const WIDTH = 8
+}
+
+module second_mod (input a, output b) {
+    always { b = a }
+}
+
+module first_mod (input x, output y) {
+    always { y = ~x }
+}
+";
+        let file = workspace
+            .upsert_file("source/multi.luc", source, FileRole::Source)
+            .unwrap();
+        let controller = AnalysisController::new(workspace, [file], Vec::new());
+
+        let preview = controller
+            .translate_preview(file, 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(preview.diagnostics.is_empty());
+        let names: Vec<&str> = preview
+            .modules
+            .iter()
+            .map(|module| module.lucid_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["second_mod", "first_mod", "lucid_globals"]);
+        assert!(preview.modules[2].text.contains("package lucid_globals"));
+    }
+
+    #[test]
+    fn worker_translate_preview_reports_lucid_errors_and_rejects_non_lucid() {
+        let mut workspace = Workspace::new_empty();
+        let bad_lucid = workspace
+            .upsert_file(
+                "source/broken.luc",
+                "module broken (input clk, output led) {\n    always {\n        led = undefined_sig\n    }\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        let sv_file = workspace
+            .upsert_file(
+                "source/raw.sv",
+                "module raw(); endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        let controller = AnalysisController::new(workspace, [bad_lucid, sv_file], Vec::new());
+
+        let preview = controller
+            .translate_preview(bad_lucid, 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(preview.modules.is_empty());
+        assert!(!preview.diagnostics.is_empty());
+        assert_eq!(preview.diagnostics[0].line, 3);
+
+        let non_lucid = controller
+            .translate_preview(sv_file, 0)
+            .recv_blocking()
+            .unwrap();
+        assert!(non_lucid.is_err());
     }
 }

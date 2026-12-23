@@ -17,4 +17,5 @@ mod shortcuts;
 mod simulation;
 mod status_bar;
 mod support;
+mod sv_preview;
 mod toolbar_and_builds;

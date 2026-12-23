@@ -48,8 +48,8 @@ use crate::{
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument, SplitEditorRight,
-            ToggleEditorLineWrap,
+            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument,
+            PreviewGeneratedSystemVerilog, SplitEditorRight, ToggleEditorLineWrap,
         },
         workflows::project::find_module_declaration,
     },
@@ -98,6 +98,7 @@ pub(crate) struct EditorTabPanel {
     pub(crate) title_hovered: Rc<Cell<bool>>,
     _subscription: Subscription,
     _cursor_observer: Subscription,
+    _focus_in_subscription: Subscription,
     _focus_out_subscription: Subscription,
     #[cfg(test)]
     render_count: std::cell::Cell<usize>,
@@ -136,9 +137,16 @@ impl BasePanel for EditorTabPanel {
         false
     }
 
-    fn set_active(&mut self, active: bool, _: &mut Window, _: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if active {
             *self.shared.active_file.borrow_mut() = Some(self.file);
+            let shell = self.shell.clone();
+            let file = self.file;
+            window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.on_active_file_changed(file, window, cx);
+                });
+            });
         }
     }
 
@@ -312,6 +320,20 @@ impl EditorTabPanel {
             this.update_bracket_highlights(cx);
         });
         let editor_focus_handle = editor.focus_handle(cx);
+        let focus_in_subscription =
+            cx.on_focus_in(&editor_focus_handle, window, |this, window, cx| {
+                let changed = *this.shared.active_file.borrow() != Some(this.file);
+                if changed {
+                    *this.shared.active_file.borrow_mut() = Some(this.file);
+                }
+                let shell = this.shell.clone();
+                let file = this.file;
+                window.defer(cx, move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.on_active_file_changed(file, window, cx);
+                    });
+                });
+            });
         let focus_out_subscription =
             cx.on_focus_out(&editor_focus_handle, window, |this, _, _, cx| {
                 cx.emit(DocumentFocusLost { file: this.file })
@@ -347,6 +369,7 @@ impl EditorTabPanel {
             title_hovered: Rc::new(Cell::new(false)),
             _subscription: subscription,
             _cursor_observer: cursor_observer,
+            _focus_in_subscription: focus_in_subscription,
             _focus_out_subscription: focus_out_subscription,
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
@@ -843,11 +866,12 @@ impl Render for EditorTabPanel {
                 .appearance(false)
                 .readonly(read_only)
                 .context_menu(move |menu, _, cx| {
-                    let is_testbench = shared_for_context_menu
+                    let (is_lucid, is_testbench) = shared_for_context_menu
                         .documents
                         .borrow()
                         .get(file)
-                        .is_some_and(|doc| doc.role == FileRole::Test);
+                        .map(|doc| (doc.language == Language::Lucid, doc.role == FileRole::Test))
+                        .unwrap_or((false, false));
                     let module = (!is_testbench)
                         .then(|| {
                             menu_editor.upgrade().and_then(|editor| {
@@ -874,6 +898,14 @@ impl Render for EditorTabPanel {
                         menu
                     } else {
                         menu.menu("Format Code", Box::new(FormatDocument))
+                    };
+                    let menu = if is_lucid {
+                        menu.menu(
+                            "Preview Generated SystemVerilog",
+                            Box::new(PreviewGeneratedSystemVerilog),
+                        )
+                    } else {
+                        menu
                     };
                     let menu = if let Some(module) = module {
                         menu.menu(

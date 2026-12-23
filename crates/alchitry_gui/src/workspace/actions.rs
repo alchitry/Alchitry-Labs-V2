@@ -33,6 +33,7 @@ actions!(
         OpenSerialTerminal,
         OpenRegisterInterface,
         FormatDocument,
+        PreviewGeneratedSystemVerilog,
         SplitEditorRight,
         NextTab,
         PreviousTab,
@@ -87,6 +88,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_serial_terminal))
             .on_action(cx.listener(Self::on_open_register_interface))
             .on_action(cx.listener(Self::on_format_document))
+            .on_action(cx.listener(Self::on_preview_generated_system_verilog))
             .on_action(cx.listener(Self::on_split_editor_right))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
@@ -276,6 +278,15 @@ impl WorkspaceShell {
         self.format_active_editor(window, cx);
     }
 
+    fn on_preview_generated_system_verilog(
+        &mut self,
+        _: &PreviewGeneratedSystemVerilog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_sv_preview(window, cx);
+    }
+
     pub(crate) fn on_split_editor_right(
         &mut self,
         _: &SplitEditorRight,
@@ -318,6 +329,10 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("New Python Testbench…", NewPythonTestbench),
         MenuItem::action("New SystemVerilog Testbench…", NewSystemVerilogTestbench),
         MenuItem::action("Format Document", FormatDocument),
+        MenuItem::action(
+            "Preview Generated SystemVerilog",
+            PreviewGeneratedSystemVerilog,
+        ),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),

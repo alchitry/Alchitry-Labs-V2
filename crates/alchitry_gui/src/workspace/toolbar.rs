@@ -4,7 +4,8 @@ use super::{
     actions::{
         LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
         NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
-        NewXdcFile, OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
+        NewXdcFile, OpenProject, OpenSettings, PreviewGeneratedSystemVerilog, RunSimulation,
+        SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -217,6 +218,11 @@ impl WorkspaceShell {
                                         .menu(
                                             "New SystemVerilog Testbench",
                                             Box::new(NewSystemVerilogTestbench),
+                                        )
+                                        .separator()
+                                        .menu(
+                                            "Preview Generated SystemVerilog",
+                                            Box::new(PreviewGeneratedSystemVerilog),
                                         )
                                         .separator()
                                         .menu("Run Simulations", Box::new(RunSimulation))

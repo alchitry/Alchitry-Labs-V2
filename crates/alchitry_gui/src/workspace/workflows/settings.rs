@@ -269,6 +269,10 @@ impl WorkspaceShell {
                     let editor = entry.panel.read(cx).editor.clone();
                     editor.update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
                 }
+                for panel in &self.sv_preview_panels {
+                    let editor = panel.read(cx).editor.clone();
+                    editor.update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+                }
             }
             LineWrapTarget::BuildLog => {
                 self.shared.build_log_line_wrap.set(wrap);
