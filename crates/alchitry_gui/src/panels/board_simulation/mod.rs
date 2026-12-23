@@ -16,7 +16,10 @@ use std::{
 
 use alchitry_boards::{Board, ConverterVersion};
 use alchitry_library::ComponentLibrary;
-use alchitry_sim::{BoardBinding, BoardSnapshot, InteractiveSim, SimCommand, Simulator, stage};
+use alchitry_sim::{
+    BoardBinding, BoardSnapshot, DEFAULT_UART_CYCLES_PER_BIT, InteractiveSim, SimCommand,
+    Simulator, TestKind, TestReport, TestStatus, stage,
+};
 use alchitry_toolchain::Toolchain;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
@@ -41,6 +44,8 @@ use canvas::{BoardCanvas, BoardInteractionState};
 use geometry::BoardVisualSpec;
 
 const DEFAULT_TARGET_RATE_HZ: u64 = 10_000;
+const DEFAULT_CAPTURE_CYCLES: u64 = 1_000;
+const CAPTURE_CYCLE_PRESETS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[allow(clippy::large_enum_variant)]
@@ -72,6 +77,23 @@ pub(crate) struct BoardSimulationPanel {
     rate_input: Entity<InputState>,
     _rate_subscription: Subscription,
     rate_valid: bool,
+    uart_open: bool,
+    uart_send_input: Entity<InputState>,
+    _uart_send_subscription: Subscription,
+    uart_cpb: u32,
+    uart_cpb_input: Entity<InputState>,
+    _uart_cpb_subscription: Subscription,
+    uart_cpb_valid: bool,
+    uart_append_newline: bool,
+    uart_seen_bytes: usize,
+    capture_cycles: u64,
+    capture_counter: u64,
+    capturing_wave: bool,
+    last_handled_capture_id: u64,
+    capture_status: Option<(String, bool)>,
+    keyboard_buttons_held: [bool; 5],
+    keyboard_reset_held: bool,
+    _blur_subscription: Subscription,
     phase: BoardSimPhase,
     interaction: Rc<RefCell<BoardInteractionState>>,
     main_svg: ScalableSvgLayer,
@@ -193,15 +215,19 @@ impl Panel for BoardSimulationPanel {
 }
 
 impl BoardSimulationPanel {
-    pub(crate) fn new(
-        project_path: PathBuf,
-        board: Option<Board>,
-        component_library: ComponentLibrary,
-        simulator: Simulator,
-        shell: WeakEntity<WorkspaceShell>,
+    fn build_inputs(
+        focus_handle: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
+    ) -> (
+        Entity<InputState>,
+        Subscription,
+        Entity<InputState>,
+        Subscription,
+        Entity<InputState>,
+        Subscription,
+        Subscription,
+    ) {
         let rate_input = cx.new(|cx| InputState::new(window, cx).placeholder("Hz"));
         rate_input.update(cx, |input, cx| {
             input.set_value(DEFAULT_TARGET_RATE_HZ.to_string(), window, cx);
@@ -229,12 +255,86 @@ impl BoardSimulationPanel {
             },
         );
 
+        let uart_send_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Send text to usb_rx…"));
+        let uart_send_subscription = cx.subscribe_in(
+            &uart_send_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_uart_send(window, cx);
+                }
+            },
+        );
+
+        let uart_cpb_input = cx.new(|cx| InputState::new(window, cx).placeholder("cyc/bit"));
+        uart_cpb_input.update(cx, |input, cx| {
+            input.set_value(DEFAULT_UART_CYCLES_PER_BIT.to_string(), window, cx);
+        });
+        let uart_cpb_subscription = cx.subscribe_in(
+            &uart_cpb_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = input.read(cx).value().trim().to_owned();
+                    match raw.parse::<u32>().ok().filter(|&cpb| cpb >= 1) {
+                        Some(cpb) => {
+                            this.uart_cpb_valid = true;
+                            if this.uart_cpb != cpb {
+                                this.uart_cpb = cpb;
+                                this.send_sim_command(SimCommand::SetUartCyclesPerBit(cpb));
+                            }
+                        }
+                        None => {
+                            this.uart_cpb_valid = false;
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let blur_subscription = cx.on_blur(focus_handle, window, |this, _, cx| {
+            this.release_keyboard_buttons(cx);
+        });
+
+        (
+            rate_input,
+            rate_subscription,
+            uart_send_input,
+            uart_send_subscription,
+            uart_cpb_input,
+            uart_cpb_subscription,
+            blur_subscription,
+        )
+    }
+
+    pub(crate) fn new(
+        project_path: PathBuf,
+        board: Option<Board>,
+        component_library: ComponentLibrary,
+        simulator: Simulator,
+        shell: WeakEntity<WorkspaceShell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let (
+            rate_input,
+            rate_subscription,
+            uart_send_input,
+            uart_send_subscription,
+            uart_cpb_input,
+            uart_cpb_subscription,
+            blur_subscription,
+        ) = Self::build_inputs(&focus_handle, window, cx);
+
         let initial_spec = BoardVisualSpec::for_board(board, None);
         let main_svg = ScalableSvgLayer::new(initial_spec.asset_path);
         let io_svg = ScalableSvgLayer::new(initial_spec.io_spec.asset_path);
 
         let mut panel = Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             shell,
             tab_group: None,
             title_hovered: Rc::new(Cell::new(false)),
@@ -245,6 +345,23 @@ impl BoardSimulationPanel {
             rate_input,
             _rate_subscription: rate_subscription,
             rate_valid: true,
+            uart_open: false,
+            uart_send_input,
+            _uart_send_subscription: uart_send_subscription,
+            uart_cpb: DEFAULT_UART_CYCLES_PER_BIT,
+            uart_cpb_input,
+            _uart_cpb_subscription: uart_cpb_subscription,
+            uart_cpb_valid: true,
+            uart_append_newline: false,
+            uart_seen_bytes: 0,
+            capture_cycles: DEFAULT_CAPTURE_CYCLES,
+            capture_counter: 0,
+            capturing_wave: false,
+            last_handled_capture_id: 0,
+            capture_status: None,
+            keyboard_buttons_held: [false; 5],
+            keyboard_reset_held: false,
+            _blur_subscription: blur_subscription,
             phase: BoardSimPhase::Compiling {
                 board,
                 message: "Preparing interactive simulation…".to_owned(),
@@ -270,32 +387,16 @@ impl BoardSimulationPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let rate_input = cx.new(|cx| InputState::new(window, cx).placeholder("Hz"));
-        rate_input.update(cx, |input, cx| {
-            input.set_value(DEFAULT_TARGET_RATE_HZ.to_string(), window, cx);
-        });
-        let rate_subscription = cx.subscribe_in(
-            &rate_input,
-            window,
-            |this, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let raw = input.read(cx).value().trim().to_owned();
-                    match raw.parse::<u64>().ok().filter(|&hz| hz >= 1) {
-                        Some(hz) => {
-                            this.rate_valid = true;
-                            if this.target_rate_hz != hz {
-                                this.target_rate_hz = hz;
-                                this.send_sim_command(SimCommand::SetRate(hz));
-                            }
-                        }
-                        None => {
-                            this.rate_valid = false;
-                        }
-                    }
-                    cx.notify();
-                }
-            },
-        );
+        let focus_handle = cx.focus_handle();
+        let (
+            rate_input,
+            rate_subscription,
+            uart_send_input,
+            uart_send_subscription,
+            uart_cpb_input,
+            uart_cpb_subscription,
+            blur_subscription,
+        ) = Self::build_inputs(&focus_handle, window, cx);
 
         let io_version = binding.io.as_ref().map(|io| io.version);
         let spec = BoardVisualSpec::for_board(binding.board, io_version);
@@ -303,7 +404,7 @@ impl BoardSimulationPanel {
         let io_svg = ScalableSvgLayer::new(spec.io_spec.asset_path);
 
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             shell,
             tab_group: None,
             title_hovered: Rc::new(Cell::new(false)),
@@ -314,6 +415,23 @@ impl BoardSimulationPanel {
             rate_input,
             _rate_subscription: rate_subscription,
             rate_valid: true,
+            uart_open: false,
+            uart_send_input,
+            _uart_send_subscription: uart_send_subscription,
+            uart_cpb: DEFAULT_UART_CYCLES_PER_BIT,
+            uart_cpb_input,
+            _uart_cpb_subscription: uart_cpb_subscription,
+            uart_cpb_valid: true,
+            uart_append_newline: false,
+            uart_seen_bytes: 0,
+            capture_cycles: DEFAULT_CAPTURE_CYCLES,
+            capture_counter: 0,
+            capturing_wave: false,
+            last_handled_capture_id: 0,
+            capture_status: None,
+            keyboard_buttons_held: [false; 5],
+            keyboard_reset_held: false,
+            _blur_subscription: blur_subscription,
             phase: BoardSimPhase::Running {
                 sim: None,
                 binding,
@@ -368,6 +486,277 @@ impl BoardSimulationPanel {
         self.io_svg.set_source(spec.io_spec.asset_path);
     }
 
+    fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.rate_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .uart_send_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .uart_cpb_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn release_keyboard_buttons(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if self.keyboard_reset_held {
+            self.keyboard_reset_held = false;
+            self.interaction.borrow_mut().reset_pressed = false;
+            self.send_sim_command(SimCommand::Reset(false));
+            changed = true;
+        }
+        for idx in 0..5 {
+            if self.keyboard_buttons_held[idx] {
+                self.keyboard_buttons_held[idx] = false;
+                self.interaction.borrow_mut().buttons_pressed[idx] = false;
+                self.send_sim_command(SimCommand::Button(idx, false));
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.any_text_input_focused(window, cx) {
+            return;
+        }
+        let mods = &event.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform || mods.function {
+            return;
+        }
+        let (has_io, is_running, is_crashed) = match &self.phase {
+            BoardSimPhase::Running {
+                binding, snapshot, ..
+            } => (
+                binding.io.is_some(),
+                snapshot.running,
+                snapshot.crashed.is_some(),
+            ),
+            _ => return,
+        };
+        if is_crashed {
+            return;
+        }
+
+        let key = event.keystroke.key.as_str();
+
+        // Io 5-way pushbuttons: 0=Up, 1=Center, 2=Down, 3=Left, 4=Right.
+        if has_io && let Some(idx) = io_button_for_key(key) {
+            if !self.keyboard_buttons_held[idx] {
+                self.keyboard_buttons_held[idx] = true;
+                self.interaction.borrow_mut().buttons_pressed[idx] = true;
+                self.send_sim_command(SimCommand::Button(idx, true));
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // `R` presses the physical Reset button momentarily.
+        if key.eq_ignore_ascii_case("r") {
+            if !self.keyboard_reset_held {
+                self.keyboard_reset_held = true;
+                self.interaction.borrow_mut().reset_pressed = true;
+                self.send_sim_command(SimCommand::Reset(true));
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // `P` toggles Pause / Resume.
+        if key.eq_ignore_ascii_case("p") {
+            if !event.is_held {
+                if is_running {
+                    self.send_sim_command(SimCommand::Pause);
+                } else if self.rate_valid {
+                    self.send_sim_command(SimCommand::Resume);
+                }
+                self.notify_tab_group(cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // `.` triggers +1 cycle single-step while paused.
+        if key == "." || event.keystroke.key_char.as_deref() == Some(".") {
+            if !is_running {
+                self.send_sim_command(SimCommand::Step(1));
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if let Some(idx) = io_button_for_key(key)
+            && self.keyboard_buttons_held[idx]
+        {
+            self.keyboard_buttons_held[idx] = false;
+            self.interaction.borrow_mut().buttons_pressed[idx] = false;
+            self.send_sim_command(SimCommand::Button(idx, false));
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if key.eq_ignore_ascii_case("r") && self.keyboard_reset_held {
+            self.keyboard_reset_held = false;
+            self.interaction.borrow_mut().reset_pressed = false;
+            self.send_sim_command(SimCommand::Reset(false));
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    fn submit_uart_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let can_send = matches!(
+            &self.phase,
+            BoardSimPhase::Running {
+                binding,
+                snapshot,
+                ..
+            } if snapshot.crashed.is_none()
+                && binding.uart.as_ref().is_some_and(|u| u.rx.is_some())
+        );
+        if !can_send {
+            return;
+        }
+        let text = self.uart_send_input.read(cx).value().to_string();
+        if text.is_empty() && !self.uart_append_newline {
+            return;
+        }
+        let mut bytes = text.into_bytes();
+        if self.uart_append_newline {
+            bytes.push(b'\n');
+        }
+        self.send_sim_command(SimCommand::SendUart(bytes));
+        self.uart_send_input.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn clear_uart_log(&mut self, cx: &mut Context<Self>) {
+        if let BoardSimPhase::Running { sim, snapshot, .. } = &mut self.phase {
+            if let Some(sim) = sim {
+                sim.clear_uart_rx();
+            }
+            snapshot.uart_rx_bytes.clear();
+            self.uart_seen_bytes = 0;
+            cx.notify();
+        }
+    }
+
+    fn trigger_capture_waveform(&mut self, cx: &mut Context<Self>) {
+        let (is_live, can_capture) = match &self.phase {
+            BoardSimPhase::Running { sim, snapshot, .. } => (
+                sim.is_some(),
+                snapshot.crashed.is_none() && !self.capturing_wave,
+            ),
+            _ => (false, false),
+        };
+        if !can_capture {
+            return;
+        }
+        self.capture_counter = self.capture_counter.wrapping_add(1);
+        let cycles = self.capture_cycles;
+        let output_path = if let Some(parent) = self
+            .project_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            parent
+                .join("sim_out")
+                .join("interactive")
+                .join(format!("board_capture_{}.vcd", self.capture_counter))
+        } else {
+            std::env::temp_dir()
+                .join("alchitry-interactive-captures")
+                .join(format!(
+                    "board_capture_{}_{}.vcd",
+                    std::process::id(),
+                    self.capture_counter
+                ))
+        };
+        if is_live {
+            self.capturing_wave = true;
+            self.capture_status = Some((format!("Capturing {cycles} cycles…"), false));
+        }
+        self.send_sim_command(SimCommand::CaptureWaveform {
+            cycles,
+            output_path,
+        });
+        cx.notify();
+    }
+
+    fn handle_snapshot_update(
+        &mut self,
+        latest: BoardSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (changed, status_changed, completed_capture) = match &mut self.phase {
+            BoardSimPhase::Running {
+                binding, snapshot, ..
+            } => {
+                if latest == *snapshot {
+                    return false;
+                }
+                let status_changed = latest.running != snapshot.running
+                    || latest.crashed.is_some() != snapshot.crashed.is_some();
+                let completed_capture = latest
+                    .last_capture
+                    .as_ref()
+                    .filter(|cap| cap.id > self.last_handled_capture_id)
+                    .map(|cap| (cap.clone(), binding.clone()));
+                *snapshot = latest;
+                if self.uart_open {
+                    self.uart_seen_bytes = snapshot.uart_rx_bytes.len();
+                }
+                (true, status_changed, completed_capture)
+            }
+            _ => return false,
+        };
+
+        if let Some((cap, binding)) = completed_capture {
+            self.last_handled_capture_id = cap.id;
+            self.capturing_wave = false;
+            if let Some(error) = cap.error {
+                self.capture_status = Some((format!("Capture failed: {error}"), true));
+            } else {
+                self.capture_status = Some((
+                    format!("Captured {} cycles → Simulation", cap.cycles),
+                    false,
+                ));
+                let report = build_capture_report(&binding, cap.id, cap.cycles, cap.output_path);
+                let shell = self.shell.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.open_captured_waveform(report, window, cx);
+                    });
+                });
+            }
+        }
+
+        if status_changed {
+            self.notify_tab_group(cx);
+        }
+        changed
+    }
+
     fn start_compile_and_run(
         &mut self,
         board_hint: Option<Board>,
@@ -379,6 +768,12 @@ impl BoardSimulationPanel {
         self.latest_launch_generation
             .store(generation, Ordering::Release);
         self._poll_task = None;
+        self.capturing_wave = false;
+        self.last_handled_capture_id = 0;
+        self.capture_status = None;
+        self.uart_seen_bytes = 0;
+        self.keyboard_buttons_held = [false; 5];
+        self.keyboard_reset_held = false;
         *self.interaction.borrow_mut() = BoardInteractionState::default();
         self.phase = BoardSimPhase::Compiling {
             board: board_hint,
@@ -425,6 +820,9 @@ impl BoardSimulationPanel {
                     }
                     match result {
                         Ok((sim, binding)) => {
+                            if this.uart_cpb != DEFAULT_UART_CYCLES_PER_BIT {
+                                sim.send(SimCommand::SetUartCyclesPerBit(this.uart_cpb));
+                            }
                             let snapshot = sim.snapshot();
                             this.phase = BoardSimPhase::Running {
                                 sim: Some(sim),
@@ -458,7 +856,7 @@ impl BoardSimulationPanel {
             loop {
                 cx.background_executor().timer(UI_POLL_INTERVAL).await;
                 let keep_going = window_handle
-                    .update(cx, |_, _, cx| {
+                    .update(cx, |_, window, cx| {
                         panel
                             .update(cx, |this, cx| {
                                 if this.launch_generation != generation {
@@ -466,25 +864,17 @@ impl BoardSimulationPanel {
                                 }
                                 let moved = this.interaction.borrow_mut().step_animations();
                                 let mut changed = moved;
-                                if let BoardSimPhase::Running {
-                                    sim: Some(sim),
-                                    snapshot,
-                                    ..
-                                } = &mut this.phase
-                                {
-                                    let latest = sim.snapshot();
-                                    if latest != *snapshot {
-                                        let status_changed = latest.running != snapshot.running
-                                            || latest.crashed.is_some()
-                                                != snapshot.crashed.is_some();
-                                        *snapshot = latest;
-                                        changed = true;
-                                        if status_changed {
-                                            this.notify_tab_group(cx);
-                                        }
+                                let latest = match &this.phase {
+                                    BoardSimPhase::Running { sim: Some(sim), .. } => {
+                                        Some(sim.snapshot())
                                     }
-                                } else {
+                                    _ => None,
+                                };
+                                let Some(latest) = latest else {
                                     return false;
+                                };
+                                if this.handle_snapshot_update(latest, window, cx) {
+                                    changed = true;
                                 }
                                 if changed {
                                     cx.notify();
@@ -506,6 +896,7 @@ impl BoardSimulationPanel {
         self.sent_commands.borrow_mut().push(command.clone());
 
         if let BoardSimPhase::Running { sim, snapshot, .. } = &mut self.phase {
+            let has_live_sim = sim.is_some();
             if let Some(sim) = sim {
                 sim.send(command.clone());
             }
@@ -519,6 +910,13 @@ impl BoardSimulationPanel {
                         snapshot.running = true;
                     }
                 }
+                SimCommand::Step(cycles) => {
+                    snapshot.running = false;
+                    snapshot.rate_hz = 0.0;
+                    if !has_live_sim {
+                        snapshot.total_cycles = snapshot.total_cycles.saturating_add(cycles);
+                    }
+                }
                 SimCommand::Restart => {
                     snapshot.running = true;
                     snapshot.total_cycles = 0;
@@ -527,7 +925,13 @@ impl BoardSimulationPanel {
                     if let Some(io) = snapshot.io.as_mut() {
                         *io = Default::default();
                     }
+                    snapshot.uart_rx_bytes.clear();
+                    snapshot.last_capture = None;
                     snapshot.crashed = None;
+                    self.uart_seen_bytes = 0;
+                    self.capturing_wave = false;
+                    self.last_handled_capture_id = 0;
+                    self.capture_status = None;
                 }
                 _ => {}
             }
@@ -563,6 +967,36 @@ impl BoardSimulationPanel {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn total_cycles(&self) -> u64 {
+        match &self.phase {
+            BoardSimPhase::Running { snapshot, .. } => snapshot.total_cycles,
+            _ => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uart_rx_text(&self) -> String {
+        match &self.phase {
+            BoardSimPhase::Running { snapshot, .. } => {
+                String::from_utf8_lossy(&snapshot.uart_rx_bytes).into_owned()
+            }
+            _ => String::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_snapshot(
+        &mut self,
+        next: BoardSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.handle_snapshot_update(next, window, cx) {
+            cx.notify();
+        }
+    }
+
     fn render_controller_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (board, io_version, has_io) = self.current_board_and_io();
@@ -577,13 +1011,28 @@ impl BoardSimulationPanel {
             BoardSimPhase::Running { snapshot, .. } if snapshot.crashed.is_some()
         );
         let is_error = matches!(self.phase, BoardSimPhase::Error { .. });
-        let rate_hz = match &self.phase {
-            BoardSimPhase::Running { snapshot, .. } => snapshot.rate_hz,
-            _ => 0.0,
+        let is_paused = !is_running && !is_compiling && !is_error && !is_crashed;
+        let is_live_phase = matches!(self.phase, BoardSimPhase::Running { .. });
+        let (rate_hz, total_cycles, has_uart, unread_uart) = match &self.phase {
+            BoardSimPhase::Running {
+                binding, snapshot, ..
+            } => (
+                snapshot.rate_hz,
+                snapshot.total_cycles,
+                binding.uart.is_some(),
+                snapshot
+                    .uart_rx_bytes
+                    .len()
+                    .saturating_sub(self.uart_seen_bytes),
+            ),
+            _ => (0.0, 0, false, 0),
         };
         let target_rate = self.target_rate_hz;
         let rate_valid = self.rate_valid;
         let simulator = self.simulator;
+        let capture_cycles = self.capture_cycles;
+        let capturing_wave = self.capturing_wave;
+        let uart_open = self.uart_open;
         let view = cx.entity();
 
         let sim_label = match simulator {
@@ -602,7 +1051,7 @@ impl BoardSimulationPanel {
             label
         };
 
-        let small_btn = |id: &'static str, label: &'static str| {
+        let small_btn = |id: &'static str, label: String| {
             Button::new(id)
                 .custom(
                     ButtonCustomVariant::new(cx)
@@ -611,6 +1060,20 @@ impl BoardSimulationPanel {
                         .hover(theme.muted)
                         .hover_foreground(theme.foreground)
                         .active(theme.border),
+                )
+                .small()
+                .label(label)
+        };
+
+        let active_btn = |id: &'static str, label: String| {
+            Button::new(id)
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(theme.primary.alpha(0.22))
+                        .foreground(theme.foreground)
+                        .hover(theme.primary.alpha(0.32))
+                        .hover_foreground(theme.foreground)
+                        .active(theme.primary.alpha(0.4)),
                 )
                 .small()
                 .label(label)
@@ -632,7 +1095,7 @@ impl BoardSimulationPanel {
         };
 
         let play_pause_btn = if is_running {
-            icon_btn("board-sim-pause", "alchitry/icons/pause.svg", "Pause")
+            icon_btn("board-sim-pause", "alchitry/icons/pause.svg", "Pause (P)")
                 .disabled(is_compiling || is_error || is_crashed)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.send_sim_command(SimCommand::Pause);
@@ -641,7 +1104,7 @@ impl BoardSimulationPanel {
                 }))
                 .into_any_element()
         } else {
-            icon_btn("board-sim-play", "alchitry/icons/play.svg", "Start")
+            icon_btn("board-sim-play", "alchitry/icons/play.svg", "Start (P)")
                 .disabled(is_compiling || is_error || is_crashed || !rate_valid)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.send_sim_command(SimCommand::Resume);
@@ -663,6 +1126,90 @@ impl BoardSimulationPanel {
                     cx.notify();
                 }
             }));
+
+        let step_1_btn = small_btn("board-sim-step-1", "+1".to_owned())
+            .tooltip("Step 1 cycle (.)")
+            .disabled(!is_paused)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_sim_command(SimCommand::Step(1));
+                cx.notify();
+            }));
+        let step_10_btn = small_btn("board-sim-step-10", "+10".to_owned())
+            .tooltip("Step 10 cycles")
+            .disabled(!is_paused)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_sim_command(SimCommand::Step(10));
+                cx.notify();
+            }));
+        let step_100_btn = small_btn("board-sim-step-100", "+100".to_owned())
+            .tooltip("Step 100 cycles")
+            .disabled(!is_paused)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_sim_command(SimCommand::Step(100));
+                cx.notify();
+            }));
+
+        let capture_label = if capturing_wave {
+            "Capturing…".to_owned()
+        } else {
+            "Capture Wave".to_owned()
+        };
+        let capture_btn = small_btn("board-sim-capture-wave", capture_label)
+            .icon(Icon::default().path("alchitry/icons/simulate.svg"))
+            .tooltip("Capture VCD waveform from current state and open in Simulation panel")
+            .disabled(!is_live_phase || is_crashed || capturing_wave)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.trigger_capture_waveform(cx);
+            }));
+
+        let capture_view = view.clone();
+        let capture_cycles_btn =
+            small_btn("board-sim-capture-cycles", format!("{capture_cycles} cyc"))
+                .tooltip("Cycles to record on Capture Wave")
+                .disabled(!is_live_phase || is_crashed || capturing_wave)
+                .dropdown_menu(move |mut menu, window, _cx| {
+                    for &preset in CAPTURE_CYCLE_PRESETS {
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{preset} cycles"))
+                                .checked(capture_cycles == preset)
+                                .on_click(window.listener_for(
+                                    &capture_view,
+                                    move |this, _, _, cx| {
+                                        this.capture_cycles = preset;
+                                        cx.notify();
+                                    },
+                                )),
+                        );
+                    }
+                    menu
+                });
+
+        let uart_label = if !uart_open && unread_uart > 0 {
+            format!("UART ({unread_uart})")
+        } else {
+            "UART".to_owned()
+        };
+        let uart_btn = if uart_open {
+            active_btn("board-sim-uart-toggle", uart_label)
+        } else {
+            small_btn("board-sim-uart-toggle", uart_label)
+        }
+        .icon(Icon::default().path("alchitry/icons/terminal.svg"))
+        .tooltip(if has_uart {
+            "Toggle Virtual UART console (usb_rx / usb_tx)"
+        } else {
+            "Toggle Virtual UART console"
+        })
+        .disabled(!is_live_phase)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.uart_open = !this.uart_open;
+            if this.uart_open
+                && let BoardSimPhase::Running { snapshot, .. } = &this.phase
+            {
+                this.uart_seen_bytes = snapshot.uart_rx_bytes.len();
+            }
+            cx.notify();
+        }));
 
         let rate_readout = if is_running {
             let ratio = if target_rate > 0 {
@@ -690,18 +1237,41 @@ impl BoardSimulationPanel {
             None
         };
 
+        let cycle_readout = is_live_phase.then(|| {
+            div()
+                .id("board-sim-cycle-readout")
+                .test_support()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme.muted.alpha(0.35))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("Cycle {total_cycles}"))
+        });
+
         PanelToolbar::new("board-sim-controller-bar")
             .justify_between()
             .gap_2()
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .child(play_pause_btn)
                     .child(restart_btn)
                     .child(
-                        small_btn("board-sim-rebuild", "Rebuild")
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(step_1_btn)
+                            .child(step_10_btn)
+                            .child(step_100_btn),
+                    )
+                    .child(
+                        small_btn("board-sim-rebuild", "Rebuild".to_owned())
                             .disabled(is_compiling)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let board = this.current_board_and_io().0;
@@ -738,32 +1308,49 @@ impl BoardSimulationPanel {
                                     .child("Hz"),
                             ),
                     )
-                    .child(small_btn("board-sim-backend", sim_label).dropdown_menu(
-                        move |menu, window, _cx| {
-                            menu.item(
-                                PopupMenuItem::new("Icarus Verilog")
-                                    .checked(simulator == Simulator::Icarus)
-                                    .on_click(window.listener_for(&view, |this, _, window, cx| {
-                                        if this.simulator != Simulator::Icarus {
-                                            this.simulator = Simulator::Icarus;
-                                            let board = this.current_board_and_io().0;
-                                            this.start_compile_and_run(board, window, cx);
-                                        }
-                                    })),
-                            )
-                            .item(
-                                PopupMenuItem::new("Verilator")
-                                    .checked(simulator == Simulator::Verilator)
-                                    .on_click(window.listener_for(&view, |this, _, window, cx| {
-                                        if this.simulator != Simulator::Verilator {
-                                            this.simulator = Simulator::Verilator;
-                                            let board = this.current_board_and_io().0;
-                                            this.start_compile_and_run(board, window, cx);
-                                        }
-                                    })),
-                            )
-                        },
-                    )),
+                    .child(
+                        small_btn("board-sim-backend", sim_label.to_owned()).dropdown_menu(
+                            move |menu, window, _cx| {
+                                menu.item(
+                                    PopupMenuItem::new("Icarus Verilog")
+                                        .checked(simulator == Simulator::Icarus)
+                                        .on_click(window.listener_for(
+                                            &view,
+                                            |this, _, window, cx| {
+                                                if this.simulator != Simulator::Icarus {
+                                                    this.simulator = Simulator::Icarus;
+                                                    let board = this.current_board_and_io().0;
+                                                    this.start_compile_and_run(board, window, cx);
+                                                }
+                                            },
+                                        )),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Verilator")
+                                        .checked(simulator == Simulator::Verilator)
+                                        .on_click(window.listener_for(
+                                            &view,
+                                            |this, _, window, cx| {
+                                                if this.simulator != Simulator::Verilator {
+                                                    this.simulator = Simulator::Verilator;
+                                                    let board = this.current_board_and_io().0;
+                                                    this.start_compile_and_run(board, window, cx);
+                                                }
+                                            },
+                                        )),
+                                )
+                            },
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(capture_btn)
+                            .child(capture_cycles_btn),
+                    )
+                    .child(uart_btn),
             )
             .child(
                 div()
@@ -771,6 +1358,7 @@ impl BoardSimulationPanel {
                     .items_center()
                     .gap_2()
                     .children(rate_readout)
+                    .children(cycle_readout)
                     .child(
                         div()
                             .id("board-sim-board-badge")
@@ -784,6 +1372,247 @@ impl BoardSimulationPanel {
                             .child(board_badge),
                     ),
             )
+    }
+
+    fn render_uart_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.uart_open {
+            return None;
+        }
+        let BoardSimPhase::Running {
+            binding, snapshot, ..
+        } = &self.phase
+        else {
+            return None;
+        };
+
+        let theme = cx.theme().clone();
+        let rx_bound = binding.uart.as_ref().and_then(|u| u.rx.as_ref());
+        let tx_bound = binding.uart.as_ref().and_then(|u| u.tx.as_ref());
+        let pin_summary = match (rx_bound, tx_bound) {
+            (Some(rx), Some(tx)) => format!("RX: {} · TX: {}", rx.port, tx.port),
+            (Some(rx), None) => format!("RX: {} · TX: unbound", rx.port),
+            (None, Some(tx)) => format!("RX: unbound · TX: {}", tx.port),
+            (None, None) => "No usb_rx / usb_tx pins bound".to_owned(),
+        };
+        let can_send = rx_bound.is_some() && snapshot.crashed.is_none();
+        let received_text = String::from_utf8_lossy(&snapshot.uart_rx_bytes).into_owned();
+        let has_rx_data = !received_text.is_empty();
+        let cpb_valid = self.uart_cpb_valid;
+        let append_nl = self.uart_append_newline;
+
+        let drawer_btn = |id: &'static str, label: &'static str, highlighted: bool| {
+            let bg = if highlighted {
+                theme.primary.alpha(0.24)
+            } else {
+                theme.muted.alpha(0.45)
+            };
+            Button::new(id)
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(bg)
+                        .foreground(theme.foreground)
+                        .hover(theme.muted)
+                        .hover_foreground(theme.foreground)
+                        .active(theme.border),
+                )
+                .small()
+                .label(label)
+        };
+
+        Some(
+            div()
+                .id("board-sim-uart-drawer")
+                .test_support()
+                .h(px(192.0))
+                .w_full()
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.title_bar)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child("Virtual UART"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(pin_summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Divider"),
+                                )
+                                .child(
+                                    div()
+                                        .id("board-sim-uart-cpb-input")
+                                        .test_support()
+                                        .w(px(64.0))
+                                        .rounded_sm()
+                                        .when(!cpb_valid, |this| {
+                                            this.border_1().border_color(theme.danger)
+                                        })
+                                        .child(Input::new(&self.uart_cpb_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("cyc/bit"),
+                                )
+                                .child(
+                                    drawer_btn("board-sim-uart-clear", "Clear", false)
+                                        .disabled(!has_rx_data)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_uart_log(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("board-sim-uart-close")
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .color(theme.muted.alpha(0.35))
+                                                .foreground(theme.foreground)
+                                                .hover(theme.muted)
+                                                .hover_foreground(theme.foreground)
+                                                .active(theme.border),
+                                        )
+                                        .small()
+                                        .icon(Icon::default().path("alchitry/icons/close.svg"))
+                                        .tooltip("Hide Virtual UART")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.uart_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("board-sim-uart-log")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .px_2p5()
+                        .py_1p5()
+                        .font_family("JetBrains Mono")
+                        .text_xs()
+                        .bg(theme.background)
+                        .text_color(if has_rx_data {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(if has_rx_data {
+                            received_text
+                        } else {
+                            "Waiting for UART TX data from usb_tx…".to_owned()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(theme.title_bar.alpha(0.6))
+                        .child(
+                            div()
+                                .id("board-sim-uart-send-input")
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.uart_send_input).small()),
+                        )
+                        .child(
+                            drawer_btn("board-sim-uart-newline", "+NL", append_nl)
+                                .tooltip("Append newline (\\n) on Send")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.uart_append_newline = !this.uart_append_newline;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("board-sim-uart-send")
+                                .primary()
+                                .small()
+                                .label("Send")
+                                .disabled(!can_send)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_uart_send(window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (_, _, has_io) = self.current_board_and_io();
+        let hint = if has_io {
+            "Keys: ↑↓←→ / Space = Io Buttons · R = Reset · P = Pause/Resume · . = Step +1"
+        } else {
+            "Keys: R = Reset · P = Pause/Resume · . = Step +1"
+        };
+
+        div()
+            .id("board-sim-footer")
+            .test_support()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(div().child(hint))
+            .when_some(self.capture_status.as_ref(), |this, (msg, is_err)| {
+                this.child(
+                    div()
+                        .id("board-sim-capture-status")
+                        .test_support()
+                        .text_color(if *is_err { theme.danger } else { theme.success })
+                        .child(msg.clone()),
+                )
+            })
     }
 }
 
@@ -872,6 +1701,7 @@ impl Render for BoardSimulationPanel {
 
                 let paused = !snapshot.running && snapshot.crashed.is_none();
                 let crashed = snapshot.crashed.clone();
+                let total_cycles = snapshot.total_cycles;
                 let canvas = BoardCanvas {
                     id: ElementId::Name("board-sim-canvas".into()),
                     spec,
@@ -894,6 +1724,12 @@ impl Render for BoardSimulationPanel {
                     .w_full()
                     .overflow_hidden()
                     .bg(theme.background)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    )
                     .child(canvas)
                     .when(paused, |this| {
                         this.child(
@@ -901,31 +1737,47 @@ impl Render for BoardSimulationPanel {
                                 .id("board-sim-paused-overlay")
                                 .test_support()
                                 .absolute()
-                                .inset_0()
-                                .bg(hsla(0.0, 0.0, 0.0, 0.5))
+                                .top_3()
+                                .left_0()
+                                .right_0()
                                 .flex()
-                                .flex_col()
-                                .items_center()
                                 .justify_center()
-                                .gap_3()
                                 .child(
                                     div()
-                                        .text_2xl()
-                                        .font_semibold()
-                                        .text_color(rgb(0xffffff))
-                                        .child("Paused"),
-                                )
-                                .child(
-                                    Button::new("board-sim-overlay-resume")
-                                        .primary()
-                                        .small()
-                                        .label("Resume")
-                                        .disabled(!self.rate_valid)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.send_sim_command(SimCommand::Resume);
-                                            this.notify_tab_group(cx);
-                                            cx.notify();
-                                        })),
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.title_bar.alpha(0.95))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(theme.warning)
+                                                .child("Paused"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("Cycle {total_cycles}")),
+                                        )
+                                        .child(
+                                            Button::new("board-sim-overlay-resume")
+                                                .primary()
+                                                .small()
+                                                .label("Resume")
+                                                .disabled(!self.rate_valid)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.send_sim_command(SimCommand::Resume);
+                                                    this.notify_tab_group(cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
                     })
@@ -989,6 +1841,8 @@ impl Render for BoardSimulationPanel {
             .id("board-simulation-panel")
             .test_support()
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .size_full()
             .min_h_0()
             .flex()
@@ -996,6 +1850,49 @@ impl Render for BoardSimulationPanel {
             .bg(theme.background)
             .child(self.render_controller_bar(cx))
             .child(body)
+            .children(self.render_uart_drawer(cx))
+            .child(self.render_footer(cx))
+    }
+}
+
+fn io_button_for_key(key: &str) -> Option<usize> {
+    // Physical Io button layout in geometry.rs: 0=Up, 1=Center, 2=Down, 3=Left, 4=Right.
+    match key {
+        "up" => Some(0),
+        "space" | "enter" => Some(1),
+        "down" => Some(2),
+        "left" => Some(3),
+        "right" => Some(4),
+        _ => None,
+    }
+}
+
+fn build_capture_report(
+    binding: &BoardBinding,
+    capture_id: u64,
+    cycles: u64,
+    output_path: PathBuf,
+) -> TestReport {
+    let sim_time_ps = cycles.saturating_mul(10_000);
+    TestReport {
+        file: output_path.clone(),
+        name: format!("Board Capture #{capture_id} ({cycles} cyc)"),
+        kind: TestKind::Python,
+        status: TestStatus::Passed,
+        message: None,
+        traceback: None,
+        location: None,
+        sim_time_ps,
+        wall_ms: 0,
+        waveform: Some(output_path),
+        output: format!(
+            "Captured {cycles} clock cycles ({} ns) from Interactive Board Simulator ({}).\n",
+            cycles.saturating_mul(10),
+            binding.top_module
+        ),
+        target_module: Some(binding.top_module.clone()),
+        ports: binding.port_shapes(),
+        name_map: None,
     }
 }
 

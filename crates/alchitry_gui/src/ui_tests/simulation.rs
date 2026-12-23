@@ -3,8 +3,8 @@ use std::{cell::RefCell, fs, path::PathBuf, rc::Rc};
 use alchitry_boards::{Board, ConverterVersion};
 use alchitry_project::{NewFileKind, create_project_file};
 use alchitry_sim::{
-    BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, Layout, PortShape, SimCommand, TestKind,
-    TestReport, TestStatus,
+    BitRef, BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, Layout, PortShape, SimCommand,
+    TestKind, TestReport, TestStatus, UartBinding, WaveformCapture,
 };
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use gpui_kit::test::TestQueryExt;
@@ -203,6 +203,7 @@ fn au_v2_io_binding() -> BoardBinding {
             version: ConverterVersion::V2,
             ..Default::default()
         }),
+        uart: None,
     }
 }
 
@@ -216,6 +217,8 @@ fn running_io_snapshot() -> BoardSnapshot {
             leds: [[1.0; 8], [0.5; 8], [0.0; 8]],
             segments: [[0.25; 8]; 4],
         }),
+        uart_rx_bytes: Vec::new(),
+        last_capture: None,
         crashed: None,
     }
 }
@@ -874,6 +877,7 @@ fn interactive_simulator_renders_non_io_board_without_io_overlay(cx: &mut TestAp
         reset: Some(("rst_n".to_owned(), true)),
         leds: Default::default(),
         io: None,
+        uart: None,
     };
     let snapshot = BoardSnapshot {
         running: true,
@@ -881,6 +885,8 @@ fn interactive_simulator_renders_non_io_board_without_io_overlay(cx: &mut TestAp
         total_cycles: 100,
         leds: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         io: None,
+        uart_rx_bytes: Vec::new(),
+        last_capture: None,
         crashed: None,
     };
 
@@ -927,6 +933,8 @@ fn interactive_simulator_displays_crashed_overlay_and_recovers_on_restart(cx: &m
         total_cycles: 42,
         leds: [0.0; 8],
         io: None,
+        uart_rx_bytes: Vec::new(),
+        last_capture: None,
         crashed: Some("Simulation worker exited unexpectedly".to_owned()),
     };
 
@@ -1059,6 +1067,292 @@ fn testbench_and_simulation_toolbars_share_padding_and_height(cx: &mut TestAppCo
         assert!(
             (tb_pad_left - sim_pad_left).abs() <= gpui_kit::px(1.0),
             "expected matching left padding: testbench={tb_pad_left:?}, simulation={sim_pad_left:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_stepping_buttons_enable_when_paused_and_dispatch_step(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, window_handle, _shell, panel) =
+        mount_board_sim_panel(cx, au_v2_io_binding(), running_io_snapshot());
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("board-sim-cycle-readout").is_some());
+        assert_eq!(window.find("board-sim-step-1").disabled(), Some(true));
+        assert_eq!(window.find("board-sim-step-10").disabled(), Some(true));
+        assert_eq!(window.find("board-sim-step-100").disabled(), Some(true));
+
+        // Pause -> stepping buttons become enabled and advance cycle count.
+        window.click("board-sim-pause", cx);
+        window.render_frame(cx);
+        assert_ne!(window.find("board-sim-step-1").disabled(), Some(true));
+        assert_ne!(window.find("board-sim-step-10").disabled(), Some(true));
+        assert_ne!(window.find("board-sim-step-100").disabled(), Some(true));
+
+        window.click("board-sim-step-1", cx);
+        window.render_frame(cx);
+        window.click("board-sim-step-10", cx);
+        window.render_frame(cx);
+        window.click("board-sim-step-100", cx);
+        window.render_frame(cx);
+
+        assert_eq!(panel.read(cx).total_cycles(), 611);
+        assert_eq!(
+            *panel.read(cx).sent_commands.borrow(),
+            vec![
+                SimCommand::Pause,
+                SimCommand::Step(1),
+                SimCommand::Step(10),
+                SimCommand::Step(100),
+            ]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_keyboard_controls_buttons_reset_pause_and_step(cx: &mut TestAppContext) {
+    let (_directory, window_handle, _shell, panel) =
+        mount_board_sim_panel(cx, au_v2_io_binding(), running_io_snapshot());
+
+    let send_key = |window: &mut gpui_kit::Window,
+                    cx: &mut gpui_kit::App,
+                    key: &str,
+                    key_char: Option<&str>,
+                    down: bool| {
+        let keystroke = gpui_kit::Keystroke {
+            modifiers: Default::default(),
+            key: key.to_owned(),
+            key_char: key_char.map(str::to_owned),
+        };
+        if down {
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        } else {
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::KeyUpEvent { keystroke }),
+                cx,
+            );
+        }
+        window.render_frame(cx);
+    };
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("board-sim-footer").is_some());
+        window.focus(&panel.read(cx).focus_handle(cx), cx);
+        window.render_frame(cx);
+
+        // Press and release all 5 Io buttons via arrows + Space + Enter, plus R for Reset.
+        for (key, key_char) in [
+            ("up", None),
+            ("space", Some(" ")),
+            ("enter", None),
+            ("down", None),
+            ("left", None),
+            ("right", None),
+            ("r", Some("r")),
+        ] {
+            send_key(window, cx, key, key_char, true);
+            send_key(window, cx, key, key_char, false);
+        }
+
+        // `P` pauses, `.` steps +1 while paused, `P` resumes.
+        send_key(window, cx, "p", Some("p"), true);
+        send_key(window, cx, "p", Some("p"), false);
+        assert!(!panel.read(cx).is_running());
+
+        send_key(window, cx, ".", Some("."), true);
+        send_key(window, cx, ".", Some("."), false);
+        assert_eq!(panel.read(cx).total_cycles(), 501);
+
+        send_key(window, cx, "p", Some("p"), true);
+        send_key(window, cx, "p", Some("p"), false);
+        assert!(panel.read(cx).is_running());
+
+        assert_eq!(
+            *panel.read(cx).sent_commands.borrow(),
+            vec![
+                SimCommand::Button(0, true),
+                SimCommand::Button(0, false),
+                SimCommand::Button(1, true),
+                SimCommand::Button(1, false),
+                SimCommand::Button(1, true),
+                SimCommand::Button(1, false),
+                SimCommand::Button(2, true),
+                SimCommand::Button(2, false),
+                SimCommand::Button(3, true),
+                SimCommand::Button(3, false),
+                SimCommand::Button(4, true),
+                SimCommand::Button(4, false),
+                SimCommand::Reset(true),
+                SimCommand::Reset(false),
+                SimCommand::Pause,
+                SimCommand::Step(1),
+                SimCommand::Resume,
+            ]
+        );
+
+        // Focusing the rate input suppresses board keyboard shortcuts.
+        let count_before = panel.read(cx).sent_commands.borrow().len();
+        window.click("board-sim-rate-input", cx);
+        window.render_frame(cx);
+        send_key(window, cx, "r", Some("r"), true);
+        send_key(window, cx, "p", Some("p"), true);
+        assert_eq!(
+            panel.read(cx).sent_commands.borrow().len(),
+            count_before,
+            "keyboard bindings must not fire while a text input is focused"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut TestAppContext) {
+    let mut binding = au_v2_io_binding();
+    binding.uart = Some(UartBinding {
+        rx: Some(BitRef {
+            port: "usb_rx".to_owned(),
+            bit: 0,
+        }),
+        tx: Some(BitRef {
+            port: "usb_tx".to_owned(),
+            bit: 0,
+        }),
+    });
+    let mut snapshot = running_io_snapshot();
+    snapshot.uart_rx_bytes = b"Boot OK\n".to_vec();
+
+    let (_directory, window_handle, _shell, panel) = mount_board_sim_panel(cx, binding, snapshot);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("board-sim-uart-toggle").is_some());
+        assert!(window.try_find("board-sim-uart-drawer").is_none());
+
+        // Open Virtual UART drawer and verify received bytes display.
+        window.click("board-sim-uart-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("board-sim-uart-drawer").is_some());
+        assert!(window.try_find("board-sim-uart-log").is_some());
+        assert_eq!(panel.read(cx).uart_rx_text(), "Boot OK\n");
+
+        // Clear log.
+        window.click("board-sim-uart-clear", cx);
+        window.render_frame(cx);
+        assert_eq!(panel.read(cx).uart_rx_text(), "");
+
+        // Configure divider to 50 cyc/bit.
+        window.click("board-sim-uart-cpb-input", cx);
+        window.press(&mod_key("a"), cx);
+        window.input("50", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Send text without newline.
+        window.click("board-sim-uart-send-input", cx);
+        window.input("hello", cx);
+        window.render_frame(cx);
+        window.click("board-sim-uart-send", cx);
+        window.render_frame(cx);
+
+        // Enable +NL and send another message.
+        window.click("board-sim-uart-newline", cx);
+        window.render_frame(cx);
+        window.click("board-sim-uart-send-input", cx);
+        window.input("cmd", cx);
+        window.render_frame(cx);
+        window.click("board-sim-uart-send", cx);
+        window.render_frame(cx);
+
+        let commands = panel.read(cx).sent_commands.borrow().clone();
+        assert!(
+            commands.contains(&SimCommand::SetUartCyclesPerBit(50)),
+            "expected SetUartCyclesPerBit(50) in {commands:?}"
+        );
+        assert!(
+            commands.contains(&SimCommand::SendUart(b"hello".to_vec())),
+            "expected SendUart(hello) in {commands:?}"
+        );
+        assert!(
+            commands.contains(&SimCommand::SendUart(b"cmd\n".to_vec())),
+            "expected SendUart(cmd\\n) in {commands:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_panel(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, window_handle, shell, panel) =
+        mount_board_sim_panel(cx, au_v2_io_binding(), running_io_snapshot());
+    let wave_dir = TestDirectory::new();
+    let sample_vcd = write_sample_vcd(&wave_dir, "board_capture.vcd");
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("board-sim-capture-wave").is_some());
+        assert!(window.try_find("board-sim-capture-cycles").is_some());
+
+        window.click("board-sim-capture-wave", cx);
+        window.render_frame(cx);
+
+        let commands = panel.read(cx).sent_commands.borrow().clone();
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            &commands[0],
+            SimCommand::CaptureWaveform { cycles: 1_000, .. }
+        ));
+
+        // Deliver a completed capture snapshot and verify SimulationPanel opens with the waveform.
+        let mut completed = running_io_snapshot();
+        completed.total_cycles = 1_500;
+        completed.last_capture = Some(WaveformCapture {
+            id: 1,
+            cycles: 1_000,
+            output_path: sample_vcd.clone(),
+            error: None,
+        });
+        panel.update(cx, |panel, cx| {
+            panel.apply_test_snapshot(completed, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).simulation_panels.len(),
+            1,
+            "expected Capture Wave completion to open SimulationPanel"
+        );
+        assert!(window.try_find("simulation-panel").is_some());
+        let sim = shell.read(cx).shared.simulation.borrow();
+        assert_eq!(sim.tests.len(), 1);
+        assert_eq!(sim.selected_test, Some(0));
+        assert!(
+            sim.selected_waveform().is_some(),
+            "expected captured VCD waveform to load into SimulationPanel"
         );
     })
     .unwrap();

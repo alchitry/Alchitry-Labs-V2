@@ -7,7 +7,7 @@ use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Language};
-use alchitry_sim::Simulator;
+use alchitry_sim::{Simulator, TestReport};
 use gpui_kit::{
     base::{Placement, dock::PanelInfo},
     component::{
@@ -1043,6 +1043,19 @@ impl WorkspaceShell {
                 state.set_selected_range(target..target, cx);
             });
         }
+    }
+
+    pub(crate) fn open_captured_waveform(
+        &mut self,
+        report: TestReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SimulationPanel> {
+        self.shared
+            .simulation
+            .borrow_mut()
+            .push_captured_report(report);
+        self.open_simulation_panel(window, cx)
     }
 
     pub(crate) fn open_file_path_at_line(

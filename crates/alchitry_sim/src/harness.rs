@@ -22,14 +22,18 @@ use crate::{
 pub struct BuiltHarness {
     pub simulator: Simulator,
     pub artifact: PathBuf,
+    pub work_dir: PathBuf,
     pub input_ports: BTreeMap<String, usize>,
     pub has_io: bool,
+    pub has_uart_rx: bool,
+    pub has_uart_tx: bool,
 }
 
 impl BuiltHarness {
     pub fn spawn(&self, toolchain: &Toolchain) -> Result<Child, SimError> {
         let mut command = sim_run_command(self.simulator, &self.artifact, toolchain, false);
         command
+            .current_dir(&self.work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -37,9 +41,45 @@ impl BuiltHarness {
     }
 }
 
+/// Generates a compact, SV-safe VCD signal identifier (`a`..`Z`, `aa`..).
+pub fn vcd_id(mut index: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let base = ALPHABET.len();
+    let mut chars = Vec::new();
+    loop {
+        chars.push(ALPHABET[index % base] as char);
+        if index < base {
+            break;
+        }
+        index = (index / base) - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+/// Writes the VCD header (`$timescale`, `$scope`, `$var`, `$enddefinitions`) for a `BoardBinding`.
+pub fn format_vcd_header(binding: &BoardBinding) -> String {
+    let mut out = String::new();
+    writeln!(out, "$timescale 1ns $end").unwrap();
+    writeln!(out, "$scope module TOP $end").unwrap();
+    writeln!(out, "$scope module {} $end", binding.sv_top_module).unwrap();
+    for (idx, port) in binding.ports.iter().enumerate() {
+        let bits = port.bits.max(1);
+        let id = vcd_id(idx);
+        writeln!(out, "$var wire {bits} {id} {} $end", port.sv_name).unwrap();
+    }
+    writeln!(out, "$upscope $end").unwrap();
+    writeln!(out, "$upscope $end").unwrap();
+    writeln!(out, "$enddefinitions $end").unwrap();
+    out
+}
+
 pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, usize>) {
     let mut sv = String::new();
     let mut input_ports = BTreeMap::<String, usize>::new();
+
+    let uart_rx = binding.uart.as_ref().and_then(|u| u.rx.as_ref());
+    let uart_tx = binding.uart.as_ref().and_then(|u| u.tx.as_ref());
+    let has_uart = uart_rx.is_some() || uart_tx.is_some();
 
     writeln!(sv, "`timescale 1ns/1ps").unwrap();
     writeln!(sv, "module alchitry_interactive_tb;").unwrap();
@@ -59,14 +99,30 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
             let idx = input_list.len();
             input_ports.insert(port.sv_name.clone(), idx);
             input_list.push((idx, port.sv_name.clone(), width));
-            let initial = match &binding.reset {
-                Some((rst_port, true)) if rst_port == &port.sv_name => "1'b1",
-                _ => "'0",
+            let is_active_low_reset =
+                matches!(&binding.reset, Some((rst_port, true)) if rst_port == &port.sv_name);
+            let is_scalar_uart_rx =
+                width == 1 && uart_rx.is_some_and(|bit_ref| bit_ref.port == port.sv_name);
+            let initial = if is_active_low_reset || is_scalar_uart_rx {
+                "1'b1"
+            } else {
+                "'0"
             };
             writeln!(sv, "    logic {range}p_{} = {initial};", port.sv_name).unwrap();
         } else {
             writeln!(sv, "    logic {range}p_{};", port.sv_name).unwrap();
         }
+    }
+
+    // Shadow registers for delta-encoded VCD waveform capture.
+    for port in &binding.ports {
+        let width = port.bits.max(1);
+        let range = if width > 1 {
+            format!("[{}:0] ", width - 1)
+        } else {
+            String::new()
+        };
+        writeln!(sv, "    logic {range}prev_p_{};", port.sv_name).unwrap();
     }
 
     // Instantiate DUT.
@@ -93,7 +149,34 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
         writeln!(sv, "    reg [23:0] x_io_led = 24'd0;").unwrap();
         writeln!(sv, "    reg [31:0] x_io_seg = 32'd0;").unwrap();
     }
+    if has_uart {
+        writeln!(
+            sv,
+            "    integer uart_cpb = {};",
+            crate::interactive::DEFAULT_UART_CYCLES_PER_BIT
+        )
+        .unwrap();
+    }
+    if uart_rx.is_some() {
+        writeln!(sv, "    reg [7:0] uart_rx_fifo[0:1023];").unwrap();
+        writeln!(sv, "    integer uart_rx_head = 0;").unwrap();
+        writeln!(sv, "    integer uart_rx_tail = 0;").unwrap();
+        writeln!(sv, "    integer uart_rx_count = 0;").unwrap();
+        writeln!(sv, "    reg uart_rx_active = 1'b0;").unwrap();
+        writeln!(sv, "    reg [9:0] uart_rx_shift = 10'h3ff;").unwrap();
+        writeln!(sv, "    integer uart_rx_bit = 0;").unwrap();
+        writeln!(sv, "    integer uart_rx_ctr = 0;").unwrap();
+    }
+    if uart_tx.is_some() {
+        writeln!(sv, "    integer uart_tx_state = 0;").unwrap();
+        writeln!(sv, "    integer uart_tx_ctr = 0;").unwrap();
+        writeln!(sv, "    integer uart_tx_bit = 0;").unwrap();
+        writeln!(sv, "    reg [7:0] uart_tx_byte = 8'd0;").unwrap();
+    }
     writeln!(sv, "    string line;").unwrap();
+    writeln!(sv, "    string vcd_path;").unwrap();
+    writeln!(sv, "    integer vcd_fd;").unwrap();
+    writeln!(sv, "    longint unsigned vcd_t;").unwrap();
     writeln!(sv, "    reg [7:0] cmd;").unwrap();
     writeln!(sv, "    integer rc, arg1, arg2, i, k;").unwrap();
     writeln!(sv, "    reg [63:0] hval;").unwrap();
@@ -111,6 +194,10 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
             "        for (k = 0; k < 32; k = k + 1) cnt_io_seg[k] = 0;"
         )
         .unwrap();
+    }
+    if let Some(rx_ref) = uart_rx {
+        let rx_expr = bit_expr(rx_ref, binding);
+        writeln!(sv, "        {rx_expr} = 1'b1;").unwrap();
     }
     writeln!(sv, "        #1;").unwrap();
     writeln!(sv, "        $display(\"READY\");").unwrap();
@@ -165,6 +252,40 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
     writeln!(sv, "                    default: ;").unwrap();
     writeln!(sv, "                endcase").unwrap();
 
+    // Command `U <cycles_per_bit>`: configure virtual UART cycles per bit.
+    if has_uart {
+        writeln!(sv, "            end else if (cmd == \"U\") begin").unwrap();
+        writeln!(
+            sv,
+            "                rc = $sscanf(line, \"%c %d\", cmd, arg1);"
+        )
+        .unwrap();
+        writeln!(sv, "                if (arg1 >= 1) uart_cpb = arg1;").unwrap();
+    }
+
+    // Command `T <hex_byte>`: enqueue a byte for host -> FPGA transmission on `usb_rx`.
+    if uart_rx.is_some() {
+        writeln!(sv, "            end else if (cmd == \"T\") begin").unwrap();
+        writeln!(
+            sv,
+            "                rc = $sscanf(line, \"%c %h\", cmd, hval);"
+        )
+        .unwrap();
+        writeln!(sv, "                if (uart_rx_count < 1024) begin").unwrap();
+        writeln!(
+            sv,
+            "                    uart_rx_fifo[uart_rx_tail] = hval[7:0];"
+        )
+        .unwrap();
+        writeln!(
+            sv,
+            "                    uart_rx_tail = (uart_rx_tail + 1) & 1023;"
+        )
+        .unwrap();
+        writeln!(sv, "                    uart_rx_count = uart_rx_count + 1;").unwrap();
+        writeln!(sv, "                end").unwrap();
+    }
+
     // Command `R <cycles>`: advance N clock cycles and accumulate output high counts.
     writeln!(sv, "            end else if (cmd == \"R\") begin").unwrap();
     writeln!(
@@ -173,86 +294,92 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
     )
     .unwrap();
     writeln!(sv, "                for (i = 0; i < arg1; i = i + 1) begin").unwrap();
-    writeln!(sv, "                    p_{} = 1'b1;", binding.clock).unwrap();
-    writeln!(sv, "                    #5;").unwrap();
+    emit_cycle_body(&mut sv, binding, uart_rx, uart_tx, false);
+    writeln!(sv, "                end").unwrap();
 
-    for (led_idx, bit_ref) in binding.leds.iter().enumerate() {
-        if let Some(bit_ref) = bit_ref {
-            let expr = bit_expr(bit_ref, binding);
-            writeln!(
-                sv,
-                "                    if ({expr} === 1'b1) cnt_led[{led_idx}] = cnt_led[{led_idx}] + 1;"
-            )
-            .unwrap();
-            writeln!(
-                sv,
-                "                    else if ({expr} === 1'bx) x_led[{led_idx}] = 1'b1;"
-            )
-            .unwrap();
-        }
+    // Command `W <cycles> <vcd_filename>`: record a VCD trace for N cycles from current state.
+    writeln!(sv, "            end else if (cmd == \"W\") begin").unwrap();
+    writeln!(
+        sv,
+        "                rc = $sscanf(line, \"%c %d %s\", cmd, arg1, vcd_path);"
+    )
+    .unwrap();
+    writeln!(sv, "                vcd_fd = $fopen(vcd_path, \"w\");").unwrap();
+    writeln!(sv, "                if (vcd_fd == 0) begin").unwrap();
+    writeln!(sv, "                    $display(\"W ERR\");").unwrap();
+    writeln!(sv, "                    $fflush(32'h8000_0001);").unwrap();
+    writeln!(sv, "                end else begin").unwrap();
+    writeln!(
+        sv,
+        "                    $fwrite(vcd_fd, \"$timescale 1ns $end\\n\");"
+    )
+    .unwrap();
+    writeln!(
+        sv,
+        "                    $fwrite(vcd_fd, \"$scope module TOP $end\\n\");"
+    )
+    .unwrap();
+    writeln!(
+        sv,
+        "                    $fwrite(vcd_fd, \"$scope module {} $end\\n\");",
+        binding.sv_top_module
+    )
+    .unwrap();
+    for (idx, port) in binding.ports.iter().enumerate() {
+        let bits = port.bits.max(1);
+        let id = vcd_id(idx);
+        writeln!(
+            sv,
+            "                    $fwrite(vcd_fd, \"$var wire {bits} {id} {} $end\\n\");",
+            port.sv_name
+        )
+        .unwrap();
     }
-
-    if let Some(io) = &binding.io {
-        for (bank, bank_leds) in io.leds.iter().enumerate() {
-            for (bit, slot) in bank_leds.iter().enumerate() {
-                if let Some(bit_ref) = slot {
-                    let flat = bank * 8 + bit;
-                    let expr = bit_expr(bit_ref, binding);
-                    writeln!(
-                        sv,
-                        "                    if ({expr} === 1'b1) cnt_io_led[{flat}] = cnt_io_led[{flat}] + 1;"
-                    )
-                    .unwrap();
-                    writeln!(
-                        sv,
-                        "                    else if ({expr} === 1'bx) x_io_led[{flat}] = 1'b1;"
-                    )
-                    .unwrap();
-                }
-            }
-        }
-        // 7-segment display (active-low select and active-low segment on Io V1/V2).
-        for (digit, sel_slot) in io.selects.iter().enumerate() {
-            let Some(sel_ref) = sel_slot else {
-                continue;
-            };
-            let sel_expr = bit_expr(sel_ref, binding);
-            writeln!(sv, "                    if ({sel_expr} === 1'b0) begin").unwrap();
-            for (seg, seg_slot) in io.segments.iter().enumerate() {
-                if let Some(seg_ref) = seg_slot {
-                    let flat = digit * 8 + seg;
-                    let seg_expr = bit_expr(seg_ref, binding);
-                    writeln!(
-                        sv,
-                        "                        if ({seg_expr} === 1'b0) cnt_io_seg[{flat}] = cnt_io_seg[{flat}] + 1;"
-                    )
-                    .unwrap();
-                    writeln!(
-                        sv,
-                        "                        else if ({seg_expr} === 1'bx) x_io_seg[{flat}] = 1'b1;"
-                    )
-                    .unwrap();
-                }
-            }
+    writeln!(
+        sv,
+        "                    $fwrite(vcd_fd, \"$upscope $end\\n\");"
+    )
+    .unwrap();
+    writeln!(
+        sv,
+        "                    $fwrite(vcd_fd, \"$upscope $end\\n\");"
+    )
+    .unwrap();
+    writeln!(
+        sv,
+        "                    $fwrite(vcd_fd, \"$enddefinitions $end\\n\");"
+    )
+    .unwrap();
+    writeln!(sv, "                    vcd_t = 0;").unwrap();
+    writeln!(sv, "                    $fwrite(vcd_fd, \"#0\\n\");").unwrap();
+    for (idx, port) in binding.ports.iter().enumerate() {
+        let id = vcd_id(idx);
+        let name = &port.sv_name;
+        if port.bits <= 1 {
             writeln!(
                 sv,
-                "                    end else if ({sel_expr} === 1'bx) begin"
+                "                    $fwrite(vcd_fd, \"%b{id}\\n\", p_{name});"
             )
             .unwrap();
-            for (seg, seg_slot) in io.segments.iter().enumerate() {
-                if seg_slot.is_some() {
-                    let flat = digit * 8 + seg;
-                    writeln!(sv, "                        x_io_seg[{flat}] = 1'b1;").unwrap();
-                }
-            }
-            writeln!(sv, "                    end").unwrap();
+        } else {
+            writeln!(
+                sv,
+                "                    $fwrite(vcd_fd, \"b%b {id}\\n\", p_{name});"
+            )
+            .unwrap();
         }
+        writeln!(sv, "                    prev_p_{name} = p_{name};").unwrap();
     }
-
-    writeln!(sv, "                    p_{} = 1'b0;", binding.clock).unwrap();
-    writeln!(sv, "                    #5;").unwrap();
-    writeln!(sv, "                    total_cycles = total_cycles + 1;").unwrap();
-    writeln!(sv, "                    batch_cycles = batch_cycles + 1;").unwrap();
+    writeln!(
+        sv,
+        "                    for (i = 0; i < arg1; i = i + 1) begin"
+    )
+    .unwrap();
+    emit_cycle_body(&mut sv, binding, uart_rx, uart_tx, true);
+    writeln!(sv, "                    end").unwrap();
+    writeln!(sv, "                    $fclose(vcd_fd);").unwrap();
+    writeln!(sv, "                    $display(\"W OK\");").unwrap();
+    writeln!(sv, "                    $fflush(32'h8000_0001);").unwrap();
     writeln!(sv, "                end").unwrap();
 
     // Command `S`: print snapshot counts and reset batch counters.
@@ -308,6 +435,228 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
     writeln!(sv, "endmodule").unwrap();
 
     (sv, input_ports)
+}
+
+fn emit_cycle_body(
+    sv: &mut String,
+    binding: &BoardBinding,
+    uart_rx: Option<&BitRef>,
+    uart_tx: Option<&BitRef>,
+    record_vcd: bool,
+) {
+    let ind = if record_vcd {
+        "                        "
+    } else {
+        "                    "
+    };
+
+    // Drive virtual UART RX line (host -> FPGA) prior to rising clock edge.
+    if let Some(rx_ref) = uart_rx {
+        let rx_expr = bit_expr(rx_ref, binding);
+        writeln!(sv, "{ind}if (!uart_rx_active) begin").unwrap();
+        writeln!(sv, "{ind}    if (uart_rx_count > 0) begin").unwrap();
+        writeln!(
+            sv,
+            "{ind}        uart_rx_shift = {{1'b1, uart_rx_fifo[uart_rx_head], 1'b0}};"
+        )
+        .unwrap();
+        writeln!(sv, "{ind}        uart_rx_head = (uart_rx_head + 1) & 1023;").unwrap();
+        writeln!(sv, "{ind}        uart_rx_count = uart_rx_count - 1;").unwrap();
+        writeln!(sv, "{ind}        uart_rx_active = 1'b1;").unwrap();
+        writeln!(sv, "{ind}        uart_rx_bit = 0;").unwrap();
+        writeln!(sv, "{ind}        uart_rx_ctr = 0;").unwrap();
+        writeln!(sv, "{ind}        {rx_expr} = uart_rx_shift[0];").unwrap();
+        writeln!(sv, "{ind}    end else begin").unwrap();
+        writeln!(sv, "{ind}        {rx_expr} = 1'b1;").unwrap();
+        writeln!(sv, "{ind}    end").unwrap();
+        writeln!(sv, "{ind}end else begin").unwrap();
+        writeln!(sv, "{ind}    {rx_expr} = uart_rx_shift[0];").unwrap();
+        writeln!(sv, "{ind}end").unwrap();
+    }
+
+    writeln!(sv, "{ind}p_{} = 1'b1;", binding.clock).unwrap();
+    writeln!(sv, "{ind}#5;").unwrap();
+
+    if record_vcd {
+        writeln!(sv, "{ind}vcd_t = vcd_t + 5;").unwrap();
+        writeln!(sv, "{ind}$fwrite(vcd_fd, \"#%0d\\n\", vcd_t);").unwrap();
+        emit_vcd_deltas(sv, binding, ind);
+    }
+
+    for (led_idx, bit_ref) in binding.leds.iter().enumerate() {
+        if let Some(bit_ref) = bit_ref {
+            let expr = bit_expr(bit_ref, binding);
+            writeln!(
+                sv,
+                "{ind}if ({expr} === 1'b1) cnt_led[{led_idx}] = cnt_led[{led_idx}] + 1;"
+            )
+            .unwrap();
+            writeln!(
+                sv,
+                "{ind}else if ({expr} === 1'bx) x_led[{led_idx}] = 1'b1;"
+            )
+            .unwrap();
+        }
+    }
+
+    if let Some(io) = &binding.io {
+        for (bank, bank_leds) in io.leds.iter().enumerate() {
+            for (bit, slot) in bank_leds.iter().enumerate() {
+                if let Some(bit_ref) = slot {
+                    let flat = bank * 8 + bit;
+                    let expr = bit_expr(bit_ref, binding);
+                    writeln!(
+                        sv,
+                        "{ind}if ({expr} === 1'b1) cnt_io_led[{flat}] = cnt_io_led[{flat}] + 1;"
+                    )
+                    .unwrap();
+                    writeln!(
+                        sv,
+                        "{ind}else if ({expr} === 1'bx) x_io_led[{flat}] = 1'b1;"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        // 7-segment display (active-low select and active-low segment on Io V1/V2).
+        for (digit, sel_slot) in io.selects.iter().enumerate() {
+            let Some(sel_ref) = sel_slot else {
+                continue;
+            };
+            let sel_expr = bit_expr(sel_ref, binding);
+            writeln!(sv, "{ind}if ({sel_expr} === 1'b0) begin").unwrap();
+            for (seg, seg_slot) in io.segments.iter().enumerate() {
+                if let Some(seg_ref) = seg_slot {
+                    let flat = digit * 8 + seg;
+                    let seg_expr = bit_expr(seg_ref, binding);
+                    writeln!(
+                        sv,
+                        "{ind}    if ({seg_expr} === 1'b0) cnt_io_seg[{flat}] = cnt_io_seg[{flat}] + 1;"
+                    )
+                    .unwrap();
+                    writeln!(
+                        sv,
+                        "{ind}    else if ({seg_expr} === 1'bx) x_io_seg[{flat}] = 1'b1;"
+                    )
+                    .unwrap();
+                }
+            }
+            writeln!(sv, "{ind}end else if ({sel_expr} === 1'bx) begin").unwrap();
+            for (seg, seg_slot) in io.segments.iter().enumerate() {
+                if seg_slot.is_some() {
+                    let flat = digit * 8 + seg;
+                    writeln!(sv, "{ind}    x_io_seg[{flat}] = 1'b1;").unwrap();
+                }
+            }
+            writeln!(sv, "{ind}end").unwrap();
+        }
+    }
+
+    // Sample virtual UART TX line (FPGA -> host) on each clock cycle.
+    if let Some(tx_ref) = uart_tx {
+        let tx_expr = bit_expr(tx_ref, binding);
+        writeln!(sv, "{ind}if (uart_tx_state == 0) begin").unwrap();
+        writeln!(sv, "{ind}    if ({tx_expr} === 1'b0) begin").unwrap();
+        writeln!(sv, "{ind}        if (uart_cpb <= 1) begin").unwrap();
+        writeln!(sv, "{ind}            uart_tx_state = 2;").unwrap();
+        writeln!(sv, "{ind}            uart_tx_ctr = 0;").unwrap();
+        writeln!(sv, "{ind}            uart_tx_bit = 0;").unwrap();
+        writeln!(sv, "{ind}            uart_tx_byte = 8'd0;").unwrap();
+        writeln!(sv, "{ind}        end else begin").unwrap();
+        writeln!(sv, "{ind}            uart_tx_state = 1;").unwrap();
+        writeln!(sv, "{ind}            uart_tx_ctr = 1;").unwrap();
+        writeln!(sv, "{ind}        end").unwrap();
+        writeln!(sv, "{ind}    end").unwrap();
+        writeln!(sv, "{ind}end else if (uart_tx_state == 1) begin").unwrap();
+        writeln!(sv, "{ind}    if (uart_tx_ctr >= (uart_cpb / 2)) begin").unwrap();
+        writeln!(sv, "{ind}        if ({tx_expr} === 1'b0) begin").unwrap();
+        writeln!(sv, "{ind}            uart_tx_state = 2;").unwrap();
+        writeln!(sv, "{ind}            uart_tx_ctr = 0;").unwrap();
+        writeln!(sv, "{ind}            uart_tx_bit = 0;").unwrap();
+        writeln!(sv, "{ind}            uart_tx_byte = 8'd0;").unwrap();
+        writeln!(sv, "{ind}        end else begin").unwrap();
+        writeln!(sv, "{ind}            uart_tx_state = 0;").unwrap();
+        writeln!(sv, "{ind}        end").unwrap();
+        writeln!(sv, "{ind}    end else begin").unwrap();
+        writeln!(sv, "{ind}        uart_tx_ctr = uart_tx_ctr + 1;").unwrap();
+        writeln!(sv, "{ind}    end").unwrap();
+        writeln!(sv, "{ind}end else if (uart_tx_state == 2) begin").unwrap();
+        writeln!(sv, "{ind}    uart_tx_ctr = uart_tx_ctr + 1;").unwrap();
+        writeln!(sv, "{ind}    if (uart_tx_ctr >= uart_cpb) begin").unwrap();
+        writeln!(sv, "{ind}        uart_tx_ctr = 0;").unwrap();
+        writeln!(
+            sv,
+            "{ind}        uart_tx_byte[uart_tx_bit] = ({tx_expr} === 1'b1) ? 1'b1 : 1'b0;"
+        )
+        .unwrap();
+        writeln!(sv, "{ind}        uart_tx_bit = uart_tx_bit + 1;").unwrap();
+        writeln!(sv, "{ind}        if (uart_tx_bit >= 8) uart_tx_state = 3;").unwrap();
+        writeln!(sv, "{ind}    end").unwrap();
+        writeln!(sv, "{ind}end else if (uart_tx_state == 3) begin").unwrap();
+        writeln!(sv, "{ind}    uart_tx_ctr = uart_tx_ctr + 1;").unwrap();
+        writeln!(sv, "{ind}    if (uart_tx_ctr >= uart_cpb) begin").unwrap();
+        writeln!(
+            sv,
+            "{ind}        if ({tx_expr} === 1'b1) $display(\"U %02x\", uart_tx_byte);"
+        )
+        .unwrap();
+        writeln!(sv, "{ind}        uart_tx_state = 0;").unwrap();
+        writeln!(sv, "{ind}    end").unwrap();
+        writeln!(sv, "{ind}end").unwrap();
+    }
+
+    // Advance virtual UART RX shift register after clock rising edge.
+    if uart_rx.is_some() {
+        writeln!(sv, "{ind}if (uart_rx_active) begin").unwrap();
+        writeln!(sv, "{ind}    uart_rx_ctr = uart_rx_ctr + 1;").unwrap();
+        writeln!(sv, "{ind}    if (uart_rx_ctr >= uart_cpb) begin").unwrap();
+        writeln!(sv, "{ind}        uart_rx_ctr = 0;").unwrap();
+        writeln!(sv, "{ind}        uart_rx_bit = uart_rx_bit + 1;").unwrap();
+        writeln!(
+            sv,
+            "{ind}        uart_rx_shift = {{1'b1, uart_rx_shift[9:1]}};"
+        )
+        .unwrap();
+        writeln!(
+            sv,
+            "{ind}        if (uart_rx_bit >= 10) uart_rx_active = 1'b0;"
+        )
+        .unwrap();
+        writeln!(sv, "{ind}    end").unwrap();
+        writeln!(sv, "{ind}end").unwrap();
+    }
+
+    writeln!(sv, "{ind}p_{} = 1'b0;", binding.clock).unwrap();
+    writeln!(sv, "{ind}#5;").unwrap();
+
+    if record_vcd {
+        writeln!(sv, "{ind}vcd_t = vcd_t + 5;").unwrap();
+        writeln!(sv, "{ind}$fwrite(vcd_fd, \"#%0d\\n\", vcd_t);").unwrap();
+        emit_vcd_deltas(sv, binding, ind);
+    }
+
+    writeln!(sv, "{ind}total_cycles = total_cycles + 1;").unwrap();
+    writeln!(sv, "{ind}batch_cycles = batch_cycles + 1;").unwrap();
+}
+
+fn emit_vcd_deltas(sv: &mut String, binding: &BoardBinding, ind: &str) {
+    for (idx, port) in binding.ports.iter().enumerate() {
+        let id = vcd_id(idx);
+        let name = &port.sv_name;
+        if port.bits <= 1 {
+            writeln!(
+                sv,
+                "{ind}if (p_{name} !== prev_p_{name}) begin $fwrite(vcd_fd, \"%b{id}\\n\", p_{name}); prev_p_{name} = p_{name}; end"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                sv,
+                "{ind}if (p_{name} !== prev_p_{name}) begin $fwrite(vcd_fd, \"b%b {id}\\n\", p_{name}); prev_p_{name} = p_{name}; end"
+            )
+            .unwrap();
+        }
+    }
 }
 
 fn bit_expr(bit_ref: &BitRef, binding: &BoardBinding) -> String {
@@ -369,6 +718,8 @@ pub fn build_harness(
         }),
     };
     let stamp = cache_dir.join(".built");
+    let has_uart_rx = binding.uart.as_ref().is_some_and(|u| u.rx.is_some());
+    let has_uart_tx = binding.uart.as_ref().is_some_and(|u| u.tx.is_some());
     if artifact.is_file()
         && stamp.is_file()
         && fs::read_to_string(&stamp).ok().as_deref() == Some(&hash)
@@ -376,8 +727,11 @@ pub fn build_harness(
         return Ok(BuiltHarness {
             simulator,
             artifact,
+            work_dir: cache_dir,
             input_ports,
             has_io: binding.io.is_some(),
+            has_uart_rx,
+            has_uart_tx,
         });
     }
 
@@ -395,7 +749,7 @@ pub fn build_harness(
             filter_harmless: false,
         },
         Simulator::Verilator => SimBackend::Verilator {
-            build_dir: cache_dir,
+            build_dir: cache_dir.clone(),
             trace: Trace::None,
             jobs: 2,
             assert: false,
@@ -417,8 +771,11 @@ pub fn build_harness(
     Ok(BuiltHarness {
         simulator,
         artifact: compiled.artifact,
+        work_dir: cache_dir,
         input_ports,
         has_io: binding.io.is_some(),
+        has_uart_rx,
+        has_uart_tx,
     })
 }
 
@@ -475,13 +832,17 @@ mod tests {
     use alchitry_boards::ConverterVersion;
     use alchitry_constraints::PortDirection;
     use alchitry_toolchain::Profile;
+    use alchitry_waveform::{Layout, PortShape, ScopeStyle, WaveformLoadOptions, load_waveform};
     use lucid_sv::{NameMap, Translation};
 
     use crate::{
-        BitRef, BoardBinding, IoBinding, PortDecl, Simulator, StagedDesign, test_toolchain,
+        BitRef, BoardBinding, IoBinding, PortDecl, Simulator, StagedDesign, UartBinding,
+        test_toolchain,
     };
 
-    use super::{bit_expr, build_harness, generate_harness_sv, harness_hash};
+    use super::{
+        bit_expr, build_harness, format_vcd_header, generate_harness_sv, harness_hash, vcd_id,
+    };
 
     fn sample_binding(reset: Option<(String, bool)>, with_io: bool) -> BoardBinding {
         let mut ports = vec![
@@ -573,6 +934,7 @@ mod tests {
             reset,
             leds,
             io,
+            uart: None,
         }
     }
 
@@ -596,6 +958,10 @@ mod tests {
         assert!(sv.contains(&format!("{en_idx}: p_en = hval[0];")));
         assert!(!sv.contains("cnt_io_led"));
         assert!(!sv.contains("cnt_io_seg"));
+        assert!(!sv.contains("uart_rx_fifo"));
+        assert!(!sv.contains("uart_tx_state"));
+        assert!(sv.contains("else if (cmd == \"W\") begin"));
+        assert!(sv.contains("$display(\"W OK\");"));
         assert!(!inputs.contains_key("clk"));
         assert!(!inputs.contains_key("led"));
 
@@ -610,6 +976,106 @@ mod tests {
         assert!(sv_io.contains("cnt_io_led[0:23]"));
         assert!(sv_io.contains("cnt_io_seg[0:31]"));
         assert!(sv_io.contains("x_led, x_io_led, x_io_seg"));
+    }
+
+    #[test]
+    fn generate_harness_sv_emits_virtual_uart_logic_and_idle_high_rx() {
+        let mut binding = sample_binding(Some(("rst_n".to_owned(), true)), false);
+        binding.ports.push(PortDecl {
+            lucid_name: "usb_rx".to_owned(),
+            sv_name: "usb_rx".to_owned(),
+            direction: PortDirection::Input,
+            bits: 1,
+        });
+        binding.ports.push(PortDecl {
+            lucid_name: "usb_tx".to_owned(),
+            sv_name: "usb_tx".to_owned(),
+            direction: PortDirection::Output,
+            bits: 1,
+        });
+        binding.uart = Some(UartBinding {
+            rx: Some(BitRef {
+                port: "usb_rx".to_owned(),
+                bit: 0,
+            }),
+            tx: Some(BitRef {
+                port: "usb_tx".to_owned(),
+                bit: 0,
+            }),
+        });
+
+        let (sv, _) = generate_harness_sv(&binding);
+        assert!(sv.contains("logic p_usb_rx = 1'b1;"), "{sv}");
+        assert!(sv.contains("p_usb_rx = 1'b1;"), "{sv}");
+        assert!(sv.contains("else if (cmd == \"U\") begin"), "{sv}");
+        assert!(sv.contains("else if (cmd == \"T\") begin"), "{sv}");
+        assert!(sv.contains("uart_rx_fifo[0:1023]"), "{sv}");
+        assert!(sv.contains("uart_tx_state"), "{sv}");
+        assert!(sv.contains("$display(\"U %02x\", uart_tx_byte)"), "{sv}");
+    }
+
+    #[test]
+    fn vcd_id_and_header_produce_waveform_loadable_by_wellen() {
+        assert_eq!(vcd_id(0), "a");
+        assert_eq!(vcd_id(25), "z");
+        assert_eq!(vcd_id(26), "A");
+        assert_eq!(vcd_id(51), "Z");
+        assert_eq!(vcd_id(52), "aa");
+        assert_eq!(vcd_id(53), "ab");
+
+        let binding = sample_binding(Some(("rst_n".to_owned(), true)), false);
+        let mut vcd = format_vcd_header(&binding);
+        // Simulate 2 cycles of output matching the SV harness's `W` command format.
+        vcd.push_str("#0\n0a\n1b\n0c\nb00000000 d\nb0 e\nb00000001 f\n0g\n");
+        vcd.push_str("#5\n1a\nb00000010 f\n");
+        vcd.push_str("#10\n0a\n");
+        vcd.push_str("#15\n1a\nb00000100 f\n");
+        vcd.push_str("#20\n0a\n");
+
+        let vcd_path = std::env::temp_dir().join(format!(
+            "alchitry-interactive-vcd-test-{}.vcd",
+            std::process::id()
+        ));
+        fs::write(&vcd_path, &vcd).unwrap();
+
+        let ports: Vec<PortShape> = binding
+            .ports
+            .iter()
+            .map(|p| PortShape {
+                lucid_name: p.lucid_name.clone(),
+                sv_name: p.sv_name.clone(),
+                direction: match p.direction {
+                    PortDirection::Input => "input".to_owned(),
+                    PortDirection::Output => "output".to_owned(),
+                    PortDirection::InOut => "inout".to_owned(),
+                },
+                signed: false,
+                bits: p.bits,
+                layout: Layout::Bits,
+            })
+            .collect();
+
+        let loaded = load_waveform(
+            &vcd_path,
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some(&binding.top_module),
+                ports: &ports,
+                name_map: None,
+                sim_time_ps_hint: 20_000,
+            },
+        )
+        .expect("VCD generated in interactive harness format must load cleanly");
+
+        let _ = fs::remove_file(&vcd_path);
+        assert_eq!(loaded.duration_ps, 20_000);
+        let names: Vec<&str> = loaded
+            .groups
+            .iter()
+            .flat_map(|g| g.signals.iter().map(|s| s.name.as_str()))
+            .collect();
+        assert!(names.contains(&"clk"), "missing clk in {names:?}");
+        assert!(names.contains(&"led"), "missing led in {names:?}");
     }
 
     #[test]
@@ -686,8 +1152,11 @@ mod tests {
         let hit = build_harness(&staged, &binding, &tc, Simulator::Icarus)
             .expect("matching .built stamp must hit cache without invoking compiler");
         assert_eq!(hit.artifact, artifact);
+        assert_eq!(hit.work_dir, cache_dir);
         assert_eq!(hit.input_ports, expected_inputs);
         assert!(!hit.has_io);
+        assert!(!hit.has_uart_rx);
+        assert!(!hit.has_uart_tx);
 
         // Changing source content alters the hash and invalidates the cache (attempting rebuild).
         fs::write(&src_file, "module top; wire x; endmodule\n").unwrap();

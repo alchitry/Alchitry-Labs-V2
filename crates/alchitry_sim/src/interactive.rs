@@ -1,6 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    fs,
     io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
     process::Child,
     sync::{
         Arc, Mutex,
@@ -21,6 +23,12 @@ use crate::{
     harness::{BuiltHarness, build_harness},
 };
 
+/// Default virtual UART clock cycles per bit (1,000,000 baud at 100 MHz).
+pub const DEFAULT_UART_CYCLES_PER_BIT: u32 = 100;
+
+/// Maximum buffered host-received UART bytes retained in `BoardSnapshot`.
+pub const MAX_UART_LOG_BYTES: usize = 65_536;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitRef {
     pub port: String,
@@ -33,6 +41,176 @@ pub struct PortDecl {
     pub sv_name: String,
     pub direction: PortDirection,
     pub bits: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UartBinding {
+    /// FPGA input pin (`usb_rx`), driven by host -> FPGA.
+    pub rx: Option<BitRef>,
+    /// FPGA output pin (`usb_tx`), driven by FPGA -> host.
+    pub tx: Option<BitRef>,
+}
+
+impl UartBinding {
+    pub fn is_empty(&self) -> bool {
+        self.rx.is_none() && self.tx.is_none()
+    }
+}
+
+/// Bit-level 8N1 UART serializer (host -> FPGA `usb_rx`), matching the SV harness framing.
+#[derive(Clone, Debug)]
+pub struct UartRxEncoder {
+    cycles_per_bit: u32,
+    fifo: VecDeque<u8>,
+    active: bool,
+    shift: u16,
+    bit_index: u32,
+    cycle_counter: u32,
+}
+
+impl UartRxEncoder {
+    pub fn new(cycles_per_bit: u32) -> Self {
+        Self {
+            cycles_per_bit: cycles_per_bit.max(1),
+            fifo: VecDeque::new(),
+            active: false,
+            shift: 0x3ff,
+            bit_index: 0,
+            cycle_counter: 0,
+        }
+    }
+
+    pub fn set_cycles_per_bit(&mut self, cycles_per_bit: u32) {
+        self.cycles_per_bit = cycles_per_bit.max(1);
+    }
+
+    pub fn enqueue(&mut self, bytes: &[u8]) {
+        self.fifo.extend(bytes.iter().copied());
+    }
+
+    /// Advances one clock cycle and returns the logic level driven onto `usb_rx` during this cycle.
+    pub fn tick(&mut self) -> bool {
+        let level = if !self.active {
+            if let Some(byte) = self.fifo.pop_front() {
+                // 10-bit 8N1 frame: start(0) + 8 data bits LSB-first + stop(1).
+                self.shift = (1u16 << 9) | (u16::from(byte) << 1);
+                self.active = true;
+                self.bit_index = 0;
+                self.cycle_counter = 0;
+                (self.shift & 1) != 0
+            } else {
+                true
+            }
+        } else {
+            (self.shift & 1) != 0
+        };
+
+        if self.active {
+            self.cycle_counter += 1;
+            if self.cycle_counter >= self.cycles_per_bit {
+                self.cycle_counter = 0;
+                self.bit_index += 1;
+                self.shift = (1u16 << 9) | (self.shift >> 1);
+                if self.bit_index >= 10 {
+                    self.active = false;
+                }
+            }
+        }
+        level
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UartRxState {
+    Idle,
+    Start,
+    Data,
+    Stop,
+}
+
+/// Bit-level 8N1 UART receiver (FPGA `usb_tx` -> host), matching the SV harness decoder.
+#[derive(Clone, Debug)]
+pub struct UartTxDecoder {
+    cycles_per_bit: u32,
+    state: UartRxState,
+    cycle_counter: u32,
+    bit_index: u32,
+    current_byte: u8,
+}
+
+impl UartTxDecoder {
+    pub fn new(cycles_per_bit: u32) -> Self {
+        Self {
+            cycles_per_bit: cycles_per_bit.max(1),
+            state: UartRxState::Idle,
+            cycle_counter: 0,
+            bit_index: 0,
+            current_byte: 0,
+        }
+    }
+
+    pub fn set_cycles_per_bit(&mut self, cycles_per_bit: u32) {
+        self.cycles_per_bit = cycles_per_bit.max(1);
+    }
+
+    /// Samples one clock cycle of `usb_tx` and returns a decoded byte on valid stop bit.
+    pub fn sample(&mut self, line_high: bool) -> Option<u8> {
+        match self.state {
+            UartRxState::Idle => {
+                if !line_high {
+                    if self.cycles_per_bit <= 1 {
+                        self.state = UartRxState::Data;
+                        self.cycle_counter = 0;
+                        self.bit_index = 0;
+                        self.current_byte = 0;
+                    } else {
+                        self.state = UartRxState::Start;
+                        self.cycle_counter = 1;
+                    }
+                }
+                None
+            }
+            UartRxState::Start => {
+                if self.cycle_counter >= self.cycles_per_bit / 2 {
+                    if !line_high {
+                        self.state = UartRxState::Data;
+                        self.cycle_counter = 0;
+                        self.bit_index = 0;
+                        self.current_byte = 0;
+                    } else {
+                        self.state = UartRxState::Idle;
+                    }
+                } else {
+                    self.cycle_counter += 1;
+                }
+                None
+            }
+            UartRxState::Data => {
+                self.cycle_counter += 1;
+                if self.cycle_counter >= self.cycles_per_bit {
+                    self.cycle_counter = 0;
+                    if line_high {
+                        self.current_byte |= 1u8 << self.bit_index;
+                    }
+                    self.bit_index += 1;
+                    if self.bit_index >= 8 {
+                        self.state = UartRxState::Stop;
+                    }
+                }
+                None
+            }
+            UartRxState::Stop => {
+                self.cycle_counter += 1;
+                if self.cycle_counter >= self.cycles_per_bit {
+                    self.state = UartRxState::Idle;
+                    if line_high {
+                        return Some(self.current_byte);
+                    }
+                }
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +256,7 @@ pub struct BoardBinding {
     pub reset: Option<(String, bool)>,
     pub leds: [Option<BitRef>; 8],
     pub io: Option<IoBinding>,
+    pub uart: Option<UartBinding>,
 }
 
 impl BoardBinding {
@@ -165,6 +344,51 @@ impl BoardBinding {
 
         let leds = std::array::from_fn(|index| by_pin.get(&format!("LED{index}")).cloned());
 
+        let has_direction = |bit_ref: &BitRef, dir: PortDirection| -> bool {
+            ports
+                .iter()
+                .any(|port| port.sv_name == bit_ref.port && port.direction == dir)
+        };
+        let uart_rx = by_pin
+            .get("USB_RX")
+            .filter(|bit_ref| has_direction(bit_ref, PortDirection::Input))
+            .cloned()
+            .or_else(|| {
+                ports
+                    .iter()
+                    .find(|port| {
+                        port.lucid_name == "usb_rx"
+                            && port.direction == PortDirection::Input
+                            && port.bits == 1
+                    })
+                    .map(|port| BitRef {
+                        port: port.sv_name.clone(),
+                        bit: 0,
+                    })
+            });
+        let uart_tx = by_pin
+            .get("USB_TX")
+            .filter(|bit_ref| has_direction(bit_ref, PortDirection::Output))
+            .cloned()
+            .or_else(|| {
+                ports
+                    .iter()
+                    .find(|port| {
+                        port.lucid_name == "usb_tx"
+                            && port.direction == PortDirection::Output
+                            && port.bits == 1
+                    })
+                    .map(|port| BitRef {
+                        port: port.sv_name.clone(),
+                        bit: 0,
+                    })
+            });
+        let uart = Some(UartBinding {
+            rx: uart_rx,
+            tx: uart_tx,
+        })
+        .filter(|binding| !binding.is_empty());
+
         let v2_io = bind_io_table(
             board,
             IO_V2_PINOUT.version,
@@ -212,7 +436,27 @@ impl BoardBinding {
             reset,
             leds,
             io: io.filter(|binding| !binding.is_empty()),
+            uart,
         })
+    }
+
+    /// Converts resolved top-level ports into waveform `PortShape` descriptors for `SimulationPanel`.
+    pub fn port_shapes(&self) -> Vec<crate::PortShape> {
+        self.ports
+            .iter()
+            .map(|port| crate::PortShape {
+                lucid_name: port.lucid_name.clone(),
+                sv_name: port.sv_name.clone(),
+                direction: match port.direction {
+                    PortDirection::Input => "input".to_owned(),
+                    PortDirection::Output => "output".to_owned(),
+                    PortDirection::InOut => "inout".to_owned(),
+                },
+                signed: false,
+                bits: port.bits,
+                layout: crate::Layout::Bits,
+            })
+            .collect()
     }
 }
 
@@ -332,16 +576,35 @@ pub enum SimCommand {
     Pause,
     Resume,
     Restart,
+    /// Pauses continuous execution (if running) and deterministically advances `N` clock cycles.
+    Step(u64),
     SetRate(u64),
     Reset(bool),
     Button(usize, bool),
     Dip(usize, usize, bool),
+    /// Enqueues bytes to be serialized onto the FPGA's `usb_rx` pin (8N1).
+    SendUart(Vec<u8>),
+    /// Configures the virtual UART bit period in simulated clock cycles (minimum 1).
+    SetUartCyclesPerBit(u32),
+    /// Records a VCD trace of top-level signals for `cycles` clock cycles from the current state.
+    CaptureWaveform {
+        cycles: u64,
+        output_path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IoSnapshot {
     pub leds: [[f32; 8]; 3],
     pub segments: [[f32; 8]; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaveformCapture {
+    pub id: u64,
+    pub cycles: u64,
+    pub output_path: PathBuf,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -351,6 +614,10 @@ pub struct BoardSnapshot {
     pub total_cycles: u64,
     pub leds: [f32; 8],
     pub io: Option<IoSnapshot>,
+    /// Bytes decoded from the FPGA's `usb_tx` output pin (received by the host console).
+    pub uart_rx_bytes: Vec<u8>,
+    /// Most recently completed waveform capture request, if any.
+    pub last_capture: Option<WaveformCapture>,
     pub crashed: Option<String>,
 }
 
@@ -381,6 +648,8 @@ impl InteractiveSim {
             total_cycles: 0,
             leds: [0.0; 8],
             io: binding.io.as_ref().map(|_| IoSnapshot::default()),
+            uart_rx_bytes: Vec::new(),
+            last_capture: None,
             crashed: None,
         };
         let snapshot = Arc::new(Mutex::new(initial_snapshot));
@@ -445,6 +714,13 @@ impl InteractiveSim {
             .unwrap_or_default()
     }
 
+    /// Clears the buffered host-received UART bytes in the shared snapshot.
+    pub fn clear_uart_rx(&self) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.uart_rx_bytes.clear();
+        }
+    }
+
     pub fn harness_pid(&self) -> Option<u32> {
         let pid = self.harness_pid.load(Ordering::Relaxed);
         (pid != 0).then_some(pid)
@@ -460,10 +736,19 @@ impl Drop for InteractiveSim {
     }
 }
 
+trait HarnessChannel {
+    fn write_cmd(&mut self, cmd: &str) -> Result<(), String>;
+    fn read_stdout_line(&mut self) -> Result<String, String>;
+    fn work_dir(&self) -> &Path;
+    fn shutdown(self, pid_slot: &AtomicU32);
+    fn kill_on_crash(self, pid_slot: &AtomicU32);
+}
+
 struct LiveHarness {
     child: Arc<Mutex<Option<Child>>>,
     stdin: std::process::ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
+    work_dir: PathBuf,
 }
 
 impl LiveHarness {
@@ -525,9 +810,12 @@ impl LiveHarness {
             child: child_slot,
             stdin,
             stdout: reader,
+            work_dir: built.work_dir.clone(),
         })
     }
+}
 
+impl HarnessChannel for LiveHarness {
     fn write_cmd(&mut self, cmd: &str) -> Result<(), String> {
         self.stdin
             .write_all(cmd.as_bytes())
@@ -535,32 +823,26 @@ impl LiveHarness {
             .map_err(|error| format!("failed writing to interactive harness: {error}"))
     }
 
-    fn read_snapshot_line(&mut self) -> Result<String, String> {
+    fn read_stdout_line(&mut self) -> Result<String, String> {
         let mut line = String::new();
-        loop {
-            line.clear();
-            match self.stdout.read_line(&mut line) {
-                Ok(0) => {
-                    let status = self.child.lock().ok().and_then(|mut guard| {
-                        guard
-                            .as_mut()
-                            .and_then(|child| child.try_wait().ok().flatten())
-                    });
-                    return Err(format!(
-                        "interactive harness terminated unexpectedly (status: {status:?})"
-                    ));
-                }
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("S ") {
-                        return Ok(trimmed.to_owned());
-                    }
-                }
-                Err(error) => {
-                    return Err(format!("failed reading snapshot from harness: {error}"));
-                }
+        match self.stdout.read_line(&mut line) {
+            Ok(0) => {
+                let status = self.child.lock().ok().and_then(|mut guard| {
+                    guard
+                        .as_mut()
+                        .and_then(|child| child.try_wait().ok().flatten())
+                });
+                Err(format!(
+                    "interactive harness terminated unexpectedly (status: {status:?})"
+                ))
             }
+            Ok(_) => Ok(line),
+            Err(error) => Err(format!("failed reading from harness: {error}")),
         }
+    }
+
+    fn work_dir(&self) -> &Path {
+        &self.work_dir
     }
 
     fn shutdown(self, pid_slot: &AtomicU32) {
@@ -583,13 +865,106 @@ impl LiveHarness {
         }
         pid_slot.store(0, Ordering::Relaxed);
     }
+
+    fn kill_on_crash(self, pid_slot: &AtomicU32) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        pid_slot.store(0, Ordering::Relaxed);
+    }
 }
 
-#[derive(Default)]
+fn parse_uart_line(trimmed: &str) -> Option<u8> {
+    let hex = trimmed.strip_prefix("U ")?.trim();
+    u8::from_str_radix(hex, 16).ok()
+}
+
+fn read_snapshot_and_uart<H: HarnessChannel>(
+    harness: &mut H,
+    uart_out: &mut Vec<u8>,
+) -> Result<String, String> {
+    loop {
+        let line = harness.read_stdout_line()?;
+        let trimmed = line.trim();
+        if trimmed.starts_with("S ") {
+            return Ok(trimmed.to_owned());
+        }
+        if let Some(byte) = parse_uart_line(trimmed) {
+            uart_out.push(byte);
+        }
+    }
+}
+
+fn read_capture_ack_and_uart<H: HarnessChannel>(
+    harness: &mut H,
+    uart_out: &mut Vec<u8>,
+) -> Result<bool, String> {
+    loop {
+        let line = harness.read_stdout_line()?;
+        let trimmed = line.trim();
+        if trimmed == "W OK" {
+            return Ok(true);
+        }
+        if trimmed == "W ERR" {
+            return Ok(false);
+        }
+        if let Some(byte) = parse_uart_line(trimmed) {
+            uart_out.push(byte);
+        }
+    }
+}
+
+fn append_uart_bytes(buffer: &mut Vec<u8>, incoming: &[u8]) {
+    if incoming.is_empty() {
+        return;
+    }
+    buffer.extend_from_slice(incoming);
+    if buffer.len() > MAX_UART_LOG_BYTES {
+        let excess = buffer.len() - MAX_UART_LOG_BYTES;
+        buffer.drain(..excess);
+    }
+}
+
+fn move_captured_vcd(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed creating waveform output directory: {error}"))?;
+    }
+    if src == dst {
+        return Ok(());
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)
+                .map_err(|error| format!("failed copying captured waveform: {error}"))?;
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
 struct InputState {
     reset_pressed: bool,
     buttons: [bool; 5],
     dips: [[bool; 8]; 3],
+    uart_cycles_per_bit: u32,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            reset_pressed: false,
+            buttons: [false; 5],
+            dips: [[false; 8]; 3],
+            uart_cycles_per_bit: DEFAULT_UART_CYCLES_PER_BIT,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -597,15 +972,43 @@ fn worker_loop(
     built: BuiltHarness,
     binding: BoardBinding,
     toolchain: Toolchain,
-    mut target_rate_hz: u64,
+    target_rate_hz: u64,
     receiver: mpsc::Receiver<WorkerMsg>,
     snapshot: Arc<Mutex<BoardSnapshot>>,
     pid_slot: Arc<AtomicU32>,
     child_slot: Arc<Mutex<Option<Child>>>,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
-    let mut live = match LiveHarness::spawn(&built, &toolchain, &pid_slot, Arc::clone(&child_slot))
-    {
+    let spawner = |built: &BuiltHarness, pid_slot: &AtomicU32| {
+        LiveHarness::spawn(built, &toolchain, pid_slot, Arc::clone(&child_slot))
+    };
+    worker_loop_with_spawner(
+        built,
+        binding,
+        target_rate_hz,
+        receiver,
+        snapshot,
+        pid_slot,
+        ready_tx,
+        spawner,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop_with_spawner<H, F>(
+    built: BuiltHarness,
+    binding: BoardBinding,
+    mut target_rate_hz: u64,
+    receiver: mpsc::Receiver<WorkerMsg>,
+    snapshot: Arc<Mutex<BoardSnapshot>>,
+    pid_slot: Arc<AtomicU32>,
+    ready_tx: mpsc::Sender<Result<(), String>>,
+    mut spawn_harness: F,
+) where
+    H: HarnessChannel,
+    F: FnMut(&BuiltHarness, &AtomicU32) -> Result<H, String>,
+{
+    let mut live = match spawn_harness(&built, &pid_slot) {
         Ok(live) => {
             let _ = ready_tx.send(Ok(()));
             Some(live)
@@ -623,6 +1026,7 @@ fn worker_loop(
     let mut rate_window_start = Instant::now();
     let mut rate_window_cycles = 0u64;
     let mut smoothed_rate_hz = 0.0f64;
+    let mut capture_seq = 0u64;
 
     loop {
         // Drain all queued commands without blocking when running, or block briefly when paused/crashed.
@@ -669,6 +1073,50 @@ fn worker_loop(
                             }
                         }
                     }
+                    SimCommand::Step(cycles) => {
+                        running = false;
+                        rate_window_start = Instant::now();
+                        rate_window_cycles = 0;
+                        smoothed_rate_hz = 0.0;
+                        if cycles == 0 {
+                            if let Ok(mut guard) = snapshot.lock() {
+                                guard.running = false;
+                                guard.rate_hz = 0.0;
+                            }
+                            continue;
+                        }
+                        if let Some(h) = live.as_mut() {
+                            let step_cmd = format!("R {cycles}\nS\n");
+                            let mut uart_bytes = Vec::new();
+                            let result = h
+                                .write_cmd(&step_cmd)
+                                .and_then(|()| read_snapshot_and_uart(h, &mut uart_bytes));
+                            match result {
+                                Ok(reply) => {
+                                    if let Some(parsed) = parse_snapshot_line(&reply, built.has_io)
+                                        && let Ok(mut guard) = snapshot.lock()
+                                    {
+                                        guard.running = false;
+                                        guard.total_cycles = parsed.total_cycles;
+                                        guard.rate_hz = 0.0;
+                                        guard.leds = parsed.leds;
+                                        guard.io = parsed.io;
+                                        append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
+                                        guard.crashed = None;
+                                    }
+                                }
+                                Err(error) => {
+                                    handle_crash(
+                                        &mut live,
+                                        &mut running,
+                                        &snapshot,
+                                        &pid_slot,
+                                        error,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     SimCommand::SetRate(hz) => {
                         target_rate_hz = hz.max(1);
                         rate_window_start = Instant::now();
@@ -678,12 +1126,7 @@ fn worker_loop(
                         if let Some(old) = live.take() {
                             old.shutdown(&pid_slot);
                         }
-                        match LiveHarness::spawn(
-                            &built,
-                            &toolchain,
-                            &pid_slot,
-                            Arc::clone(&child_slot),
-                        ) {
+                        match spawn_harness(&built, &pid_slot) {
                             Ok(mut restarted) => {
                                 let _ = apply_all_inputs(&mut restarted, &built, &binding, &inputs);
                                 live = Some(restarted);
@@ -699,6 +1142,8 @@ fn worker_loop(
                                     if let Some(io) = guard.io.as_mut() {
                                         *io = IoSnapshot::default();
                                     }
+                                    guard.uart_rx_bytes.clear();
+                                    guard.last_capture = None;
                                     guard.crashed = None;
                                 }
                             }
@@ -744,6 +1189,112 @@ fn worker_loop(
                             }
                         }
                     }
+                    SimCommand::SendUart(bytes) => {
+                        if built.has_uart_rx
+                            && let Some(h) = live.as_mut()
+                        {
+                            let mut payload = String::with_capacity(bytes.len() * 5);
+                            for byte in bytes {
+                                use std::fmt::Write as _;
+                                let _ = writeln!(payload, "T {byte:02x}");
+                            }
+                            if !payload.is_empty()
+                                && let Err(error) = h.write_cmd(&payload)
+                            {
+                                handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                            }
+                        }
+                    }
+                    SimCommand::SetUartCyclesPerBit(cpb) => {
+                        let cpb = cpb.max(1);
+                        inputs.uart_cycles_per_bit = cpb;
+                        if (built.has_uart_rx || built.has_uart_tx)
+                            && let Some(h) = live.as_mut()
+                            && let Err(error) = h.write_cmd(&format!("U {cpb}\n"))
+                        {
+                            handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                        }
+                    }
+                    SimCommand::CaptureWaveform {
+                        cycles,
+                        output_path,
+                    } => {
+                        capture_seq += 1;
+                        let cycles = cycles.max(1);
+                        let Some(h) = live.as_mut() else {
+                            if let Ok(mut guard) = snapshot.lock() {
+                                guard.last_capture = Some(WaveformCapture {
+                                    id: capture_seq,
+                                    cycles,
+                                    output_path,
+                                    error: Some("simulation harness is not running".to_owned()),
+                                });
+                            }
+                            continue;
+                        };
+                        let temp_name =
+                            format!("capture_{}_{}.vcd", std::process::id(), capture_seq);
+                        let temp_path = h.work_dir().join(&temp_name);
+                        let mut uart_bytes = Vec::new();
+                        let capture_res = h
+                            .write_cmd(&format!("W {cycles} {temp_name}\n"))
+                            .and_then(|()| read_capture_ack_and_uart(h, &mut uart_bytes));
+                        match capture_res {
+                            Ok(true) => {
+                                let move_err = move_captured_vcd(&temp_path, &output_path).err();
+                                let snap_res = h
+                                    .write_cmd("S\n")
+                                    .and_then(|()| read_snapshot_and_uart(h, &mut uart_bytes));
+                                match snap_res {
+                                    Ok(reply) => {
+                                        let parsed = parse_snapshot_line(&reply, built.has_io);
+                                        if let Ok(mut guard) = snapshot.lock() {
+                                            if let Some(parsed) = parsed {
+                                                guard.total_cycles = parsed.total_cycles;
+                                                guard.leds = parsed.leds;
+                                                guard.io = parsed.io;
+                                            }
+                                            append_uart_bytes(
+                                                &mut guard.uart_rx_bytes,
+                                                &uart_bytes,
+                                            );
+                                            guard.last_capture = Some(WaveformCapture {
+                                                id: capture_seq,
+                                                cycles,
+                                                output_path,
+                                                error: move_err,
+                                            });
+                                        }
+                                    }
+                                    Err(error) => {
+                                        handle_crash(
+                                            &mut live,
+                                            &mut running,
+                                            &snapshot,
+                                            &pid_slot,
+                                            error,
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                if let Ok(mut guard) = snapshot.lock() {
+                                    append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
+                                    guard.last_capture = Some(WaveformCapture {
+                                        id: capture_seq,
+                                        cycles,
+                                        output_path,
+                                        error: Some(
+                                            "harness failed to open VCD output file".to_owned(),
+                                        ),
+                                    });
+                                }
+                            }
+                            Err(error) => {
+                                handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                            }
+                        }
+                    }
                 },
             }
         }
@@ -773,7 +1324,8 @@ fn worker_loop(
             handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
             continue;
         }
-        let reply = match h.read_snapshot_line() {
+        let mut uart_bytes = Vec::new();
+        let reply = match read_snapshot_and_uart(h, &mut uart_bytes) {
             Ok(line) => line,
             Err(error) => {
                 handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
@@ -798,6 +1350,7 @@ fn worker_loop(
                 guard.rate_hz = smoothed_rate_hz;
                 guard.leds = parsed.leds;
                 guard.io = parsed.io;
+                append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
                 guard.crashed = None;
             }
         }
@@ -826,21 +1379,18 @@ fn worker_loop(
     }
 }
 
-fn handle_crash(
-    live: &mut Option<LiveHarness>,
+fn handle_crash<H: HarnessChannel>(
+    live: &mut Option<H>,
     running: &mut bool,
     snapshot: &Arc<Mutex<BoardSnapshot>>,
     pid_slot: &AtomicU32,
     error: String,
 ) {
-    if let Some(dead) = live.take()
-        && let Ok(mut guard) = dead.child.lock()
-        && let Some(mut child) = guard.take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(dead) = live.take() {
+        dead.kill_on_crash(pid_slot);
+    } else {
+        pid_slot.store(0, Ordering::Relaxed);
     }
-    pid_slot.store(0, Ordering::Relaxed);
     *running = false;
     if let Ok(mut guard) = snapshot.lock() {
         guard.running = false;
@@ -849,13 +1399,16 @@ fn handle_crash(
     }
 }
 
-fn apply_all_inputs(
-    harness: &mut LiveHarness,
+fn apply_all_inputs<H: HarnessChannel>(
+    harness: &mut H,
     built: &BuiltHarness,
     binding: &BoardBinding,
     inputs: &InputState,
 ) -> Result<(), String> {
     send_reset(harness, built, binding, inputs.reset_pressed)?;
+    if built.has_uart_rx || built.has_uart_tx {
+        harness.write_cmd(&format!("U {}\n", inputs.uart_cycles_per_bit.max(1)))?;
+    }
     if let Some(io) = &binding.io {
         for (index, pressed) in inputs.buttons.iter().enumerate() {
             if let Some(bit_ref) = &io.buttons[index] {
@@ -873,8 +1426,8 @@ fn apply_all_inputs(
     Ok(())
 }
 
-fn send_reset(
-    harness: &mut LiveHarness,
+fn send_reset<H: HarnessChannel>(
+    harness: &mut H,
     built: &BuiltHarness,
     binding: &BoardBinding,
     pressed: bool,
@@ -889,8 +1442,8 @@ fn send_reset(
     harness.write_cmd(&format!("B {port_idx} 0 {}\n", u8::from(logic_level)))
 }
 
-fn send_bit(
-    harness: &mut LiveHarness,
+fn send_bit<H: HarnessChannel>(
+    harness: &mut H,
     built: &BuiltHarness,
     bit_ref: &BitRef,
     high: bool,
@@ -1334,5 +1887,354 @@ mod tests {
         let io_v1 = v1_binding.io.expect("Io V1 binding should be detected");
         assert_eq!(io_v1.version, ConverterVersion::V1);
         assert!(io_v1.buttons.iter().all(Option::is_some));
+
+        // Verify UART binding was resolved on Au V2 project with alchitry.acf.
+        let au_uart = au_binding
+            .uart
+            .expect("USB_RX and USB_TX should resolve in BoardBinding");
+        assert_eq!(
+            au_uart.rx,
+            Some(BitRef {
+                port: "usb_rx".to_owned(),
+                bit: 0
+            })
+        );
+        assert_eq!(
+            au_uart.tx,
+            Some(BitRef {
+                port: "usb_tx".to_owned(),
+                bit: 0
+            })
+        );
+        assert!(clk_binding.uart.is_none());
+    }
+
+    #[test]
+    fn virtual_uart_encoder_and_decoder_roundtrip_all_dividers_and_reject_glitches() {
+        let message = b"Alchitry UART 0x00\x00\xff\x55\xaa!\r\n";
+
+        for cpb in [1u32, 2, 3, 4, 10, 100] {
+            let mut enc = UartRxEncoder::new(cpb);
+            let mut dec = UartTxDecoder::new(cpb);
+
+            // Idle line stays high and yields no bytes.
+            for _ in 0..(cpb * 3) {
+                let line = enc.tick();
+                assert!(line, "UART idle line must stay high (cpb={cpb})");
+                assert_eq!(dec.sample(line), None);
+            }
+
+            enc.enqueue(message);
+            let mut received = Vec::new();
+            let total_ticks = (message.len() as u32) * 10 * cpb + cpb * 4;
+            for _ in 0..total_ticks {
+                let line = enc.tick();
+                if let Some(byte) = dec.sample(line) {
+                    received.push(byte);
+                }
+            }
+            assert_eq!(
+                received, message,
+                "UART 8N1 roundtrip mismatch for cycles_per_bit={cpb}"
+            );
+        }
+
+        // Glitch on start bit (< half bit period) must be rejected without emitting a byte.
+        let mut dec = UartTxDecoder::new(10);
+        assert_eq!(dec.sample(false), None); // 1-cycle low glitch
+        for _ in 0..100 {
+            assert_eq!(dec.sample(true), None);
+        }
+
+        // Invalid stop bit (low at stop sample point) must not emit a corrupted byte.
+        let mut dec = UartTxDecoder::new(4);
+        // 10 bit periods all low (start=0, data=0x00, stop=0 -> framing error)
+        for _ in 0..40 {
+            assert_eq!(dec.sample(false), None);
+        }
+        // Return to idle high, then verify a clean byte still decodes afterwards.
+        for _ in 0..8 {
+            assert_eq!(dec.sample(true), None);
+        }
+        let mut enc = UartRxEncoder::new(4);
+        enc.enqueue(&[0x42]);
+        let mut got = Vec::new();
+        for _ in 0..44 {
+            if let Some(b) = dec.sample(enc.tick()) {
+                got.push(b);
+            }
+        }
+        assert_eq!(got, vec![0x42]);
+    }
+
+    #[test]
+    fn worker_loop_executes_step_virtual_uart_loopback_and_vcd_capture() {
+        use std::collections::BTreeMap;
+
+        struct FakeHarness {
+            work_dir: PathBuf,
+            binding: BoardBinding,
+            total_cycles: u64,
+            batch_cycles: u64,
+            led0_on: u64,
+            enc: UartRxEncoder,
+            dec: UartTxDecoder,
+            out_lines: VecDeque<String>,
+        }
+
+        impl FakeHarness {
+            fn advance(&mut self, cycles: u64, mut vcd: Option<&mut String>) {
+                let mut vcd_t = 0u64;
+                if let Some(buf) = vcd.as_deref_mut() {
+                    buf.push_str(&crate::harness::format_vcd_header(&self.binding));
+                    buf.push_str("#0\n0a\nb00000000 b\n1c\n1d\n");
+                }
+                for _ in 0..cycles {
+                    let line = self.enc.tick();
+                    if let Some(byte) = self.dec.sample(line) {
+                        self.out_lines.push_back(format!("U {byte:02x}\n"));
+                    }
+                    self.total_cycles += 1;
+                    self.batch_cycles += 1;
+                    if self.total_cycles % 2 == 1 {
+                        self.led0_on += 1;
+                    }
+                    if let Some(buf) = vcd.as_deref_mut() {
+                        vcd_t += 5;
+                        let led_bit = (self.total_cycles & 1) as u8;
+                        let line_bit = u8::from(line);
+                        buf.push_str(&format!(
+                            "#{vcd_t}\n1a\nb0000000{led_bit} b\n{line_bit}c\n{line_bit}d\n"
+                        ));
+                        vcd_t += 5;
+                        buf.push_str(&format!("#{vcd_t}\n0a\n"));
+                    }
+                }
+            }
+        }
+
+        impl HarnessChannel for FakeHarness {
+            fn write_cmd(&mut self, cmd: &str) -> Result<(), String> {
+                for raw in cmd.lines() {
+                    let line = raw.trim();
+                    if let Some(rest) = line.strip_prefix("R ") {
+                        let n: u64 = rest.parse().unwrap();
+                        self.advance(n, None);
+                    } else if let Some(rest) = line.strip_prefix("U ") {
+                        let cpb: u32 = rest.parse().unwrap();
+                        self.enc.set_cycles_per_bit(cpb);
+                        self.dec.set_cycles_per_bit(cpb);
+                    } else if let Some(rest) = line.strip_prefix("T ") {
+                        let byte = u8::from_str_radix(rest.trim(), 16).unwrap();
+                        self.enc.enqueue(&[byte]);
+                    } else if let Some(rest) = line.strip_prefix("W ") {
+                        let mut parts = rest.split_whitespace();
+                        let n: u64 = parts.next().unwrap().parse().unwrap();
+                        let filename = parts.next().unwrap();
+                        let mut vcd = String::new();
+                        self.advance(n, Some(&mut vcd));
+                        fs::write(self.work_dir.join(filename), vcd).unwrap();
+                        self.out_lines.push_back("W OK\n".to_owned());
+                    } else if line == "S" {
+                        self.out_lines.push_back(format!(
+                            "S {} {} {:x} 0 0 0 0 0 0 0 0\n",
+                            self.total_cycles, self.batch_cycles, self.led0_on
+                        ));
+                        self.batch_cycles = 0;
+                        self.led0_on = 0;
+                    }
+                }
+                Ok(())
+            }
+
+            fn read_stdout_line(&mut self) -> Result<String, String> {
+                self.out_lines
+                    .pop_front()
+                    .ok_or_else(|| "fake harness had no output line".to_owned())
+            }
+
+            fn work_dir(&self) -> &Path {
+                &self.work_dir
+            }
+
+            fn shutdown(self, pid_slot: &AtomicU32) {
+                pid_slot.store(0, Ordering::Relaxed);
+            }
+
+            fn kill_on_crash(self, pid_slot: &AtomicU32) {
+                pid_slot.store(0, Ordering::Relaxed);
+            }
+        }
+
+        let work_dir =
+            std::env::temp_dir().join(format!("alchitry-worker-loop-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let binding = BoardBinding {
+            board: None,
+            top_module: "top".to_owned(),
+            sv_top_module: "top".to_owned(),
+            ports: vec![
+                PortDecl {
+                    lucid_name: "clk".to_owned(),
+                    sv_name: "clk".to_owned(),
+                    direction: PortDirection::Input,
+                    bits: 1,
+                },
+                PortDecl {
+                    lucid_name: "led".to_owned(),
+                    sv_name: "led".to_owned(),
+                    direction: PortDirection::Output,
+                    bits: 8,
+                },
+                PortDecl {
+                    lucid_name: "usb_rx".to_owned(),
+                    sv_name: "usb_rx".to_owned(),
+                    direction: PortDirection::Input,
+                    bits: 1,
+                },
+                PortDecl {
+                    lucid_name: "usb_tx".to_owned(),
+                    sv_name: "usb_tx".to_owned(),
+                    direction: PortDirection::Output,
+                    bits: 1,
+                },
+            ],
+            clock: "clk".to_owned(),
+            reset: None,
+            leds: Default::default(),
+            io: None,
+            uart: Some(UartBinding {
+                rx: Some(BitRef {
+                    port: "usb_rx".to_owned(),
+                    bit: 0,
+                }),
+                tx: Some(BitRef {
+                    port: "usb_tx".to_owned(),
+                    bit: 0,
+                }),
+            }),
+        };
+        let built = BuiltHarness {
+            simulator: Simulator::Icarus,
+            artifact: work_dir.join("fake.vvp"),
+            work_dir: work_dir.clone(),
+            input_ports: BTreeMap::new(),
+            has_io: false,
+            has_uart_rx: true,
+            has_uart_tx: true,
+        };
+
+        let snapshot = Arc::new(Mutex::new(BoardSnapshot {
+            running: true,
+            ..Default::default()
+        }));
+        let pid_slot = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        // Pause immediately before any free-running batch runs so cycle counts are deterministic.
+        tx.send(WorkerMsg::Command(SimCommand::Pause)).unwrap();
+
+        let snap_ref = snapshot.clone();
+        let pid_ref = pid_slot.clone();
+        let binding_for_worker = binding.clone();
+        let work_dir_for_worker = work_dir.clone();
+        let handle = thread::spawn(move || {
+            let b_spawn = binding_for_worker.clone();
+            worker_loop_with_spawner(
+                built,
+                binding_for_worker,
+                1000,
+                rx,
+                snap_ref,
+                pid_ref,
+                ready_tx,
+                move |_, _| {
+                    Ok(FakeHarness {
+                        work_dir: work_dir_for_worker.clone(),
+                        binding: b_spawn.clone(),
+                        total_cycles: 0,
+                        batch_cycles: 0,
+                        led0_on: 0,
+                        enc: UartRxEncoder::new(DEFAULT_UART_CYCLES_PER_BIT),
+                        dec: UartTxDecoder::new(DEFAULT_UART_CYCLES_PER_BIT),
+                        out_lines: VecDeque::new(),
+                    })
+                },
+            );
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+
+        // 1. Deterministic single-step and N-cycle stepping.
+        tx.send(WorkerMsg::Command(SimCommand::Step(1))).unwrap();
+        tx.send(WorkerMsg::Command(SimCommand::Step(10))).unwrap();
+        tx.send(WorkerMsg::Command(SimCommand::Step(100))).unwrap();
+
+        let wait_until = |pred: &dyn Fn(&BoardSnapshot) -> bool| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                let s = snapshot.lock().unwrap().clone();
+                if pred(&s) {
+                    return s;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!(
+                "timed out waiting for expected snapshot: {:?}",
+                snapshot.lock().unwrap()
+            );
+        };
+
+        let after_steps = wait_until(&|s| s.total_cycles == 111 && !s.running);
+        assert_eq!(after_steps.rate_hz, 0.0);
+        assert!((after_steps.leds[0] - 0.5).abs() < 1e-4);
+
+        // 2. Virtual UART configure + loopback TX/RX via stepping.
+        tx.send(WorkerMsg::Command(SimCommand::SetUartCyclesPerBit(4)))
+            .unwrap();
+        tx.send(WorkerMsg::Command(SimCommand::SendUart(b"Hi!".to_vec())))
+            .unwrap();
+        tx.send(WorkerMsg::Command(SimCommand::Step(150))).unwrap();
+
+        let after_uart = wait_until(&|s| s.uart_rx_bytes == b"Hi!");
+        assert_eq!(after_uart.total_cycles, 261);
+
+        // 3. Waveform capture writes valid VCD and moves it to requested output_path.
+        let vcd_out = work_dir.join("out").join("captured.vcd");
+        tx.send(WorkerMsg::Command(SimCommand::CaptureWaveform {
+            cycles: 20,
+            output_path: vcd_out.clone(),
+        }))
+        .unwrap();
+
+        let after_capture = wait_until(&|s| s.last_capture.is_some());
+        let cap = after_capture.last_capture.expect("capture metadata");
+        assert_eq!(cap.cycles, 20);
+        assert_eq!(cap.output_path, vcd_out);
+        assert_eq!(cap.error, None);
+        assert_eq!(after_capture.total_cycles, 281);
+        assert!(vcd_out.is_file(), "captured VCD must exist at destination");
+
+        let loaded = crate::load_waveform(
+            &vcd_out,
+            &crate::WaveformLoadOptions {
+                style: crate::ScopeStyle::Dut,
+                target_module: Some("top"),
+                ports: &[],
+                name_map: None,
+                sim_time_ps_hint: 200_000,
+            },
+        )
+        .expect("captured VCD should parse cleanly");
+        assert_eq!(loaded.duration_ps, 200_000);
+
+        tx.send(WorkerMsg::Stop).unwrap();
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }

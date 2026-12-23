@@ -292,11 +292,15 @@ impl Element for BoardCanvas {
             let released = {
                 let mut state = self.interaction.borrow_mut();
                 state.hovered = None;
-                state.reset_pressed = false;
-                state.buttons_pressed = [false; 5];
                 match state.active_press.take() {
-                    Some(ActiveButtonPress::Reset) => Some(SimCommand::Reset(false)),
-                    Some(ActiveButtonPress::Io(index)) => Some(SimCommand::Button(index, false)),
+                    Some(ActiveButtonPress::Reset) => {
+                        state.reset_pressed = false;
+                        Some(SimCommand::Reset(false))
+                    }
+                    Some(ActiveButtonPress::Io(index)) => {
+                        state.buttons_pressed[index] = false;
+                        Some(SimCommand::Button(index, false))
+                    }
                     None => None,
                 }
             };

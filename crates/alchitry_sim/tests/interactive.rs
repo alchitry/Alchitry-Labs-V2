@@ -341,3 +341,85 @@ fn interactive_sim_survives_harness_crash_and_can_restart() {
 
     let _ = fs::remove_dir_all(out);
 }
+
+#[test]
+fn interactive_sim_step_uart_loopback_and_vcd_capture() {
+    let Some(tc) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("blinky_enhancements");
+    let (binding, staged) = stage_blinky_au(&out);
+    assert!(
+        binding.uart.is_some(),
+        "blinky_au must resolve usb_rx/usb_tx"
+    );
+
+    for sim in simulators_to_test(&tc) {
+        let interactive =
+            InteractiveSim::start(&staged, binding.clone(), &tc, sim, 20_000).unwrap();
+
+        // Pause and verify deterministic +1, +10, +100 stepping.
+        interactive.send(SimCommand::Pause);
+        assert!(wait_until(Duration::from_secs(2), || !interactive
+            .snapshot()
+            .running));
+        let base = interactive.snapshot().total_cycles;
+        interactive.send(SimCommand::Step(1));
+        assert!(wait_until(Duration::from_secs(2), || {
+            interactive.snapshot().total_cycles == base + 1
+        }));
+        interactive.send(SimCommand::Step(10));
+        assert!(wait_until(Duration::from_secs(2), || {
+            interactive.snapshot().total_cycles == base + 11
+        }));
+        interactive.send(SimCommand::Step(100));
+        assert!(wait_until(Duration::from_secs(2), || {
+            let s = interactive.snapshot();
+            !s.running && s.total_cycles == base + 111
+        }));
+
+        // Virtual UART loopback (`usb_tx = usb_rx`) decodes sent bytes cleanly.
+        interactive.send(SimCommand::SetUartCyclesPerBit(10));
+        interactive.send(SimCommand::SendUart(b"OK!".to_vec()));
+        interactive.send(SimCommand::Step(400));
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                interactive.snapshot().uart_rx_bytes == b"OK!"
+            }),
+            "{sim:?}: expected UART loopback bytes, got {:?}",
+            interactive.snapshot().uart_rx_bytes
+        );
+
+        // Capture a 64-cycle VCD waveform and verify alchitry_waveform loads it cleanly.
+        let vcd_path = out.join(format!("capture_{sim:?}.vcd"));
+        interactive.send(SimCommand::CaptureWaveform {
+            cycles: 64,
+            output_path: vcd_path.clone(),
+        });
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                interactive
+                    .snapshot()
+                    .last_capture
+                    .is_some_and(|c| c.error.is_none() && c.output_path == vcd_path)
+            }),
+            "{sim:?}: expected VCD capture completion, got {:?}",
+            interactive.snapshot().last_capture
+        );
+        let loaded = alchitry_sim::load_waveform(
+            &vcd_path,
+            &alchitry_sim::WaveformLoadOptions {
+                style: alchitry_sim::ScopeStyle::Dut,
+                target_module: Some(&binding.top_module),
+                ports: &binding.port_shapes(),
+                name_map: None,
+                sim_time_ps_hint: 640_000,
+            },
+        )
+        .expect("captured VCD should load cleanly");
+        assert_eq!(loaded.duration_ps, 640_000);
+        assert!(!loaded.groups.is_empty());
+    }
+
+    let _ = fs::remove_dir_all(out);
+}

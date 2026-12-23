@@ -551,6 +551,24 @@ impl SimulationModel {
         (idx, selection_changed)
     }
 
+    pub(crate) fn push_captured_report(&mut self, report: TestReport) -> usize {
+        let label = report.name.clone();
+        let entry = TestEntry::from_report(report);
+        let idx = self.tests.len();
+        self.tests.push(entry);
+        self.selected_test = Some(idx);
+        if matches!(
+            self.run_state,
+            SimulationRunState::Idle | SimulationRunState::Cancelled
+        ) {
+            self.run_state = SimulationRunState::Finished {
+                summary: label,
+                success: true,
+            };
+        }
+        idx
+    }
+
     pub(crate) fn selected_entry(&self) -> Option<&TestEntry> {
         self.selected_test.and_then(|idx| self.tests.get(idx))
     }
