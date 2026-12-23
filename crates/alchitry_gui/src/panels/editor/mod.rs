@@ -17,7 +17,6 @@ use gpui_kit::{
         StyledExt, TestSupportExt,
         dock::PanelInfo,
         input::{
-            GutterDecoration, GutterDecorationCollection, LineDecorationCollection,
             OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
             RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Replace,
             RopeExt as _, Search, TextDecoration, TextDecorationCollection,
@@ -55,7 +54,7 @@ use crate::{
     },
 };
 
-use diagnostics::{DiagnosticLineProvider, severity_band_color, severity_rank};
+use diagnostics::severity_rank;
 pub(crate) use formatting::minimal_text_edit;
 use formatting::{editor_language, map_offset_across_format, word_at_offset};
 use hover::{PanelHoverProvider, SymbolHover};
@@ -78,13 +77,11 @@ pub(crate) struct EditorTabPanel {
     last_scrollbar_style: Option<ScrollbarStyle>,
     cached_char_advance: Option<(SharedString, Pixels, f64)>,
     cached_markers: Option<CachedMinimapMarkers>,
-    gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
     overview_marks: Vec<OverviewRulerDecoration>,
     can_scroll: Rc<Cell<bool>>,
     overview_shown: bool,
-    line_decorations: LineDecorationCollection,
-    line_severities: Rc<RefCell<BTreeMap<usize, Severity>>>,
+    line_severities: BTreeMap<usize, Severity>,
     pub(crate) diagnostic_text_decorations: TextDecorationCollection,
     bracket_decorations: RangeDecorationCollection,
     last_bracket_state: Option<(usize, u64, bool)>,
@@ -272,37 +269,24 @@ impl EditorTabPanel {
             inner: provider.clone(),
             panel: cx.weak_entity(),
         });
-        let line_severities = Rc::new(RefCell::new(BTreeMap::new()));
         let can_scroll = Rc::new(Cell::new(false));
-        let (
-            gutter_decorations,
-            overview_decorations,
-            line_decorations,
-            diagnostic_text_decorations,
-            bracket_decorations,
-        ) = editor.update(cx, |state, cx| {
-            state.set_highlighter_factory(highlighter_factory(), cx);
-            state.set_highlighter(language, cx);
-            state
-                .lsp_mut()
-                .set_completion_highlighter(Rc::new(fuzzy_completion_highlights));
-            state.lsp_mut().completion_provider = Some(provider.clone());
-            state.lsp_mut().hover_provider = Some(hover_provider);
-            state.lsp_mut().definition_provider = Some(provider);
-            state.lsp_mut().show_document = Some(show_document);
-            (
-                state.create_gutter_decorations_collection(Vec::new(), cx),
-                state.create_overview_ruler_decorations_collection(Vec::new(), cx),
-                state.create_line_decorations_collection(
-                    Rc::new(DiagnosticLineProvider {
-                        line_severities: line_severities.clone(),
-                    }),
-                    cx,
-                ),
-                state.create_decorations_collection(Vec::new(), cx),
-                state.create_range_decorations_collection(Vec::new(), cx),
-            )
-        });
+        let (overview_decorations, diagnostic_text_decorations, bracket_decorations) = editor
+            .update(cx, |state, cx| {
+                state.set_highlighter_factory(highlighter_factory(), cx);
+                state.set_highlighter(language, cx);
+                state
+                    .lsp_mut()
+                    .set_completion_highlighter(Rc::new(fuzzy_completion_highlights));
+                state.lsp_mut().completion_provider = Some(provider.clone());
+                state.lsp_mut().hover_provider = Some(hover_provider);
+                state.lsp_mut().definition_provider = Some(provider);
+                state.lsp_mut().show_document = Some(show_document);
+                (
+                    state.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                    state.create_decorations_collection(Vec::new(), cx),
+                    state.create_range_decorations_collection(Vec::new(), cx),
+                )
+            });
         let subscription = cx.subscribe(&editor, move |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.update_document(state.read(cx).value().to_string(), cx);
@@ -330,13 +314,11 @@ impl EditorTabPanel {
             last_scrollbar_style: None,
             cached_char_advance: None,
             cached_markers: None,
-            gutter_decorations,
             overview_decorations,
             overview_marks: Vec::new(),
             can_scroll,
             overview_shown: false,
-            line_decorations,
-            line_severities,
+            line_severities: BTreeMap::new(),
             diagnostic_text_decorations,
             bracket_decorations,
             last_bracket_state: None,
@@ -447,7 +429,6 @@ impl EditorTabPanel {
         let info_color = cx.theme().info;
 
         let mut text_decorations = Vec::with_capacity(file_diagnostics.len());
-        let mut gutter_marks = Vec::with_capacity(file_diagnostics.len());
         let mut overview_marks = Vec::with_capacity(file_diagnostics.len());
         let mut line_severities: BTreeMap<usize, Severity> = BTreeMap::new();
 
@@ -485,7 +466,6 @@ impl EditorTabPanel {
                         },
                     ));
                 }
-                gutter_marks.push(GutterDecoration::new(raw_start..raw_end).with_color(color));
                 overview_marks.push(
                     OverviewRulerDecoration::new(raw_start..raw_end)
                         .with_lane(OverviewRulerLane::Right)
@@ -505,21 +485,10 @@ impl EditorTabPanel {
         });
 
         self.diagnostic_text_decorations.set(text_decorations, cx);
-        self.gutter_decorations.set(gutter_marks, cx);
         self.overview_marks = overview_marks;
         self.sync_overview_ruler(cx);
-        *self.line_severities.borrow_mut() = line_severities.clone();
+        self.line_severities = line_severities;
         self.cached_markers = None;
-        if line_severities.is_empty() {
-            self.line_decorations.clear(cx);
-        } else {
-            self.line_decorations.set_provider(
-                Rc::new(DiagnosticLineProvider {
-                    line_severities: self.line_severities.clone(),
-                }),
-                cx,
-            );
-        }
     }
 
     pub(crate) fn sync_overview_ruler(&mut self, cx: &mut App) {
@@ -785,7 +754,6 @@ impl Render for EditorTabPanel {
                 _ => {
                     let built = Rc::new(
                         self.line_severities
-                            .borrow()
                             .iter()
                             .map(|(&line, &severity)| {
                                 let color = match severity {
@@ -825,7 +793,6 @@ impl Render for EditorTabPanel {
         } else {
             (None, None)
         };
-        let line_severities = self.line_severities.clone();
         let can_scroll = self.can_scroll.clone();
         let shared_for_context_menu = self.shared.clone();
         let file = self.file;
@@ -912,28 +879,8 @@ impl Render for EditorTabPanel {
                 });
             }))
             .line_bands(Rc::new(move |cx| {
-                let theme = cx.theme();
-                let diagnostic_colors = (
-                    theme.danger.alpha(0.08),
-                    theme.warning.alpha(0.08),
-                    theme.info.alpha(0.06),
-                );
-                let mut bands = line_severities
-                    .borrow()
-                    .iter()
-                    .map(|(&row, &severity)| {
-                        (
-                            row,
-                            severity_band_color(
-                                severity,
-                                diagnostic_colors.0,
-                                diagnostic_colors.1,
-                                diagnostic_colors.2,
-                            ),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(color) = theme.highlight_theme.style.editor_active_line {
+                let mut bands = Vec::new();
+                if let Some(color) = cx.theme().highlight_theme.style.editor_active_line {
                     let state = editor_for_bands.read(cx);
                     let row = state.text().offset_to_position(state.cursor()).line as usize;
                     bands.push((row, color));

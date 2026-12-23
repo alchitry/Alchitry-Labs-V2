@@ -164,13 +164,11 @@ fn editor_gutter_adds_extra_margin_over_default_gutter_style(cx: &mut TestAppCon
     let mut default_state = None;
     let probe_window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
         let state = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
+            EditorState::new(window, cx)
                 .line_number(true)
                 .folding(true)
                 .indent_guides(false)
-                .default_value("module x() {}\n");
-            state.create_gutter_decorations_collection(Vec::new(), cx);
-            state
+                .default_value("module x() {}\n")
         });
         default_state = Some(state.clone());
         let view = cx.new(|_| DefaultGutterProbe(state));
