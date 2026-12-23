@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use crate::{
     panels::{
-        BoardSimulationPanel, DocumentChanged, DocumentFocusLost, EditorTabPanel,
+        BoardSimulationPanel, DocumentChanged, DocumentFocusLost, EditorTabPanel, PinPlannerPanel,
         RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel, SvPreviewPanel,
         simulation::find_document_by_path,
     },
@@ -72,6 +72,8 @@ impl WorkspaceShell {
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.sv_preview_panels
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        self.pin_planners
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
     }
 
     pub(super) fn reconcile_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -97,6 +99,7 @@ impl WorkspaceShell {
             && self.simulation_panels.is_empty()
             && self.board_simulations.is_empty()
             && self.sv_preview_panels.is_empty()
+            && self.pin_planners.is_empty()
         {
             self.ensure_editor_placeholder(window, cx);
         }
@@ -114,6 +117,7 @@ impl WorkspaceShell {
             || !self.simulation_panels.is_empty()
             || !self.board_simulations.is_empty()
             || !self.sv_preview_panels.is_empty()
+            || !self.pin_planners.is_empty()
         {
             return;
         }
@@ -260,6 +264,14 @@ impl WorkspaceShell {
                             let panel =
                                 cx.new(|cx| SimulationPanel::new(shared, shell, window, cx));
                             self.simulation_panels.push(panel.clone());
+                            Some(panel_handle(panel))
+                        }
+                        SavedTab::PinPlanner => {
+                            let shell = cx.entity().downgrade();
+                            let shared = self.shared.clone();
+                            let panel =
+                                cx.new(|cx| PinPlannerPanel::new(shared, shell, window, cx));
+                            self.pin_planners.push(panel.clone());
                             Some(panel_handle(panel))
                         }
                     };
@@ -483,6 +495,26 @@ impl WorkspaceShell {
     ) {
         let Some(panel) = self
             .board_simulations
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_pin_planner_panel(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .pin_planners
             .iter()
             .find(|panel| panel.entity_id() == panel_id)
             .cloned()
@@ -1025,24 +1057,87 @@ impl WorkspaceShell {
         panel
     }
 
+    pub(crate) fn open_pin_planner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<PinPlannerPanel> {
+        alchitry_analytics::track("open_pin_planner");
+        self.prune_closed_editor_panels(cx);
+        if let Some(panel) = self.pin_planners.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+            cx.notify();
+            return panel;
+        }
+
+        let shell = cx.entity().downgrade();
+        let shared = self.shared.clone();
+        let panel = cx.new(|cx| PinPlannerPanel::new(shared, shell, window, cx));
+        let target_group = self.find_editor_target_group(window, cx);
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.pin_planners.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+        panel
+    }
+
     pub(crate) fn open_file_at_offset(
         &mut self,
         file: FileId,
         offset: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if let Some(panel) = self.open_file(file, window, cx) {
-            let editor = panel.read(cx).editor.clone();
-            editor.update(cx, |state, cx| {
-                let text = state.value();
-                let mut target = offset.min(text.len());
-                while target > 0 && !text.is_char_boundary(target) {
-                    target -= 1;
-                }
-                state.set_selected_range(target..target, cx);
-            });
-        }
+    ) -> Option<Entity<EditorTabPanel>> {
+        let panel = self.open_file(file, window, cx)?;
+        let editor = panel.read(cx).editor.clone();
+        editor.update(cx, |state, cx| {
+            let text = state.value();
+            let mut target = offset.min(text.len());
+            while target > 0 && !text.is_char_boundary(target) {
+                target -= 1;
+            }
+            state.set_selected_range(target..target, cx);
+        });
+        Some(panel)
     }
 
     pub(crate) fn open_file_path_at_line(
@@ -1296,6 +1391,12 @@ impl WorkspaceShell {
                         .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
                         .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
                 })
+                .or_else(|| {
+                    self.pin_planners
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
                 .or_else(|| self.find_editor_target_group(window, cx))
         };
         let Some(node_id) = target_group else {
@@ -1361,6 +1462,12 @@ impl WorkspaceShell {
             panel.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(panel) = self
             .sv_preview_panels
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self
+            .pin_planners
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
         {
@@ -1477,6 +1584,11 @@ impl WorkspaceShell {
             return Some(node);
         }
         if let Some(panel) = self.sv_preview_panels.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(panel) = self.pin_planners.last()
             && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
         {
             return Some(node);
@@ -1820,6 +1932,7 @@ fn capture_saved_tab(state: &PanelState) -> Option<SavedTab> {
         "SerialTerminalPanel" => Some(SavedTab::SerialTerminal),
         "RegisterInterfacePanel" => Some(SavedTab::RegisterInterface),
         "SimulationPanel" => Some(SavedTab::Simulation),
+        "PinPlannerPanel" => Some(SavedTab::PinPlanner),
         _ => None,
     }
 }
@@ -1870,6 +1983,10 @@ mod tests {
         assert_eq!(
             capture_saved_tab(&simple_panel("SimulationPanel")),
             Some(SavedTab::Simulation)
+        );
+        assert_eq!(
+            capture_saved_tab(&simple_panel("PinPlannerPanel")),
+            Some(SavedTab::PinPlanner)
         );
         assert_eq!(capture_saved_tab(&simple_panel("EmptyEditorPanel")), None);
     }

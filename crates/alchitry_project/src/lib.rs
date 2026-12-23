@@ -13,6 +13,7 @@ mod version;
 mod workspace;
 mod xci;
 
+pub use alchitry_constraints as constraints;
 pub use alchitry_constraints::{
     ConstraintFormat, default_bitstream_xdc, default_board_bitstream_xdc,
 };

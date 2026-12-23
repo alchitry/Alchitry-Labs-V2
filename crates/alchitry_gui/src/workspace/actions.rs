@@ -35,6 +35,7 @@ actions!(
         OpenComponentLibrary,
         OpenSerialTerminal,
         OpenRegisterInterface,
+        OpenPinPlanner,
         FormatDocument,
         ShowCodeActions,
         RenameSymbol,
@@ -151,6 +152,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_component_library))
             .on_action(cx.listener(Self::on_open_serial_terminal))
             .on_action(cx.listener(Self::on_open_register_interface))
+            .on_action(cx.listener(Self::on_open_pin_planner))
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_show_code_actions))
             .on_action(cx.listener(Self::on_rename_symbol))
@@ -461,6 +463,15 @@ impl WorkspaceShell {
         self.open_register_interface(window, cx);
     }
 
+    fn on_open_pin_planner(
+        &mut self,
+        _: &OpenPinPlanner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_pin_planner(window, cx);
+    }
+
     fn on_format_document(
         &mut self,
         _: &FormatDocument,
@@ -546,6 +557,7 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),
+        MenuItem::action("Pin Planner", OpenPinPlanner),
         MenuItem::action("Cancel Job", CancelJob),
         MenuItem::action("Settings…", OpenSettings),
     ])]);

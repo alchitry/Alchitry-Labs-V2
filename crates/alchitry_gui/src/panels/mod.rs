@@ -2,6 +2,7 @@ pub(crate) mod board_simulation;
 pub(crate) mod editor;
 pub(crate) mod git;
 pub(crate) mod output;
+pub(crate) mod pin_planner;
 pub(crate) mod project;
 pub(crate) mod project_search;
 pub(crate) mod project_summary;
@@ -17,6 +18,7 @@ pub(crate) use editor::{
 };
 pub(crate) use git::GitPanel;
 pub(crate) use output::OutputPanel;
+pub(crate) use pin_planner::PinPlannerPanel;
 pub(crate) use project::ProjectPanel;
 #[cfg(test)]
 pub(crate) use project::SyncIpCores;

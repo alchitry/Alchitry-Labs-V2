@@ -321,7 +321,7 @@ mod tests {
             bitstream_xdc: None,
         };
         ProjectSession {
-            analysis: AnalysisController::new(Workspace::new(), [], Vec::new()),
+            analysis: AnalysisController::new(Workspace::new(), [], Vec::new(), None),
             documents: DocumentStore::default(),
             info,
             component_library,
