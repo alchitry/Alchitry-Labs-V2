@@ -670,7 +670,7 @@ mod tests {
             // Switching to VS Code preset replaces JetBrains bindings with VS Code bindings.
             apply_keybindings(KeymapPreset::VsCode, &BTreeMap::new(), cx);
             let vscode_build = if os == OperatingSystem::Mac {
-                "shift-cmd-b"
+                "cmd-shift-b"
             } else {
                 "ctrl-shift-b"
             };
