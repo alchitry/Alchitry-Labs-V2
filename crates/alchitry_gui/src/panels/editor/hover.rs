@@ -4,20 +4,25 @@
 //! using the reusable [`MarkdownHoverPopover`](crate::ui::MarkdownHoverPopover).
 use std::{ops::Range, rc::Rc};
 
+use alchitry_project::{CodeActionKind, Language, WorkspaceCodeAction};
 use gpui_kit::{
     base::input::{HoverProvider, Rope, RopeExt as _},
     *,
 };
 use lsp_types::{Hover, HoverContents, MarkedString};
+use text_size::{TextRange, TextSize};
 
-use crate::ui::MarkdownHoverPopover;
+use crate::ui::{HoverQuickFix, MarkdownHoverPopover};
 
 use super::EditorTabPanel;
+
+const MAX_HOVER_QUICK_FIXES: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SymbolHover {
     pub(crate) symbol_range: Range<usize>,
     pub(crate) hover: Hover,
+    pub(crate) quick_fixes: Vec<WorkspaceCodeAction>,
 }
 
 impl SymbolHover {
@@ -62,14 +67,74 @@ impl HoverProvider for PanelHoverProvider {
         let text = text.clone();
         let panel = self.panel.clone();
         cx.spawn(async move |cx| {
-            let result = request.await?.map(|hover| {
-                let symbol_range = hover.range.map_or(word_range, |range| {
-                    text.position_to_offset(&range.start)..text.position_to_offset(&range.end)
+            let Some(hover) = request.await? else {
+                cx.update(|cx| {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.present_symbol_hover(None, &text, cx);
+                    });
                 });
-                SymbolHover {
-                    symbol_range,
-                    hover,
+                return Ok(None);
+            };
+            let symbol_range = hover.range.map_or(word_range, |range| {
+                text.position_to_offset(&range.start)..text.position_to_offset(&range.end)
+            });
+
+            // When hovering a diagnostic on a writable Lucid file, fetch matching quick fixes
+            // so the hover popover can expose one-click fix buttons.
+            let quick_fix_receiver = cx.update(|cx| {
+                panel.upgrade().and_then(|panel| {
+                    let panel = panel.read(cx);
+                    let doc = panel.shared.documents.borrow().get(panel.file).cloned()?;
+                    if doc.read_only || doc.language != Language::Lucid {
+                        return None;
+                    }
+                    let has_diag = panel.shared.diagnostics.borrow().iter().any(|diag| {
+                        if diag.file != panel.file {
+                            return false;
+                        }
+                        let start = usize::from(diag.range.start());
+                        let end = usize::from(diag.range.end());
+                        if end > start {
+                            offset >= start && offset < end
+                                || (symbol_range.start < end && start < symbol_range.end)
+                        } else {
+                            offset == start
+                        }
+                    });
+                    if !has_diag {
+                        return None;
+                    }
+                    let query_range = TextRange::new(
+                        TextSize::from(symbol_range.start.min(u32::MAX as usize) as u32),
+                        TextSize::from(symbol_range.end.min(u32::MAX as usize) as u32),
+                    );
+                    panel.shared.session.borrow().as_ref().map(|session| {
+                        session.analysis.code_actions_in_range(
+                            panel.file,
+                            query_range,
+                            doc.revision,
+                        )
+                    })
+                })
+            });
+
+            let quick_fixes = if let Some(receiver) = quick_fix_receiver {
+                match receiver.recv().await {
+                    Ok(Ok(actions)) => actions
+                        .into_iter()
+                        .filter(|action| action.kind == CodeActionKind::QuickFix)
+                        .take(MAX_HOVER_QUICK_FIXES)
+                        .collect(),
+                    _ => Vec::new(),
                 }
+            } else {
+                Vec::new()
+            };
+
+            let result = Some(SymbolHover {
+                symbol_range,
+                hover,
+                quick_fixes,
             });
             cx.update(|cx| {
                 let _ = panel.update(cx, |panel, cx| {
@@ -120,6 +185,26 @@ impl EditorTabPanel {
         let trigger = self.editor.read(cx).range_to_bounds(&hover.symbol_range)?;
         let entity_id = cx.entity_id().as_u64();
         let panel = cx.entity().downgrade();
+        let quick_fixes: Vec<HoverQuickFix> = hover
+            .quick_fixes
+            .iter()
+            .cloned()
+            .map(|action| {
+                let panel = cx.entity().downgrade();
+                let title: SharedString = action.title.clone().into();
+                let is_preferred = action.is_preferred;
+                HoverQuickFix {
+                    title,
+                    is_preferred,
+                    on_apply: Rc::new(move |window, cx| {
+                        let action = action.clone();
+                        let _ = panel.update(cx, |panel, cx| {
+                            panel.apply_code_action(action, window, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
         Some(
             MarkdownHoverPopover::new(
                 "symbol-hover-popover",
@@ -131,6 +216,7 @@ impl EditorTabPanel {
                     let _ = panel.update(cx, |panel, cx| panel.dismiss_symbol_hover(cx));
                 },
             )
+            .quick_fixes(quick_fixes)
             .render(&self.hover_scroll, window, cx),
         )
     }
@@ -151,6 +237,7 @@ mod tests {
                 contents,
                 range: None,
             },
+            quick_fixes: Vec::new(),
         }
     }
 

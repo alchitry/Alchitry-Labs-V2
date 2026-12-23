@@ -12,7 +12,7 @@ const RELOAD_FROM_DISK: &str = "Reload from Disk";
 const KEEP_EDITOR_CHANGES: &str = "Keep Editor Changes";
 
 impl WorkspaceShell {
-    pub(super) fn sync_document_views(
+    pub(crate) fn sync_document_views(
         &mut self,
         file: FileId,
         window: &mut Window,
@@ -51,7 +51,7 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(super) fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.autosave_task.take();
         self.autosave_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(AUTOSAVE_DELAY).await;
@@ -206,7 +206,7 @@ impl WorkspaceShell {
     }
 
     #[cfg_attr(test, allow(dead_code))]
-    pub(super) fn handle_analysis_event(
+    pub(crate) fn handle_analysis_event(
         &mut self,
         event: crate::services::analysis::AnalysisEvent,
         cx: &mut Context<Self>,
@@ -252,5 +252,16 @@ impl WorkspaceShell {
             return;
         };
         panel.update(cx, |panel, cx| panel.format_document(window, cx));
+    }
+
+    pub(crate) fn show_code_actions_in_active_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.active_editor_panel(window, cx) else {
+            return;
+        };
+        panel.update(cx, |panel, cx| panel.open_code_actions(window, cx));
     }
 }

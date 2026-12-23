@@ -1,3 +1,4 @@
+mod code_actions;
 mod diagnostics;
 mod formatting;
 mod hover;
@@ -10,7 +11,7 @@ use std::{
 };
 
 use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
-use alchitry_project::{FileRole, Language};
+use alchitry_project::{FileRole, Language, WorkspaceCodeAction};
 use alchitry_sim::TestStatus;
 use gpui_kit::{
     base::{
@@ -48,13 +49,14 @@ use crate::{
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument, SplitEditorRight,
-            ToggleEditorLineWrap,
+            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument, ShowCodeActions,
+            SplitEditorRight, ToggleEditorLineWrap,
         },
         workflows::project::find_module_declaration,
     },
 };
 
+use code_actions::{CodeActionsMenu, PanelCodeActionProvider};
 use diagnostics::{DiagnosticLineProvider, severity_band_color, severity_rank};
 pub(crate) use formatting::minimal_text_edit;
 use formatting::{editor_language, map_offset_across_format, word_at_offset};
@@ -89,6 +91,11 @@ pub(crate) struct EditorTabPanel {
     bracket_decorations: RangeDecorationCollection,
     last_bracket_state: Option<(usize, u64, bool)>,
     pub(crate) symbol_hover: Option<SymbolHover>,
+    pub(crate) code_actions_menu: Option<CodeActionsMenu>,
+    pub(crate) code_actions_focus: FocusHandle,
+    pub(crate) line_code_actions: Vec<WorkspaceCodeAction>,
+    pub(crate) last_line_actions_state: Option<(usize, u64, usize)>,
+    pub(crate) _line_actions_task: Option<Task<()>>,
     synced_revision: u64,
     shell: WeakEntity<WorkspaceShell>,
     tab_group: Option<WeakEntity<TabGroup>>,
@@ -272,6 +279,9 @@ impl EditorTabPanel {
             inner: provider.clone(),
             panel: cx.weak_entity(),
         });
+        let code_action_provider = Rc::new(PanelCodeActionProvider {
+            panel: cx.weak_entity(),
+        });
         let line_severities = Rc::new(RefCell::new(BTreeMap::new()));
         let can_scroll = Rc::new(Cell::new(false));
         let (
@@ -290,6 +300,10 @@ impl EditorTabPanel {
             state.lsp_mut().hover_provider = Some(hover_provider);
             state.lsp_mut().definition_provider = Some(provider);
             state.lsp_mut().show_document = Some(show_document);
+            state
+                .lsp_mut()
+                .code_action_providers
+                .push(code_action_provider);
             (
                 state.create_gutter_decorations_collection(Vec::new(), cx),
                 state.create_overview_ruler_decorations_collection(Vec::new(), cx),
@@ -310,6 +324,7 @@ impl EditorTabPanel {
         });
         let cursor_observer = cx.observe(&editor, move |this, _, cx| {
             this.update_bracket_highlights(cx);
+            this.refresh_line_code_actions(cx);
         });
         let editor_focus_handle = editor.focus_handle(cx);
         let focus_out_subscription =
@@ -341,6 +356,11 @@ impl EditorTabPanel {
             bracket_decorations,
             last_bracket_state: None,
             symbol_hover: None,
+            code_actions_menu: None,
+            code_actions_focus: cx.focus_handle(),
+            line_code_actions: Vec::new(),
+            last_line_actions_state: None,
+            _line_actions_task: None,
             synced_revision: initial_revision,
             shell,
             tab_group: None,
@@ -354,6 +374,7 @@ impl EditorTabPanel {
         let initial_diagnostics = panel.shared.diagnostics.borrow().clone();
         panel.apply_diagnostics(&initial_diagnostics, cx);
         panel.update_bracket_highlights(cx);
+        panel.refresh_line_code_actions(cx);
         Some(panel)
     }
 
@@ -377,6 +398,8 @@ impl EditorTabPanel {
         };
         self.synced_revision = document.revision;
         self.dismiss_symbol_hover(cx);
+        self.dismiss_code_actions(None, cx);
+        self.last_line_actions_state = None;
         if let Some(session) = self.shared.session.borrow().as_ref() {
             match session.analysis.update_document(
                 document.id,
@@ -510,6 +533,7 @@ impl EditorTabPanel {
         self.sync_overview_ruler(cx);
         *self.line_severities.borrow_mut() = line_severities.clone();
         self.cached_markers = None;
+        self.last_line_actions_state = None;
         if line_severities.is_empty() {
             self.line_decorations.clear(cx);
         } else {
@@ -712,6 +736,7 @@ impl Render for EditorTabPanel {
         self.render_count.set(self.render_count.get() + 1);
         self.synchronize_view(window, cx);
         self.update_bracket_highlights(cx);
+        self.refresh_line_code_actions(cx);
         let scrollbar_style = self.shared.editor_scrollbar.get();
         if self.last_scrollbar_style != Some(scrollbar_style) {
             self.last_scrollbar_style = Some(scrollbar_style);
@@ -729,6 +754,8 @@ impl Render for EditorTabPanel {
             .is_some_and(|document| document.read_only);
         let entity_id = cx.entity_id().as_u64();
         let symbol_hover = self.render_symbol_hover(window, cx);
+        let code_actions_popover = self.render_code_actions_popover(window, cx);
+        let code_actions_lightbulb = self.render_code_actions_lightbulb(read_only, cx);
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.editor_line_wrap.clone();
         let mono_font_family = cx.theme().mono_font_family.clone();
@@ -873,7 +900,8 @@ impl Render for EditorTabPanel {
                     let menu = if read_only {
                         menu
                     } else {
-                        menu.menu("Format Code", Box::new(FormatDocument))
+                        menu.menu("Quick Fix / Code Actions…", Box::new(ShowCodeActions))
+                            .menu("Format Code", Box::new(FormatDocument))
                     };
                     let menu = if let Some(module) = module {
                         menu.menu(
@@ -975,10 +1003,15 @@ impl Render for EditorTabPanel {
                 this.search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
             }))
+            .on_action(cx.listener(|this, _: &ShowCodeActions, window, cx| {
+                this.open_code_actions(window, cx);
+            }))
             .children(testbench_bar)
             .child(self.search_bar.clone())
             .child(editor_row)
             .children(symbol_hover)
+            .children(code_actions_lightbulb)
+            .children(code_actions_popover)
     }
 }
 

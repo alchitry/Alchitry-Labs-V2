@@ -1,4 +1,5 @@
 mod alp;
+mod code_actions;
 mod completion;
 mod diagnostics;
 mod hover;
@@ -14,6 +15,7 @@ pub use alchitry_constraints::{
     ConstraintFormat, default_bitstream_xdc, default_board_bitstream_xdc,
 };
 pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo, UNSUPPORTED_VERSION};
+pub use code_actions::{CodeActionKind, WorkspaceCodeAction};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use project_ops::{

@@ -11,7 +11,8 @@ use std::{
 
 use alchitry_diagnostics::{Diagnostic, FileId};
 use alchitry_project::{
-    FileRole, Language, PythonChecker, Workspace, WorkspaceCompletion, WorkspaceHover,
+    FileRole, Language, PythonChecker, Workspace, WorkspaceCodeAction, WorkspaceCompletion,
+    WorkspaceHover,
 };
 use text_size::{TextRange, TextSize};
 
@@ -78,6 +79,12 @@ enum AnalysisRequest {
         file: FileId,
         revision: u64,
         reply: async_channel::Sender<Result<String, String>>,
+    },
+    CodeActions {
+        file: FileId,
+        range: TextRange,
+        revision: u64,
+        reply: async_channel::Sender<Result<Vec<WorkspaceCodeAction>, String>>,
     },
 }
 
@@ -243,6 +250,32 @@ impl AnalysisController {
         });
         receiver
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn code_actions(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Vec<WorkspaceCodeAction>, String>> {
+        self.code_actions_in_range(file, TextRange::empty(offset), revision)
+    }
+
+    pub fn code_actions_in_range(
+        &self,
+        file: FileId,
+        range: TextRange,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Vec<WorkspaceCodeAction>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send(AnalysisRequest::CodeActions {
+            file,
+            range,
+            revision,
+            reply,
+        });
+        receiver
+    }
 }
 
 fn run_worker(
@@ -397,6 +430,18 @@ fn run_worker(
                 }
                 let result = workspace.format(file);
                 let _ = reply.send_blocking(result);
+            }
+            AnalysisRequest::CodeActions {
+                file,
+                range,
+                revision,
+                reply,
+            } => {
+                if revisions.get(&file).copied().unwrap_or_default() != revision {
+                    continue;
+                }
+                let result = workspace.code_actions(file, range);
+                let _ = reply.send_blocking(Ok(result));
             }
         }
     }
