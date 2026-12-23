@@ -10,8 +10,9 @@ use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
     CORES_DIR, FileRole, Language, ModuleDeclaration, NewFileKind, add_project_components,
-    create_project_file, delete_project_file, module_declarations, python_testbench_template,
-    rename_project_file, save_project_as, system_verilog_testbench_template,
+    copy_component_to_project, create_project_file, delete_project_file, module_declarations,
+    python_testbench_template, rename_project_file, save_project_as,
+    system_verilog_testbench_template,
 };
 use gpui_kit::{Context, Focusable as _, Size, Window, px};
 use rfd::AsyncFileDialog;
@@ -783,6 +784,135 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    pub(crate) fn prompt_read_only_file(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.shared.documents.borrow().get(file).cloned() else {
+            return;
+        };
+        if !doc.read_only {
+            return;
+        }
+        let file_name = display_file_name(&doc.path);
+        if doc.role == FileRole::Library {
+            let project_revision = self.project_revision;
+            self.open_confirmation_dialog(
+                "Read-Only File",
+                ConfirmationPrompt::new(
+                    format!(
+                        "\"{file_name}\" is a read-only component file. Would you like to make a local editable copy in this project? The read-only component will be removed from the project."
+                    ),
+                    "Make Local Copy",
+                    "Cancel",
+                ),
+                window,
+                cx,
+                move |shell, confirmed, window, cx| {
+                    if shell.project_revision == project_revision && confirmed {
+                        shell.copy_component_file_to_project(file, window, cx);
+                    }
+                },
+            );
+        } else {
+            let message = match doc.role {
+                FileRole::IpStub => format!(
+                    "\"{file_name}\" is a read-only IP core stub file and cannot be edited."
+                ),
+                FileRole::Primitive => format!(
+                    "\"{file_name}\" is a read-only primitive definition file and cannot be edited."
+                ),
+                _ => format!("\"{file_name}\" is read-only and cannot be edited."),
+            };
+            self.open_confirmation_dialog(
+                "Read-Only File",
+                ConfirmationPrompt::info(message, "OK"),
+                window,
+                cx,
+                |_, _, _, _| {},
+            );
+        }
+    }
+
+    fn copy_component_file_to_project(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.shared.documents.borrow().get(file).cloned() else {
+            return;
+        };
+        if doc.role != FileRole::Library {
+            return;
+        }
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return;
+        };
+        let editor_state = self
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == file)
+            .map(|entry| {
+                let state = entry.panel.read(cx).editor.read(cx);
+                let selected = state.selected_range();
+                let reversed = selected.start != selected.end && state.cursor() == selected.start;
+                (selected, reversed, state.scroll_y_f64())
+            });
+        let old_path = doc.path.clone();
+        match copy_component_to_project(&project_path, &old_path, &doc.text) {
+            Ok(local_path) => {
+                *self.shared.status.borrow_mut() =
+                    format!("Created editable copy {}", local_path.display());
+                self.refresh_project_with_changes(
+                    window,
+                    cx,
+                    Some(local_path.clone()),
+                    Some((old_path, local_path.clone())),
+                    None,
+                );
+                if let Some((selected, reversed, scroll_y)) = editor_state
+                    && let Some(new_panel) = self.editor_panels.iter().find(|entry| {
+                        let id = entry.panel.read(cx).file;
+                        self.shared
+                            .documents
+                            .borrow()
+                            .get(id)
+                            .is_some_and(|document| document.path == local_path)
+                    })
+                {
+                    let new_editor = new_panel.panel.read(cx).editor.clone();
+                    new_editor.update(cx, |state, cx| {
+                        let len = state.text().len();
+                        let clamped = selected.start.min(len)..selected.end.min(len);
+                        state.set_selected_range_with_direction(clamped, reversed, cx);
+                        state.set_scroll_y_f64(scroll_y, cx);
+                    });
+                }
+            }
+            Err(error) => {
+                let message = format!("Could not make local copy: {error}");
+                *self.shared.status.borrow_mut() = message.clone();
+                self.open_confirmation_dialog(
+                    "Could Not Make Local Copy",
+                    ConfirmationPrompt::info(message, "OK"),
+                    window,
+                    cx,
+                    |_, _, _, _| {},
+                );
+            }
+        }
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn refresh_project_preserving_overlays(
         &mut self,
         window: &mut Window,
@@ -1076,6 +1206,20 @@ fn check_new_file_board_compatibility(
 
 fn project_relative_file_path(kind: NewFileKind, name: &str) -> PathBuf {
     Path::new(kind.default_folder()).join(name)
+}
+
+fn display_file_name(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix("alchitry-component:/")
+        && let Some(name) = rest.rsplit(['/', '\\']).next()
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 pub(crate) fn module_names_in_document(document: &DocumentModel) -> Vec<String> {

@@ -7,9 +7,10 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{
-    FileRole, NewFileKind, ProjectVersion, Workspace, add_project_components, create_project_file,
-    delete_project_file, delete_project_ip_core, register_project_file, rename_project_file,
-    save_project_as, set_project_board, sync_project_ip_cores, upgrade_project,
+    FileRole, NewFileKind, ProjectVersion, Workspace, add_project_components,
+    copy_component_to_project, create_project_file, delete_project_file, delete_project_ip_core,
+    register_project_file, rename_project_file, save_project_as, set_project_board,
+    sync_project_ip_cores, upgrade_project,
 };
 use serde_json::{Value, json};
 
@@ -955,5 +956,186 @@ fn upgrade_project_migrates_v1_0_through_v1_4() {
     assert_eq!(
         fs::read_to_string(dir.join("constraint/my_pins.acf")).unwrap(),
         "pin my_signal A1\n"
+    );
+}
+
+#[test]
+fn copy_component_to_project_replaces_builtin_source_verilog_and_constraint_components() {
+    let temp = TestDirectory::new();
+    let dir = temp.0.join("copy_components");
+    fs::create_dir_all(dir.join("source")).unwrap();
+    fs::write(
+        dir.join("source/alchitry_top.luc"),
+        "module alchitry_top (input clk, input rst_n) {\n    reset_conditioner reset_cond(.clk(clk), .in(!rst_n))\n    always {}\n}\n",
+    )
+    .unwrap();
+    let alp = dir.join("copy_components.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({
+            "project": {
+                "type": "V1.4",
+                "projectName": "Copy Components",
+                "board": "Alchitry Au V2",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+                    { "file": { "type": "Component", "path": "Conditioning/reset_conditioner.luc" } },
+                    { "file": { "type": "Component", "path": "Memory/simple_ram.v" } }
+                ],
+                "constraintFiles": [
+                    { "file": { "type": "Component", "path": "Constraints/alchitry.acf" } }
+                ],
+                "ipCores": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reset_text =
+        "module reset_conditioner #(STAGES = 4) (input clk, input in, output out) {}\n";
+    let local_reset = copy_component_to_project(
+        &alp,
+        "alchitry-component:/Conditioning/reset_conditioner.luc",
+        reset_text,
+    )
+    .unwrap();
+    assert_eq!(local_reset, dir.join("source/reset_conditioner.luc"));
+    assert_eq!(fs::read_to_string(&local_reset).unwrap(), reset_text);
+
+    let ram_text = "module simple_ram (); endmodule\n";
+    let local_ram =
+        copy_component_to_project(&alp, "alchitry-component:/Memory/simple_ram.v", ram_text)
+            .unwrap();
+    assert_eq!(local_ram, dir.join("source/simple_ram.v"));
+    assert_eq!(fs::read_to_string(&local_ram).unwrap(), ram_text);
+
+    let acf_text = "pin clk CLOCK;\n";
+    let local_acf = copy_component_to_project(
+        &alp,
+        "alchitry-component:/Constraints/alchitry.acf",
+        acf_text,
+    )
+    .unwrap();
+    assert_eq!(local_acf, dir.join("constraint/alchitry.acf"));
+    assert_eq!(fs::read_to_string(&local_acf).unwrap(), acf_text);
+
+    let json = project_json(&alp);
+    assert_eq!(
+        json["project"]["sourceFiles"],
+        json!([
+            { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+            { "file": { "type": "DiskFile", "path": "source/reset_conditioner.luc" } },
+            { "file": { "type": "DiskFile", "path": "source/simple_ram.v" } }
+        ])
+    );
+    assert_eq!(
+        json["project"]["constraintFiles"],
+        json!([
+            { "file": { "type": "DiskFile", "path": "constraint/alchitry.acf" } }
+        ])
+    );
+
+    let mut workspace = Workspace::new_empty();
+    let info = workspace.load_project(
+        &alp,
+        fs::read_to_string(&alp).unwrap(),
+        &ComponentLibrary::default(),
+    );
+    assert!(info.files.iter().all(|file| file.role != FileRole::Library));
+    assert_eq!(
+        info.files
+            .iter()
+            .filter(|file| file.path.ends_with("reset_conditioner.luc"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn copy_component_to_project_handles_user_library_and_rejects_collisions_or_unregistered() {
+    let temp = TestDirectory::new();
+    let user_lib = temp.0.join("user_lib");
+    let custom_dir = user_lib.join("Custom");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let user_component = custom_dir.join("my_filter.luc");
+    let original_user_text = "module my_filter (input clk) {}\n";
+    fs::write(&user_component, original_user_text).unwrap();
+
+    let dir = temp.0.join("user_lib_project");
+    fs::create_dir_all(dir.join("source")).unwrap();
+    fs::write(
+        dir.join("source/alchitry_top.luc"),
+        "module alchitry_top () {}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("source/existing.luc"), "// keep me\n").unwrap();
+    let alp = dir.join("user_lib_project.alp");
+    fs::write(
+        &alp,
+        serde_json::to_vec_pretty(&json!({
+            "project": {
+                "type": "V1.4",
+                "projectName": "User Lib Project",
+                "board": "Alchitry Au V2",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+                    { "file": { "type": "Component", "path": "Custom/my_filter.luc" } },
+                    { "file": { "type": "Component", "path": "Custom/existing.luc" } }
+                ],
+                "constraintFiles": [],
+                "ipCores": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Colliding local file on disk is rejected without overwriting disk or modifying .alp.
+    let before_alp = fs::read_to_string(&alp).unwrap();
+    let err = copy_component_to_project(
+        &alp,
+        "alchitry-component:/Custom/existing.luc",
+        "// should not overwrite\n",
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        fs::read_to_string(dir.join("source/existing.luc")).unwrap(),
+        "// keep me\n"
+    );
+    assert_eq!(fs::read_to_string(&alp).unwrap(), before_alp);
+
+    // Unregistered component is rejected without creating a file.
+    let err = copy_component_to_project(
+        &alp,
+        "alchitry-component:/Pulses/edge_detector.luc",
+        "module edge_detector () {}\n",
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(!dir.join("source/edge_detector.luc").exists());
+
+    // User-library component copies locally without removing or modifying the library file.
+    let local_filter =
+        copy_component_to_project(&alp, &user_component, original_user_text).unwrap();
+    assert_eq!(local_filter, dir.join("source/my_filter.luc"));
+    assert_eq!(
+        fs::read_to_string(&local_filter).unwrap(),
+        original_user_text
+    );
+    assert_eq!(
+        fs::read_to_string(&user_component).unwrap(),
+        original_user_text
+    );
+
+    let json = project_json(&alp);
+    assert_eq!(
+        json["project"]["sourceFiles"],
+        json!([
+            { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+            { "file": { "type": "DiskFile", "path": "source/my_filter.luc" } },
+            { "file": { "type": "Component", "path": "Custom/existing.luc" } }
+        ])
     );
 }

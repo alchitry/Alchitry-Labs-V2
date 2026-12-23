@@ -17,10 +17,13 @@ use gpui_kit::{
         StyledExt, TestSupportExt,
         dock::PanelInfo,
         input::{
-            GutterDecoration, GutterDecorationCollection, LineDecorationCollection,
-            OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
-            RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Replace,
-            RopeExt as _, Search, TextDecoration, TextDecorationCollection,
+            Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine,
+            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, GutterDecoration,
+            GutterDecorationCollection, Indent, IndentInline, LineDecorationCollection, Outdent,
+            OutdentInline, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+            OverviewRulerLane, Paste, RangeDecoration, RangeDecorationCollection,
+            RangeDecorationStyle, Redo, Replace, RopeExt as _, Search, TextDecoration,
+            TextDecorationCollection, Undo,
         },
     },
     component::{
@@ -252,7 +255,7 @@ impl EditorTabPanel {
         let document = shared.documents.borrow().get(file)?.clone();
         let language = editor_language(document.language);
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language(language)
                 .searchable(false)
                 .line_number(true)
@@ -263,7 +266,9 @@ impl EditorTabPanel {
                     tab_size: 4,
                     hard_tabs: false,
                 })
-                .default_value(document.text.clone())
+                .default_value(document.text.clone());
+            state.set_readonly(document.read_only, cx);
+            state
         });
         let search_bar = EditorSearchBar::new(&editor, window, cx);
         let provider = Rc::new(WorkspaceLanguageProvider::new(shared.clone(), file));
@@ -598,13 +603,31 @@ impl EditorTabPanel {
         );
     }
 
+    fn is_read_only(&self) -> bool {
+        self.shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .is_some_and(|document| document.read_only)
+    }
+
+    fn notify_read_only_edit_attempt(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        let file = self.file;
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.prompt_read_only_file(file, window, cx);
+            });
+        });
+    }
+
     pub(crate) fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
             return;
         };
         if document.read_only {
-            *self.shared.status.borrow_mut() =
-                "Read-only component files cannot be formatted.".to_owned();
+            *self.shared.status.borrow_mut() = "Read-only files cannot be formatted.".to_owned();
+            self.notify_read_only_edit_attempt(window, cx);
             cx.notify();
             return;
         }
@@ -945,6 +968,65 @@ impl Render for EditorTabPanel {
             .flex_1()
             .min_h_0()
             .w_full()
+            .when(read_only, |row| {
+                row.on_action(cx.listener(|this, _: &Backspace, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Delete, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(
+                    cx.listener(|this, _: &DeleteToBeginningOfLine, window, cx| {
+                        this.notify_read_only_edit_attempt(window, cx);
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &DeleteToEndOfLine, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(
+                    cx.listener(|this, _: &DeleteToPreviousWordStart, window, cx| {
+                        this.notify_read_only_edit_attempt(window, cx);
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &DeleteToNextWordEnd, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Enter, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Paste, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Cut, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Undo, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Redo, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Indent, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Outdent, window, cx| {
+                    this.notify_read_only_edit_attempt(window, cx);
+                }))
+                .on_key_down(cx.listener(
+                    |this, event: &KeyDownEvent, window, cx| {
+                        if is_read_only_edit_keystroke(event) {
+                            cx.stop_propagation();
+                            this.notify_read_only_edit_attempt(window, cx);
+                        }
+                    },
+                ))
+            })
             .child(div().flex_1().h_full().child(editor_view));
         if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
             editor_row = editor_row.child(
@@ -972,6 +1054,10 @@ impl Render for EditorTabPanel {
                     .update(cx, |bar, cx| bar.open(false, window, cx));
             }))
             .on_action(cx.listener(|this, _: &Replace, window, cx| {
+                if this.is_read_only() {
+                    this.notify_read_only_edit_attempt(window, cx);
+                    return;
+                }
                 this.search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
             }))
@@ -980,6 +1066,20 @@ impl Render for EditorTabPanel {
             .child(editor_row)
             .children(symbol_hover)
     }
+}
+
+fn is_read_only_edit_keystroke(event: &KeyDownEvent) -> bool {
+    let keystroke = &event.keystroke;
+    if keystroke.modifiers.platform || keystroke.modifiers.function {
+        return false;
+    }
+    if keystroke.modifiers.control && !keystroke.modifiers.alt {
+        return false;
+    }
+    let Some(key_char) = keystroke.key_char.as_deref() else {
+        return false;
+    };
+    !key_char.is_empty() && key_char.chars().any(|ch| !ch.is_control())
 }
 
 impl EditorTabPanel {

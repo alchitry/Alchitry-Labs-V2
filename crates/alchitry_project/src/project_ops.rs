@@ -194,6 +194,87 @@ pub fn add_project_components(
     write_project_json(&project_path, &mut json)
 }
 
+/// Creates a local editable copy of a registered library component in the project
+/// and replaces its read-only `Component` reference in the `.alp` file with the
+/// new `DiskFile` reference so only one copy exists in the project.
+pub fn copy_component_to_project(
+    project_path: impl AsRef<Path>,
+    component_path: impl AsRef<Path>,
+    contents: &str,
+) -> io::Result<PathBuf> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?)?;
+    let component_path = component_path.as_ref();
+    let file_name = component_file_name(component_path)?;
+    let kind = component_file_kind(&file_name)?;
+    let relative_path =
+        validate_relative_file_path(&Path::new(kind.default_folder()).join(&file_name), kind)?;
+    ensure_no_symlink_parents(&project_root, &relative_path)?;
+    let target = project_root.join(&relative_path);
+
+    let mut json = read_project_json(&project_path)?;
+    {
+        let project = project_data_mut(&mut json)?;
+        ensure_no_registered_collision(project, &relative_path)?;
+        if !replace_component_with_disk_reference(
+            project,
+            &project_root,
+            component_path,
+            kind,
+            &relative_path,
+        )? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Component {} is not registered in this project.",
+                    component_path.display()
+                ),
+            ));
+        }
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Project file {} already exists.", target.display()),
+        ));
+    }
+
+    let mut created_directories = Vec::new();
+    create_parent_directories(&project_root, &relative_path, &mut created_directories)?;
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            remove_empty_directories(&created_directories);
+            return Err(error);
+        }
+    };
+    if let Err(error) = file
+        .write_all(contents.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = fs::remove_file(&target);
+        remove_empty_directories(&created_directories);
+        return Err(error);
+    }
+    drop(file);
+
+    if let Err(error) = write_project_json(&project_path, &mut json) {
+        let _ = fs::remove_file(&target);
+        remove_empty_directories(&created_directories);
+        return Err(error);
+    }
+    Ok(target)
+}
+
 pub fn set_project_board(project_path: impl AsRef<Path>, board: Board) -> io::Result<()> {
     let project_path = project_file_path(project_path.as_ref())?;
     let mut json = read_project_json(&project_path)?;
@@ -1587,21 +1668,17 @@ fn remove_registered_reference(
         }
         if removed_index.is_none() {
             for (index, reference) in files.iter().enumerate() {
-                if let Some((kind, virtual_path)) = virtual_reference_path(reference) {
-                    let normalized_virtual = virtual_path.replace('\\', "/");
-                    let normalized_target = target_string.replace('\\', "/");
-                    let matches = kind == "Component"
-                        && (normalized_target
-                            .strip_prefix("alchitry-component:/")
-                            .is_some_and(|rest| rest == normalized_virtual)
-                            || normalized_target == normalized_virtual
-                            || (!target_is_in_project
-                                && normalized_target.ends_with(&format!("/{normalized_virtual}"))));
-                    if matches {
-                        removed_index = Some(index);
-                        disk_path_to_delete = None;
-                        break;
-                    }
+                if let Some((kind, virtual_path)) = virtual_reference_path(reference)
+                    && kind == "Component"
+                    && component_reference_matches(
+                        virtual_path,
+                        &target_string,
+                        target_is_in_project,
+                    )
+                {
+                    removed_index = Some(index);
+                    disk_path_to_delete = None;
+                    break;
                 }
             }
         }
@@ -1611,6 +1688,149 @@ fn remove_registered_reference(
         }
     }
     Ok(None)
+}
+
+fn component_file_name(path: &Path) -> io::Result<String> {
+    let raw = path.to_string_lossy();
+    let name = if let Some(rest) = raw.strip_prefix("alchitry-component:/") {
+        rest.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid component file name in {}.", path.display()),
+        ));
+    }
+    Ok(name)
+}
+
+fn component_file_kind(file_name: &str) -> io::Result<NewFileKind> {
+    match Path::new(file_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("luc") => Ok(NewFileKind::Lucid),
+        Some("sv" | "v") => Ok(NewFileKind::SystemVerilog),
+        Some("acf") => Ok(NewFileKind::Acf),
+        Some("xdc") => Ok(NewFileKind::Xdc),
+        Some("pcf") => Ok(NewFileKind::Pcf),
+        Some("sdc") => Ok(NewFileKind::Sdc),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Unsupported component file type for {file_name}."),
+        )),
+    }
+}
+
+fn component_reference_matches(
+    virtual_path: &str,
+    target_string: &str,
+    target_is_in_project: bool,
+) -> bool {
+    let normalized_virtual = virtual_path.replace('\\', "/");
+    let normalized_target = target_string.replace('\\', "/");
+    normalized_target
+        .strip_prefix("alchitry-component:/")
+        .is_some_and(|rest| rest == normalized_virtual)
+        || normalized_target == normalized_virtual
+        || (!target_is_in_project && normalized_target.ends_with(&format!("/{normalized_virtual}")))
+}
+
+fn replace_component_with_disk_reference(
+    project: &mut Map<String, Value>,
+    project_root: &Path,
+    component_path: &Path,
+    kind: NewFileKind,
+    relative_path: &Path,
+) -> io::Result<bool> {
+    let target_string = component_path.to_string_lossy();
+    let target_resolved = if component_path.is_absolute() {
+        component_path.to_owned()
+    } else {
+        project_root.join(component_path)
+    };
+    let target_canonical = canonicalize_path(&target_resolved).ok();
+    let target_is_in_project = target_canonical
+        .as_ref()
+        .is_some_and(|canonical| path_starts_with(canonical, project_root))
+        || (component_path.is_absolute() && path_starts_with(component_path, project_root));
+
+    let target_list_key = kind.list_key();
+    let mut found = false;
+    let mut was_top = false;
+    let mut insert_index = None;
+
+    for key in ["sourceFiles", "constraintFiles", "testFiles"] {
+        let Some(files) = project.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut index = 0;
+        let mut kept = Vec::with_capacity(files.len());
+        for reference in files.drain(..) {
+            let matches =
+                virtual_reference_path(&reference).is_some_and(|(ref_kind, virtual_path)| {
+                    ref_kind == "Component"
+                        && component_reference_matches(
+                            virtual_path,
+                            &target_string,
+                            target_is_in_project,
+                        )
+                });
+            if matches {
+                found = true;
+                if reference.get("top").and_then(Value::as_bool) == Some(true) {
+                    was_top = true;
+                }
+                if key == target_list_key && insert_index.is_none() {
+                    insert_index = Some(index);
+                }
+            } else {
+                kept.push(reference);
+                index += 1;
+            }
+        }
+        *files = kept;
+    }
+
+    if !found {
+        return Ok(false);
+    }
+
+    let mut entry = serde_json::json!({
+        "file": {
+            "type": "DiskFile",
+            "path": relative_path.to_string_lossy().replace('\\', "/")
+        }
+    });
+    if was_top && let Some(object) = entry.as_object_mut() {
+        object.insert("top".to_owned(), Value::Bool(true));
+    }
+    let files = project
+        .entry(target_list_key.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Project field {target_list_key} must be an array."),
+            )
+        })?;
+    if let Some(index) = insert_index {
+        files.insert(index.min(files.len()), entry);
+    } else {
+        files.push(entry);
+    }
+    Ok(true)
 }
 
 fn resolve_disk_candidate(project_root: &Path, registered: &str) -> PathBuf {
