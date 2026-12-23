@@ -70,6 +70,20 @@ impl TreeViewState {
         }
     }
 
+    pub(crate) fn expand_keys(&mut self, keys: impl IntoIterator<Item = String>) {
+        for key in keys {
+            self.collapsed.remove(&key);
+        }
+    }
+
+    pub(crate) fn snapshot_collapsed(&self) -> HashSet<String> {
+        self.collapsed.clone()
+    }
+
+    pub(crate) fn restore_collapsed(&mut self, collapsed: HashSet<String>) {
+        self.collapsed = collapsed;
+    }
+
     #[allow(dead_code)]
     pub(crate) fn set_checked(&mut self, item: &TreeItem<impl Sized + 'static>, checked: bool) {
         let mut leaves = Vec::new();
@@ -682,5 +696,23 @@ mod tests {
         assert!(state.is_collapsed("branch"));
         state.toggle("branch");
         assert!(!state.is_collapsed("branch"));
+    }
+
+    #[test]
+    fn expand_keys_and_restore_collapsed_preserve_checked_leaves() {
+        let mut state = TreeViewState::default();
+        state.seed_collapsed(["a".to_owned(), "b".to_owned()]);
+        state.set_checked_leaf("leaf-1", true);
+
+        let saved = state.snapshot_collapsed();
+        state.expand_keys(["a".to_owned()]);
+        assert!(!state.is_collapsed("a"));
+        assert!(state.is_collapsed("b"));
+        assert!(state.is_checked("leaf-1"));
+
+        state.restore_collapsed(saved);
+        assert!(state.is_collapsed("a"));
+        assert!(state.is_collapsed("b"));
+        assert!(state.is_checked("leaf-1"));
     }
 }

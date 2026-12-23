@@ -1,5 +1,6 @@
 //! End-to-end GPUI UI test suite for `alchitry_gui`.
 
+mod component_library;
 mod dock_layout;
 mod documents;
 mod editor;

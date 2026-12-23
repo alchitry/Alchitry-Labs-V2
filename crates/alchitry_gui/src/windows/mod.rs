@@ -1,4 +1,5 @@
 pub(crate) mod component_library;
+mod component_signature;
 pub(crate) mod new_file;
 pub(crate) mod new_project;
 pub(crate) mod settings;
