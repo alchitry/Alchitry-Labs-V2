@@ -6,12 +6,13 @@ use crate::{
     panels::serial_terminal::{ClearSerialTerminal, SERIAL_TERMINAL_CONTEXT},
     services::settings::KeymapPreset,
     workspace::actions::{
-        BuildProject, CancelJob, EraseFlash, FormatDocument, LaunchInteractiveSimulation,
-        LoadToFlash, LoadToRam, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
-        NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
-        NewXdcFile, NextTab, OpenComponentLibrary, OpenProject, OpenRegisterInterface,
-        OpenSerialTerminal, OpenSettings, PreviousTab, RunSimulation, SaveFiles, SaveProjectCopy,
-        SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap, WORKSPACE_CONTEXT,
+        BuildProject, CancelJob, EraseFlash, FindInProject, FormatDocument,
+        LaunchInteractiveSimulation, LoadToFlash, LoadToRam, NewAcfFile, NewLucidFile, NewPcfFile,
+        NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
+        NewSystemVerilogTestbench, NewXdcFile, NextTab, OpenCommandPalette, OpenComponentLibrary,
+        OpenProject, OpenRegisterInterface, OpenSerialTerminal, OpenSettings, PreviousTab,
+        QuickOpen, RunSimulation, SaveFiles, SaveProjectCopy, SplitEditorRight,
+        ToggleBuildLogLineWrap, ToggleEditorLineWrap, WORKSPACE_CONTEXT,
     },
 };
 
@@ -447,6 +448,33 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
     },
     // Code & Search
     shortcut_spec! {
+        id: "workspace.quick_open",
+        label: "Quick Open",
+        category: ShortcutCategory::CodeAndSearch,
+        action: QuickOpen,
+        contexts: &[WORKSPACE_CONTEXT],
+        defaults: PlatformDefaults::mac_and_other(&["cmd-p"], &["ctrl-p"]),
+        baseline: false,
+    },
+    shortcut_spec! {
+        id: "workspace.command_palette",
+        label: "Command Palette",
+        category: ShortcutCategory::CodeAndSearch,
+        action: OpenCommandPalette,
+        contexts: &[WORKSPACE_CONTEXT],
+        defaults: PlatformDefaults::mac_and_other(&["cmd-shift-p"], &["ctrl-shift-p"]),
+        baseline: false,
+    },
+    shortcut_spec! {
+        id: "workspace.find_in_project",
+        label: "Find in Project",
+        category: ShortcutCategory::CodeAndSearch,
+        action: FindInProject,
+        contexts: &[WORKSPACE_CONTEXT],
+        defaults: PlatformDefaults::mac_and_other(&["cmd-shift-f"], &["ctrl-shift-f"]),
+        baseline: false,
+    },
+    shortcut_spec! {
         id: "editor.format_document",
         label: "Format Document",
         category: ShortcutCategory::CodeAndSearch,
@@ -855,6 +883,18 @@ const ECLIPSE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         PlatformDefaults::mac_and_other(&["alt-cmd-y"], &["alt-shift-y"]),
     ),
     (
+        "workspace.quick_open",
+        PlatformDefaults::mac_and_other(&["cmd-shift-r"], &["ctrl-shift-r"]),
+    ),
+    (
+        "workspace.command_palette",
+        PlatformDefaults::mac_and_other(&["cmd-3"], &["ctrl-3"]),
+    ),
+    (
+        "workspace.find_in_project",
+        PlatformDefaults::mac_and_other(&["cmd-shift-h"], &["ctrl-shift-h"]),
+    ),
+    (
         "editor.format_document",
         PlatformDefaults::mac_and_other(&["cmd-shift-f"], &["ctrl-shift-f"]),
     ),
@@ -904,6 +944,10 @@ const XCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         PlatformDefaults::mac_and_other(&["cmd-alt-enter"], &["ctrl-alt-enter"]),
     ),
     (
+        "workspace.quick_open",
+        PlatformDefaults::mac_and_other(&["cmd-shift-o"], &["ctrl-shift-o"]),
+    ),
+    (
         "editor.format_document",
         PlatformDefaults::same(&["ctrl-i"]),
     ),
@@ -942,6 +986,10 @@ const EMACS_OVERRIDES: &[(&str, PlatformDefaults)] = &[
     ("build.build_project", PlatformDefaults::same(&["f7"])),
     ("build.run_simulation", PlatformDefaults::same(&["f5"])),
     ("build.cancel_job", PlatformDefaults::same(&["ctrl-g"])),
+    (
+        "workspace.command_palette",
+        PlatformDefaults::same(&["alt-x"]),
+    ),
     (
         "editor.format_document",
         PlatformDefaults::same(&["ctrl-alt-\\"]),

@@ -37,7 +37,10 @@ actions!(
         NextTab,
         PreviousTab,
         ToggleEditorLineWrap,
-        ToggleBuildLogLineWrap
+        ToggleBuildLogLineWrap,
+        QuickOpen,
+        OpenCommandPalette,
+        FindInProject
     ]
 );
 
@@ -55,6 +58,44 @@ pub struct CreateModuleTestbench {
 #[action(namespace = alchitry_gui)]
 pub struct CreateSystemVerilogTestbench {
     pub module: SharedString,
+}
+
+#[cfg(test)]
+pub(crate) fn is_supported_palette_command(id: &str) -> bool {
+    matches!(
+        id,
+        "file.open_project"
+            | "file.new_project"
+            | "file.save"
+            | "file.save_project_copy"
+            | "file.new_lucid"
+            | "file.new_systemverilog"
+            | "file.new_acf"
+            | "file.new_xdc"
+            | "file.new_pcf"
+            | "file.new_sdc"
+            | "file.new_python_testbench"
+            | "file.new_systemverilog_testbench"
+            | "app.open_settings"
+            | "build.build_project"
+            | "build.load_ram"
+            | "build.load_flash"
+            | "build.erase_flash"
+            | "build.run_simulation"
+            | "build.interactive_simulation"
+            | "build.cancel_job"
+            | "view.next_tab"
+            | "view.previous_tab"
+            | "view.split_editor_right"
+            | "view.toggle_editor_line_wrap"
+            | "view.toggle_build_log_line_wrap"
+            | "view.open_component_library"
+            | "view.open_serial_terminal"
+            | "view.open_register_interface"
+            | "editor.format_document"
+            | "workspace.quick_open"
+            | "workspace.find_in_project"
+    )
 }
 
 impl WorkspaceShell {
@@ -92,6 +133,84 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_previous_tab))
             .on_action(cx.listener(Self::on_toggle_editor_line_wrap))
             .on_action(cx.listener(Self::on_toggle_build_log_line_wrap))
+            .on_action(cx.listener(Self::on_quick_open))
+            .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_find_in_project))
+    }
+
+    pub(crate) fn execute_command_by_id(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match id {
+            "file.open_project" => self.open_project(window, cx),
+            "file.new_project" => self.begin_create_project(window, cx),
+            "file.save" => self.save_all(window, cx),
+            "file.save_project_copy" => self.save_project_copy(window, cx),
+            "file.new_lucid" => self.create_new_file(NewFileKind::Lucid, window, cx),
+            "file.new_systemverilog" => {
+                self.create_new_file(NewFileKind::SystemVerilog, window, cx)
+            }
+            "file.new_acf" => self.create_new_file(NewFileKind::Acf, window, cx),
+            "file.new_xdc" => self.create_new_file(NewFileKind::Xdc, window, cx),
+            "file.new_pcf" => self.create_new_file(NewFileKind::Pcf, window, cx),
+            "file.new_sdc" => self.create_new_file(NewFileKind::Sdc, window, cx),
+            "file.new_python_testbench" => {
+                self.create_new_file(NewFileKind::PythonTest, window, cx)
+            }
+            "file.new_systemverilog_testbench" => {
+                self.create_new_file(NewFileKind::SystemVerilogTest, window, cx)
+            }
+            "app.open_settings" => self.open_settings(window, cx),
+            "build.build_project" => self.start_build(window, cx),
+            "build.load_ram" => self.start_load(LoadTarget::Ram, window, cx),
+            "build.load_flash" => self.start_load(LoadTarget::Flash, window, cx),
+            "build.erase_flash" => self.start_load(LoadTarget::Erase, window, cx),
+            "build.run_simulation" => self.start_simulation(window, cx),
+            "build.interactive_simulation" => self.start_interactive_simulation(window, cx),
+            "build.cancel_job" => self.cancel_job(cx),
+            "view.next_tab" => self.switch_tab(1, window, cx),
+            "view.previous_tab" => self.switch_tab(-1, window, cx),
+            "view.split_editor_right" => self.split_editor(window, cx),
+            "view.toggle_editor_line_wrap" => {
+                self.toggle_line_wrap(LineWrapTarget::Editor, window, cx)
+            }
+            "view.toggle_build_log_line_wrap" => {
+                self.toggle_line_wrap(LineWrapTarget::BuildLog, window, cx)
+            }
+            "view.open_component_library" => self.open_component_library(window, cx),
+            "view.open_serial_terminal" => self.open_serial_terminal(window, cx),
+            "view.open_register_interface" => self.open_register_interface(window, cx),
+            "editor.format_document" => self.format_active_editor(window, cx),
+            "workspace.quick_open" => self.open_quick_open(window, cx),
+            "workspace.find_in_project" => self.open_project_search(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_quick_open(window, cx);
+    }
+
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_command_palette(window, cx);
+    }
+
+    fn on_find_in_project(
+        &mut self,
+        _: &FindInProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_project_search(window, cx);
     }
 
     fn on_toggle_editor_line_wrap(
@@ -318,6 +437,9 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("New Python Testbench…", NewPythonTestbench),
         MenuItem::action("New SystemVerilog Testbench…", NewSystemVerilogTestbench),
         MenuItem::action("Format Document", FormatDocument),
+        MenuItem::action("Quick Open…", QuickOpen),
+        MenuItem::action("Command Palette…", OpenCommandPalette),
+        MenuItem::action("Find in Project…", FindInProject),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),

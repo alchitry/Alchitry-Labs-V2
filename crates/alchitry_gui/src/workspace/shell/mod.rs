@@ -24,8 +24,8 @@ use gpui_kit::{
 use crate::{
     panels::{
         BoardSimulationPanel, EditorTabPanel, EmptyEditorPanel, OutputPanel, ProjectPanel,
-        ProjectSummaryPanel, RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel,
-        simulation::SimulationModel,
+        ProjectSearchPanel, ProjectSummaryPanel, RegisterInterfacePanel, SerialTerminalPanel,
+        SimulationPanel, simulation::SimulationModel,
     },
     services::{
         document::DocumentStore,
@@ -36,7 +36,10 @@ use crate::{
         AlchitryDockRenderer, FrameRateMonitor, FrameRateSample, SmoothScrollHandle,
         TabHoverHandler, modal_backdrop, sash_handle_appearance,
     },
-    workspace::{SharedWorkspace, load_status::LoadUiState, shortcuts::apply_keybindings},
+    workspace::{
+        SharedWorkspace, command_palette::CommandPalette, load_status::LoadUiState,
+        shortcuts::apply_keybindings,
+    },
 };
 
 pub(crate) struct EditorTabEntry {
@@ -84,6 +87,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) board_simulations: Vec<Entity<BoardSimulationPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
+    pub(crate) search_panel: Entity<ProjectSearchPanel>,
+    pub(crate) command_palette: Entity<CommandPalette>,
     pub(crate) shared: SharedWorkspace,
     pub(crate) templates: Vec<Template>,
     pub(crate) rename_target_file: Option<FileId>,
@@ -118,7 +123,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) project_revision: u64,
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) project_open_id: u64,
-    pub(super) autosave_task: Option<Task<()>>,
+    pub(crate) autosave_task: Option<Task<()>>,
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
     pub(crate) displayed_fps: FrameRateSample,
@@ -214,6 +219,10 @@ impl WorkspaceShell {
             shared: shared.clone(),
         });
         let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
+        let search_panel =
+            cx.new(|cx| ProjectSearchPanel::new(shared.clone(), shell_weak.clone(), window, cx));
+        let command_palette =
+            cx.new(|cx| CommandPalette::new(shared.clone(), shell_weak.clone(), window, cx));
         let summary_panel = cx.new(|cx| ProjectSummaryPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
@@ -269,7 +278,8 @@ impl WorkspaceShell {
         output_dock_skin.set_panel_style(PanelStyle::TabBar, cx);
         let output_tabs = DockLayout::tabs()
             .panel_view(panel_handle(summary_panel.clone()), cx)
-            .panel_view(panel_handle(output_panel.clone()), cx);
+            .panel_view(panel_handle(output_panel.clone()), cx)
+            .panel_view(panel_handle(search_panel.clone()), cx);
         output_dock_area.update(cx, |area, cx| {
             area.set_locked(true, window, cx);
             area.set_center(output_tabs, window, cx);
@@ -336,6 +346,8 @@ impl WorkspaceShell {
             board_simulations: Vec::new(),
             summary_panel,
             output_panel,
+            search_panel,
+            command_palette,
             shared,
             templates,
             rename_target_file: None,
@@ -488,6 +500,7 @@ impl WorkspaceShell {
         self.empty_editor_panel.update(cx, |_, cx| cx.notify());
         self.summary_panel.update(cx, |_, cx| cx.notify());
         self.output_panel.update(cx, |_, cx| cx.notify());
+        self.search_panel.update(cx, |_, cx| cx.notify());
         for panel in &self.serial_terminals {
             panel.update(cx, |_, cx| cx.notify());
         }
@@ -612,6 +625,7 @@ impl Render for WorkspaceShell {
         .child(self.render_titlebar(cx))
         .child(body)
         .child(self.render_status_bar(window, cx))
+        .child(self.command_palette.clone())
         .when(dialog_modal_blocked, |this| {
             this.child(modal_backdrop(
                 radii,
