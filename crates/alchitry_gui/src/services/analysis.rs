@@ -11,7 +11,8 @@ use std::{
 
 use alchitry_diagnostics::{Diagnostic, FileId};
 use alchitry_project::{
-    FileRole, Language, PythonChecker, Workspace, WorkspaceCompletion, WorkspaceHover,
+    DesignHierarchy, FileRole, Language, PythonChecker, Workspace, WorkspaceCompletion,
+    WorkspaceHover,
 };
 use text_size::{TextRange, TextSize};
 
@@ -19,6 +20,7 @@ pub(crate) struct AnalysisController {
     sender: mpsc::Sender<AnalysisRequest>,
     events: Option<async_channel::Receiver<AnalysisEvent>>,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
+    hierarchy: Arc<Mutex<DesignHierarchy>>,
     generation: u64,
     sequence: Arc<AtomicU64>,
 }
@@ -29,6 +31,7 @@ pub(crate) struct AnalysisEvent {
     pub generation: u64,
     pub sequence: u64,
     pub diagnostics: Vec<Diagnostic>,
+    pub hierarchy: DesignHierarchy,
     pub error: Option<String>,
 }
 
@@ -93,6 +96,8 @@ impl AnalysisController {
         let (event_sender, events) = async_channel::unbounded();
         let diagnostics = Arc::new(Mutex::new(initial_diagnostics));
         let worker_diagnostics = diagnostics.clone();
+        let hierarchy = Arc::new(Mutex::new(workspace.design_hierarchy()));
+        let worker_hierarchy = hierarchy.clone();
         let sequence = Arc::new(AtomicU64::new(0));
         let revisions = files.into_iter().map(|file| (file, 0)).collect();
         thread::Builder::new()
@@ -104,6 +109,7 @@ impl AnalysisController {
                     receiver,
                     event_sender,
                     worker_diagnostics,
+                    worker_hierarchy,
                     generation,
                 );
             })
@@ -112,6 +118,7 @@ impl AnalysisController {
             sender,
             events: Some(events),
             diagnostics,
+            hierarchy,
             generation,
             sequence,
         }
@@ -134,6 +141,13 @@ impl AnalysisController {
         self.diagnostics
             .lock()
             .map(|diagnostics| diagnostics.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn hierarchy(&self) -> DesignHierarchy {
+        self.hierarchy
+            .lock()
+            .map(|hierarchy| hierarchy.clone())
             .unwrap_or_default()
     }
 
@@ -251,6 +265,7 @@ fn run_worker(
     receiver: mpsc::Receiver<AnalysisRequest>,
     events: async_channel::Sender<AnalysisEvent>,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
+    hierarchy: Arc<Mutex<DesignHierarchy>>,
     generation: u64,
 ) {
     while let Ok(request) = receiver.recv() {
@@ -259,13 +274,18 @@ fn run_worker(
                 sequence: request_sequence,
             } => {
                 let latest_diagnostics = workspace.diagnostics();
+                let latest_hierarchy = workspace.design_hierarchy();
                 if let Ok(mut current) = diagnostics.lock() {
                     *current = latest_diagnostics.clone();
+                }
+                if let Ok(mut current) = hierarchy.lock() {
+                    *current = latest_hierarchy.clone();
                 }
                 let _ = events.send_blocking(AnalysisEvent {
                     generation,
                     sequence: request_sequence,
                     diagnostics: latest_diagnostics,
+                    hierarchy: latest_hierarchy,
                     error: None,
                 });
             }
@@ -274,13 +294,18 @@ fn run_worker(
                 python_checker,
             } => {
                 let latest_diagnostics = workspace.diagnostics();
+                let latest_hierarchy = workspace.design_hierarchy();
                 if let Ok(mut current) = diagnostics.lock() {
                     *current = latest_diagnostics.clone();
+                }
+                if let Ok(mut current) = hierarchy.lock() {
+                    *current = latest_hierarchy.clone();
                 }
                 let _ = events.send_blocking(AnalysisEvent {
                     generation,
                     sequence: request_sequence,
                     diagnostics: latest_diagnostics,
+                    hierarchy: latest_hierarchy.clone(),
                     error: None,
                 });
                 if let Some(checker) = python_checker {
@@ -297,6 +322,7 @@ fn run_worker(
                             generation,
                             sequence: request_sequence,
                             diagnostics: latest_diagnostics,
+                            hierarchy: latest_hierarchy,
                             error: None,
                         });
                     }
@@ -329,13 +355,18 @@ fn run_worker(
                     Err(error) => Some(error.to_string()),
                 };
                 let latest_diagnostics = workspace.diagnostics();
+                let latest_hierarchy = workspace.design_hierarchy();
                 if let Ok(mut current) = diagnostics.lock() {
                     *current = latest_diagnostics.clone();
+                }
+                if let Ok(mut current) = hierarchy.lock() {
+                    *current = latest_hierarchy.clone();
                 }
                 let _ = events.send_blocking(AnalysisEvent {
                     generation,
                     sequence: request_sequence,
                     diagnostics: latest_diagnostics,
+                    hierarchy: latest_hierarchy,
                     error,
                 });
             }
@@ -558,5 +589,49 @@ mod tests {
         let second = events.recv_blocking().unwrap();
         assert_eq!(second.sequence, sequence);
         assert!(second.diagnostics.iter().any(|diag| diag.code == "PYSTUB"));
+    }
+
+    #[test]
+    fn worker_updates_design_hierarchy_on_document_edit() {
+        let mut workspace = Workspace::new_empty();
+        let top = workspace
+            .upsert_file(
+                "top.luc",
+                "module top () {\n    always {}\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        let sub = workspace
+            .upsert_file(
+                "sub.luc",
+                "module sub () {\n    always {}\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+
+        let mut controller = AnalysisController::new(workspace, [top, sub], Vec::new());
+        let events = controller.take_events().unwrap();
+
+        let initial = controller.hierarchy();
+        assert_eq!(initial.root.as_ref().unwrap().children.len(), 0);
+        assert_eq!(initial.unreferenced.len(), 1);
+        assert_eq!(initial.unreferenced[0].module_name, "sub");
+
+        controller
+            .update_document(
+                top,
+                "top.luc".into(),
+                "module top () {\n    sub u_sub\n    always {}\n}\n".to_owned(),
+                FileRole::Source,
+                1,
+            )
+            .unwrap();
+        let event = events.recv_blocking().unwrap();
+        let root = event.hierarchy.root.expect("updated hierarchy root");
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].instance_name, "u_sub");
+        assert_eq!(root.children[0].module_name, "sub");
+        assert!(event.hierarchy.unreferenced.is_empty());
     }
 }

@@ -149,7 +149,9 @@ pub(crate) struct TreeItem<V> {
     aria_label: Option<SharedString>,
     secondary_label: Option<SharedString>,
     secondary_color: Option<Hsla>,
+    leading_badge: Option<TreeBadge>,
     badge: Option<TreeBadge>,
+    chevron_toggles: bool,
     on_click: Option<RowClick<V>>,
     context_menu: Option<RowContextMenu>,
 }
@@ -195,7 +197,9 @@ impl<V: 'static> TreeItem<V> {
             aria_label: None,
             secondary_label: None,
             secondary_color: None,
+            leading_badge: None,
             badge: None,
+            chevron_toggles: false,
             on_click: None,
             context_menu: None,
         }
@@ -249,6 +253,22 @@ impl<V: 'static> TreeItem<V> {
         self
     }
 
+    pub(crate) fn leading_badge(
+        mut self,
+        label: impl Into<SharedString>,
+        bg: Hsla,
+        border: Hsla,
+        text_color: Hsla,
+    ) -> Self {
+        self.leading_badge = Some(TreeBadge {
+            label: label.into(),
+            bg,
+            border,
+            text_color,
+        });
+        self
+    }
+
     pub(crate) fn badge(
         mut self,
         label: impl Into<SharedString>,
@@ -262,6 +282,11 @@ impl<V: 'static> TreeItem<V> {
             border,
             text_color,
         });
+        self
+    }
+
+    pub(crate) fn chevron_toggles(mut self, toggles: bool) -> Self {
+        self.chevron_toggles = toggles;
         self
     }
 
@@ -334,6 +359,7 @@ pub(crate) struct TreeView<V> {
     items: Vec<TreeItem<V>>,
     state_mut: fn(&mut V) -> &mut TreeViewState,
     indent_step: f32,
+    compact: bool,
     checkable: bool,
     on_check_change: Option<CheckChange<V>>,
 }
@@ -349,6 +375,7 @@ impl<V: 'static> TreeView<V> {
             items,
             state_mut,
             indent_step: 14.0,
+            compact: false,
             checkable: false,
             on_check_change: None,
         }
@@ -356,6 +383,11 @@ impl<V: 'static> TreeView<V> {
 
     pub(crate) fn indent_step(mut self, step: f32) -> Self {
         self.indent_step = step;
+        self
+    }
+
+    pub(crate) fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
         self
     }
 
@@ -380,11 +412,8 @@ impl<V: 'static> TreeView<V> {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> impl IntoElement {
-        let mut tree = div()
-            .id(self.id.clone())
-            .flex()
-            .flex_col()
-            .gap(px(TREE_ROW_GAP));
+        let gap = if self.compact { 1.0 } else { TREE_ROW_GAP };
+        let mut tree = div().id(self.id.clone()).flex().flex_col().gap(px(gap));
         for item in &self.items {
             tree = tree.child(self.render_item(item, 0, state, window, cx));
         }
@@ -441,7 +470,8 @@ impl<V: 'static> TreeView<V> {
                 depth as f32 * self.indent_step + if has_children { 6. } else { 22. }
             ))
             .pr_2()
-            .py_1()
+            .when(self.compact, |this| this.py_0p5())
+            .when(!self.compact, |this| this.py_1())
             .rounded_sm()
             .when(item.selected, |this| {
                 this.bg(cx.theme().selection.alpha(0.35))
@@ -451,16 +481,57 @@ impl<V: 'static> TreeView<V> {
             .text_sm()
             .when(item.emphasized, |this| this.font_semibold())
             .when(item.bold, |this| this.font_bold())
-            .when(has_children, |this| this.cursor_pointer());
+            .when(has_children || on_click.is_some(), |this| {
+                this.cursor_pointer()
+            });
         if has_children {
-            row = row.child(
-                Icon::new(IconName::ChevronRight)
-                    .rotate(radians(progress * FRAC_PI_2))
-                    .small()
-                    .text_color(cx.theme().muted_foreground),
-            );
+            let chevron_icon = Icon::new(IconName::ChevronRight)
+                .rotate(radians(progress * FRAC_PI_2))
+                .small()
+                .text_color(cx.theme().muted_foreground);
+            if item.chevron_toggles {
+                let toggle_key = item.key.clone();
+                row = row.child(
+                    div()
+                        .id((self.id.clone(), format!("tree-chevron-{}", item.key)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_none()
+                        .rounded_xs()
+                        .hover(|style| style.bg(cx.theme().muted))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            state_mut(view).toggle(toggle_key.clone());
+                            cx.notify();
+                        }))
+                        .test_support()
+                        .child(chevron_icon),
+                );
+            } else {
+                row = row.child(chevron_icon);
+            }
         }
-        if let Some(icon) = row_icon {
+        if let Some(badge) = &item.leading_badge {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .min_w(px(26.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_1()
+                    .rounded_xs()
+                    .border_1()
+                    .border_color(badge.border)
+                    .bg(badge.bg)
+                    .text_color(badge.text_color)
+                    .text_size(px(10.0))
+                    .font_semibold()
+                    .child(badge.label.clone()),
+            );
+        } else if let Some(icon) = row_icon {
             row = row.child(Icon::new(icon).small().text_color(label_color));
         }
         if self.checkable || (item.checkbox && !has_children) {
@@ -584,13 +655,14 @@ impl<V: 'static> TreeView<V> {
         if has_children {
             let children = item.children.as_ref().unwrap();
             if expanded || progress > 0.0 {
+                let gap = if self.compact { 1.0 } else { TREE_ROW_GAP };
                 let mut child_content = div()
                     .id(format!("tree-content-{}", item.key))
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .pt(px(TREE_ROW_GAP))
-                    .gap(px(TREE_ROW_GAP));
+                    .pt(px(gap))
+                    .gap(px(gap));
                 for child in children {
                     child_content =
                         child_content.child(self.render_item(child, depth + 1, state, window, cx));

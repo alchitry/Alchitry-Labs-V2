@@ -562,6 +562,26 @@ impl WorkspaceShell {
         panel
     }
 
+    pub(crate) fn open_file_at_offset(
+        &mut self,
+        file: FileId,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.open_file(file, window, cx) {
+            let editor = panel.read(cx).editor.clone();
+            editor.update(cx, |state, cx| {
+                let text = state.value();
+                let mut target = offset.min(text.len());
+                while target > 0 && !text.is_char_boundary(target) {
+                    target -= 1;
+                }
+                state.set_selected_range(target..target, cx);
+            });
+        }
+    }
+
     pub(crate) fn open_file_path_at_line(
         &mut self,
         path: &Path,

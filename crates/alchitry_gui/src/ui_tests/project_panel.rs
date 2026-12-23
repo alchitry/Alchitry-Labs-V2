@@ -668,3 +668,334 @@ fn project_tree_constraint_components_omit_redundant_constraints_folder(cx: &mut
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn project_panel_switches_files_and_hierarchy_and_opens_module_definitions(
+    cx: &mut TestAppContext,
+) {
+    use crate::panels::project::SidebarMode;
+
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    std::fs::write(
+        &top_path,
+        r#"module alchitry_top (
+    input clk,
+    input rst_n,
+    output led[8],
+    input usb_rx,
+    output usb_tx
+) {
+    sig rst
+    .clk(clk) {
+        reset_conditioner reset_cond
+        .rst(rst) {
+            counter ctr[2]
+            sv_helper u_sv
+            missing_ip u_missing
+        }
+    }
+    always {
+        reset_cond.in = ~rst_n
+        rst = reset_cond.out
+        led = 8h00
+        usb_tx = usb_rx
+    }
+}
+"#,
+    )
+    .unwrap();
+    let counter_path = create_project_file(
+        &project_path,
+        "source/counter.luc",
+        NewFileKind::Lucid,
+        "module counter (\n    input clk,\n    input rst\n) {\n    always {}\n}\n",
+    )
+    .unwrap();
+    let sv_path = create_project_file(
+        &project_path,
+        "source/sv_helper.sv",
+        NewFileKind::SystemVerilog,
+        "module sv_helper (\n    input logic clk,\n    input logic rst\n);\nendmodule\n",
+    )
+    .unwrap();
+    let _orphan_path = create_project_file(
+        &project_path,
+        "source/orphan.luc",
+        NewFileKind::Lucid,
+        "module orphan () {\n    always {}\n}\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (counter_id, sv_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                shell.read(cx).project_panel.read(cx).mode(),
+                SidebarMode::Files
+            );
+            assert!(window.try_find("project-folder-root").is_some());
+            assert!(window.try_find("project-hierarchy-view").is_none());
+
+            let docs = shell.read(cx).shared.documents.borrow();
+            let counter_id = docs.iter().find(|d| d.path == counter_path).unwrap().id;
+            let sv_id = docs.iter().find(|d| d.path == sv_path).unwrap().id;
+            drop(docs);
+
+            // Switch to Hierarchy mode
+            window.click("project-mode-hierarchy", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).project_panel.read(cx).mode(),
+                SidebarMode::Hierarchy
+            );
+            assert!(window.try_find("project-hierarchy-view").is_some());
+            assert!(window.try_find("hierarchy-node-alchitry_top").is_some());
+            assert!(
+                window
+                    .try_find("hierarchy-node-alchitry_top/reset_cond")
+                    .is_some()
+            );
+            assert!(window.try_find("hierarchy-node-alchitry_top/ctr").is_some());
+            assert!(
+                window
+                    .try_find("hierarchy-node-alchitry_top/u_sv")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("hierarchy-node-alchitry_top/u_missing")
+                    .is_some()
+            );
+
+            // Unreferenced group starts collapsed, expands on click
+            assert!(window.try_find("hierarchy-group-unreferenced").is_some());
+            assert!(
+                window
+                    .try_find("hierarchy-node-unreferenced/orphan")
+                    .is_none()
+            );
+            window.click("hierarchy-group-unreferenced", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("hierarchy-node-unreferenced/orphan")
+                    .is_some()
+            );
+
+            // Clicking a Lucid hierarchy instance opens its module definition file
+            window.click("hierarchy-node-alchitry_top/ctr", cx);
+            window.render_frame(cx);
+            (counter_id, sv_id)
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(counter_id)
+        );
+        assert!(
+            shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .any(|entry| entry.panel.read(cx).file == counter_id)
+        );
+
+        // Clicking a SystemVerilog hierarchy instance opens its .sv module definition file
+        window.click("hierarchy-node-alchitry_top/u_sv", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(sv_id));
+        assert!(
+            shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .any(|entry| entry.panel.read(cx).file == sv_id)
+        );
+
+        // Switch back to Files mode
+        window.click("project-mode-files", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).project_panel.read(cx).mode(),
+            SidebarMode::Files
+        );
+        assert!(window.try_find("project-folder-root").is_some());
+        assert!(window.try_find("project-hierarchy-view").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_panel_outline_displays_symbols_and_jumps_cursor_on_click(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let demo_source = r#"module fsm_demo (
+    input clk
+) {
+    enum States { IDLE, RUN }
+    const LIMIT = 4
+    sig ready
+    .clk(clk) {
+        dff state[$width(States)]
+    }
+    always {
+        ready = 1
+        state.d = States.RUN
+    }
+}
+"#;
+    let demo_path = create_project_file(
+        &project_path,
+        "source/fsm_demo.luc",
+        NewFileKind::Lucid,
+        demo_source,
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (demo_id, run_offset, always_offset) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            let demo_id = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path == demo_path)
+                .unwrap()
+                .id;
+            shell.update(cx, |shell, cx| {
+                shell.open_file(demo_id, window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            assert!(!shell.read(cx).project_panel.read(cx).is_outline_collapsed());
+            assert!(window.try_find("project-outline-section").is_some());
+            assert!(window.try_find("outline-item-fsm_demo").is_some());
+            assert!(window.try_find("outline-item-fsm_demo/clk").is_some());
+            assert!(window.try_find("outline-item-fsm_demo/States").is_some());
+            assert!(
+                window
+                    .try_find("outline-item-fsm_demo/States/IDLE")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("outline-item-fsm_demo/States/RUN")
+                    .is_some()
+            );
+            assert!(window.try_find("outline-item-fsm_demo/LIMIT").is_some());
+            assert!(window.try_find("outline-item-fsm_demo/ready").is_some());
+            assert!(window.try_find("outline-item-fsm_demo/state").is_some());
+            assert!(window.try_find("outline-item-fsm_demo/always").is_some());
+
+            // Start cursor at 0 and click the RUN enum state in Outline
+            let editor = shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .find(|entry| entry.panel.read(cx).file == demo_id)
+                .unwrap()
+                .panel
+                .read(cx)
+                .editor
+                .clone();
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(0..0, cx);
+            });
+
+            let run_offset = demo_source.find("RUN }").unwrap();
+            let always_offset = demo_source.find("always {").unwrap();
+            window.click("outline-item-fsm_demo/States/RUN", cx);
+            window.render_frame(cx);
+            (demo_id, run_offset, always_offset)
+        })
+        .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let cursor = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == demo_id)
+            .unwrap()
+            .panel
+            .read(cx)
+            .editor
+            .read(cx)
+            .selected_range();
+        assert_eq!(cursor, run_offset..run_offset);
+
+        // Scroll outline to the bottom and click the `always` block
+        let outline_scroll = shell
+            .read(cx)
+            .project_panel
+            .read(cx)
+            .outline_scroll
+            .scroll_handle()
+            .clone();
+        let max_y = outline_scroll.max_offset().y;
+        outline_scroll.set_offset(gpui_kit::point(px(0.), -max_y));
+        shell.update(cx, |shell, cx| {
+            shell.project_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        window.click("outline-item-fsm_demo/always", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let cursor = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == demo_id)
+            .unwrap()
+            .panel
+            .read(cx)
+            .editor
+            .read(cx)
+            .selected_range();
+        assert_eq!(cursor, always_offset..always_offset);
+
+        // Collapse and re-expand the Outline section
+        window.click("project-outline-toggle", cx);
+        window.render_frame(cx);
+        assert!(shell.read(cx).project_panel.read(cx).is_outline_collapsed());
+        assert!(window.try_find("outline-item-fsm_demo").is_none());
+
+        window.click("project-outline-toggle", cx);
+        window.render_frame(cx);
+        assert!(!shell.read(cx).project_panel.read(cx).is_outline_collapsed());
+        assert!(window.try_find("outline-item-fsm_demo").is_some());
+    })
+    .unwrap();
+}
