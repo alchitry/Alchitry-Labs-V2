@@ -42,12 +42,12 @@ use crate::{
     workspace::WorkspaceShell,
 };
 
-pub(crate) use buffer::{TerminalBuffer, feed_utf8_bytes};
 #[cfg(test)]
 pub(crate) use buffer::{DisplayMode, Timestamp};
 #[cfg(not(test))]
 use buffer::{DisplayMode, Timestamp};
 use buffer::{SerialLogBuffer, is_scrolled_above_bottom};
+pub(crate) use buffer::{TerminalBuffer, feed_utf8_bytes};
 use worker::{SerialEvent, serial_worker};
 
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;

@@ -47,7 +47,7 @@ use crate::{
     services::project::load_saved_workspace_with_library,
     ui::{
         PanelToolbar, fading_tab_close_button, sash_handle_appearance, svg_image::ScalableSvgLayer,
-        tab_close_button,
+        tab_close_button, toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -817,9 +817,12 @@ impl BoardSimulationPanel {
             return;
         }
         self.uart_needs_sync = false;
-        let updated_text = self.uart_buffer.text();
+        let updated_text = self.uart_buffer.render_text(false);
         let current_text = self.uart_editor.read(cx).value().to_string();
-        let cursor = self.uart_buffer.cursor_offset().min(updated_text.len());
+        let cursor = self
+            .uart_buffer
+            .render_cursor_offset(false)
+            .min(updated_text.len());
         if current_text != updated_text
             && let Some((range, replacement)) = minimal_text_edit(&current_text, &updated_text)
         {
@@ -1355,20 +1358,6 @@ impl BoardSimulationPanel {
                 .label(label)
         };
 
-        let active_btn = |id: &'static str, label: String| {
-            Button::new(id)
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.primary.alpha(0.22))
-                        .foreground(theme.foreground)
-                        .hover(theme.primary.alpha(0.32))
-                        .hover_foreground(theme.foreground)
-                        .active(theme.primary.alpha(0.4)),
-                )
-                .small()
-                .label(label)
-        };
-
         let icon_btn = |id: &'static str, icon_path: &'static str, tooltip: &'static str| {
             Button::new(id)
                 .custom(
@@ -1513,24 +1502,21 @@ impl BoardSimulationPanel {
         } else {
             "UART".to_owned()
         };
-        let uart_btn = if uart_open {
-            active_btn("board-sim-uart-toggle", uart_label)
-        } else {
-            small_btn("board-sim-uart-toggle", uart_label)
-        }
-        .icon(Icon::default().path("alchitry/icons/terminal.svg"))
-        .tooltip("Toggle Virtual UART terminal")
-        .disabled(!is_live_phase)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.uart_open = !this.uart_open;
-            if this.uart_open {
-                if let BoardSimPhase::Running { snapshot, .. } = &this.phase {
-                    this.uart_seen_bytes = snapshot.uart_rx_bytes.len();
+        let uart_btn = toggle_button("board-sim-uart-toggle", uart_label, uart_open)
+            .small()
+            .icon(Icon::default().path("alchitry/icons/terminal.svg"))
+            .tooltip("Toggle Virtual UART terminal")
+            .disabled(!is_live_phase)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.uart_open = !this.uart_open;
+                if this.uart_open {
+                    if let BoardSimPhase::Running { snapshot, .. } = &this.phase {
+                        this.uart_seen_bytes = snapshot.uart_rx_bytes.len();
+                    }
+                    this.uart_editor.read(cx).focus_handle(cx).focus(window, cx);
                 }
-                this.uart_editor.read(cx).focus_handle(cx).focus(window, cx);
-            }
-            cx.notify();
-        }));
+                cx.notify();
+            }));
 
         let rate_readout = if is_running {
             let ratio = if target_rate > 0 {
