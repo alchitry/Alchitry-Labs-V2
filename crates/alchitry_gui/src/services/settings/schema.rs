@@ -70,6 +70,14 @@ pub(crate) struct ToolSettings {
     pub send_analytics: Option<bool>,
     #[serde(default)]
     pub send_crash_reports: Option<bool>,
+    #[serde(default)]
+    pub window_mode: AppWindowMode,
+    #[serde(default)]
+    pub loader_bin_file: Option<PathBuf>,
+    #[serde(default)]
+    pub loader_recent_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub loader_window: Option<SavedWindowBounds>,
 }
 
 impl Default for ToolSettings {
@@ -98,8 +106,20 @@ impl Default for ToolSettings {
             shortcuts: BTreeMap::new(),
             send_analytics: None,
             send_crash_reports: None,
+            window_mode: AppWindowMode::default(),
+            loader_bin_file: None,
+            loader_recent_files: Vec::new(),
+            loader_window: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AppWindowMode {
+    #[default]
+    Labs,
+    Loader,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

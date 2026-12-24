@@ -7,11 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alchitry_boards::FpgaFamily;
+use alchitry_boards::{Board, FpgaFamily};
 use alchitry_build::board_bitstream_path;
 use alchitry_interface::{
-    LoadStage, LogListener, ProgressBarHandle, UsbUtil, erase, load_file, prepare_bitstream,
-    set_log_listener,
+    LoadStage, LogListener, ProgressBarHandle, UsbBackend, UsbUtil, erase, erase_with_backend,
+    load_file, load_file_with_backend, prepare_bitstream, set_log_listener,
 };
 
 use crate::services::project::load_saved_workspace;
@@ -53,76 +53,144 @@ pub(super) fn run_load(
             detail: None,
         })?;
 
-        let (bitstream_path, file_name, total_bytes, preflight_error) = if target
-            == LoadTarget::Erase
-        {
-            (None, None, None, None)
+        let bitstream_path = if target == LoadTarget::Erase {
+            None
         } else {
             let build_dir = info
                 .path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("build");
-            let bitstream_path = board_bitstream_path(build_dir, board);
-            let file_name = bitstream_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned());
-            let (total_bytes, preflight_error) = if bitstream_path.is_file() {
-                match std::fs::read(&bitstream_path) {
-                    Ok(bytes) => match prepare_bitstream(board, &bytes, Some(&bitstream_path)) {
-                        Ok(prepared) => (Some(prepared.payload.len() as u64), None),
-                        Err(err) => (Some(bytes.len() as u64), Some(err.to_string())),
-                    },
-                    Err(err) => (
-                        std::fs::metadata(&bitstream_path)
-                            .ok()
-                            .map(|meta| meta.len()),
-                        Some(err.to_string()),
-                    ),
-                }
-            } else {
-                (None, None)
-            };
-            (
-                Some(bitstream_path),
-                file_name,
-                total_bytes,
-                preflight_error,
-            )
+            Some(board_bitstream_path(build_dir, board))
         };
 
-        let _ = events.send_blocking(JobEvent::Load(LoadEvent::Started {
-            board: Some(board),
+        execute_board_load(
+            board,
+            0,
+            bitstream_path.as_deref(),
             target,
-            file_name: file_name.clone(),
-            total_bytes,
-        }));
+            None,
+            true,
+            cancelled,
+            events,
+        )
+    })();
 
-        if target == LoadTarget::Ram && board.family() == FpgaFamily::Ice40 {
-            return Err(LoadFailure {
-                kind: LoadFailureKind::UnsupportedRam,
-                title: "RAM load unsupported".to_owned(),
-                summary: format!(
-                    "Loading {board} to RAM is not supported; load it to flash instead."
+    dispatch_load_result(result, cancelled, events);
+}
+
+pub(super) fn run_load_bin(
+    board: Board,
+    board_index: usize,
+    bitstream_path: Option<&Path>,
+    target: LoadTarget,
+    backend: Option<UsbBackend>,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) {
+    let result = execute_board_load(
+        board,
+        board_index,
+        bitstream_path,
+        target,
+        backend,
+        false,
+        cancelled,
+        events,
+    );
+    dispatch_load_result(result, cancelled, events);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_board_load(
+    board: Board,
+    board_index: usize,
+    bitstream_path: Option<&Path>,
+    target: LoadTarget,
+    backend: Option<UsbBackend>,
+    from_project: bool,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) -> Result<String, LoadFailure> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(LoadFailure {
+            kind: LoadFailureKind::Other,
+            title: "Load cancelled".to_owned(),
+            summary: "Load was cancelled.".to_owned(),
+            detail: None,
+        });
+    }
+
+    let (file_name, total_bytes, preflight_error) = if target == LoadTarget::Erase {
+        (None, None, None)
+    } else if let Some(path) = bitstream_path {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let (total_bytes, preflight_error) = if path.is_file() {
+            match std::fs::read(path) {
+                Ok(bytes) => match prepare_bitstream(board, &bytes, Some(path)) {
+                    Ok(prepared) => (Some(prepared.payload.len() as u64), None),
+                    Err(err) => (Some(bytes.len() as u64), Some(err.to_string())),
+                },
+                Err(err) => (
+                    std::fs::metadata(path).ok().map(|meta| meta.len()),
+                    Some(err.to_string()),
                 ),
-                detail: None,
-            });
-        }
+            }
+        } else {
+            (None, None)
+        };
+        (file_name, total_bytes, preflight_error)
+    } else {
+        (None, None, None)
+    };
 
-        if let Some(bitstream_path) = &bitstream_path
-            && !bitstream_path.is_file()
-        {
+    let _ = events.send_blocking(JobEvent::Load(LoadEvent::Started {
+        board: Some(board),
+        target,
+        file_name,
+        total_bytes,
+    }));
+
+    if target == LoadTarget::Ram && board.family() == FpgaFamily::Ice40 {
+        return Err(LoadFailure {
+            kind: LoadFailureKind::UnsupportedRam,
+            title: "RAM load unsupported".to_owned(),
+            summary: format!("Loading {board} to RAM is not supported; load it to flash instead."),
+            detail: None,
+        });
+    }
+
+    if target != LoadTarget::Erase {
+        let Some(path) = bitstream_path else {
             return Err(LoadFailure {
                 kind: LoadFailureKind::MissingBitstream,
-                title: "No bitstream built".to_owned(),
-                summary: format!(
-                    "Bitstream not found at {}. Build the project first.",
-                    bitstream_path.display()
-                ),
+                title: "Missing bitstream".to_owned(),
+                summary: "Select a .bit or .bin bitstream file before loading.".to_owned(),
+                detail: None,
+            });
+        };
+        if !path.is_file() {
+            return Err(LoadFailure {
+                kind: LoadFailureKind::MissingBitstream,
+                title: if from_project {
+                    "No bitstream built"
+                } else {
+                    "Bitstream not found"
+                }
+                .to_owned(),
+                summary: if from_project {
+                    format!(
+                        "Bitstream not found at {}. Build the project first.",
+                        path.display()
+                    )
+                } else {
+                    format!("Bitstream not found at {}.", path.display())
+                },
                 detail: None,
             });
         }
-
         if let Some(error) = preflight_error {
             return Err(LoadFailure {
                 kind: LoadFailureKind::Other,
@@ -131,96 +199,110 @@ pub(super) fn run_load(
                 detail: Some(error),
             });
         }
+    }
 
-        let _ = events.send_blocking(JobEvent::Load(LoadEvent::Stage(LoadStage::DetectingBoard)));
-        let attached_boards =
-            UsbUtil::try_detect_attached_boards().map_err(|error| LoadFailure {
-                kind: LoadFailureKind::Hardware,
-                title: "USB detection failed".to_owned(),
-                summary: format!("Could not detect attached boards: {error}"),
-                detail: Some(error.to_string()),
+    let _ = events.send_blocking(JobEvent::Load(LoadEvent::Stage(LoadStage::DetectingBoard)));
+    let attached_boards = match backend {
+        Some(backend) => UsbUtil::try_detect_attached_boards_with_backend(backend),
+        None => UsbUtil::try_detect_attached_boards(),
+    }
+    .map_err(|error| LoadFailure {
+        kind: LoadFailureKind::Hardware,
+        title: "USB detection failed".to_owned(),
+        summary: format!("Could not detect attached boards: {error}"),
+        detail: Some(error.to_string()),
+    })?;
+    if !attached_boards
+        .get(&Some(board))
+        .is_some_and(|count| *count > board_index)
+    {
+        return Err(LoadFailure {
+            kind: LoadFailureKind::NoBoard,
+            title: "Board not detected".to_owned(),
+            summary: format!("No {board} found."),
+            detail: Some(format!(
+                "Connect an {board} via USB and ensure no other tool holds the FTDI interface."
+            )),
+        });
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(LoadFailure {
+            kind: LoadFailureKind::Other,
+            title: "Load cancelled".to_owned(),
+            summary: "Load was cancelled.".to_owned(),
+            detail: None,
+        });
+    }
+
+    set_log_listener(Some(Arc::new(LoadJobListener {
+        events: events.clone(),
+    })));
+    let listener_guard = JobLogListenerGuard;
+    let loaded = match target {
+        LoadTarget::Ram => {
+            let path = bitstream_path.ok_or_else(|| LoadFailure {
+                kind: LoadFailureKind::MissingBitstream,
+                title: "Missing bitstream".to_owned(),
+                summary: "Missing bitstream path.".to_owned(),
+                detail: None,
             })?;
-        if !attached_boards
-            .get(&Some(board))
-            .is_some_and(|count| *count > 0)
-        {
-            return Err(LoadFailure {
-                kind: LoadFailureKind::NoBoard,
-                title: "Board not detected".to_owned(),
-                summary: format!("No {board} found."),
-                detail: Some(format!(
-                    "Connect an {board} via USB and ensure no other tool holds the FTDI interface."
-                )),
-            });
-        }
-        if cancelled.load(Ordering::Acquire) {
-            return Err(LoadFailure {
-                kind: LoadFailureKind::Other,
-                title: "Load cancelled".to_owned(),
-                summary: "Load was cancelled.".to_owned(),
-                detail: None,
-            });
-        }
-
-        set_log_listener(Some(Arc::new(LoadJobListener {
-            events: events.clone(),
-        })));
-        let listener_guard = JobLogListenerGuard;
-        let loaded = match target {
-            LoadTarget::Ram => load_file(
-                board,
-                0,
-                bitstream_path.as_deref().ok_or_else(|| LoadFailure {
-                    kind: LoadFailureKind::MissingBitstream,
-                    title: "Missing bitstream".to_owned(),
-                    summary: "Missing bitstream path.".to_owned(),
-                    detail: None,
-                })?,
-                false,
-            ),
-            LoadTarget::Flash => load_file(
-                board,
-                0,
-                bitstream_path.as_deref().ok_or_else(|| LoadFailure {
-                    kind: LoadFailureKind::MissingBitstream,
-                    title: "Missing bitstream".to_owned(),
-                    summary: "Missing bitstream path.".to_owned(),
-                    detail: None,
-                })?,
-                true,
-            ),
-            LoadTarget::Erase => erase(board, 0),
-        }
-        .map_err(|error| {
-            let message = error.to_string();
-            LoadFailure {
-                kind: LoadFailureKind::Hardware,
-                title: match target {
-                    LoadTarget::Ram => "RAM load failed",
-                    LoadTarget::Flash => "Flash programming failed",
-                    LoadTarget::Erase => "Flash erase failed",
-                }
-                .to_owned(),
-                summary: message.clone(),
-                detail: Some(message),
+            match backend {
+                Some(backend) => load_file_with_backend(board, board_index, path, false, backend),
+                None => load_file(board, board_index, path, false),
             }
-        })?;
-        drop(listener_guard);
-        if !loaded {
-            return Err(LoadFailure {
-                kind: LoadFailureKind::NoBoard,
-                title: "Board not detected".to_owned(),
-                summary: format!("No {board} found."),
-                detail: None,
-            });
         }
-        Ok(match target {
-            LoadTarget::Ram => format!("Loaded {board} to RAM."),
-            LoadTarget::Flash => format!("Loaded {board} to flash."),
-            LoadTarget::Erase => format!("Erased flash on {board}."),
-        })
-    })();
+        LoadTarget::Flash => {
+            let path = bitstream_path.ok_or_else(|| LoadFailure {
+                kind: LoadFailureKind::MissingBitstream,
+                title: "Missing bitstream".to_owned(),
+                summary: "Missing bitstream path.".to_owned(),
+                detail: None,
+            })?;
+            match backend {
+                Some(backend) => load_file_with_backend(board, board_index, path, true, backend),
+                None => load_file(board, board_index, path, true),
+            }
+        }
+        LoadTarget::Erase => match backend {
+            Some(backend) => erase_with_backend(board, board_index, backend),
+            None => erase(board, board_index),
+        },
+    }
+    .map_err(|error| {
+        let message = error.to_string();
+        LoadFailure {
+            kind: LoadFailureKind::Hardware,
+            title: match target {
+                LoadTarget::Ram => "RAM load failed",
+                LoadTarget::Flash => "Flash programming failed",
+                LoadTarget::Erase => "Flash erase failed",
+            }
+            .to_owned(),
+            summary: message.clone(),
+            detail: Some(message),
+        }
+    })?;
+    drop(listener_guard);
+    if !loaded {
+        return Err(LoadFailure {
+            kind: LoadFailureKind::NoBoard,
+            title: "Board not detected".to_owned(),
+            summary: format!("No {board} found."),
+            detail: None,
+        });
+    }
+    Ok(match target {
+        LoadTarget::Ram => format!("Loaded {board} to RAM."),
+        LoadTarget::Flash => format!("Loaded {board} to flash."),
+        LoadTarget::Erase => format!("Erased flash on {board}."),
+    })
+}
 
+fn dispatch_load_result(
+    result: Result<String, LoadFailure>,
+    cancelled: &AtomicBool,
+    events: &async_channel::Sender<JobEvent>,
+) {
     match result {
         Ok(message) => {
             let _ = events.send_blocking(JobEvent::Load(LoadEvent::Succeeded {

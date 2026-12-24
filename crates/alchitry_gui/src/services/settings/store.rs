@@ -304,6 +304,58 @@ impl SettingsStore {
         self.write_to_disk(&self.settings)
     }
 
+    pub fn set_window_mode(&mut self, mode: super::schema::AppWindowMode) {
+        if self.settings.window_mode == mode {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.window_mode = mode;
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn set_loader_bin_file(&mut self, path: Option<PathBuf>) {
+        if self.settings.loader_bin_file == path {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.loader_bin_file = path;
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn record_loader_recent_file(&mut self, path: PathBuf) {
+        const MAX_RECENT_LOADER_FILES: usize = 5;
+        let mut recent = self.settings.loader_recent_files.clone();
+        recent.retain(|existing| existing != &path);
+        recent.insert(0, path.clone());
+        recent.truncate(MAX_RECENT_LOADER_FILES);
+        if self.settings.loader_recent_files == recent
+            && self.settings.loader_bin_file.as_ref() == Some(&path)
+        {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.loader_bin_file = Some(path);
+        updated.loader_recent_files = recent;
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn set_loader_window_bounds(&mut self, bounds: super::schema::SavedWindowBounds) {
+        if self.settings.loader_window.as_ref() == Some(&bounds) {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.loader_window = Some(bounds);
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
     fn write_to_disk(&self, settings: &ToolSettings) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());

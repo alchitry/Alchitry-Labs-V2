@@ -5,6 +5,7 @@ use super::{
         LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
         NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
         NewXdcFile, OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
+        SwitchToLoader,
     },
     shell::WorkspaceShell,
 };
@@ -292,6 +293,8 @@ impl WorkspaceShell {
                                         )
                                         .separator()
                                         .menu("Settings…", Box::new(OpenSettings))
+                                        .separator()
+                                        .menu("Switch to Alchitry Loader", Box::new(SwitchToLoader))
                                     },
                                 ),
                             )
@@ -467,15 +470,21 @@ impl WorkspaceShell {
     }
 }
 
-fn main_window_title() -> String {
-    format_main_window_title(
+pub(crate) fn app_window_title(app_name: &str) -> String {
+    format_app_window_title(
+        app_name,
         env!("CARGO_PKG_VERSION"),
         alchitry_analytics::release_channel().as_deref(),
         cfg!(debug_assertions),
     )
 }
 
-fn format_main_window_title(
+fn main_window_title() -> String {
+    app_window_title("Alchitry Labs")
+}
+
+fn format_app_window_title(
+    app_name: &str,
     version: &str,
     channel: Option<&str>,
     debug_assertions: bool,
@@ -496,9 +505,18 @@ fn format_main_window_title(
     };
 
     match suffix {
-        Some(label) => format!("Alchitry Labs - {version} {label}"),
-        None => format!("Alchitry Labs - {version}"),
+        Some(label) => format!("{app_name} - {version} {label}"),
+        None => format!("{app_name} - {version}"),
     }
+}
+
+#[cfg(test)]
+fn format_main_window_title(
+    version: &str,
+    channel: Option<&str>,
+    debug_assertions: bool,
+) -> String {
+    format_app_window_title("Alchitry Labs", version, channel, debug_assertions)
 }
 
 #[cfg(test)]

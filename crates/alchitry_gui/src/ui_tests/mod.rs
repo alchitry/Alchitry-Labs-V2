@@ -7,6 +7,7 @@ mod editor;
 mod git;
 mod ip_cores;
 mod language_features;
+mod loader;
 mod output_and_summary;
 mod project_creation;
 mod project_panel;

@@ -693,6 +693,11 @@ impl Element for SmoothScrollArea {
         let smooth = self.smooth.clone();
         let map_vertical = self.map_vertical_wheel_to_horizontal;
         let hitbox_id = hitbox.id;
+        // Paint child first so nested SmoothScrollAreas register their capture
+        // listeners ahead of outer scroll areas and get first crack at wheel
+        // events (falling through to the outer scroll area when at an edge or
+        // when the inner region has no overflow).
+        self.child.paint(window, cx);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture && hitbox_id.should_handle_scroll(window) {
                 handle_wheel(
@@ -706,7 +711,6 @@ impl Element for SmoothScrollArea {
                 );
             }
         });
-        self.child.paint(window, cx);
     }
 }
 

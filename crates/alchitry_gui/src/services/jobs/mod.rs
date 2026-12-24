@@ -14,7 +14,7 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary};
-use alchitry_interface::LoadStage;
+use alchitry_interface::{LoadStage, UsbBackend};
 use alchitry_library::ComponentLibrary;
 
 use build::run_build;
@@ -22,7 +22,7 @@ pub(crate) use build::{BUILD_FAILED, build_completed_status};
 use ip::{
     run_ip_regeneration, run_mig_generation, run_template_ip_initialization, run_vivado_ip_catalog,
 };
-use load::run_load;
+use load::{run_load, run_load_bin};
 pub(crate) use simulation::SimulationJobConfig;
 use simulation::run_simulation;
 
@@ -127,6 +127,13 @@ enum JobKind {
         component_library: ComponentLibrary,
     },
     Load(LoadTarget),
+    LoadBin {
+        board: Board,
+        board_index: usize,
+        bin_path: Option<PathBuf>,
+        target: LoadTarget,
+        backend: Option<UsbBackend>,
+    },
     Simulation {
         config: SimulationJobConfig,
         component_library: ComponentLibrary,
@@ -224,6 +231,25 @@ impl JobHandle {
         Self::start(project, JobKind::Load(target))
     }
 
+    pub fn load_bin(
+        board: Board,
+        board_index: usize,
+        bin_path: Option<PathBuf>,
+        target: LoadTarget,
+        backend: Option<UsbBackend>,
+    ) -> Self {
+        Self::start(
+            PathBuf::new(),
+            JobKind::LoadBin {
+                board,
+                board_index,
+                bin_path,
+                target,
+                backend,
+            },
+        )
+    }
+
     pub fn regenerate_ip_cores(
         project: PathBuf,
         board: Board,
@@ -308,6 +334,7 @@ impl JobHandle {
             JobKind::InitializeTemplateIpCores { .. } => IpRegenerationTarget::All,
             JobKind::Build { .. }
             | JobKind::Load(_)
+            | JobKind::LoadBin { .. }
             | JobKind::Simulation { .. }
             | JobKind::VivadoIpCatalog { .. } => IpRegenerationTarget::None,
         };
@@ -339,6 +366,21 @@ impl JobHandle {
                     JobKind::Load(target) => {
                         run_load(&project, target, &worker_control.cancelled, &sender)
                     }
+                    JobKind::LoadBin {
+                        board,
+                        board_index,
+                        bin_path,
+                        target,
+                        backend,
+                    } => run_load_bin(
+                        board,
+                        board_index,
+                        bin_path.as_deref(),
+                        target,
+                        backend,
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
                     JobKind::Simulation {
                         config,
                         component_library,
@@ -575,6 +617,31 @@ mod tests {
             panic!("expected a failed load job");
         };
         assert!(error.contains("Invalid bitstream"), "error was: {error}");
+    }
+
+    #[test]
+    fn load_bin_rejects_invalid_and_ice40_bit_before_hardware_access() {
+        let temp = TestDirectory::new();
+        let corrupt_bit = temp.0.join("corrupt.bit");
+        fs::write(&corrupt_bit, b"not a valid xilinx bit file").unwrap();
+
+        let job = JobHandle::load_bin(
+            Board::AuV2T35,
+            0,
+            Some(corrupt_bit.clone()),
+            LoadTarget::Flash,
+            None,
+        );
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected corrupt .bit load to fail");
+        };
+        assert!(error.contains("Invalid bitstream"), "error was: {error}");
+
+        let cu_job = JobHandle::load_bin(Board::Cu, 0, Some(corrupt_bit), LoadTarget::Flash, None);
+        let JobEvent::Failed(cu_error) = terminal_event(cu_job) else {
+            panic!("expected .bit load on Cu to fail");
+        };
+        assert!(cu_error.contains("not supported"), "error was: {cu_error}");
     }
 
     #[test]

@@ -40,7 +40,8 @@ actions!(
         NextTab,
         PreviousTab,
         ToggleEditorLineWrap,
-        ToggleBuildLogLineWrap
+        ToggleBuildLogLineWrap,
+        SwitchToLoader
     ]
 );
 
@@ -105,6 +106,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_previous_tab))
             .on_action(cx.listener(Self::on_toggle_editor_line_wrap))
             .on_action(cx.listener(Self::on_toggle_build_log_line_wrap))
+            .on_action(cx.listener(Self::on_switch_to_loader))
     }
 
     fn on_toggle_editor_line_wrap(
@@ -251,6 +253,15 @@ impl WorkspaceShell {
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
+    }
+
+    fn on_switch_to_loader(
+        &mut self,
+        _: &SwitchToLoader,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_to_loader(window, cx);
     }
 
     fn on_open_component_library(
