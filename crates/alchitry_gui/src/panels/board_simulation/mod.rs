@@ -24,7 +24,7 @@ use alchitry_toolchain::Toolchain;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{
@@ -55,11 +55,23 @@ use canvas::{BoardCanvas, BoardInteractionState};
 use geometry::BoardVisualSpec;
 
 const DEFAULT_TARGET_RATE_HZ: u64 = 10_000;
-const DEFAULT_CAPTURE_CYCLES: u64 = 1_000;
-const CAPTURE_CYCLE_PRESETS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
+const DEFAULT_CAPTURE_SECONDS: f64 = 1.0;
+const CAPTURE_SECOND_PRESETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 actions!(alchitry_board_simulation, [ClearBoardSimUart]);
+
+struct BoardSimInputs {
+    rate_input: Entity<InputState>,
+    rate_subscription: Subscription,
+    capture_seconds_input: Entity<InputState>,
+    capture_seconds_subscription: Subscription,
+    uart_editor: Entity<EditorState>,
+    uart_keystroke_interceptor: Subscription,
+    uart_cpb_input: Entity<InputState>,
+    uart_cpb_subscription: Subscription,
+    blur_subscription: Subscription,
+}
 
 #[allow(clippy::large_enum_variant)]
 enum BoardSimPhase {
@@ -103,7 +115,10 @@ pub(crate) struct BoardSimulationPanel {
     _uart_cpb_subscription: Subscription,
     uart_cpb_valid: bool,
     uart_seen_bytes: usize,
-    capture_cycles: u64,
+    capture_seconds: f64,
+    capture_seconds_input: Entity<InputState>,
+    _capture_seconds_subscription: Subscription,
+    capture_seconds_valid: bool,
     capture_counter: u64,
     capturing_wave: bool,
     last_handled_capture_id: u64,
@@ -236,15 +251,7 @@ impl BoardSimulationPanel {
         focus_handle: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (
-        Entity<InputState>,
-        Subscription,
-        Entity<EditorState>,
-        Subscription,
-        Entity<InputState>,
-        Subscription,
-        Subscription,
-    ) {
+    ) -> BoardSimInputs {
         let rate_input = cx.new(|cx| InputState::new(window, cx).placeholder("Hz"));
         rate_input.update(cx, |input, cx| {
             input.set_value(DEFAULT_TARGET_RATE_HZ.to_string(), window, cx);
@@ -265,6 +272,30 @@ impl BoardSimulationPanel {
                         }
                         None => {
                             this.rate_valid = false;
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        let capture_seconds_input = cx.new(|cx| InputState::new(window, cx).placeholder("sec"));
+        capture_seconds_input.update(cx, |input, cx| {
+            input.set_value(format_capture_seconds(DEFAULT_CAPTURE_SECONDS), window, cx);
+        });
+        let capture_seconds_subscription = cx.subscribe_in(
+            &capture_seconds_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = input.read(cx).value().to_owned();
+                    match parse_capture_seconds(&raw) {
+                        Some(secs) => {
+                            this.capture_seconds_valid = true;
+                            this.capture_seconds = secs;
+                        }
+                        None => {
+                            this.capture_seconds_valid = false;
                         }
                     }
                     cx.notify();
@@ -328,15 +359,17 @@ impl BoardSimulationPanel {
             this.release_keyboard_buttons(cx);
         });
 
-        (
+        BoardSimInputs {
             rate_input,
             rate_subscription,
+            capture_seconds_input,
+            capture_seconds_subscription,
             uart_editor,
             uart_keystroke_interceptor,
             uart_cpb_input,
             uart_cpb_subscription,
             blur_subscription,
-        )
+        }
     }
 
     pub(crate) fn new(
@@ -349,15 +382,7 @@ impl BoardSimulationPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let (
-            rate_input,
-            rate_subscription,
-            uart_editor,
-            uart_keystroke_interceptor,
-            uart_cpb_input,
-            uart_cpb_subscription,
-            blur_subscription,
-        ) = Self::build_inputs(&focus_handle, window, cx);
+        let inputs = Self::build_inputs(&focus_handle, window, cx);
         let uart_resizable = cx.new(|_| ResizableState::default());
 
         let initial_spec = BoardVisualSpec::for_board(board, None);
@@ -373,30 +398,33 @@ impl BoardSimulationPanel {
             component_library,
             simulator,
             target_rate_hz: DEFAULT_TARGET_RATE_HZ,
-            rate_input,
-            _rate_subscription: rate_subscription,
+            rate_input: inputs.rate_input,
+            _rate_subscription: inputs.rate_subscription,
             rate_valid: true,
             uart_open: false,
             uart_resizable,
-            uart_editor,
-            _uart_keystroke_interceptor: uart_keystroke_interceptor,
+            uart_editor: inputs.uart_editor,
+            _uart_keystroke_interceptor: inputs.uart_keystroke_interceptor,
             uart_buffer: TerminalBuffer::default(),
             uart_pending_utf8: Vec::new(),
             uart_fed_bytes: 0,
             uart_needs_sync: false,
             uart_cpb: DEFAULT_UART_CYCLES_PER_BIT,
-            uart_cpb_input,
-            _uart_cpb_subscription: uart_cpb_subscription,
+            uart_cpb_input: inputs.uart_cpb_input,
+            _uart_cpb_subscription: inputs.uart_cpb_subscription,
             uart_cpb_valid: true,
             uart_seen_bytes: 0,
-            capture_cycles: DEFAULT_CAPTURE_CYCLES,
+            capture_seconds: DEFAULT_CAPTURE_SECONDS,
+            capture_seconds_input: inputs.capture_seconds_input,
+            _capture_seconds_subscription: inputs.capture_seconds_subscription,
+            capture_seconds_valid: true,
             capture_counter: 0,
             capturing_wave: false,
             last_handled_capture_id: 0,
             capture_status: None,
             keyboard_buttons_held: [false; 5],
             keyboard_reset_held: false,
-            _blur_subscription: blur_subscription,
+            _blur_subscription: inputs.blur_subscription,
             phase: BoardSimPhase::Compiling {
                 board,
                 message: "Preparing interactive simulation…".to_owned(),
@@ -423,15 +451,7 @@ impl BoardSimulationPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let (
-            rate_input,
-            rate_subscription,
-            uart_editor,
-            uart_keystroke_interceptor,
-            uart_cpb_input,
-            uart_cpb_subscription,
-            blur_subscription,
-        ) = Self::build_inputs(&focus_handle, window, cx);
+        let inputs = Self::build_inputs(&focus_handle, window, cx);
         let uart_resizable = cx.new(|_| ResizableState::default());
 
         let mut uart_buffer = TerminalBuffer::default();
@@ -459,30 +479,33 @@ impl BoardSimulationPanel {
             component_library: ComponentLibrary::default(),
             simulator: Simulator::Icarus,
             target_rate_hz: DEFAULT_TARGET_RATE_HZ,
-            rate_input,
-            _rate_subscription: rate_subscription,
+            rate_input: inputs.rate_input,
+            _rate_subscription: inputs.rate_subscription,
             rate_valid: true,
             uart_open: false,
             uart_resizable,
-            uart_editor,
-            _uart_keystroke_interceptor: uart_keystroke_interceptor,
+            uart_editor: inputs.uart_editor,
+            _uart_keystroke_interceptor: inputs.uart_keystroke_interceptor,
             uart_buffer,
             uart_pending_utf8,
             uart_fed_bytes,
             uart_needs_sync: uart_fed_bytes > 0,
             uart_cpb: DEFAULT_UART_CYCLES_PER_BIT,
-            uart_cpb_input,
-            _uart_cpb_subscription: uart_cpb_subscription,
+            uart_cpb_input: inputs.uart_cpb_input,
+            _uart_cpb_subscription: inputs.uart_cpb_subscription,
             uart_cpb_valid: true,
             uart_seen_bytes: 0,
-            capture_cycles: DEFAULT_CAPTURE_CYCLES,
+            capture_seconds: DEFAULT_CAPTURE_SECONDS,
+            capture_seconds_input: inputs.capture_seconds_input,
+            _capture_seconds_subscription: inputs.capture_seconds_subscription,
+            capture_seconds_valid: true,
             capture_counter: 0,
             capturing_wave: false,
             last_handled_capture_id: 0,
             capture_status: None,
             keyboard_buttons_held: [false; 5],
             keyboard_reset_held: false,
-            _blur_subscription: blur_subscription,
+            _blur_subscription: inputs.blur_subscription,
             phase: BoardSimPhase::Running {
                 sim: None,
                 binding,
@@ -539,6 +562,11 @@ impl BoardSimulationPanel {
 
     fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.rate_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .capture_seconds_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || self
                 .uart_editor
                 .read(cx)
@@ -827,6 +855,22 @@ impl BoardSimulationPanel {
         }
     }
 
+    fn set_capture_seconds(&mut self, seconds: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_seconds = seconds;
+        self.capture_seconds_valid = true;
+        self.capture_seconds_input.update(cx, |input, cx| {
+            input.set_value(format_capture_seconds(seconds), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn capture_cycles(&self) -> Option<u64> {
+        if !self.capture_seconds_valid || !self.rate_valid {
+            return None;
+        }
+        capture_seconds_to_cycles(self.capture_seconds, self.target_rate_hz)
+    }
+
     fn trigger_capture_waveform(&mut self, cx: &mut Context<Self>) {
         let (is_live, can_capture) = match &self.phase {
             BoardSimPhase::Running { sim, snapshot, .. } => (
@@ -838,8 +882,11 @@ impl BoardSimulationPanel {
         if !can_capture {
             return;
         }
+        let Some(cycles) = self.capture_cycles() else {
+            return;
+        };
         self.capture_counter = self.capture_counter.wrapping_add(1);
-        let cycles = self.capture_cycles;
+        let seconds_label = format_capture_seconds(self.capture_seconds);
         let output_path = if let Some(parent) = self
             .project_path
             .parent()
@@ -860,7 +907,10 @@ impl BoardSimulationPanel {
         };
         if is_live {
             self.capturing_wave = true;
-            self.capture_status = Some((format!("Capturing {cycles} cycles…"), false));
+            self.capture_status = Some((
+                format!("Capturing {seconds_label} s ({cycles} cycles)…"),
+                false,
+            ));
         }
         self.send_sim_command(SimCommand::CaptureWaveform {
             cycles,
@@ -1159,6 +1209,11 @@ impl BoardSimulationPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn capture_seconds_input(&self) -> &Entity<InputState> {
+        &self.capture_seconds_input
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_test_snapshot(
         &mut self,
         next: BoardSnapshot,
@@ -1186,24 +1241,25 @@ impl BoardSimulationPanel {
         let is_error = matches!(self.phase, BoardSimPhase::Error { .. });
         let is_paused = !is_running && !is_compiling && !is_error && !is_crashed;
         let is_live_phase = matches!(self.phase, BoardSimPhase::Running { .. });
-        let (rate_hz, total_cycles, has_uart, unread_uart) = match &self.phase {
-            BoardSimPhase::Running {
-                binding, snapshot, ..
-            } => (
+        let (rate_hz, total_cycles, unread_uart) = match &self.phase {
+            BoardSimPhase::Running { snapshot, .. } => (
                 snapshot.rate_hz,
                 snapshot.total_cycles,
-                binding.uart.is_some(),
                 snapshot
                     .uart_rx_bytes
                     .len()
                     .saturating_sub(self.uart_seen_bytes),
             ),
-            _ => (0.0, 0, false, 0),
+            _ => (0.0, 0, 0),
         };
         let target_rate = self.target_rate_hz;
         let rate_valid = self.rate_valid;
         let simulator = self.simulator;
-        let capture_cycles = self.capture_cycles;
+        let capture_seconds = self.capture_seconds;
+        let capture_seconds_valid = self.capture_seconds_valid;
+        let capture_input_valid = capture_seconds_valid
+            && capture_seconds_to_cycles(capture_seconds, target_rate).is_some();
+        let computed_capture_cycles = self.capture_cycles();
         let capturing_wave = self.capturing_wave;
         let uart_open = self.uart_open;
         let view = cx.entity();
@@ -1327,35 +1383,56 @@ impl BoardSimulationPanel {
         } else {
             "Capture Wave".to_owned()
         };
+        let capture_tooltip = if let Some(cycles) = computed_capture_cycles {
+            format!(
+                "Capture {} s ({cycles} cycles) as VCD and open in Simulation panel",
+                format_capture_seconds(capture_seconds)
+            )
+        } else {
+            "Capture VCD waveform from current state and open in Simulation panel".to_owned()
+        };
         let capture_btn = small_btn("board-sim-capture-wave", capture_label)
             .icon(Icon::default().path("alchitry/icons/simulate.svg"))
-            .tooltip("Capture VCD waveform from current state and open in Simulation panel")
-            .disabled(!is_live_phase || is_crashed || capturing_wave)
+            .tooltip(capture_tooltip)
+            .disabled(
+                !is_live_phase || is_crashed || capturing_wave || computed_capture_cycles.is_none(),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.trigger_capture_waveform(cx);
             }));
 
         let capture_view = view.clone();
-        let capture_cycles_btn =
-            small_btn("board-sim-capture-cycles", format!("{capture_cycles} cyc"))
-                .tooltip("Cycles to record on Capture Wave")
-                .disabled(!is_live_phase || is_crashed || capturing_wave)
-                .dropdown_menu(move |mut menu, window, _cx| {
-                    for &preset in CAPTURE_CYCLE_PRESETS {
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("{preset} cycles"))
-                                .checked(capture_cycles == preset)
-                                .on_click(window.listener_for(
-                                    &capture_view,
-                                    move |this, _, _, cx| {
-                                        this.capture_cycles = preset;
-                                        cx.notify();
-                                    },
-                                )),
-                        );
-                    }
-                    menu
-                });
+        let capture_presets_btn = Button::new("board-sim-capture-presets")
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(theme.muted.alpha(0.45))
+                    .foreground(theme.foreground)
+                    .hover(theme.muted)
+                    .hover_foreground(theme.foreground)
+                    .active(theme.border),
+            )
+            .small()
+            .icon(IconName::ChevronDown)
+            .tooltip("Quick-select capture duration (seconds)")
+            .disabled(!is_live_phase || is_crashed || capturing_wave)
+            .dropdown_menu(move |mut menu, window, _cx| {
+                for &preset in CAPTURE_SECOND_PRESETS {
+                    let label = format!("{} s", format_capture_seconds(preset));
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(
+                                capture_seconds_valid && (capture_seconds - preset).abs() < 1e-9,
+                            )
+                            .on_click(window.listener_for(
+                                &capture_view,
+                                move |this, _, window, cx| {
+                                    this.set_capture_seconds(preset, window, cx);
+                                },
+                            )),
+                    );
+                }
+                menu
+            });
 
         let uart_label = if !uart_open && unread_uart > 0 {
             format!("UART ({unread_uart})")
@@ -1368,11 +1445,7 @@ impl BoardSimulationPanel {
             small_btn("board-sim-uart-toggle", uart_label)
         }
         .icon(Icon::default().path("alchitry/icons/terminal.svg"))
-        .tooltip(if has_uart {
-            "Toggle Virtual UART terminal (usb_rx / usb_tx)"
-        } else {
-            "Toggle Virtual UART terminal"
-        })
+        .tooltip("Toggle Virtual UART terminal")
         .disabled(!is_live_phase)
         .on_click(cx.listener(|this, _, window, cx| {
             this.uart_open = !this.uart_open;
@@ -1522,7 +1595,28 @@ impl BoardSimulationPanel {
                             .items_center()
                             .gap_1()
                             .child(capture_btn)
-                            .child(capture_cycles_btn),
+                            .child(
+                                div()
+                                    .id("board-sim-capture-seconds-input")
+                                    .test_support()
+                                    .w(px(64.0))
+                                    .rounded_sm()
+                                    .when(!capture_input_valid, |this| {
+                                        this.border_1().border_color(theme.danger)
+                                    })
+                                    .child(
+                                        Input::new(&self.capture_seconds_input)
+                                            .small()
+                                            .disabled(capturing_wave),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("s"),
+                            )
+                            .child(capture_presets_btn),
                     )
                     .child(uart_btn),
             )
@@ -1562,22 +1656,16 @@ impl BoardSimulationPanel {
         let theme = cx.theme().clone();
         let rx_bound = binding.uart.as_ref().and_then(|u| u.rx.as_ref());
         let tx_bound = binding.uart.as_ref().and_then(|u| u.tx.as_ref());
-        let pin_summary = match (rx_bound, tx_bound) {
-            (Some(rx), Some(tx)) => format!("RX: {} · TX: {}", rx.port, tx.port),
-            (Some(rx), None) => format!("RX: {} · TX: unbound", rx.port),
-            (None, Some(tx)) => format!("RX: unbound · TX: {}", tx.port),
-            (None, None) => "No usb_rx / usb_tx pins bound".to_owned(),
-        };
         let has_rx_data = !snapshot.uart_rx_bytes.is_empty();
         let cpb_valid = self.uart_cpb_valid;
-        let footer_hint = if snapshot.crashed.is_some() {
-            "Simulation stopped"
+        let uart_status = if snapshot.crashed.is_some() {
+            Some("Simulation stopped")
+        } else if rx_bound.is_none() && tx_bound.is_none() {
+            Some("No UART pins bound")
         } else if rx_bound.is_none() {
-            "usb_rx is not bound (receive only)"
-        } else if !snapshot.running {
-            "Paused · typed text queues until resumed or stepped"
+            Some("usb_rx is not bound (receive only)")
         } else {
-            "Type in terminal to send · Ctrl/Cmd+V pastes to queue"
+            None
         };
         let editor_state = self.uart_editor.clone();
         let editor = Editor::new(&self.uart_editor)
@@ -1622,23 +1710,10 @@ impl BoardSimulationPanel {
                         .bg(theme.title_bar)
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.foreground)
-                                        .child("Virtual UART"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(theme.muted_foreground)
-                                        .child(pin_summary),
-                                ),
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child("Virtual UART"),
                         )
                         .child(
                             Button::new("board-sim-uart-close")
@@ -1728,17 +1803,21 @@ impl BoardSimulationPanel {
                         .capture_key_down(cx.listener(Self::stop_uart_key_propagation))
                         .child(editor),
                 )
-                .child(
-                    div()
-                        .px_2p5()
-                        .py_1()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .bg(theme.title_bar.alpha(0.6))
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(footer_hint),
-                )
+                .when_some(uart_status, |this, status| {
+                    this.child(
+                        div()
+                            .id("board-sim-uart-status")
+                            .test_support()
+                            .px_2p5()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .bg(theme.title_bar.alpha(0.6))
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(status),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -2089,6 +2168,34 @@ fn uart_bytes_for_keystroke(keystroke: &Keystroke) -> Option<Vec<u8>> {
     }
 }
 
+fn parse_capture_seconds(raw: &str) -> Option<f64> {
+    let secs = raw.trim().parse::<f64>().ok()?;
+    if secs.is_finite() && secs > 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+fn capture_seconds_to_cycles(seconds: f64, rate_hz: u64) -> Option<u64> {
+    if !seconds.is_finite() || seconds <= 0.0 || rate_hz == 0 {
+        return None;
+    }
+    let raw = seconds * rate_hz as f64;
+    if !raw.is_finite() || raw > i32::MAX as f64 {
+        return None;
+    }
+    Some(raw.round().max(1.0) as u64)
+}
+
+fn format_capture_seconds(seconds: f64) -> String {
+    if seconds.fract() == 0.0 && seconds.abs() < 1e15 {
+        format!("{}", seconds as i64)
+    } else {
+        format!("{seconds}")
+    }
+}
+
 fn build_capture_report(
     binding: &BoardBinding,
     capture_id: u64,
@@ -2178,4 +2285,42 @@ fn build_and_start_interactive(
         Err(error) => return Some(Err((board, error.to_string()))),
     };
     Some(Ok((sim, binding)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture_seconds_to_cycles, format_capture_seconds, parse_capture_seconds};
+
+    #[test]
+    fn parse_capture_seconds_accepts_positive_numbers_and_rejects_invalid() {
+        assert_eq!(parse_capture_seconds("1"), Some(1.0));
+        assert_eq!(parse_capture_seconds(" 0.25 "), Some(0.25));
+        assert_eq!(parse_capture_seconds("2.5"), Some(2.5));
+        assert_eq!(parse_capture_seconds("0"), None);
+        assert_eq!(parse_capture_seconds("-1"), None);
+        assert_eq!(parse_capture_seconds(""), None);
+        assert_eq!(parse_capture_seconds("abc"), None);
+        assert_eq!(parse_capture_seconds("NaN"), None);
+        assert_eq!(parse_capture_seconds("inf"), None);
+    }
+
+    #[test]
+    fn capture_seconds_to_cycles_scales_by_rate_and_guards_bounds() {
+        assert_eq!(capture_seconds_to_cycles(1.0, 10_000), Some(10_000));
+        assert_eq!(capture_seconds_to_cycles(0.25, 10_000), Some(2_500));
+        assert_eq!(capture_seconds_to_cycles(1.5, 25_000), Some(37_500));
+        assert_eq!(capture_seconds_to_cycles(0.00001, 10_000), Some(1));
+        assert_eq!(capture_seconds_to_cycles(0.0, 10_000), None);
+        assert_eq!(capture_seconds_to_cycles(1.0, 0), None);
+        assert_eq!(capture_seconds_to_cycles(1_000_000.0, 10_000), None);
+    }
+
+    #[test]
+    fn format_capture_seconds_omits_trailing_zero_for_integers() {
+        assert_eq!(format_capture_seconds(1.0), "1");
+        assert_eq!(format_capture_seconds(5.0), "5");
+        assert_eq!(format_capture_seconds(0.05), "0.05");
+        assert_eq!(format_capture_seconds(0.25), "0.25");
+        assert_eq!(format_capture_seconds(1.5), "1.5");
+    }
 }

@@ -6,10 +6,10 @@ use alchitry_sim::{
     BitRef, BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, Layout, PortShape, SimCommand,
     TestKind, TestReport, TestStatus, UartBinding, WaveformCapture,
 };
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-use gpui_kit::test::TestQueryExt;
 use gpui_kit::{
-    AppContext, Entity, Focusable, TestAppContext, WindowHandle, base::Root, test::TestWindowExt,
+    AppContext, Entity, Focusable, TestAppContext, WindowHandle,
+    base::Root,
+    test::{TestQueryExt, TestWindowExt},
 };
 
 use crate::{
@@ -1203,7 +1203,7 @@ fn interactive_simulator_keyboard_controls_buttons_reset_pause_and_step(cx: &mut
             ]
         );
 
-        // Focusing the rate input suppresses board keyboard shortcuts.
+        // Focusing the rate or capture-duration inputs suppresses board keyboard shortcuts.
         let count_before = panel.read(cx).sent_commands.borrow().len();
         window.click("board-sim-rate-input", cx);
         window.render_frame(cx);
@@ -1212,7 +1212,21 @@ fn interactive_simulator_keyboard_controls_buttons_reset_pause_and_step(cx: &mut
         assert_eq!(
             panel.read(cx).sent_commands.borrow().len(),
             count_before,
-            "keyboard bindings must not fire while a text input is focused"
+            "keyboard bindings must not fire while the rate input is focused"
+        );
+
+        window.click("board-sim-pause", cx);
+        window.render_frame(cx);
+        let count_paused = panel.read(cx).sent_commands.borrow().len();
+        window.click("board-sim-capture-seconds-input", cx);
+        window.render_frame(cx);
+        send_key(window, cx, ".", Some("."), true);
+        send_key(window, cx, "r", Some("r"), true);
+        send_key(window, cx, "p", Some("p"), true);
+        assert_eq!(
+            panel.read(cx).sent_commands.borrow().len(),
+            count_paused,
+            "keyboard bindings (including '.') must not fire while capture seconds input is focused"
         );
     })
     .unwrap();
@@ -1275,6 +1289,13 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
             "expected Virtual UART pane on the right of board stage (stage={stage_bounds:?}, uart={uart_bounds:?})"
         );
         assert!(window.try_find("board-sim-uart-log").is_some());
+        assert!(window.try_find("board-sim-uart-status").is_none());
+        assert!(window.try_find_by_label("RX: usb_rx · TX: usb_tx").is_none());
+        assert!(
+            window
+                .try_find_by_label("Type in terminal to send · Ctrl/Cmd+V pastes to queue")
+                .is_none()
+        );
         assert!(window.try_find("board-sim-uart-send-input").is_none());
         assert!(window.try_find("board-sim-uart-send").is_none());
         assert!(window.try_find("board-sim-uart-newline").is_none());
@@ -1388,8 +1409,20 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("board-sim-capture-wave").is_some());
-        assert!(window.try_find("board-sim-capture-cycles").is_some());
+        assert!(window.try_find("board-sim-capture-seconds-input").is_some());
+        assert!(window.try_find("board-sim-capture-presets").is_some());
+        assert!(window.try_find("board-sim-capture-cycles").is_none());
+        assert_eq!(
+            panel
+                .read(cx)
+                .capture_seconds_input()
+                .read(cx)
+                .value()
+                .as_ref(),
+            "1"
+        );
 
+        // Default 1 s at 10,000 Hz target rate -> 10,000 cycles.
         window.click("board-sim-capture-wave", cx);
         window.render_frame(cx);
 
@@ -1397,15 +1430,82 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         assert_eq!(commands.len(), 1);
         assert!(matches!(
             &commands[0],
-            SimCommand::CaptureWaveform { cycles: 1_000, .. }
+            SimCommand::CaptureWaveform { cycles: 10_000, .. }
+        ));
+
+        // Enter a custom fractional duration (0.25 s) -> 2,500 cycles at 10,000 Hz.
+        window.click("board-sim-capture-seconds-input", cx);
+        window.press(&mod_key("a"), cx);
+        window.input("0.25", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("board-sim-capture-wave", cx);
+        window.render_frame(cx);
+
+        let commands = panel.read(cx).sent_commands.borrow().clone();
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(
+            &commands[1],
+            SimCommand::CaptureWaveform { cycles: 2_500, .. }
+        ));
+
+        // Invalid duration ("0") disables Capture Wave.
+        window.click("board-sim-capture-seconds-input", cx);
+        window.press(&mod_key("a"), cx);
+        window.input("0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("board-sim-capture-wave").disabled(), Some(true));
+
+        // Quick-select preset ("2 s") updates the input and re-enables Capture Wave.
+        window.click("board-sim-capture-presets", cx);
+        window.render_frame(cx);
+        let preset_item = window.find_by_label("2 s");
+        window.click(preset_item.path().last().unwrap().clone(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            panel
+                .read(cx)
+                .capture_seconds_input()
+                .read(cx)
+                .value()
+                .as_ref(),
+            "2"
+        );
+        assert_ne!(window.find("board-sim-capture-wave").disabled(), Some(true));
+
+        window.click("board-sim-capture-wave", cx);
+        window.render_frame(cx);
+
+        let commands = panel.read(cx).sent_commands.borrow().clone();
+        assert_eq!(commands.len(), 3);
+        assert!(matches!(
+            &commands[2],
+            SimCommand::CaptureWaveform { cycles: 20_000, .. }
         ));
 
         // Deliver a completed capture snapshot and verify SimulationPanel opens with the waveform.
         let mut completed = running_io_snapshot();
-        completed.total_cycles = 1_500;
+        completed.total_cycles = 20_500;
         completed.last_capture = Some(WaveformCapture {
             id: 1,
-            cycles: 1_000,
+            cycles: 20_000,
             output_path: sample_vcd.clone(),
             error: None,
         });
