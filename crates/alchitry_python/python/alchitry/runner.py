@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import importlib.util
 import json
 import logging
@@ -172,7 +173,10 @@ def _verilator_safe_build_dir(out_dir: Path, target_id: str) -> Path:
         return preferred
     temp_base = Path(tempfile.gettempdir()) / "alchitry-verilator-build"
     if " " not in str(temp_base):
-        return temp_base / target_id
+        out_hash = hashlib.sha256(
+            os.path.abspath(str(out_dir)).encode("utf-8")
+        ).hexdigest()[:16]
+        return temp_base / out_hash / target_id
     return preferred
 
 

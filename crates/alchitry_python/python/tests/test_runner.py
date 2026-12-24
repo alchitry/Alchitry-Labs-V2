@@ -36,17 +36,21 @@ class TestRunnerHelpers(unittest.TestCase):
             clean / "build" / "tgt1",
         )
 
-        spaced = Path("/tmp/dir with spaces")
+        spaced_a = Path("/tmp/dir with spaces")
+        spaced_b = Path("/tmp/other dir with spaces")
         with mock.patch("alchitry.runner.tempfile.gettempdir", return_value="/tmp"):
-            self.assertEqual(
-                runner._verilator_safe_build_dir(spaced, "tgt1"),
-                Path("/tmp/alchitry-verilator-build/tgt1"),
-            )
+            relocated_a = runner._verilator_safe_build_dir(spaced_a, "tgt1")
+            relocated_b = runner._verilator_safe_build_dir(spaced_b, "tgt1")
+            self.assertNotIn(" ", str(relocated_a))
+            self.assertEqual(relocated_a.parent.parent, Path("/tmp/alchitry-verilator-build"))
+            self.assertEqual(relocated_a.name, "tgt1")
+            self.assertEqual(relocated_a, runner._verilator_safe_build_dir(spaced_a, "tgt1"))
+            self.assertNotEqual(relocated_a, relocated_b)
 
         with mock.patch("alchitry.runner.tempfile.gettempdir", return_value="/tmp/also spaces"):
             self.assertEqual(
-                runner._verilator_safe_build_dir(spaced, "tgt1"),
-                spaced / "build" / "tgt1",
+                runner._verilator_safe_build_dir(spaced_a, "tgt1"),
+                spaced_a / "build" / "tgt1",
             )
 
     def test_extract_traceback_prefers_test_file_and_falls_back_cleanly(self) -> None:
