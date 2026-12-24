@@ -164,14 +164,27 @@ impl WorkspaceShell {
         let _ = (async_build_lookup, project_revision);
         *self.shared.simulation.borrow_mut() = SimulationModel::default();
         let project_path = session.info.path.clone();
+        let project_name = session.info.name.clone();
+        let project_board = session.info.board.map(|board| board.name().to_owned());
         *self.shared.session.borrow_mut() = Some(session);
         self.close_all_board_simulations(window, cx);
         self.reset_editor_tabs(window, cx);
         if open_initial_file {
             self.settings_store
                 .set_last_project(Some(project_path.clone()));
+            self.settings_store.record_recent_project(
+                project_path.clone(),
+                project_name,
+                project_board,
+            );
             self.project_panel
                 .update(cx, |panel, _| panel.reset_scroll());
+        } else {
+            self.settings_store.update_recent_project_metadata(
+                &project_path,
+                project_name,
+                project_board,
+            );
         }
         let restored_layout = open_initial_file
             && self

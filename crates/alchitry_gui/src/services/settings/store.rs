@@ -6,7 +6,8 @@ use std::{
 use alchitry_boards::FpgaFamily;
 
 use super::schema::{
-    EditorLayout, LineWrapTarget, ScrollbarStyle, StaleBuildBehavior, ToolSettings, WorkspaceLayout,
+    EditorLayout, LineWrapTarget, MAX_RECENT_PROJECTS, RecentProject, ScrollbarStyle,
+    StaleBuildBehavior, ToolSettings, WorkspaceLayout,
 };
 
 #[derive(Clone, Debug)]
@@ -52,6 +53,10 @@ impl SettingsStore {
         &self.settings
     }
 
+    pub fn recent_projects(&self) -> &[RecentProject] {
+        &self.settings.recent_projects
+    }
+
     pub fn update(&mut self, settings: ToolSettings) -> Result<(), String> {
         settings.validate_for_save()?;
         self.write_to_disk(&settings)?;
@@ -77,6 +82,84 @@ impl SettingsStore {
         if let Some(workspace) = workspace {
             updated.workspace = Some(workspace);
         }
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn record_recent_project(&mut self, path: PathBuf, name: String, board: Option<String>) {
+        let normalized_name = normalize_recent_project_name(&path, name);
+        let normalized_board = normalize_recent_project_board(board);
+        let mut updated = self.settings.clone();
+        updated.recent_projects.retain(|entry| entry.path != path);
+        updated.recent_projects.insert(
+            0,
+            RecentProject {
+                path,
+                name: normalized_name,
+                board: normalized_board,
+            },
+        );
+        updated.recent_projects.truncate(MAX_RECENT_PROJECTS);
+        if updated.recent_projects == self.settings.recent_projects {
+            return;
+        }
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn update_recent_project_metadata(
+        &mut self,
+        path: &Path,
+        name: String,
+        board: Option<String>,
+    ) {
+        let normalized_name = normalize_recent_project_name(path, name);
+        let normalized_board = normalize_recent_project_board(board);
+        let Some(index) = self
+            .settings
+            .recent_projects
+            .iter()
+            .position(|entry| entry.path == path)
+        else {
+            return;
+        };
+        if self.settings.recent_projects[index].name == normalized_name
+            && self.settings.recent_projects[index].board == normalized_board
+        {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.recent_projects[index].name = normalized_name;
+        updated.recent_projects[index].board = normalized_board;
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn remove_recent_project(&mut self, path: &Path) {
+        if !self
+            .settings
+            .recent_projects
+            .iter()
+            .any(|entry| entry.path == path)
+        {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.recent_projects.retain(|entry| entry.path != path);
+        if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
+            self.settings = updated;
+        }
+    }
+
+    pub fn clear_recent_projects(&mut self) {
+        if self.settings.recent_projects.is_empty() {
+            return;
+        }
+        let mut updated = self.settings.clone();
+        updated.recent_projects.clear();
         if self.write_to_disk(&updated).is_ok() || self.path.is_none() {
             self.settings = updated;
         }
@@ -248,6 +331,26 @@ impl SettingsStore {
         })?;
         Ok(())
     }
+}
+
+fn normalize_recent_project_name(path: &Path, name: String) -> String {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Untitled Project".to_owned())
+}
+
+fn normalize_recent_project_board(board: Option<String>) -> Option<String> {
+    board.and_then(|board| {
+        let trimmed = board.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
 }
 
 #[cfg(test)]

@@ -6,11 +6,11 @@ pub(crate) mod project_summary;
 pub(crate) mod register_interface;
 pub(crate) mod serial_terminal;
 pub(crate) mod simulation;
+pub(crate) mod welcome;
 
 pub(crate) use board_simulation::BoardSimulationPanel;
 pub(crate) use editor::{
-    DocumentChanged, DocumentFocusLost, EditorTabPanel, EmptyEditorPanel, code_editor_style,
-    code_gutter_style,
+    DocumentChanged, DocumentFocusLost, EditorTabPanel, code_editor_style, code_gutter_style,
 };
 pub(crate) use output::OutputPanel;
 pub(crate) use project::ProjectPanel;
@@ -20,3 +20,4 @@ pub(crate) use project_summary::ProjectSummaryPanel;
 pub(crate) use register_interface::RegisterInterfacePanel;
 pub(crate) use serial_terminal::SerialTerminalPanel;
 pub(crate) use simulation::SimulationPanel;
+pub(crate) use welcome::EmptyEditorPanel;

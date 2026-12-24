@@ -185,10 +185,66 @@ impl WorkspaceShell {
                                 .h_10()
                                 .w_10()
                                 .dropdown_menu(
-                                    move |menu, window, _cx| {
+                                    move |menu, window, cx| {
+                                        let recent_projects =
+                                            view.read(cx).settings_store.recent_projects().to_vec();
+                                        let view_for_recent = view.clone();
                                         let mut menu = menu
                                             .menu("New Project", Box::new(NewProject))
                                             .menu("Open Project", Box::new(OpenProject))
+                                            .submenu(
+                                                "Open Recent",
+                                                window,
+                                                cx,
+                                                move |mut submenu, window, _cx| {
+                                                    if recent_projects.is_empty() {
+                                                        submenu = submenu.item(
+                                                            PopupMenuItem::new(
+                                                                "No Recent Projects",
+                                                            )
+                                                            .disabled(true),
+                                                        );
+                                                    } else {
+                                                        for entry in &recent_projects {
+                                                            let missing = !entry.path.is_file();
+                                                            let label = if missing {
+                                                                format!("{} (Missing)", entry.name)
+                                                            } else if let Some(board) = &entry.board
+                                                            {
+                                                                format!("{} ({board})", entry.name)
+                                                            } else {
+                                                                entry.name.clone()
+                                                            };
+                                                            let path = entry.path.clone();
+                                                            submenu = submenu.item(
+                                                                PopupMenuItem::new(label)
+                                                                    .on_click(window.listener_for(
+                                                                    &view_for_recent,
+                                                                    move |this, _, window, cx| {
+                                                                        this.open_recent_project(
+                                                                            path.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            );
+                                                        }
+                                                        submenu = submenu.separator().item(
+                                                            PopupMenuItem::new(
+                                                                "Clear Recent Projects",
+                                                            )
+                                                            .on_click(window.listener_for(
+                                                                &view_for_recent,
+                                                                |this, _, _, cx| {
+                                                                    this.clear_recent_projects(cx);
+                                                                },
+                                                            )),
+                                                        );
+                                                    }
+                                                    submenu
+                                                },
+                                            )
                                             .menu("Save Files", Box::new(SaveFiles))
                                             .menu("Save Project As", Box::new(SaveProjectCopy))
                                             .separator()

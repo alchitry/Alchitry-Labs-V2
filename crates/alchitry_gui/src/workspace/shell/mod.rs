@@ -209,10 +209,8 @@ impl WorkspaceShell {
         });
         let project_panel =
             cx.new(|cx| ProjectPanel::new(cx.focus_handle(), shared.clone(), shell_weak.clone()));
-        let empty_editor_panel = cx.new(|cx| EmptyEditorPanel {
-            focus_handle: cx.focus_handle(),
-            shared: shared.clone(),
-        });
+        let empty_editor_panel = cx
+            .new(|cx| EmptyEditorPanel::new(cx.focus_handle(), shared.clone(), shell_weak.clone()));
         let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
         let summary_panel = cx.new(|cx| ProjectSummaryPanel {
             focus_handle: cx.focus_handle(),

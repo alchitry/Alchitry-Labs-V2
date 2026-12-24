@@ -25,11 +25,7 @@ use crate::windows::{
 use crate::workspace::{SharedWorkspace, WorkspaceShell};
 
 impl WorkspaceShell {
-    pub(in crate::workspace) fn open_project(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((dialog_id, project_revision)) = self.begin_dialog() else {
             return;
         };
@@ -57,6 +53,54 @@ impl WorkspaceShell {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn open_recent_project(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_file() {
+            *self.shared.status.borrow_mut() =
+                format!("Project file not found at `{}`.", path.display());
+            self.notify_panels(cx);
+            cx.notify();
+            return;
+        }
+        self.with_unsaved_confirmation(
+            "open another project".to_owned(),
+            true,
+            window,
+            cx,
+            move |shell, window, cx| {
+                shell.open_project_path_with_source(path, "recent", window, cx);
+            },
+        );
+    }
+
+    pub(crate) fn remove_recent_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.settings_store.remove_recent_project(path);
+        self.notify_panels(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_recent_projects(&mut self, cx: &mut Context<Self>) {
+        self.settings_store.clear_recent_projects();
+        self.notify_panels(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_top_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let top_file = self.shared.session.borrow().as_ref().and_then(|session| {
+            session
+                .info
+                .top_file
+                .or_else(|| session.info.files.first().map(|file| file.id))
+        });
+        if let Some(file) = top_file {
+            self.open_file(file, window, cx);
+        }
     }
 
     pub(crate) fn open_project_path(
@@ -197,11 +241,7 @@ impl WorkspaceShell {
         self.notify_panels(cx);
     }
 
-    pub(in crate::workspace) fn begin_create_project(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn begin_create_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.templates.is_empty() {
             *self.shared.status.borrow_mut() = self
                 .template_error
