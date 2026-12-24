@@ -2,9 +2,10 @@ use std::sync::LazyLock;
 
 use super::{
     actions::{
-        LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile, NewProject,
-        NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
-        NewXdcFile, OpenProject, OpenSettings, RunSimulation, SaveFiles, SaveProjectCopy,
+        FindInProject, LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile,
+        NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
+        NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenProject, OpenSettings,
+        QuickOpen, ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -190,6 +191,7 @@ impl WorkspaceShell {
                                             view.read(cx).settings_store.recent_projects().to_vec();
                                         let view_for_recent = view.clone();
                                         let mut menu = menu
+                                            .max_h(px(540.))
                                             .menu("New Project", Box::new(NewProject))
                                             .menu("Open Project", Box::new(OpenProject))
                                             .submenu(
@@ -275,6 +277,18 @@ impl WorkspaceShell {
                                             Box::new(NewSystemVerilogTestbench),
                                         )
                                         .separator()
+                                        .submenu("Navigate & Search", window, cx, |sub, _, _| {
+                                            sub.menu("Quick Open…", Box::new(QuickOpen))
+                                                .menu(
+                                                    "Command Palette…",
+                                                    Box::new(OpenCommandPalette),
+                                                )
+                                                .menu("Find in Project…", Box::new(FindInProject))
+                                                .menu(
+                                                    "Replace in Project…",
+                                                    Box::new(ReplaceInProject),
+                                                )
+                                        })
                                         .menu("Run Simulations", Box::new(RunSimulation))
                                         .menu(
                                             "Interactive Simulator",

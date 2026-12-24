@@ -3,7 +3,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 use gpui_kit::{
     base::{
         TestSupportExt,
-        input::{Replace, Search},
+        input::{Escape, Replace, Search},
     },
     component::{
         ActiveTheme,
@@ -410,6 +410,14 @@ impl Render for OutputPanel {
             .on_action(cx.listener(|this, _: &Replace, window, cx| {
                 this.search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                let closed = this
+                    .search_bar
+                    .update(cx, |bar, cx| bar.close(true, window, cx));
+                if !closed {
+                    cx.propagate();
+                }
             }))
             .child(self.search_bar.clone())
             .child(output_row)

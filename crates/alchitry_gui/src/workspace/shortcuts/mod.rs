@@ -597,6 +597,11 @@ mod tests {
             } else {
                 "ctrl-r"
             };
+            let default_replace_in_project = if os == OperatingSystem::Mac {
+                "cmd-shift-r"
+            } else {
+                "ctrl-shift-r"
+            };
 
             let keymap = cx.key_bindings();
             assert!(
@@ -630,6 +635,14 @@ mod tests {
                     .map(|b| b.keystrokes()[0].unparse(os))
                     .collect::<Vec<_>>(),
                 vec![default_replace]
+            );
+            assert_eq!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&crate::workspace::actions::ReplaceInProject)
+                    .map(|b| b.keystrokes()[0].unparse(os))
+                    .collect::<Vec<_>>(),
+                vec![default_replace_in_project]
             );
             assert_eq!(
                 keymap
@@ -684,6 +697,11 @@ mod tests {
             } else {
                 "ctrl-h"
             };
+            let vscode_replace_in_project = if os == OperatingSystem::Mac {
+                "cmd-shift-h"
+            } else {
+                "ctrl-shift-h"
+            };
             let keymap = cx.key_bindings();
             assert_eq!(
                 keymap
@@ -708,6 +726,14 @@ mod tests {
                     .map(|b| b.keystrokes()[0].unparse(os))
                     .collect::<Vec<_>>(),
                 vec![vscode_replace]
+            );
+            assert_eq!(
+                keymap
+                    .borrow()
+                    .bindings_for_action(&crate::workspace::actions::ReplaceInProject)
+                    .map(|b| b.keystrokes()[0].unparse(os))
+                    .collect::<Vec<_>>(),
+                vec![vscode_replace_in_project]
             );
 
             // Switching back to JetBrains defaults restores both workspace and baseline GPUI bindings.

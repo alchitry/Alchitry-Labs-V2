@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
@@ -22,7 +25,11 @@ use crate::{
         RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel,
         simulation::find_document_by_path,
     },
-    services::settings::{EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab},
+    services::{
+        search::{ProjectSearchOptions, replace_all_in_documents},
+        settings::{EditorLayout, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab},
+    },
+    workspace::command_palette::PaletteMode,
 };
 
 use super::{EditorTabEntry, WorkspaceShell, saved_window_bounds};
@@ -795,6 +802,158 @@ impl WorkspaceShell {
                 state.set_selected_range(offset..offset, cx);
             });
         }
+    }
+
+    pub(crate) fn open_file_at_range(
+        &mut self,
+        file: FileId,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.open_file(file, window, cx) {
+            let editor = panel.read(cx).editor.clone();
+            editor.update(cx, |state, cx| {
+                let text = state.value().to_string();
+                let mut start = range.start.min(text.len());
+                while start > 0 && !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = range.end.min(text.len()).max(start);
+                while end > start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                state.set_selected_range(start..end, cx);
+            });
+            editor.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(crate) fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.active_editor_panel(window, cx) {
+            panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(crate) fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette.update(cx, |palette, cx| {
+            palette.open_mode(PaletteMode::QuickOpen, window, cx);
+        });
+    }
+
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette.update(cx, |palette, cx| {
+            palette.open_mode(PaletteMode::Commands, window, cx);
+        });
+    }
+
+    pub(crate) fn open_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_search_mode(false, window, cx);
+    }
+
+    pub(crate) fn open_project_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_search_mode(true, window, cx);
+    }
+
+    fn open_project_search_mode(
+        &mut self,
+        replace_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_palette.update(cx, |palette, cx| {
+            palette.close(false, window, cx);
+        });
+        let selected = self.active_editor_panel(window, cx).and_then(|panel| {
+            let editor = panel.read(cx).editor.clone();
+            if editor.focus_handle(cx).contains_focused(window, cx) {
+                let selected = editor.read(cx).selected_text().to_string();
+                (!selected.is_empty() && !selected.contains('\n')).then_some(selected)
+            } else {
+                None
+            }
+        });
+        let search_id = PanelId::from(self.search_panel.entity_id());
+        self.output_dock_area.update(cx, |area, cx| {
+            area.select_panel(search_id, window, cx);
+        });
+        self.search_panel.update(cx, |panel, cx| {
+            panel.activate_search(selected, replace_mode, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn apply_project_replace_all(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        options: ProjectSearchOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let outcome = {
+            let mut documents = self.shared.documents.borrow_mut();
+            replace_all_in_documents(&mut documents, query, replacement, options)?
+        };
+
+        for &file in &outcome.modified_files {
+            if let Some(document) = self.shared.documents.borrow().get(file).cloned()
+                && let Some(session) = self.shared.session.borrow_mut().as_mut()
+            {
+                let _ = session.analysis.update_document(
+                    document.id,
+                    document.path,
+                    document.text,
+                    document.role,
+                    document.revision,
+                );
+            }
+            self.sync_document_views(file, window, cx);
+        }
+
+        if !outcome.modified_files.is_empty() {
+            self.schedule_autosave(window, cx);
+        }
+
+        let summary = if outcome.replaced_occurrences == 0 {
+            if outcome.skipped_readonly_matches > 0 {
+                format!(
+                    "No writable matches replaced ({} read-only {} skipped).",
+                    outcome.skipped_readonly_matches,
+                    if outcome.skipped_readonly_matches == 1 {
+                        "match"
+                    } else {
+                        "matches"
+                    }
+                )
+            } else {
+                "No matches replaced.".to_owned()
+            }
+        } else {
+            let occurrences = outcome.replaced_occurrences;
+            let file_count = outcome.modified_files.len();
+            let mut text = format!(
+                "Replaced {occurrences} {} in {file_count} {}.",
+                if occurrences == 1 {
+                    "occurrence"
+                } else {
+                    "occurrences"
+                },
+                if file_count == 1 { "file" } else { "files" },
+            );
+            if outcome.skipped_readonly_matches > 0 {
+                text.push_str(&format!(
+                    " ({} read-only skipped)",
+                    outcome.skipped_readonly_matches
+                ));
+            }
+            text
+        };
+
+        *self.shared.status.borrow_mut() = summary.clone();
+        self.notify_panels(cx);
+        cx.notify();
+        Ok(summary)
     }
 
     pub(crate) fn switch_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {

@@ -23,11 +23,11 @@ use gpui_kit::{
         dock::PanelInfo,
         input::{
             Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine,
-            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, GutterDecorationCollection,
-            Indent, IndentInline, Outdent, OutdentInline, OverviewRulerDecoration,
-            OverviewRulerDecorationCollection, OverviewRulerLane, Paste, RangeDecoration,
-            RangeDecorationCollection, RangeDecorationStyle, Redo, Replace, RopeExt as _, Search,
-            TextDecoration, TextDecorationCollection, Undo,
+            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, Escape,
+            GutterDecorationCollection, Indent, IndentInline, Outdent, OutdentInline,
+            OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Paste,
+            RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo, Replace,
+            RopeExt as _, Search, TextDecoration, TextDecorationCollection, Undo,
         },
     },
     component::{
@@ -1235,6 +1235,14 @@ impl Render for EditorTabPanel {
             }))
             .on_action(cx.listener(|this, action: &RenameSymbolAt, window, cx| {
                 this.open_rename_symbol_at(action.offset, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                let closed = this
+                    .search_bar
+                    .update(cx, |bar, cx| bar.close(true, window, cx));
+                if !closed {
+                    cx.propagate();
+                }
             }))
             .children(testbench_bar)
             .child(self.search_bar.clone())
