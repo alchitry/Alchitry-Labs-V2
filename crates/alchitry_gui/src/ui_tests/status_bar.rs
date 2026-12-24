@@ -4,7 +4,7 @@ use alchitry_boards::Board;
 use alchitry_interface::LoadStage;
 use alchitry_project::set_project_board;
 use alchitry_toolchain::{
-    InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+    GitStore, InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
     SmokeReport, Store, TyStore, supported_profiles,
 };
 use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt};
@@ -347,6 +347,7 @@ fn empty_stores_at(dir: &TestDirectory, prefix: &str) -> Stores {
         openxc7_user: OpenXc7Store::at(dir.0.join(format!("{prefix}-xc7")), InstallKind::User),
         openxc7_dev: OpenXc7Store::at(dir.0.join(format!("{prefix}-xc7-dev")), InstallKind::Dev),
         ty_user: TyStore::at(dir.0.join(format!("{prefix}-ty"))),
+        git_user: GitStore::at(dir.0.join(format!("{prefix}-git"))),
         use_host_env: false,
     }
 }

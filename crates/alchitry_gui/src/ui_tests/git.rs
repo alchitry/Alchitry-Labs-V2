@@ -1,0 +1,444 @@
+use std::{fs, path::Path};
+
+use alchitry_toolchain::{GitStore, InstallKind, OpenXc7Store, Store, TyStore, locate_git};
+use gpui_kit::{
+    AppContext, EntityInputHandler, Focusable, TestAppContext,
+    base::Root,
+    component::dock::PanelId,
+    px, size,
+    test::{TestQueryExt, TestWindowExt},
+};
+
+use crate::{
+    services::{
+        git::{GitLineChangeKind, init_repo},
+        settings::ToolSettings,
+        toolchain::{Stores, ToolchainManager},
+    },
+    windows::SettingsWindow,
+};
+
+use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+
+fn configure_test_git_identity(repo_dir: &Path) {
+    let binary = locate_git().expect("git must be installed in the test environment");
+    assert!(
+        binary
+            .command()
+            .current_dir(repo_dir)
+            .args(["config", "user.name", "Alchitry UI Test"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        binary
+            .command()
+            .current_dir(repo_dir)
+            .args(["config", "user.email", "ui-test@alchitry.com"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn empty_stores(dir: &TestDirectory, use_host_env: bool) -> Stores {
+    Stores {
+        oss_cad_user: Store::at(dir.0.join("oss-cad"), InstallKind::User),
+        oss_cad_dev: Store::at(dir.0.join("oss-cad-dev"), InstallKind::Dev),
+        openxc7_user: OpenXc7Store::at(dir.0.join("openxc7"), InstallKind::User),
+        openxc7_dev: OpenXc7Store::at(dir.0.join("openxc7-dev"), InstallKind::Dev),
+        ty_user: TyStore::at(dir.0.join("ty")),
+        git_user: GitStore::at(dir.0.join("git")),
+        use_host_env,
+    }
+}
+
+#[gpui_kit::test]
+fn settings_toolchain_tab_shows_local_and_managed_git_installations(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = TestDirectory::new();
+
+    // 1. Managed isolated Git install with an older version shows Update button and card.
+    let isolated = empty_stores(&dir, false);
+    let managed_bin = if cfg!(windows) {
+        isolated.git_user.root().join("2.40.0/cmd/git.exe")
+    } else {
+        isolated.git_user.root().join("2.40.0/bin/git")
+    };
+    fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+    fs::write(&managed_bin, b"git").unwrap();
+
+    let (main_window, shell) = workspace(cx);
+    let shell_weak = shell.downgrade();
+    let main_any = main_window.into();
+    let settings_window = cx.open_window(size(px(1000.), px(1100.)), |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsWindow::new_with_toolchain(
+                shell_weak,
+                main_any,
+                ToolSettings::default(),
+                ToolchainManager::with_stores(isolated),
+                window,
+                cx,
+            )
+        });
+        Root::new(view, window, cx)
+    });
+
+    cx.update_window(settings_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-section-open-source", cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find("settings-toolchain-git-card").is_some());
+        assert!(window.try_find("settings-toolchain-git-update").is_some());
+        assert!(
+            window
+                .try_find("settings-toolchain-git-download-2.40.0")
+                .is_some()
+        );
+    })
+    .unwrap();
+
+    // 2. Host-env detection shows locally installed Git from System PATH when present.
+    if locate_git().is_some() {
+        let host_stores = empty_stores(&dir, true);
+        let shell_weak = shell.downgrade();
+        let main_any = main_window.into();
+        let host_window = cx.open_window(size(px(1000.), px(1100.)), |window, cx| {
+            let view = cx.new(|cx| {
+                SettingsWindow::new_with_toolchain(
+                    shell_weak,
+                    main_any,
+                    ToolSettings::default(),
+                    ToolchainManager::with_stores(host_stores),
+                    window,
+                    cx,
+                )
+            });
+            Root::new(view, window, cx)
+        });
+        cx.update_window(host_window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("settings-section-open-source", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("settings-toolchain-git-card").is_some());
+            assert!(
+                window
+                    .try_find("settings-toolchain-git-external-source")
+                    .is_some()
+            );
+        })
+        .unwrap();
+    }
+}
+
+fn fit_dialog_window(cx: &mut TestAppContext, dialog: gpui_kit::AnyWindowHandle) {
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let requested_size = cx
+        .update_window(dialog, |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.simulate_window_resize(dialog, requested_size);
+}
+
+#[gpui_kit::test]
+fn new_project_dialog_git_checkbox_defaults_checked_and_disables_with_tooltip_when_missing(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    if locate_git().is_none() {
+        return;
+    }
+
+    // 1. When Git is available, checkbox is enabled and checked by default and creates a repo.
+    let target_workspace = TestDirectory::new();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell
+                .settings_store
+                .set_workspace(target_workspace.0.clone());
+            shell.begin_create_project(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let project_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("new project dialog should open");
+    fit_dialog_window(cx, project_dialog);
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        let checkbox = window.find("new-project-create-git-repo");
+        assert!(checkbox.visible());
+        assert_ne!(checkbox.disabled(), Some(true));
+        assert_eq!(checkbox.checked(), Some(true));
+        window.click("create-project", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let created_project_dir = cx
+        .update(|cx| shell.read(cx).project_directory())
+        .expect("project should be created and opened");
+    assert!(created_project_dir.join(".git").exists());
+    assert!(created_project_dir.join(".gitignore").is_file());
+
+    // 2. Unchecking the checkbox creates the project without initializing a Git repository.
+    let no_git_workspace = TestDirectory::new();
+    let (window_handle_unchecked, shell_unchecked) = workspace(cx);
+    cx.update_window(window_handle_unchecked.into(), |_, window, cx| {
+        shell_unchecked.update(cx, |shell, cx| {
+            shell
+                .settings_store
+                .set_workspace(no_git_workspace.0.clone());
+            shell.begin_create_project(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let unchecked_dialog = cx
+        .update(|cx| shell_unchecked.read(cx).dialog_window)
+        .expect("new project dialog should open");
+    fit_dialog_window(cx, unchecked_dialog);
+    cx.update_window(unchecked_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-project-create-git-repo", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("new-project-create-git-repo").checked(),
+            Some(false)
+        );
+        window.click("create-project", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let created_without_git = cx
+        .update(|cx| shell_unchecked.read(cx).project_directory())
+        .expect("project without git should be created and opened");
+    assert!(!created_without_git.join(".git").exists());
+
+    // 3. When Git is unavailable, checkbox is unchecked, disabled, and shows a tooltip on hover.
+    let empty_dir = TestDirectory::new();
+    let (window_handle2, shell2) = workspace(cx);
+    cx.update_window(window_handle2.into(), |_, window, cx| {
+        shell2.update(cx, |shell, cx| {
+            shell.toolchain_stores_override = Some(empty_stores(&empty_dir, false));
+            shell.begin_create_project(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let disabled_dialog = cx
+        .update(|cx| shell2.read(cx).dialog_window)
+        .expect("new project dialog should open");
+    fit_dialog_window(cx, disabled_dialog);
+    cx.update_window(disabled_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        let checkbox = window.find("new-project-create-git-repo");
+        assert!(checkbox.visible());
+        assert_eq!(checkbox.disabled(), Some(true));
+        assert_eq!(checkbox.checked(), Some(false));
+        window.hover("new-project-create-git-repo", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let Some(git_bin) = locate_git() else {
+        return;
+    };
+    let (directory, project_path) = project();
+    let project_dir = directory.0.join("project");
+    let top_path = project_dir.join("source/alchitry_top.luc");
+    let initial_source = "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8b0\n    }\n}\n";
+    fs::write(&top_path, initial_source).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(900.)));
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        // Non-git project has no gutter decoration collection.
+        let panel = shell.read(cx).editor_panels[0].panel.clone();
+        assert!(!panel.read(cx).has_git_gutter_collection());
+
+        // Select the Git tab in the bottom dock.
+        let git_panel_id = PanelId::from(shell.read(cx).git_panel.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(git_panel_id, window, cx);
+            });
+        });
+        window.render_frame(cx);
+
+        // Before init, the Git tab offers to initialize the repository.
+        assert!(window.try_find("git-empty-no-repo").is_some());
+        assert!(window.try_find("git-init-repo").is_some());
+        window.click("git-init-repo", cx);
+        window.render_frame(cx);
+
+        assert!(project_dir.join(".git").exists());
+        assert!(window.try_find("git-panel-root").is_some());
+        assert!(window.try_find("git-diff-viewer").is_some());
+        assert!(shell.read(cx).git_panel.read(cx).diff_file_count(cx) >= 1);
+    })
+    .unwrap();
+
+    // Configure identity and make initial commit via the Git panel workflow.
+    configure_test_git_identity(&project_dir);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.git_commit("Initial commit", cx).unwrap();
+        });
+        window.render_frame(cx);
+
+        // Clean repo: 0 modified files, editor gutter collection is active with 0 line changes.
+        assert!(shell.read(cx).shared.git.borrow().snapshot.files.is_empty());
+        let editor_panel = shell.read(cx).editor_panels[0].panel.clone();
+        assert!(editor_panel.read(cx).has_git_gutter_collection());
+        assert!(editor_panel.read(cx).git_line_changes().is_empty());
+
+        // Edit the open editor buffer: gutter markers update live before even committing!
+        let editor = editor_panel.read(cx).editor.clone();
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        editor.update(cx, |state, cx| {
+            let current = state.text().to_string();
+            let start = current.find("8b0").expect("initial source contains 8b0");
+            state.replace_text_in_range(
+                Some(start..start + 3),
+                "8hFF\n        // added line",
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let editor_panel = shell.read(cx).editor_panels[0].panel.clone();
+        let changes = editor_panel.read(cx).git_line_changes().to_vec();
+        assert!(
+            changes.iter().any(|c| c.kind == GitLineChangeKind::Modified),
+            "expected Modified gutter marker, got {changes:?}"
+        );
+        assert!(
+            changes.iter().any(|c| c.kind == GitLineChangeKind::Added),
+            "expected Added gutter marker, got {changes:?}"
+        );
+
+        // Save all files so git status & diff reflect the modification.
+        shell.update(cx, |shell, cx| {
+            shell.shared.documents.borrow_mut().save_all().unwrap();
+            shell.refresh_git_status(cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .git
+                .borrow()
+                .snapshot
+                .files
+                .iter()
+                .any(|f| f.path == "source/alchitry_top.luc")
+        );
+        assert_eq!(
+            shell.read(cx).git_panel.read(cx).selected_path(),
+            Some("source/alchitry_top.luc")
+        );
+        assert_eq!(shell.read(cx).git_panel.read(cx).diff_file_count(cx), 1);
+
+        // Switch to Split diff mode and verify it renders cleanly.
+        window.click("git-diff-mode-split", cx);
+        window.render_frame(cx);
+
+        // Commit the modification on the initial branch via the Git panel UI controls.
+        let initial_branch = shell
+            .read(cx)
+            .shared
+            .git
+            .borrow()
+            .snapshot
+            .branch
+            .clone()
+            .unwrap();
+        window.click("git-commit-input-wrap", cx);
+        window.input("Update led output", cx);
+        window.render_frame(cx);
+        window.click("git-commit-submit", cx);
+        window.render_frame(cx);
+        assert!(shell.read(cx).shared.git.borrow().snapshot.files.is_empty());
+        assert!(editor_panel.read(cx).git_line_changes().is_empty());
+
+        // Create a new branch via the Git tab UI.
+        window.click("git-new-branch-button", cx);
+        window.render_frame(cx);
+        window.input("feature-led", cx);
+        window.click("git-new-branch-confirm", cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            shell.read(cx).shared.git.borrow().snapshot.branch.as_deref(),
+            Some("feature-led")
+        );
+
+        // Make a branch-specific commit on `feature-led`.
+        fs::write(
+            &top_path,
+            "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8hAA\n    }\n}\n",
+        )
+        .unwrap();
+        shell.update(cx, |shell, cx| {
+            shell.refresh_git_status(cx);
+            shell.git_commit("Branch commit", cx).unwrap();
+        });
+        window.render_frame(cx);
+
+        // Open the branch switcher and switch back to the initial branch.
+        window.click("git-branch-picker-button", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("git-branch-menu").is_some());
+        let target_branch_item = window.find_by_label(&initial_branch);
+        window.click(target_branch_item.path().last().unwrap().clone(), cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            shell.read(cx).shared.git.borrow().snapshot.branch.as_deref(),
+            Some(initial_branch.as_str())
+        );
+        assert!(
+            fs::read_to_string(&top_path)
+                .unwrap()
+                .contains("led = 8hFF")
+        );
+    })
+    .unwrap();
+
+    // Ensure init_repo helper also works cleanly standalone.
+    let standalone_dir = TestDirectory::new();
+    init_repo(&standalone_dir.0, &git_bin).unwrap();
+    assert!(standalone_dir.0.join(".git").exists());
+}

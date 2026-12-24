@@ -1,12 +1,12 @@
 use alchitry_toolchain::{
     CancelToken, InstallStage, Installed, InstalledOpenXc7, Installer, OssCadLatest, Pinned,
     Profile, Progress, Release, ReleaseSource, Toolchain, check_updates, default_profiles_for_host,
-    install_openxc7_to, install_ty_to, locate_openxc7_in,
+    install_git_to, install_openxc7_to, install_ty_to, locate_openxc7_in,
 };
 
 use super::{
     PackageId, Request, Stores, ToolchainAction, ToolchainEvent, ToolchainProgress,
-    snapshot::{all_oss_cad_installs, openxc7_snapshot, ty_snapshot},
+    snapshot::{all_oss_cad_installs, git_snapshot, openxc7_snapshot, ty_snapshot},
 };
 
 pub(super) fn run_action(
@@ -38,6 +38,11 @@ pub(super) fn run_action(
             install_ty_to(&stores.ty_user, &progress, &request.cancel)
                 .map_err(|error| error.to_string())?;
             Ok("Downloaded and activated Ty.".to_owned())
+        }
+        ToolchainAction::Install(PackageId::Git) => {
+            install_git_to(&stores.git_user, &progress, &request.cancel)
+                .map_err(|error| error.to_string())?;
+            Ok("Downloaded and activated Git.".to_owned())
         }
         ToolchainAction::Update(PackageId::OssCad) => {
             if last_oss_cad_candidate.is_none() {
@@ -74,6 +79,15 @@ pub(super) fn run_action(
                 .map_err(|error| error.to_string())?;
             Ok("Updated and activated Ty.".to_owned())
         }
+        ToolchainAction::Update(PackageId::Git) => {
+            let info = git_snapshot(stores);
+            if info.update_available.is_none() {
+                return Ok("Git is up to date or externally managed.".to_owned());
+            }
+            install_git_to(&stores.git_user, &progress, &request.cancel)
+                .map_err(|error| error.to_string())?;
+            Ok("Updated and activated Git.".to_owned())
+        }
         ToolchainAction::Use { package, id } => activate_package(stores, *package, id),
         ToolchainAction::Remove { package, id } => remove_package(stores, *package, id),
         ToolchainAction::CheckAll => {
@@ -88,6 +102,9 @@ pub(super) fn run_action(
             }
             if let Some(version) = ty_snapshot(stores).update_available {
                 updates.push(format!("Ty {version}"));
+            }
+            if let Some(version) = git_snapshot(stores).update_available {
+                updates.push(format!("Git {version}"));
             }
             if updates.is_empty() {
                 Ok("All downloaded packages are up to date.".to_owned())
@@ -115,6 +132,12 @@ pub(super) fn run_action(
                 install_ty_to(&stores.ty_user, &progress, &request.cancel)
                     .map_err(|error| error.to_string())?;
                 installed_names.push("Ty".to_owned());
+            }
+            let git = git_snapshot(stores);
+            if git.supported && !git.is_installed() {
+                install_git_to(&stores.git_user, &progress, &request.cancel)
+                    .map_err(|error| error.to_string())?;
+                installed_names.push("Git".to_owned());
             }
             if installed_names.is_empty() {
                 Ok("All supported packages are already downloaded.".to_owned())
@@ -152,6 +175,11 @@ pub(super) fn run_action(
                 install_ty_to(&stores.ty_user, &progress, &request.cancel)
                     .map_err(|error| error.to_string())?;
                 updated.push("Ty".to_owned());
+            }
+            if git_snapshot(stores).update_available.is_some() {
+                install_git_to(&stores.git_user, &progress, &request.cancel)
+                    .map_err(|error| error.to_string())?;
+                updated.push("Git".to_owned());
             }
             if updated.is_empty() {
                 Ok("No package updates are available.".to_owned())
@@ -209,6 +237,13 @@ fn activate_package(stores: &Stores, package: PackageId, id: &str) -> Result<Str
                 .map_err(|error| error.to_string())?;
             Ok(format!("Activated Ty {id}."))
         }
+        PackageId::Git => {
+            stores
+                .git_user
+                .set_active(id)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Activated Git {id}."))
+        }
     }
 }
 
@@ -234,6 +269,13 @@ fn remove_package(stores: &Stores, package: PackageId, id: &str) -> Result<Strin
                 .remove(id)
                 .map_err(|error| error.to_string())?;
             Ok(format!("Removed Ty {id}."))
+        }
+        PackageId::Git => {
+            stores
+                .git_user
+                .remove(id)
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Removed Git {id}."))
         }
     }
 }
@@ -369,8 +411,8 @@ mod tests {
     };
 
     use alchitry_toolchain::{
-        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
-        SmokeReport, Store, TyStore,
+        GitStore, InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile,
+        Release, SmokeReport, Store, TyStore,
     };
 
     use super::activate_package;
@@ -390,6 +432,7 @@ mod tests {
             openxc7_user: OpenXc7Store::at(root.join("openxc7"), InstallKind::User),
             openxc7_dev: OpenXc7Store::at(root.join("openxc7-dev"), InstallKind::Dev),
             ty_user: TyStore::at(root.join("ty")),
+            git_user: GitStore::at(root.join("git")),
             use_host_env: false,
         };
         (root, stores)

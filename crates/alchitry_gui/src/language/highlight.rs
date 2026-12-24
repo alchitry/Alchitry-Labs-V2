@@ -44,6 +44,20 @@ pub(crate) fn highlight_code_block(
     styles_from_tokens(&tokens, &(0..code.len()), code.len())
 }
 
+pub(crate) fn highlight_code_block_with_palette(
+    language: &str,
+    code: &str,
+    palette: crate::theme::SyntaxPalette,
+) -> Vec<(ByteRange<usize>, HighlightStyle)> {
+    let normalized = language.trim().to_ascii_lowercase();
+    let tokens = tokens_for_language(normalized.as_str(), code);
+    tokens
+        .into_iter()
+        .filter(|(range, _)| range.start < range.end && range.end <= code.len())
+        .map(|(range, kind)| (range, palette.style(kind)))
+        .collect()
+}
+
 fn tokens_for_language(language: &str, source: &str) -> Vec<(ByteRange<usize>, &'static str)> {
     match language {
         "lucid" => lucid_tokens(source),

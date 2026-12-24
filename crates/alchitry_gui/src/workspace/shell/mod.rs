@@ -23,12 +23,13 @@ use gpui_kit::{
 
 use crate::{
     panels::{
-        BoardSimulationPanel, EditorTabPanel, EmptyEditorPanel, OutputPanel, ProjectPanel,
-        ProjectSummaryPanel, RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel,
-        simulation::SimulationModel,
+        BoardSimulationPanel, EditorTabPanel, EmptyEditorPanel, GitPanel, OutputPanel,
+        ProjectPanel, ProjectSummaryPanel, RegisterInterfacePanel, SerialTerminalPanel,
+        SimulationPanel, simulation::SimulationModel,
     },
     services::{
         document::DocumentStore,
+        git::GitWorkspaceState,
         jobs::{JobControl, LoadTarget},
         settings::{LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode},
     },
@@ -96,6 +97,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) board_simulations: Vec<Entity<BoardSimulationPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
+    pub(crate) git_panel: Entity<GitPanel>,
     pub(crate) shared: SharedWorkspace,
     pub(crate) templates: Vec<Template>,
     pub(crate) rename_target_file: Option<FileId>,
@@ -130,6 +132,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) project_revision: u64,
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) project_open_id: u64,
+    pub(crate) git_refresh_id: u64,
     pub(super) autosave_task: Option<Task<()>>,
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
@@ -191,6 +194,7 @@ impl WorkspaceShell {
             job_output: Rc::new(RefCell::new(Vec::new())),
             last_build: Rc::new(RefCell::new(None)),
             simulation: Rc::new(RefCell::new(SimulationModel::default())),
+            git: Rc::new(RefCell::new(GitWorkspaceState::default())),
             editor_line_wrap: Rc::new(Cell::new(settings_store.line_wrap(LineWrapTarget::Editor))),
             build_log_line_wrap: Rc::new(Cell::new(
                 settings_store.line_wrap(LineWrapTarget::BuildLog),
@@ -225,6 +229,7 @@ impl WorkspaceShell {
         let empty_editor_panel = cx
             .new(|cx| EmptyEditorPanel::new(cx.focus_handle(), shared.clone(), shell_weak.clone()));
         let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
+        let git_panel = cx.new(|cx| GitPanel::new(shared.clone(), shell_weak.clone(), window, cx));
         let summary_panel = cx.new(|cx| ProjectSummaryPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
@@ -280,7 +285,8 @@ impl WorkspaceShell {
         output_dock_skin.set_panel_style(PanelStyle::TabBar, cx);
         let output_tabs = DockLayout::tabs()
             .panel_view(panel_handle(summary_panel.clone()), cx)
-            .panel_view(panel_handle(output_panel.clone()), cx);
+            .panel_view(panel_handle(output_panel.clone()), cx)
+            .panel_view(panel_handle(git_panel.clone()), cx);
         output_dock_area.update(cx, |area, cx| {
             area.set_locked(true, window, cx);
             area.set_center(output_tabs, window, cx);
@@ -347,6 +353,7 @@ impl WorkspaceShell {
             board_simulations: Vec::new(),
             summary_panel,
             output_panel,
+            git_panel,
             shared,
             templates,
             rename_target_file: None,
@@ -378,6 +385,7 @@ impl WorkspaceShell {
             next_dialog_id: 0,
             project_revision: 0,
             project_open_id: 0,
+            git_refresh_id: 0,
             autosave_task: None,
             _activation_subscription: activation_subscription,
             frame_rate,
@@ -499,6 +507,7 @@ impl WorkspaceShell {
         self.empty_editor_panel.update(cx, |_, cx| cx.notify());
         self.summary_panel.update(cx, |_, cx| cx.notify());
         self.output_panel.update(cx, |_, cx| cx.notify());
+        self.git_panel.update(cx, |_, cx| cx.notify());
         for panel in &self.serial_terminals {
             panel.update(cx, |_, cx| cx.notify());
         }

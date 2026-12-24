@@ -6,7 +6,9 @@ mod lsp;
 mod tests;
 
 pub(crate) use brackets::{cursor_touches_bracket, matching_bracket_pair};
-pub(crate) use highlight::{highlight_code_block, highlighter_factory};
+pub(crate) use highlight::{
+    highlight_code_block, highlight_code_block_with_palette, highlighter_factory,
+};
 #[cfg(test)]
 pub(crate) use lsp::format_hover;
 pub(crate) use lsp::{

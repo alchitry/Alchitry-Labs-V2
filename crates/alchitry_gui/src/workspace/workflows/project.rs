@@ -252,6 +252,7 @@ impl WorkspaceShell {
         }
         let templates = self.templates.clone();
         let workspace = self.settings_store.default_workspace();
+        let git_available = self.resolve_git_binary().is_some();
         let dialog_shell = cx.entity().downgrade();
         let main_window = window.window_handle();
         self.open_dialog(
@@ -262,17 +263,40 @@ impl WorkspaceShell {
             window,
             cx,
             move |window, cx| {
-                NewProjectDialog::new(dialog_shell, main_window, templates, workspace, window, cx)
+                NewProjectDialog::new(
+                    dialog_shell,
+                    main_window,
+                    templates,
+                    workspace,
+                    git_available,
+                    window,
+                    cx,
+                )
             },
         );
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn create_project_from_template(
         &mut self,
         template: Template,
         name: String,
         board: Board,
         parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.create_project_from_template_with_git(template, name, board, parent, false, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_project_from_template_with_git(
+        &mut self,
+        template: Template,
+        name: String,
+        board: Board,
+        parent: PathBuf,
+        create_git_repo: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -289,6 +313,7 @@ impl WorkspaceShell {
                         name,
                         board,
                         destination,
+                        create_git_repo,
                         window,
                         cx,
                     ) {
@@ -299,15 +324,25 @@ impl WorkspaceShell {
             );
             return Ok(());
         }
-        self.create_project_from_template_now(template, name, board, destination, window, cx)
+        self.create_project_from_template_now(
+            template,
+            name,
+            board,
+            destination,
+            create_git_repo,
+            window,
+            cx,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_project_from_template_now(
         &mut self,
         template: Template,
         name: String,
         board: Board,
         destination: PathBuf,
+        create_git_repo: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -316,9 +351,22 @@ impl WorkspaceShell {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         let library = self.settings_store.settings().component_library();
-        let session =
-            ProjectSession::create_with_library(&template, &name, board, destination, &library)
-                .map_err(|error| format!("Could not create project: {error}"))?;
+        let session = ProjectSession::create_with_library(
+            &template,
+            &name,
+            board,
+            destination.clone(),
+            &library,
+        )
+        .map_err(|error| format!("Could not create project: {error}"))?;
+        let git_init_warning = if create_git_repo {
+            match self.resolve_git_binary() {
+                Some(binary) => crate::services::git::init_repo(&destination, &binary).err(),
+                None => Some("Git is not installed.".to_owned()),
+            }
+        } else {
+            None
+        };
         let project_path = session.info.path.clone();
         let file_count = session.info.files.len();
         let diagnostic_count = session.diagnostic_count;
@@ -356,6 +404,9 @@ impl WorkspaceShell {
                 window,
                 cx,
             );
+        } else if let Some(warning) = git_init_warning {
+            *self.shared.status.borrow_mut() =
+                format!("Created {name} · Git init failed: {warning}");
         } else {
             *self.shared.status.borrow_mut() =
                 format!("Created {name} · {file_count} files · {diagnostic_count} diagnostics");

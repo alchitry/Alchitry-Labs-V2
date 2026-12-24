@@ -2,6 +2,7 @@ mod code_actions;
 mod commenting;
 mod diagnostics;
 mod formatting;
+mod git_diff;
 mod hover;
 mod rename;
 mod style;
@@ -22,11 +23,11 @@ use gpui_kit::{
         dock::PanelInfo,
         input::{
             Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine,
-            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, Indent, IndentInline, Outdent,
-            OutdentInline, OverviewRulerDecoration, OverviewRulerDecorationCollection,
-            OverviewRulerLane, Paste, RangeDecoration, RangeDecorationCollection,
-            RangeDecorationStyle, Redo, Replace, RopeExt as _, Search, TextDecoration,
-            TextDecorationCollection, Undo,
+            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, GutterDecorationCollection,
+            Indent, IndentInline, Outdent, OutdentInline, OverviewRulerDecoration,
+            OverviewRulerDecorationCollection, OverviewRulerLane, Paste, RangeDecoration,
+            RangeDecorationCollection, RangeDecorationStyle, Redo, Replace, RopeExt as _, Search,
+            TextDecoration, TextDecorationCollection, Undo,
         },
     },
     component::{
@@ -45,7 +46,11 @@ use crate::{
         matching_bracket_pair, show_document_handler,
     },
     panels::simulation::extract_python_test_functions,
-    services::{jobs::SimulationJobConfig, settings::ScrollbarStyle},
+    services::{
+        git::{GitLineChange, diff_lines},
+        jobs::SimulationJobConfig,
+        settings::ScrollbarStyle,
+    },
     ui::{
         EditorChrome, EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
@@ -67,6 +72,7 @@ use commenting::{compute_toggle_line_comment, line_comment_prefix};
 use diagnostics::severity_rank;
 pub(crate) use formatting::minimal_text_edit;
 use formatting::{editor_language, map_offset_across_format, word_at_offset};
+use git_diff::build_git_decorations;
 use hover::{PanelHoverProvider, SymbolHover};
 use rename::RenameSymbolSession;
 pub(crate) use style::{code_editor_style, code_gutter_style};
@@ -93,6 +99,10 @@ pub(crate) struct EditorTabPanel {
     cached_markers: Option<CachedMinimapMarkers>,
     overview_decorations: OverviewRulerDecorationCollection,
     overview_marks: Vec<OverviewRulerDecoration>,
+    git_gutter_decorations: Option<GutterDecorationCollection>,
+    git_overview_marks: Vec<OverviewRulerDecoration>,
+    git_line_changes: Vec<GitLineChange>,
+    last_git_gutter_key: Option<(u64, u64, bool)>,
     can_scroll: Rc<Cell<bool>>,
     overview_shown: bool,
     line_severities: BTreeMap<usize, Severity>,
@@ -252,6 +262,16 @@ impl EditorTabPanel {
         self.overview_shown
     }
 
+    #[cfg(test)]
+    pub(crate) fn git_line_changes(&self) -> &[GitLineChange] {
+        &self.git_line_changes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_git_gutter_collection(&self) -> bool {
+        self.git_gutter_decorations.is_some()
+    }
+
     pub(crate) fn create(
         shared: SharedWorkspace,
         file: FileId,
@@ -375,6 +395,10 @@ impl EditorTabPanel {
             cached_markers: None,
             overview_decorations,
             overview_marks: Vec::new(),
+            git_gutter_decorations: None,
+            git_overview_marks: Vec::new(),
+            git_line_changes: Vec::new(),
+            last_git_gutter_key: None,
             can_scroll,
             overview_shown: false,
             line_severities: BTreeMap::new(),
@@ -406,6 +430,7 @@ impl EditorTabPanel {
         };
         let initial_diagnostics = panel.shared.diagnostics.borrow().clone();
         panel.apply_diagnostics(&initial_diagnostics, cx);
+        panel.update_git_gutter(cx);
         panel.update_bracket_highlights(cx);
         panel.refresh_symbol_highlights(cx);
         Some(panel)
@@ -455,6 +480,7 @@ impl EditorTabPanel {
                 }
             }
         }
+        self.update_git_gutter(cx);
         self.refresh_symbol_highlights(cx);
         self.notify_tab_group(cx);
         cx.emit(DocumentChanged { file: self.file });
@@ -476,6 +502,7 @@ impl EditorTabPanel {
         self.synced_revision = revision;
         let current = self.editor.read(cx).value().to_string();
         if current == updated_text {
+            self.update_git_gutter(cx);
             return;
         }
         let Some((range, replacement)) = minimal_text_edit(&current, &updated_text) else {
@@ -487,6 +514,7 @@ impl EditorTabPanel {
                 rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end);
             state.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
         });
+        self.update_git_gutter(cx);
     }
 
     pub(crate) fn apply_diagnostics(&mut self, diagnostics: &[ProjectDiagnostic], cx: &mut App) {
@@ -571,17 +599,76 @@ impl EditorTabPanel {
     }
 
     pub(crate) fn sync_overview_ruler(&mut self, cx: &mut App) {
+        let has_marks = !self.overview_marks.is_empty() || !self.git_overview_marks.is_empty();
         if self.shared.editor_scrollbar.get() == ScrollbarStyle::Minimal
             && self.can_scroll.get()
-            && !self.overview_marks.is_empty()
+            && has_marks
         {
-            self.overview_decorations
-                .set(self.overview_marks.clone(), cx);
+            let mut combined =
+                Vec::with_capacity(self.overview_marks.len() + self.git_overview_marks.len());
+            combined.extend(self.overview_marks.iter().cloned());
+            combined.extend(self.git_overview_marks.iter().cloned());
+            self.overview_decorations.set(combined, cx);
             self.overview_shown = true;
         } else {
             self.overview_decorations.clear(cx);
             self.overview_shown = false;
         }
+    }
+
+    pub(crate) fn update_git_gutter(&mut self, cx: &mut App) {
+        let doc_info = {
+            let documents = self.shared.documents.borrow();
+            documents
+                .get(self.file)
+                .map(|doc| (doc.path.clone(), doc.revision, doc.read_only))
+        };
+        let Some((path, doc_revision, read_only)) = doc_info else {
+            return;
+        };
+        let git_revision = self.shared.git.borrow().revision;
+        let is_dark = cx.theme().is_dark();
+        let key = (doc_revision, git_revision, is_dark);
+        if self.last_git_gutter_key == Some(key) {
+            return;
+        }
+        self.last_git_gutter_key = Some(key);
+
+        let head_entry = {
+            let git = self.shared.git.borrow();
+            if read_only || !git.snapshot.is_repo() {
+                None
+            } else {
+                git.head_content_for(&path)
+                    .map(|opt| opt.map(str::to_owned))
+            }
+        };
+
+        let Some(head_text) = head_entry else {
+            if let Some(collection) = self.git_gutter_decorations.take() {
+                collection.dispose(cx);
+            }
+            self.git_line_changes.clear();
+            self.git_overview_marks.clear();
+            self.sync_overview_ruler(cx);
+            return;
+        };
+
+        let current_text = self.editor.read(cx).value().to_string();
+        let changes = diff_lines(head_text.as_deref(), &current_text);
+        let (gutter_marks, overview_marks) = build_git_decorations(&current_text, &changes, cx);
+
+        if let Some(collection) = &self.git_gutter_decorations {
+            collection.set(gutter_marks, cx);
+        } else {
+            let collection = self.editor.update(cx, |state, cx| {
+                state.create_gutter_decorations_collection(gutter_marks, cx)
+            });
+            self.git_gutter_decorations = Some(collection);
+        }
+        self.git_line_changes = changes;
+        self.git_overview_marks = overview_marks;
+        self.sync_overview_ruler(cx);
     }
 
     pub(crate) fn update_bracket_highlights(&mut self, cx: &mut App) {
@@ -815,6 +902,7 @@ impl Render for EditorTabPanel {
         #[cfg(test)]
         self.render_count.set(self.render_count.get() + 1);
         self.synchronize_view(window, cx);
+        self.update_git_gutter(cx);
         self.update_bracket_highlights(cx);
         self.refresh_symbol_highlights(cx);
         let scrollbar_style = self.shared.editor_scrollbar.get();

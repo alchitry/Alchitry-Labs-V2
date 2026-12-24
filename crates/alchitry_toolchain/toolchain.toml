@@ -162,6 +162,29 @@ url = "https://github.com/astral-sh/ty/releases/download/1.5.0/ty-x86_64-pc-wind
 sha256 = "6178f2e7631fff8021a6cdcb89a0720ea5139c73a90c765988e75d6fbba5da41"
 size = 15869431
 
+[git]
+version = "2.56.1"
+
+[git.platforms."linux-x64"]
+url = "https://github.com/desktop/dugite-native/releases/download/v2.56.1-1/dugite-native-v2.56.1-43cd244-ubuntu-x64.tar.gz"
+sha256 = "ec5d29407d0cf0a0cbd00bbd89b79a91a8213c03581893fcc5e3709387c9ca19"
+size = 67478414
+
+[git.platforms."linux-arm64"]
+url = "https://github.com/desktop/dugite-native/releases/download/v2.56.1-1/dugite-native-v2.56.1-43cd244-ubuntu-arm64.tar.gz"
+sha256 = "6b6ee4dd181bc513d4a5b63be9ddfd11c629c870a6bcd4fa5485ab9348f6e8be"
+size = 25260990
+
+[git.platforms."darwin-arm64"]
+url = "https://github.com/desktop/dugite-native/releases/download/v2.56.1-1/dugite-native-v2.56.1-43cd244-macOS-arm64.tar.gz"
+sha256 = "50d3cc0c2370304a137f52083912607b458fd05b2e1fed323379a8d264b5582a"
+size = 63505301
+
+[git.platforms."windows-x64"]
+url = "https://github.com/desktop/dugite-native/releases/download/v2.56.1-1/dugite-native-v2.56.1-43cd244-windows-x64.tar.gz"
+sha256 = "1f5d4b9bea63233fdf76edd66b5b9555da12e5ca6769fc5bed2937a7d9bd4725"
+size = 47023412
+
 # Budgets are summed over the installed profiles. Measured on linux-x64 (2026-12-08):
 # sim + ice40 = 624.3 MiB (libexec 356 MiB, lib 216 MiB, share 61 MiB); nextpnr-ice40 alone is 237 MiB.
 # The other platforms are refined from the CI size reports.

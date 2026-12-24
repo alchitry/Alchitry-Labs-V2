@@ -47,6 +47,7 @@ impl WorkspaceShell {
                 *self.shared.status.borrow_mut() = format!("Could not save files: {error}");
             }
         }
+        self.refresh_git_status(cx);
         self.notify_panels(cx);
         cx.notify();
     }
@@ -63,6 +64,7 @@ impl WorkspaceShell {
         if let Err(error) = self.shared.documents.borrow_mut().save_all() {
             *self.shared.status.borrow_mut() = format!("Could not save files: {error}");
         }
+        self.refresh_git_status(cx);
         self.notify_panels(cx);
         cx.notify();
         self.check_external_changes(window, cx);
@@ -72,6 +74,7 @@ impl WorkspaceShell {
         if let Err(error) = self.shared.documents.borrow_mut().save(file) {
             *self.shared.status.borrow_mut() = format!("Could not save file: {error}");
         }
+        self.refresh_git_status(cx);
         self.notify_panels(cx);
         cx.notify();
         self.check_external_changes(window, cx);
@@ -84,6 +87,7 @@ impl WorkspaceShell {
     ) {
         if window.is_window_active() {
             self.check_external_changes(window, cx);
+            self.refresh_git_status(cx);
         } else {
             self.autosave(window, cx);
         }

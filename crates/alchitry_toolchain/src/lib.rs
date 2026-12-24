@@ -1,5 +1,6 @@
 mod catalog;
 mod cxx;
+mod git;
 mod install;
 mod locate;
 mod openxc7;
@@ -16,6 +17,10 @@ mod update;
 
 pub use catalog::{OssCadLatest, Pinned, Release, ReleaseSource};
 pub use cxx::{CxxStatus, detect_cxx};
+pub use git::{
+    GitBinary, GitSource, GitStore, InstalledGit, git_version_of, install_git, install_git_to,
+    locate_git, locate_git_from, locate_git_in,
+};
 pub use install::{CancelToken, InstallStage, Installer, NoopProgress, Progress};
 pub use locate::{Missing, Tool, Toolchain, require};
 pub use openxc7::{
@@ -24,8 +29,8 @@ pub use openxc7::{
 };
 pub use platform::{
     Artifact, BinaryFormat, Platform, PlatformSpec, Profile, default_profiles,
-    default_profiles_for_host, openxc7_release, profile_specs, supported_profiles, ty_artifact,
-    ty_version,
+    default_profiles_for_host, git_artifact, git_version, openxc7_release, profile_specs,
+    supported_profiles, ty_artifact, ty_version,
 };
 pub use process::ProcessError;
 pub use smoke::{SmokeReport, SmokeResult};

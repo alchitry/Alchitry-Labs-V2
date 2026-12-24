@@ -4,6 +4,7 @@ mod code_actions;
 mod dock_layout;
 mod documents;
 mod editor;
+mod git;
 mod ip_cores;
 mod language_features;
 mod output_and_summary;

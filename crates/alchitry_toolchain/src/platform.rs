@@ -137,6 +137,7 @@ struct Config {
     platforms: BTreeMap<String, RawPlatform>,
     python: PythonConfig,
     ty: Option<TyConfig>,
+    git: Option<GitConfig>,
     profiles: BTreeMap<String, RawProfile>,
     default_profiles: Vec<Profile>,
 }
@@ -174,6 +175,12 @@ struct PythonConfig {
 
 #[derive(Deserialize)]
 struct TyConfig {
+    version: String,
+    platforms: BTreeMap<String, RawArtifact>,
+}
+
+#[derive(Deserialize)]
+struct GitConfig {
     version: String,
     platforms: BTreeMap<String, RawArtifact>,
 }
@@ -237,6 +244,36 @@ pub fn ty_artifact(platform: Platform) -> Result<Artifact, ToolchainError> {
     Ok(Artifact {
         name: if raw.name.is_empty() {
             raw.url.rsplit('/').next().unwrap_or("ty.tar.gz").to_owned()
+        } else {
+            raw.name.clone()
+        },
+        url: raw.url.clone(),
+        sha256: raw.sha256.clone(),
+        size: raw.size,
+    })
+}
+
+pub fn git_version() -> Result<String, ToolchainError> {
+    config()?
+        .git
+        .map(|git| git.version)
+        .ok_or_else(|| ToolchainError::InvalidConfig("missing `[git]` configuration".to_owned()))
+}
+
+pub fn git_artifact(platform: Platform) -> Result<Artifact, ToolchainError> {
+    let git = config()?
+        .git
+        .ok_or_else(|| ToolchainError::InvalidConfig("missing `[git]` configuration".to_owned()))?;
+    let raw = git.platforms.get(platform.key()).ok_or_else(|| {
+        ToolchainError::InvalidConfig(format!("missing git platform table `{}`", platform.key()))
+    })?;
+    Ok(Artifact {
+        name: if raw.name.is_empty() {
+            raw.url
+                .rsplit('/')
+                .next()
+                .unwrap_or("git.tar.gz")
+                .to_owned()
         } else {
             raw.name.clone()
         },
@@ -527,5 +564,22 @@ mod tests {
             assert!(artifact.size.is_some_and(|size| size > 0));
         }
         assert_eq!(super::ty_version().unwrap(), "1.5.0");
+    }
+
+    #[test]
+    fn git_release_manifest_resolves_all_supported_platforms() {
+        for platform in [
+            Platform::LinuxX64,
+            Platform::LinuxArm64,
+            Platform::DarwinArm64,
+            Platform::WindowsX64,
+        ] {
+            let artifact = super::git_artifact(platform).unwrap();
+            assert_eq!(artifact.sha256.len(), 64);
+            assert!(artifact.url.contains("v2.56.1-1"));
+            assert!(artifact.url.ends_with(".tar.gz"));
+            assert!(artifact.size.is_some_and(|size| size > 0));
+        }
+        assert_eq!(super::git_version().unwrap(), "2.56.1");
     }
 }
