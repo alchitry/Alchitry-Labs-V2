@@ -670,7 +670,7 @@ fn origin_str(origin: Origin) -> &'static str {
     }
 }
 
-fn hierarchy_node_json(workspace: &Workspace, node: &HierarchyNode) -> Value {
+pub(crate) fn hierarchy_node_json(workspace: &Workspace, node: &HierarchyNode) -> Value {
     let def = node.definition.and_then(|loc| {
         let file = workspace.file(loc.file)?;
         let index = LineIndex::new(&file.text);
@@ -702,7 +702,7 @@ fn hierarchy_node_json(workspace: &Workspace, node: &HierarchyNode) -> Value {
     })
 }
 
-fn module_decl_json(decl: &ModuleDeclaration, path: &Path, role: FileRole) -> Value {
+pub(crate) fn module_decl_json(decl: &ModuleDeclaration, path: &Path, role: FileRole) -> Value {
     json!({
         "name": decl.name,
         "language": format!("{:?}", decl.language),

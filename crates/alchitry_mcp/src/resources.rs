@@ -461,9 +461,8 @@ const LUCID_V2_REFERENCE: &str = r#"# Lucid V2, ACF & Alchitry Testbench Referen
 - Always check `alchitry://boards/{board}` for valid pin names, banks, and IO standards.
 - Basic pin & clock syntax:
   ```acf
-  STANDARD(LVCMOS33) {
-      pin clk CLOCK
-      clock clk 100MHz
+  STANDARD(LVCMOS33), SIDE(TOP) {
+      pin clk CLOCK FREQUENCY(100MHz)
       pin rst_n RESET
       pin led[0] LED0
       pin button[0] A24 PULLDOWN

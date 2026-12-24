@@ -1,3 +1,4 @@
+mod hosted;
 mod prompts;
 mod protocol;
 mod resources;
@@ -12,6 +13,10 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub use hosted::{
+    HostedLimits, HostedMcpServer, HostedRpcOutput, HttpResponse, handle_http_request,
+    run_hosted_http,
+};
 pub use state::McpConfig;
 
 use crate::{
