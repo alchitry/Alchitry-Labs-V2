@@ -12,8 +12,7 @@ use crate::{
         NewXdcFile, NextTab, OpenComponentLibrary, OpenProject, OpenRegisterInterface,
         OpenSerialTerminal, OpenSettings, PreviousTab, RenameSymbol, RunSimulation, SaveFiles,
         SaveProjectCopy, SplitEditorRight, ToggleBuildLogLineWrap, ToggleEditorLineWrap,
-        ToggleLineComment,
-        WORKSPACE_CONTEXT,
+        ToggleLineComment, WORKSPACE_CONTEXT,
     },
 };
 
