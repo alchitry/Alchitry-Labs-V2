@@ -1,6 +1,335 @@
+use std::fmt::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_STORED_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DisplayMode {
+    #[default]
+    Ascii,
+    Hex,
+    HexAscii,
+}
+
+impl DisplayMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Ascii => "ASCII",
+            Self::Hex => "Hex",
+            Self::HexAscii => "Hex + ASCII",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ByteDirection {
+    Rx,
+    Tx,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Timestamp {
+    pub(crate) hours: u8,
+    pub(crate) minutes: u8,
+    pub(crate) seconds: u8,
+    pub(crate) millis: u16,
+}
+
+impl Timestamp {
+    pub(crate) fn now() -> Self {
+        Self::from_system_time(SystemTime::now())
+    }
+
+    pub(crate) fn from_system_time(time: SystemTime) -> Self {
+        Self::from_system_time_in_tz(time, &jiff::tz::TimeZone::system())
+    }
+
+    pub(crate) fn from_system_time_in_tz(time: SystemTime, tz: &jiff::tz::TimeZone) -> Self {
+        if let Ok(ts) = jiff::Timestamp::try_from(time) {
+            let dt = tz.to_datetime(ts);
+            return Self {
+                hours: dt.hour() as u8,
+                minutes: dt.minute() as u8,
+                seconds: dt.second() as u8,
+                millis: dt.millisecond() as u16,
+            };
+        }
+        let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let secs_in_day = (duration.as_secs() % 86_400) as u32;
+        Self {
+            hours: (secs_in_day / 3_600) as u8,
+            minutes: ((secs_in_day % 3_600) / 60) as u8,
+            seconds: (secs_in_day % 60) as u8,
+            millis: duration.subsec_millis() as u16,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_hms_millis(hours: u8, minutes: u8, seconds: u8, millis: u16) -> Self {
+        Self {
+            hours: hours % 24,
+            minutes: minutes % 60,
+            seconds: seconds % 60,
+            millis: millis % 1000,
+        }
+    }
+
+    pub(crate) fn format_bracketed(self) -> String {
+        format!(
+            "[{:02}:{:02}:{:02}.{:03}]",
+            self.hours, self.minutes, self.seconds, self.millis
+        )
+    }
+}
+
+/// Returns `true` when the editor is scrollable and the viewport is scrolled away from the bottom.
+pub(crate) fn is_scrolled_above_bottom(
+    viewport_height: f64,
+    content_height: f64,
+    scroll_y: f64,
+) -> bool {
+    viewport_height > 0.0
+        && content_height > viewport_height
+        && (-scroll_y + viewport_height + 4.0) < content_height
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ByteChunk {
+    pub(crate) timestamp: Timestamp,
+    pub(crate) direction: ByteDirection,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SerialLogBuffer {
+    chunks: Vec<ByteChunk>,
+    total_bytes: usize,
+    ascii: TerminalBuffer,
+    pending_utf8: Vec<u8>,
+}
+
+impl SerialLogBuffer {
+    pub(crate) fn push_rx(&mut self, bytes: &[u8], timestamp: Timestamp) {
+        self.push_chunk(bytes, timestamp, ByteDirection::Rx);
+    }
+
+    pub(crate) fn push_tx(&mut self, bytes: &[u8], timestamp: Timestamp) {
+        self.push_chunk(bytes, timestamp, ByteDirection::Tx);
+    }
+
+    pub(crate) fn push_chunk(
+        &mut self,
+        bytes: &[u8],
+        timestamp: Timestamp,
+        direction: ByteDirection,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.chunks.push(ByteChunk {
+            timestamp,
+            direction,
+            bytes: bytes.to_vec(),
+        });
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        if self.total_bytes > MAX_STORED_BYTES {
+            let mut trimmed = false;
+            while self.total_bytes > MAX_STORED_BYTES && self.chunks.len() > 1 {
+                let removed = self.chunks.remove(0);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                trimmed = true;
+            }
+            if trimmed {
+                self.rebuild_ascii();
+                return;
+            }
+        }
+        feed_utf8_bytes_with_meta(
+            &mut self.pending_utf8,
+            &mut self.ascii,
+            bytes,
+            Some((timestamp, direction)),
+        );
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+        self.ascii.clear();
+        self.pending_utf8.clear();
+    }
+
+    pub(crate) fn format(&self, mode: DisplayMode, show_timestamps: bool) -> (String, usize) {
+        match mode {
+            DisplayMode::Ascii => (
+                self.ascii.render_text(show_timestamps),
+                self.ascii.render_cursor_offset(show_timestamps),
+            ),
+            DisplayMode::Hex => {
+                let text = format_hex(&self.chunks, show_timestamps);
+                let len = text.len();
+                (text, len)
+            }
+            DisplayMode::HexAscii => {
+                let text = format_hex_ascii(&self.chunks, show_timestamps);
+                let len = text.len();
+                (text, len)
+            }
+        }
+    }
+
+    fn rebuild_ascii(&mut self) {
+        self.ascii.clear();
+        self.pending_utf8.clear();
+        for chunk in &self.chunks {
+            feed_utf8_bytes_with_meta(
+                &mut self.pending_utf8,
+                &mut self.ascii,
+                &chunk.bytes,
+                Some((chunk.timestamp, chunk.direction)),
+            );
+        }
+    }
+}
+
+fn direction_prefix(direction: ByteDirection) -> &'static str {
+    match direction {
+        ByteDirection::Rx => "",
+        ByteDirection::Tx => "> ",
+    }
+}
+
+fn format_hex(chunks: &[ByteChunk], show_timestamps: bool) -> String {
+    if chunks.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    if show_timestamps {
+        for chunk in chunks {
+            let ts = chunk.timestamp.format_bracketed();
+            let dir = direction_prefix(chunk.direction);
+            for row in chunk.bytes.chunks(16) {
+                let mut line = format!("{ts} {dir}");
+                append_hex_bytes(&mut line, row);
+                lines.push(line);
+            }
+        }
+    } else {
+        let mut run_direction: Option<ByteDirection> = None;
+        let mut run_bytes: Vec<u8> = Vec::new();
+        let flush_run =
+            |lines: &mut Vec<String>, direction: Option<ByteDirection>, bytes: &mut Vec<u8>| {
+                if bytes.is_empty() {
+                    return;
+                }
+                let dir = direction.map_or("", direction_prefix);
+                for row in bytes.chunks(16) {
+                    let mut line = String::from(dir);
+                    append_hex_bytes(&mut line, row);
+                    lines.push(line);
+                }
+                bytes.clear();
+            };
+        for chunk in chunks {
+            if run_direction.is_some() && run_direction != Some(chunk.direction) {
+                flush_run(&mut lines, run_direction, &mut run_bytes);
+            }
+            run_direction = Some(chunk.direction);
+            run_bytes.extend_from_slice(&chunk.bytes);
+        }
+        flush_run(&mut lines, run_direction, &mut run_bytes);
+    }
+    lines.join("\n")
+}
+
+fn append_hex_bytes(out: &mut String, bytes: &[u8]) {
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{byte:02X}");
+    }
+}
+
+fn format_hex_ascii(chunks: &[ByteChunk], show_timestamps: bool) -> String {
+    if chunks.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    let mut offset: usize = 0;
+    if show_timestamps {
+        for chunk in chunks {
+            let ts = chunk.timestamp.format_bracketed();
+            let dir = direction_prefix(chunk.direction);
+            for row in chunk.bytes.chunks(16) {
+                let mut line = format!("{ts} {dir}");
+                append_hex_ascii_row(&mut line, offset, row);
+                lines.push(line);
+                offset += row.len();
+            }
+        }
+    } else {
+        let mut run_direction: Option<ByteDirection> = None;
+        let mut run_bytes: Vec<u8> = Vec::new();
+        let flush_run = |lines: &mut Vec<String>,
+                         offset: &mut usize,
+                         direction: Option<ByteDirection>,
+                         bytes: &mut Vec<u8>| {
+            if bytes.is_empty() {
+                return;
+            }
+            let dir = direction.map_or("", direction_prefix);
+            for row in bytes.chunks(16) {
+                let mut line = String::from(dir);
+                append_hex_ascii_row(&mut line, *offset, row);
+                lines.push(line);
+                *offset += row.len();
+            }
+            bytes.clear();
+        };
+        for chunk in chunks {
+            if run_direction.is_some() && run_direction != Some(chunk.direction) {
+                flush_run(&mut lines, &mut offset, run_direction, &mut run_bytes);
+            }
+            run_direction = Some(chunk.direction);
+            run_bytes.extend_from_slice(&chunk.bytes);
+        }
+        flush_run(&mut lines, &mut offset, run_direction, &mut run_bytes);
+    }
+    lines.join("\n")
+}
+
+fn append_hex_ascii_row(out: &mut String, offset: usize, row: &[u8]) {
+    let _ = write!(out, "{offset:08X}  ");
+    for index in 0..16 {
+        if index == 8 {
+            out.push(' ');
+        }
+        if let Some(byte) = row.get(index) {
+            let _ = write!(out, "{byte:02X}");
+        } else {
+            out.push_str("  ");
+        }
+        if index < 15 {
+            out.push(' ');
+        }
+    }
+    out.push_str("  |");
+    for &byte in row {
+        if (0x20..=0x7E).contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push('.');
+        }
+    }
+    out.push('|');
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TerminalBuffer {
     lines: Vec<String>,
+    line_meta: Vec<Option<(Timestamp, ByteDirection)>>,
+    current_meta: Option<(Timestamp, ByteDirection)>,
     row: usize,
     column: usize,
     parser: ParserState,
@@ -15,30 +344,82 @@ enum ParserState {
 }
 
 impl TerminalBuffer {
+    #[cfg(test)]
     pub(crate) fn feed(&mut self, text: &str) {
+        self.feed_with_meta(text, None);
+    }
+
+    pub(crate) fn feed_with_meta(&mut self, text: &str, meta: Option<(Timestamp, ByteDirection)>) {
+        self.current_meta = meta;
         for ch in text.chars() {
             self.feed_char(ch);
         }
+        self.current_meta = None;
     }
 
+    #[cfg(test)]
     pub(crate) fn text(&self) -> String {
-        self.lines.join("\n")
+        self.render_text(false)
+    }
+
+    pub(crate) fn render_text(&self, show_timestamps: bool) -> String {
+        let mut out = String::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            self.append_line_prefix(&mut out, index, show_timestamps);
+            out.push_str(line);
+        }
+        out
     }
 
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
 
+    #[cfg(test)]
     pub(crate) fn cursor_offset(&self) -> usize {
-        let mut offset = self.lines[..self.row.min(self.lines.len())]
-            .iter()
-            .map(String::len)
-            .sum::<usize>();
+        self.render_cursor_offset(false)
+    }
+
+    pub(crate) fn render_cursor_offset(&self, show_timestamps: bool) -> usize {
+        let mut offset = 0;
+        let clamped_row = self.row.min(self.lines.len());
+        for index in 0..clamped_row {
+            offset += self.line_prefix_len(index, show_timestamps);
+            offset += self.lines[index].len();
+        }
         offset += self.row.min(self.lines.len().saturating_sub(1));
         if let Some(line) = self.lines.get(self.row) {
+            offset += self.line_prefix_len(self.row, show_timestamps);
             offset += byte_offset_for_column(line, self.column);
         }
         offset
+    }
+
+    fn append_line_prefix(&self, out: &mut String, index: usize, show_timestamps: bool) {
+        let Some((timestamp, direction)) = self.line_meta.get(index).copied().flatten() else {
+            return;
+        };
+        if show_timestamps {
+            out.push_str(&timestamp.format_bracketed());
+            out.push(' ');
+        }
+        out.push_str(direction_prefix(direction));
+    }
+
+    fn line_prefix_len(&self, index: usize, show_timestamps: bool) -> usize {
+        let Some((_, direction)) = self.line_meta.get(index).copied().flatten() else {
+            return 0;
+        };
+        let ts_len = if show_timestamps {
+            // "[HH:MM:SS.mmm] " is always 15 ASCII bytes.
+            15
+        } else {
+            0
+        };
+        ts_len + direction_prefix(direction).len()
     }
 
     fn feed_char(&mut self, ch: char) {
@@ -128,6 +509,9 @@ impl TerminalBuffer {
 
     fn write_char(&mut self, ch: char) {
         self.ensure_row();
+        if self.line_meta[self.row].is_none() {
+            self.line_meta[self.row] = self.current_meta;
+        }
         self.pad_to_column(self.column);
         let line = &mut self.lines[self.row];
         let start = byte_offset_for_column(line, self.column);
@@ -157,6 +541,7 @@ impl TerminalBuffer {
     fn ensure_row(&mut self) {
         while self.lines.len() <= self.row {
             self.lines.push(String::new());
+            self.line_meta.push(None);
         }
     }
 
@@ -178,7 +563,10 @@ impl TerminalBuffer {
                 let end = byte_offset_for_column(line, self.column.saturating_add(1));
                 line.replace_range(..end, &" ".repeat(self.column.saturating_add(1)));
             }
-            2 => line.clear(),
+            2 => {
+                line.clear();
+                self.line_meta[self.row] = None;
+            }
             _ => line.truncate(start),
         }
     }
@@ -190,6 +578,9 @@ impl TerminalBuffer {
                 for line in &mut self.lines[..self.row] {
                     line.clear();
                 }
+                for meta in &mut self.line_meta[..self.row] {
+                    *meta = None;
+                }
                 let line = &mut self.lines[self.row];
                 let end = byte_offset_for_column(line, self.column.saturating_add(1));
                 line.replace_range(..end, &" ".repeat(self.column.saturating_add(1)));
@@ -197,6 +588,8 @@ impl TerminalBuffer {
             2 => {
                 self.lines.clear();
                 self.lines.push(String::new());
+                self.line_meta.clear();
+                self.line_meta.push(None);
                 self.row = 0;
                 self.column = 0;
             }
@@ -204,6 +597,7 @@ impl TerminalBuffer {
                 let line = &mut self.lines[self.row];
                 line.truncate(byte_offset_for_column(line, self.column));
                 self.lines.truncate(self.row + 1);
+                self.line_meta.truncate(self.row + 1);
             }
         }
     }
@@ -215,12 +609,22 @@ fn byte_offset_for_column(text: &str, column: usize) -> usize {
         .map_or(text.len(), |(offset, _)| offset)
 }
 
+#[cfg(test)]
 pub(super) fn feed_utf8_bytes(pending: &mut Vec<u8>, buffer: &mut TerminalBuffer, bytes: &[u8]) {
+    feed_utf8_bytes_with_meta(pending, buffer, bytes, None);
+}
+
+pub(super) fn feed_utf8_bytes_with_meta(
+    pending: &mut Vec<u8>,
+    buffer: &mut TerminalBuffer,
+    bytes: &[u8],
+    meta: Option<(Timestamp, ByteDirection)>,
+) {
     pending.extend_from_slice(bytes);
     loop {
         match std::str::from_utf8(pending) {
             Ok(text) => {
-                buffer.feed(text);
+                buffer.feed_with_meta(text, meta);
                 pending.clear();
                 break;
             }
@@ -229,12 +633,12 @@ pub(super) fn feed_utf8_bytes(pending: &mut Vec<u8>, buffer: &mut TerminalBuffer
                 let invalid_len = error.error_len();
                 if valid_up_to > 0 {
                     let text = String::from_utf8_lossy(&pending[..valid_up_to]);
-                    buffer.feed(&text);
+                    buffer.feed_with_meta(&text, meta);
                     pending.drain(..valid_up_to);
                 }
                 match invalid_len {
                     Some(invalid_len) => {
-                        buffer.feed("\u{fffd}");
+                        buffer.feed_with_meta("\u{fffd}", meta);
                         pending.drain(..invalid_len);
                     }
                     None => break,
@@ -246,7 +650,12 @@ pub(super) fn feed_utf8_bytes(pending: &mut Vec<u8>, buffer: &mut TerminalBuffer
 
 #[cfg(test)]
 mod tests {
-    use super::{TerminalBuffer, feed_utf8_bytes};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::{
+        DisplayMode, SerialLogBuffer, TerminalBuffer, Timestamp, feed_utf8_bytes,
+        is_scrolled_above_bottom,
+    };
 
     #[test]
     fn appends_and_overwrites_from_carriage_return() {
@@ -396,5 +805,117 @@ mod tests {
         feed_utf8_bytes(&mut pending, &mut utf_term, &[b'a', 0xff, b'b']);
         assert_eq!(utf_term.text(), "a\u{fffd}b");
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn hex_and_hex_ascii_modes_format_16_byte_rows_and_printable_columns() {
+        let mut log = SerialLogBuffer::default();
+        let t1 = Timestamp::from_hms_millis(9, 4, 5, 7);
+        log.push_rx(b"Hello, World!\r\n\x00\x01\x7f", t1);
+
+        let (hex, _) = log.format(DisplayMode::Hex, false);
+        assert_eq!(
+            hex,
+            "48 65 6C 6C 6F 2C 20 57 6F 72 6C 64 21 0D 0A 00\n01 7F"
+        );
+
+        let (hex_ascii, _) = log.format(DisplayMode::HexAscii, false);
+        assert_eq!(
+            hex_ascii,
+            concat!(
+                "00000000  48 65 6C 6C 6F 2C 20 57  6F 72 6C 64 21 0D 0A 00  |Hello, World!...|\n",
+                "00000010  01 7F                                             |..|"
+            )
+        );
+    }
+
+    #[test]
+    fn timestamps_and_local_echo_format_consistently_across_all_display_modes() {
+        let mut log = SerialLogBuffer::default();
+        let t1 = Timestamp::from_hms_millis(14, 5, 9, 42);
+        let t2 = Timestamp::from_hms_millis(14, 5, 10, 123);
+
+        log.push_tx(b"AT\n", t1);
+        log.push_rx(b"OK\n", t2);
+
+        let (ascii_plain, _) = log.format(DisplayMode::Ascii, false);
+        assert_eq!(ascii_plain, "> AT\nOK\n");
+
+        let (ascii_ts, cursor_ts) = log.format(DisplayMode::Ascii, true);
+        assert_eq!(ascii_ts, "[14:05:09.042] > AT\n[14:05:10.123] OK\n");
+        assert_eq!(cursor_ts, ascii_ts.len());
+
+        let (hex_plain, _) = log.format(DisplayMode::Hex, false);
+        assert_eq!(hex_plain, "> 41 54 0A\n4F 4B 0A");
+
+        let (hex_ts, _) = log.format(DisplayMode::Hex, true);
+        assert_eq!(hex_ts, "[14:05:09.042] > 41 54 0A\n[14:05:10.123] 4F 4B 0A");
+
+        let (hex_ascii_ts, _) = log.format(DisplayMode::HexAscii, true);
+        assert_eq!(
+            hex_ascii_ts,
+            concat!(
+                "[14:05:09.042] > 00000000  41 54 0A                                          |AT.|\n",
+                "[14:05:10.123] 00000003  4F 4B 0A                                          |OK.|"
+            )
+        );
+    }
+
+    #[test]
+    fn timestamps_adjust_for_positive_negative_fractional_and_dst_timezones() {
+        // 2026-01-15T02:30:45.678Z (winter: PST is UTC-8, JST is UTC+9, IST is UTC+5:30).
+        let winter_utc = UNIX_EPOCH + Duration::new(1_768_444_245, 678_000_000);
+        // 2026-07-15T02:30:45.678Z (summer: PDT is UTC-7).
+        let summer_utc = UNIX_EPOCH + Duration::new(1_784_082_645, 678_000_000);
+
+        let utc = jiff::tz::TimeZone::UTC;
+        assert_eq!(
+            Timestamp::from_system_time_in_tz(winter_utc, &utc).format_bracketed(),
+            "[02:30:45.678]"
+        );
+
+        let la = jiff::tz::TimeZone::get("America/Los_Angeles").unwrap();
+        // UTC 02:30 -> previous day 18:30 PST (-08:00) in winter, 19:30 PDT (-07:00) in summer.
+        assert_eq!(
+            Timestamp::from_system_time_in_tz(winter_utc, &la).format_bracketed(),
+            "[18:30:45.678]"
+        );
+        assert_eq!(
+            Timestamp::from_system_time_in_tz(summer_utc, &la).format_bracketed(),
+            "[19:30:45.678]"
+        );
+
+        let tokyo = jiff::tz::TimeZone::get("Asia/Tokyo").unwrap();
+        assert_eq!(
+            Timestamp::from_system_time_in_tz(winter_utc, &tokyo).format_bracketed(),
+            "[11:30:45.678]"
+        );
+
+        let kolkata = jiff::tz::TimeZone::get("Asia/Kolkata").unwrap();
+        assert_eq!(
+            Timestamp::from_system_time_in_tz(winter_utc, &kolkata).format_bracketed(),
+            "[08:00:45.678]"
+        );
+
+        // `from_system_time` delegates to the local system timezone.
+        let now = SystemTime::now();
+        assert_eq!(
+            Timestamp::from_system_time(now),
+            Timestamp::from_system_time_in_tz(now, &jiff::tz::TimeZone::system())
+        );
+    }
+
+    #[test]
+    fn auto_scroll_pause_detection_checks_scrollable_distance_from_bottom() {
+        // Non-scrollable content never pauses auto-scroll.
+        assert!(!is_scrolled_above_bottom(200.0, 150.0, 0.0));
+        // Zero viewport height (not yet laid out) never pauses auto-scroll.
+        assert!(!is_scrolled_above_bottom(0.0, 500.0, 0.0));
+        // At bottom (-scroll_y + viewport >= content) does not pause.
+        assert!(!is_scrolled_above_bottom(200.0, 500.0, -300.0));
+        assert!(!is_scrolled_above_bottom(200.0, 500.0, -297.0));
+        // Scrolled up meaningfully pauses auto-scroll.
+        assert!(is_scrolled_above_bottom(200.0, 500.0, -100.0));
+        assert!(is_scrolled_above_bottom(200.0, 500.0, 0.0));
     }
 }

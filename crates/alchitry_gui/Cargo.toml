@@ -28,6 +28,7 @@ dirs.workspace = true
 gpui-kit = { version = "1.0.0", features = ["profiler"] }
 gpui-base = "1.0.0"
 image = { version = "0.25.10", default-features = false }
+jiff = "1.1.1"
 lucid_syntax = { path = "../lucid_syntax" }
 regex = "1.13.2"
 rfd = "0.18.0"
