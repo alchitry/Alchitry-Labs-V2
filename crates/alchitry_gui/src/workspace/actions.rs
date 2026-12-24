@@ -1,5 +1,5 @@
 use crate::{services::jobs::LoadTarget, services::settings::LineWrapTarget};
-use alchitry_project::NewFileKind;
+use alchitry_project::{ImportFileCategory, NewFileKind};
 use gpui_kit::*;
 
 use super::shell::WorkspaceShell;
@@ -21,6 +21,9 @@ actions!(
         NewSdcFile,
         NewPythonTestbench,
         NewSystemVerilogTestbench,
+        ImportFiles,
+        ImportSourceFiles,
+        ImportConstraintFiles,
         BuildProject,
         LoadToRam,
         LoadToFlash,
@@ -127,6 +130,9 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_new_sdc_file))
             .on_action(cx.listener(Self::on_new_python_testbench))
             .on_action(cx.listener(Self::on_new_system_verilog_testbench))
+            .on_action(cx.listener(Self::on_import_files))
+            .on_action(cx.listener(Self::on_import_source_files))
+            .on_action(cx.listener(Self::on_import_constraint_files))
             .on_action(cx.listener(Self::on_create_module_testbench))
             .on_action(cx.listener(Self::on_create_system_verilog_testbench))
             .on_action(cx.listener(Self::on_build_project))
@@ -325,6 +331,28 @@ impl WorkspaceShell {
         self.create_new_file(NewFileKind::SystemVerilogTest, window, cx);
     }
 
+    fn on_import_files(&mut self, _: &ImportFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_import_files(None, window, cx);
+    }
+
+    fn on_import_source_files(
+        &mut self,
+        _: &ImportSourceFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_import_files(Some(ImportFileCategory::Source), window, cx);
+    }
+
+    fn on_import_constraint_files(
+        &mut self,
+        _: &ImportConstraintFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_import_files(Some(ImportFileCategory::Constraint), window, cx);
+    }
+
     fn on_create_module_testbench(
         &mut self,
         action: &CreateModuleTestbench,
@@ -475,6 +503,7 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("New SDC Constraint…", NewSdcFile),
         MenuItem::action("New Python Testbench…", NewPythonTestbench),
         MenuItem::action("New SystemVerilog Testbench…", NewSystemVerilogTestbench),
+        MenuItem::action("Import Files…", ImportFiles),
         MenuItem::action("Format Document", FormatDocument),
         MenuItem::action("Quick Open…", QuickOpen),
         MenuItem::action("Command Palette…", OpenCommandPalette),

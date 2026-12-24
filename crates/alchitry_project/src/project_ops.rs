@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use alchitry_boards::Board;
+use alchitry_boards::{Board, FpgaFamily};
 use alchitry_constraints::default_board_bitstream_xdc;
 use serde_json::{Map, Value};
 
@@ -31,11 +31,152 @@ pub enum NewFileKind {
     SystemVerilogTest,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportFileCategory {
+    Source,
+    Constraint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportFileKind {
+    Lucid,
+    SystemVerilog,
+    SystemVerilogHeader,
+    Acf,
+    Xdc,
+    Pcf,
+    Sdc,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportConflictPolicy {
+    #[default]
+    Error,
+    Overwrite,
+    Rename,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportFileOptions {
+    pub category_filter: Option<ImportFileCategory>,
+    pub conflict_policy: ImportConflictPolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportedFileDisposition {
+    Copied,
+    Overwritten,
+    RenamedCopy,
+    RegisteredInPlace,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedProjectFile {
+    pub source: PathBuf,
+    pub path: PathBuf,
+    pub relative_path: PathBuf,
+    pub kind: ImportFileKind,
+    pub disposition: ImportedFileDisposition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportPlanEntry {
+    ReadyToCopy {
+        source: PathBuf,
+        destination: PathBuf,
+        relative_path: PathBuf,
+        kind: ImportFileKind,
+    },
+    ReadyToRegisterInPlace {
+        source: PathBuf,
+        relative_path: PathBuf,
+        kind: ImportFileKind,
+    },
+    Conflict {
+        source: PathBuf,
+        destination: PathBuf,
+        relative_path: PathBuf,
+        kind: ImportFileKind,
+        already_registered: bool,
+    },
+    AlreadyRegistered {
+        source: PathBuf,
+        relative_path: PathBuf,
+        kind: ImportFileKind,
+    },
+    Invalid {
+        source: PathBuf,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportPlan {
+    pub entries: Vec<ImportPlanEntry>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpCoreScan {
     pub found: Vec<String>,
     pub missing_stub: Vec<String>,
     pub missing_xci: Vec<String>,
+}
+
+impl ImportFileKind {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "luc" => Some(Self::Lucid),
+            "sv" | "v" => Some(Self::SystemVerilog),
+            "svh" | "vh" => Some(Self::SystemVerilogHeader),
+            "acf" => Some(Self::Acf),
+            "xdc" => Some(Self::Xdc),
+            "pcf" => Some(Self::Pcf),
+            "sdc" => Some(Self::Sdc),
+            _ => None,
+        }
+    }
+
+    pub const fn category(self) -> ImportFileCategory {
+        match self {
+            Self::Lucid | Self::SystemVerilog | Self::SystemVerilogHeader => {
+                ImportFileCategory::Source
+            }
+            Self::Acf | Self::Xdc | Self::Pcf | Self::Sdc => ImportFileCategory::Constraint,
+        }
+    }
+
+    pub const fn default_folder(self) -> &'static str {
+        match self.category() {
+            ImportFileCategory::Source => SOURCE_DIR,
+            ImportFileCategory::Constraint => CONSTRAINT_DIR,
+        }
+    }
+
+    fn list_key(self) -> &'static str {
+        match self.category() {
+            ImportFileCategory::Source => "sourceFiles",
+            ImportFileCategory::Constraint => "constraintFiles",
+        }
+    }
+
+    pub fn check_board_compatibility(self, board: Option<Board>) -> Result<(), &'static str> {
+        let Some(board) = board else {
+            return Ok(());
+        };
+        match (self, board.family()) {
+            (Self::Xdc, FpgaFamily::Ice40) => {
+                Err("XDC constraint files are only supported on Xilinx boards.")
+            }
+            (Self::Pcf, FpgaFamily::Artix7) => {
+                Err("PCF constraint files are only supported on Lattice boards.")
+            }
+            (Self::Sdc, FpgaFamily::Artix7) => {
+                Err("SDC constraint files are only supported on Lattice boards.")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl NewFileKind {
@@ -650,6 +791,948 @@ pub fn register_project_file(
     ensure_no_registered_collision(project, &relative_path)?;
     register_reference(project, kind, &relative_path)?;
     write_project_json(&project_path, &mut json)
+}
+
+/// Inspects candidate source/constraint file paths against a project without
+/// modifying disk or `.alp`, classifying each path as ready to copy, ready to
+/// register in place, conflicting with an existing destination, already
+/// registered, or invalid.
+pub fn plan_project_file_imports(
+    project_path: impl AsRef<Path>,
+    source_paths: &[impl AsRef<Path>],
+    category_filter: Option<ImportFileCategory>,
+) -> io::Result<ImportPlan> {
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?)?;
+    let mut json = read_project_json(&project_path)?;
+    let project = project_data_mut(&mut json)?;
+    let board = project
+        .get("board")
+        .and_then(Value::as_str)
+        .and_then(Board::from_name);
+
+    let mut seen_sources = Vec::<PathBuf>::new();
+    let mut planned_destinations = Vec::<String>::new();
+    let mut entries = Vec::with_capacity(source_paths.len());
+
+    for raw_source in source_paths {
+        let source = raw_source.as_ref().to_path_buf();
+        let entry = classify_import_candidate(
+            &project_root,
+            project,
+            board,
+            &source,
+            category_filter,
+            &mut seen_sources,
+            &mut planned_destinations,
+        );
+        if let Some(entry) = entry {
+            entries.push(entry);
+        }
+    }
+
+    Ok(ImportPlan { entries })
+}
+
+/// Imports a single existing source or constraint file into the project.
+pub fn import_project_file(
+    project_path: impl AsRef<Path>,
+    source_path: impl AsRef<Path>,
+    options: ImportFileOptions,
+) -> io::Result<ImportedProjectFile> {
+    let mut imported = import_project_files(project_path, &[source_path.as_ref()], options)?;
+    imported.pop().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No file was provided to import.",
+        )
+    })
+}
+
+/// Atomically imports one or more existing source/constraint files into the project.
+///
+/// External files are copied into `source/` or `constraint/` and registered in
+/// the `.alp` file. Untracked regular files that already reside inside the
+/// project directory (outside generated build directories and `cores/`) are
+/// registered in place without duplicating them.
+pub fn import_project_files(
+    project_path: impl AsRef<Path>,
+    source_paths: &[impl AsRef<Path>],
+    options: ImportFileOptions,
+) -> io::Result<Vec<ImportedProjectFile>> {
+    if source_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = canonicalize_path(project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?)?;
+    let mut json = read_project_json(&project_path)?;
+    let board = {
+        let project = project_data_mut(&mut json)?;
+        project
+            .get("board")
+            .and_then(Value::as_str)
+            .and_then(Board::from_name)
+    };
+
+    enum PendingAction {
+        Copy {
+            source: PathBuf,
+            destination: PathBuf,
+            relative_path: PathBuf,
+            kind: ImportFileKind,
+            contents: String,
+            renamed: bool,
+        },
+        Overwrite {
+            source: PathBuf,
+            destination: PathBuf,
+            relative_path: PathBuf,
+            kind: ImportFileKind,
+            contents: String,
+            register_in_alp: bool,
+        },
+        RegisterInPlace {
+            source: PathBuf,
+            path: PathBuf,
+            relative_path: PathBuf,
+            kind: ImportFileKind,
+        },
+    }
+
+    let mut seen_sources = Vec::<PathBuf>::new();
+    let mut claimed_destinations = Vec::<String>::new();
+    let mut actions = Vec::with_capacity(source_paths.len());
+
+    {
+        let project = project_data_mut(&mut json)?;
+        for raw_source in source_paths {
+            let source = raw_source.as_ref().to_path_buf();
+            let canonical_source = validate_import_source_file(&source)?;
+            if seen_sources
+                .iter()
+                .any(|existing| existing == &canonical_source)
+            {
+                continue;
+            }
+            seen_sources.push(canonical_source.clone());
+
+            let contents = read_import_utf8(&canonical_source)?;
+            let kind = resolve_import_kind(&source, options.category_filter, board)?;
+
+            if let Some(in_project_rel) =
+                in_project_registration_relative(&project_root, &source, &canonical_source)?
+            {
+                if find_registered_list(project, &project_root, &canonical_source).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "File {} is already registered in this project.",
+                            display_import_name(&source)
+                        ),
+                    ));
+                }
+                let normalized = normalized_path(&in_project_rel);
+                if claimed_destinations
+                    .iter()
+                    .any(|claimed| paths_equal(claimed, &normalized))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "Multiple selected files resolve to project path {}.",
+                            in_project_rel.display()
+                        ),
+                    ));
+                }
+                claimed_destinations.push(normalized);
+                actions.push(PendingAction::RegisterInPlace {
+                    source,
+                    path: project_root.join(&in_project_rel),
+                    relative_path: in_project_rel,
+                    kind,
+                });
+                continue;
+            }
+
+            let normalized_name = normalize_imported_file_name(&source)?;
+            let mut relative_path = Path::new(kind.default_folder()).join(&normalized_name);
+            ensure_no_symlink_parents(&project_root, &relative_path)?;
+            let mut target = project_root.join(&relative_path);
+
+            let existing_meta = match fs::symlink_metadata(&target) {
+                Ok(meta) => Some(meta),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let registered_list =
+                find_registered_list_for_relative(project, &project_root, &relative_path);
+            let batch_claimed = claimed_destinations
+                .iter()
+                .any(|claimed| paths_equal(claimed, &normalized_path(&relative_path)));
+
+            let has_collision =
+                existing_meta.is_some() || registered_list.is_some() || batch_claimed;
+
+            if !has_collision {
+                claimed_destinations.push(normalized_path(&relative_path));
+                actions.push(PendingAction::Copy {
+                    source,
+                    destination: target,
+                    relative_path,
+                    kind,
+                    contents,
+                    renamed: false,
+                });
+                continue;
+            }
+
+            match options.conflict_policy {
+                ImportConflictPolicy::Error => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        if batch_claimed {
+                            format!("Multiple selected files share the name '{normalized_name}'.")
+                        } else {
+                            format!("Project file {} already exists.", relative_path.display())
+                        },
+                    ));
+                }
+                ImportConflictPolicy::Overwrite => {
+                    if batch_claimed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("Multiple selected files share the name '{normalized_name}'."),
+                        ));
+                    }
+                    if let Some(meta) = existing_meta.as_ref()
+                        && (!meta.is_file() || meta.file_type().is_symlink())
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "Project path {} exists and is not a regular file.",
+                                relative_path.display()
+                            ),
+                        ));
+                    }
+                    if let Some(list) = registered_list
+                        && list != kind.list_key()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "Project path {} is already registered in another section.",
+                                relative_path.display()
+                            ),
+                        ));
+                    }
+                    claimed_destinations.push(normalized_path(&relative_path));
+                    actions.push(PendingAction::Overwrite {
+                        source,
+                        destination: target,
+                        relative_path,
+                        kind,
+                        contents,
+                        register_in_alp: registered_list.is_none(),
+                    });
+                }
+                ImportConflictPolicy::Rename => {
+                    relative_path = unique_import_relative_path(
+                        &project_root,
+                        project,
+                        kind,
+                        &normalized_name,
+                        &claimed_destinations,
+                    )?;
+                    ensure_no_symlink_parents(&project_root, &relative_path)?;
+                    target = project_root.join(&relative_path);
+                    claimed_destinations.push(normalized_path(&relative_path));
+                    actions.push(PendingAction::Copy {
+                        source,
+                        destination: target,
+                        relative_path,
+                        kind,
+                        contents,
+                        renamed: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut created_directories = Vec::<PathBuf>::new();
+    let mut created_files = Vec::<PathBuf>::new();
+    let mut overwritten_backups = Vec::<(PathBuf, Option<Vec<u8>>)>::new();
+    let mut imported = Vec::with_capacity(actions.len());
+    let mut alp_dirty = false;
+
+    let rollback = |created_dirs: &[PathBuf],
+                    created_files: &[PathBuf],
+                    backups: &[(PathBuf, Option<Vec<u8>>)]| {
+        for (path, original) in backups.iter().rev() {
+            match original {
+                Some(bytes) => {
+                    let _ = fs::write(path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        for path in created_files.iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        remove_empty_directories(created_dirs);
+    };
+
+    for action in actions {
+        match action {
+            PendingAction::Copy {
+                source,
+                destination,
+                relative_path,
+                kind,
+                contents,
+                renamed,
+            } => {
+                if let Err(error) = create_parent_directories(
+                    &project_root,
+                    &relative_path,
+                    &mut created_directories,
+                )
+                .and_then(|_| write_new_file(&destination, contents.as_bytes()))
+                {
+                    rollback(&created_directories, &created_files, &overwritten_backups);
+                    return Err(error);
+                }
+                created_files.push(destination.clone());
+                if let Err(error) = project_data_mut(&mut json)
+                    .and_then(|project| register_import_reference(project, kind, &relative_path))
+                {
+                    rollback(&created_directories, &created_files, &overwritten_backups);
+                    return Err(error);
+                }
+                alp_dirty = true;
+                imported.push(ImportedProjectFile {
+                    source,
+                    path: destination,
+                    relative_path,
+                    kind,
+                    disposition: if renamed {
+                        ImportedFileDisposition::RenamedCopy
+                    } else {
+                        ImportedFileDisposition::Copied
+                    },
+                });
+            }
+            PendingAction::Overwrite {
+                source,
+                destination,
+                relative_path,
+                kind,
+                contents,
+                register_in_alp,
+            } => {
+                let backup = match fs::read(&destination) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => {
+                        rollback(&created_directories, &created_files, &overwritten_backups);
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = create_parent_directories(
+                    &project_root,
+                    &relative_path,
+                    &mut created_directories,
+                )
+                .and_then(|_| write_overwrite_file(&destination, contents.as_bytes()))
+                {
+                    rollback(&created_directories, &created_files, &overwritten_backups);
+                    return Err(error);
+                }
+                overwritten_backups.push((destination.clone(), backup));
+                if register_in_alp {
+                    if let Err(error) = project_data_mut(&mut json).and_then(|project| {
+                        register_import_reference(project, kind, &relative_path)
+                    }) {
+                        rollback(&created_directories, &created_files, &overwritten_backups);
+                        return Err(error);
+                    }
+                    alp_dirty = true;
+                }
+                imported.push(ImportedProjectFile {
+                    source,
+                    path: destination,
+                    relative_path,
+                    kind,
+                    disposition: ImportedFileDisposition::Overwritten,
+                });
+            }
+            PendingAction::RegisterInPlace {
+                source,
+                path,
+                relative_path,
+                kind,
+            } => {
+                if let Err(error) = project_data_mut(&mut json)
+                    .and_then(|project| register_import_reference(project, kind, &relative_path))
+                {
+                    rollback(&created_directories, &created_files, &overwritten_backups);
+                    return Err(error);
+                }
+                alp_dirty = true;
+                imported.push(ImportedProjectFile {
+                    source,
+                    path,
+                    relative_path,
+                    kind,
+                    disposition: ImportedFileDisposition::RegisteredInPlace,
+                });
+            }
+        }
+    }
+
+    if alp_dirty && let Err(error) = write_project_json(&project_path, &mut json) {
+        rollback(&created_directories, &created_files, &overwritten_backups);
+        return Err(error);
+    }
+
+    Ok(imported)
+}
+
+fn classify_import_candidate(
+    project_root: &Path,
+    project: &Map<String, Value>,
+    board: Option<Board>,
+    source: &Path,
+    category_filter: Option<ImportFileCategory>,
+    seen_sources: &mut Vec<PathBuf>,
+    planned_destinations: &mut Vec<String>,
+) -> Option<ImportPlanEntry> {
+    let canonical_source = match validate_import_source_file(source) {
+        Ok(path) => path,
+        Err(error) => {
+            return Some(ImportPlanEntry::Invalid {
+                source: source.to_path_buf(),
+                reason: error.to_string(),
+            });
+        }
+    };
+    if seen_sources
+        .iter()
+        .any(|existing| existing == &canonical_source)
+    {
+        return None;
+    }
+    seen_sources.push(canonical_source.clone());
+
+    if let Err(error) = read_import_utf8(&canonical_source) {
+        return Some(ImportPlanEntry::Invalid {
+            source: source.to_path_buf(),
+            reason: error.to_string(),
+        });
+    }
+
+    let kind = match resolve_import_kind(source, category_filter, board) {
+        Ok(kind) => kind,
+        Err(error) => {
+            return Some(ImportPlanEntry::Invalid {
+                source: source.to_path_buf(),
+                reason: error.to_string(),
+            });
+        }
+    };
+
+    match in_project_registration_relative(project_root, source, &canonical_source) {
+        Ok(Some(in_project_rel)) => {
+            if find_registered_list(project, project_root, &canonical_source).is_some() {
+                return Some(ImportPlanEntry::AlreadyRegistered {
+                    source: source.to_path_buf(),
+                    relative_path: in_project_rel,
+                    kind,
+                });
+            }
+            let normalized = normalized_path(&in_project_rel);
+            if planned_destinations
+                .iter()
+                .any(|claimed| paths_equal(claimed, &normalized))
+            {
+                return Some(ImportPlanEntry::Invalid {
+                    source: source.to_path_buf(),
+                    reason: format!(
+                        "Multiple selected files resolve to project path {}.",
+                        in_project_rel.display()
+                    ),
+                });
+            }
+            planned_destinations.push(normalized);
+            return Some(ImportPlanEntry::ReadyToRegisterInPlace {
+                source: source.to_path_buf(),
+                relative_path: in_project_rel,
+                kind,
+            });
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Some(ImportPlanEntry::Invalid {
+                source: source.to_path_buf(),
+                reason: error.to_string(),
+            });
+        }
+    }
+
+    let normalized_name = match normalize_imported_file_name(source) {
+        Ok(name) => name,
+        Err(error) => {
+            return Some(ImportPlanEntry::Invalid {
+                source: source.to_path_buf(),
+                reason: error.to_string(),
+            });
+        }
+    };
+    let relative_path = Path::new(kind.default_folder()).join(&normalized_name);
+    if let Err(error) = ensure_no_symlink_parents(project_root, &relative_path) {
+        return Some(ImportPlanEntry::Invalid {
+            source: source.to_path_buf(),
+            reason: error.to_string(),
+        });
+    }
+    let normalized_dest = normalized_path(&relative_path);
+    if planned_destinations
+        .iter()
+        .any(|claimed| paths_equal(claimed, &normalized_dest))
+    {
+        return Some(ImportPlanEntry::Invalid {
+            source: source.to_path_buf(),
+            reason: format!("Multiple selected files share the name '{normalized_name}'."),
+        });
+    }
+
+    let destination = project_root.join(&relative_path);
+    let exists_on_disk = match fs::symlink_metadata(&destination) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Some(ImportPlanEntry::Invalid {
+                    source: source.to_path_buf(),
+                    reason: format!(
+                        "Project path {} exists and is not a regular file.",
+                        relative_path.display()
+                    ),
+                });
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Some(ImportPlanEntry::Invalid {
+                source: source.to_path_buf(),
+                reason: error.to_string(),
+            });
+        }
+    };
+    let registered_list = find_registered_list_for_relative(project, project_root, &relative_path);
+    if let Some(list) = registered_list
+        && list != kind.list_key()
+    {
+        return Some(ImportPlanEntry::Invalid {
+            source: source.to_path_buf(),
+            reason: format!(
+                "Project path {} is already registered in another section.",
+                relative_path.display()
+            ),
+        });
+    }
+
+    planned_destinations.push(normalized_dest);
+    let already_registered = registered_list.is_some();
+    if exists_on_disk || already_registered {
+        Some(ImportPlanEntry::Conflict {
+            source: source.to_path_buf(),
+            destination,
+            relative_path,
+            kind,
+            already_registered,
+        })
+    } else {
+        Some(ImportPlanEntry::ReadyToCopy {
+            source: source.to_path_buf(),
+            destination,
+            relative_path,
+            kind,
+        })
+    }
+}
+
+fn validate_import_source_file(source: &Path) -> io::Result<PathBuf> {
+    let metadata = fs::metadata(source).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Could not read '{}': {error}", display_import_name(source)),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file.", display_import_name(source)),
+        ));
+    }
+    canonicalize_path(source)
+}
+
+fn read_import_utf8(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("'{}' is not valid UTF-8 text.", display_import_name(path)),
+            )
+        } else {
+            io::Error::new(
+                error.kind(),
+                format!("Could not read '{}': {error}", display_import_name(path)),
+            )
+        }
+    })
+}
+
+fn resolve_import_kind(
+    source: &Path,
+    category_filter: Option<ImportFileCategory>,
+    board: Option<Board>,
+) -> io::Result<ImportFileKind> {
+    let Some(kind) = ImportFileKind::from_path(source) else {
+        let message = match category_filter {
+            Some(ImportFileCategory::Source) => format!(
+                "'{}' is not a supported source file (.luc, .sv, .v, .svh, .vh).",
+                display_import_name(source)
+            ),
+            Some(ImportFileCategory::Constraint) => format!(
+                "'{}' is not a supported constraint file (.acf, .xdc, .pcf, .sdc).",
+                display_import_name(source)
+            ),
+            None => format!(
+                "'{}' is not a supported source or constraint file (.luc, .sv, .v, .svh, .vh, .acf, .xdc, .pcf, .sdc).",
+                display_import_name(source)
+            ),
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    };
+    if let Some(expected) = category_filter
+        && kind.category() != expected
+    {
+        let message = match expected {
+            ImportFileCategory::Source => format!(
+                "'{}' is a constraint file, not a source file.",
+                display_import_name(source)
+            ),
+            ImportFileCategory::Constraint => format!(
+                "'{}' is a source file, not a constraint file.",
+                display_import_name(source)
+            ),
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+    if let Err(message) = kind.check_board_compatibility(board) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+    Ok(kind)
+}
+
+fn in_project_registration_relative(
+    project_root: &Path,
+    source: &Path,
+    canonical_source: &Path,
+) -> io::Result<Option<PathBuf>> {
+    // Reject symlinks that themselves reside inside the project directory.
+    if let Some(parent) = source.parent()
+        && let Ok(canonical_parent) = canonicalize_path(parent)
+        && path_starts_with(&canonical_parent, project_root)
+        && fs::symlink_metadata(source).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Symbolic link '{}' inside the project directory cannot be imported.",
+                display_import_name(source)
+            ),
+        ));
+    }
+
+    if !path_starts_with(canonical_source, project_root) {
+        return Ok(None);
+    }
+    let Ok(relative) = canonical_source.strip_prefix(project_root) else {
+        return Ok(None);
+    };
+    if relative.as_os_str().is_empty()
+        || is_generated_project_asset(relative)
+        || is_in_cores_dir(relative)
+    {
+        return Ok(None);
+    }
+    ensure_no_symlink_parents(project_root, relative)?;
+    let direct_target = project_root.join(relative);
+    if fs::symlink_metadata(&direct_target)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Symbolic link '{}' inside the project directory cannot be imported.",
+                display_import_name(source)
+            ),
+        ));
+    }
+    Ok(Some(relative.to_owned()))
+}
+
+fn is_in_cores_dir(relative: &Path) -> bool {
+    matches!(
+        relative.components().next(),
+        Some(Component::Normal(first)) if first.to_string_lossy().eq_ignore_ascii_case(CORES_DIR)
+    )
+}
+
+fn normalize_imported_file_name(source: &Path) -> io::Result<String> {
+    let raw_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid file name in {}.", source.display()),
+            )
+        })?;
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty()
+        || trimmed != raw_name
+        || trimmed.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || trimmed.ends_with(['.', ' '])
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("File name '{raw_name}' contains invalid characters."),
+        ));
+    }
+    let Some((stem, extension)) = trimmed.rsplit_once('.') else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("File '{raw_name}' is missing a file extension."),
+        ));
+    };
+    let base_stem = stem.split('.').next().unwrap_or(stem);
+    if stem.is_empty() || is_windows_reserved_stem(base_stem) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("File name '{raw_name}' is not valid."),
+        ));
+    }
+    Ok(format!("{stem}.{}", extension.to_ascii_lowercase()))
+}
+
+fn unique_import_relative_path(
+    project_root: &Path,
+    project: &Map<String, Value>,
+    kind: ImportFileKind,
+    normalized_name: &str,
+    claimed_destinations: &[String],
+) -> io::Result<PathBuf> {
+    let (stem, extension) = normalized_name
+        .rsplit_once('.')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing file extension."))?;
+    let folder = Path::new(kind.default_folder());
+    for suffix in 1..=9999 {
+        let candidate_name = format!("{stem}_{suffix}.{extension}");
+        let candidate_rel = folder.join(&candidate_name);
+        let candidate_norm = normalized_path(&candidate_rel);
+        let candidate_abs = project_root.join(&candidate_rel);
+        let claimed = claimed_destinations
+            .iter()
+            .any(|existing| paths_equal(existing, &candidate_norm));
+        if !claimed
+            && !path_exists(&candidate_abs)?
+            && find_registered_list_for_relative(project, project_root, &candidate_rel).is_none()
+        {
+            return Ok(candidate_rel);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("Could not find an available filename for '{normalized_name}'."),
+    ))
+}
+
+fn write_new_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn write_overwrite_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(destination)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn register_import_reference(
+    project: &mut Map<String, Value>,
+    kind: ImportFileKind,
+    path: &Path,
+) -> io::Result<()> {
+    let list_key = kind.list_key();
+    let files = project
+        .entry(list_key.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Project field {list_key} must be an array."),
+            )
+        })?;
+    files.push(serde_json::json!({
+        "file": {
+            "type": "DiskFile",
+            "path": path.to_string_lossy().replace('\\', "/")
+        }
+    }));
+    Ok(())
+}
+
+fn find_registered_list(
+    project: &Map<String, Value>,
+    project_root: &Path,
+    canonical_target: &Path,
+) -> Option<&'static str> {
+    let normalized_target = normalized_path(canonical_target);
+    let matches_ref = |reference: &Value| -> bool {
+        disk_reference_path(reference).is_some_and(|registered| {
+            let candidate = resolve_disk_candidate(project_root, registered);
+            canonicalize_path(&candidate).is_ok_and(|canonical| canonical == canonical_target)
+                || paths_equal(&normalized_path(&candidate), &normalized_target)
+        })
+    };
+    for key in ["sourceFiles", "constraintFiles", "testFiles"] {
+        if project
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|files| files.iter().any(matches_ref))
+        {
+            return Some(key);
+        }
+    }
+    if let Some(cores) = project.get("ipCores").and_then(Value::as_array) {
+        for core in cores {
+            if core.get("stub").is_some_and(matches_ref)
+                || core
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .is_some_and(|files| files.iter().any(matches_ref))
+            {
+                return Some("ipCores");
+            }
+        }
+    }
+    None
+}
+
+fn find_registered_list_for_relative(
+    project: &Map<String, Value>,
+    project_root: &Path,
+    relative_path: &Path,
+) -> Option<&'static str> {
+    let target = project_root.join(relative_path);
+    if let Ok(canonical) = canonicalize_path(&target)
+        && let Some(list) = find_registered_list(project, project_root, &canonical)
+    {
+        return Some(list);
+    }
+    let requested = normalized_path(relative_path);
+    let matches_ref = |reference: &Value| -> bool {
+        disk_reference_path(reference).is_some_and(|registered| {
+            paths_equal(
+                &normalized_path(Path::new(&registered.replace('\\', "/"))),
+                &requested,
+            )
+        })
+    };
+    for key in ["sourceFiles", "constraintFiles", "testFiles"] {
+        if project
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|files| files.iter().any(matches_ref))
+        {
+            return Some(key);
+        }
+    }
+    if let Some(cores) = project.get("ipCores").and_then(Value::as_array) {
+        for core in cores {
+            if core.get("stub").is_some_and(matches_ref)
+                || core
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .is_some_and(|files| files.iter().any(matches_ref))
+            {
+                return Some("ipCores");
+            }
+        }
+    }
+    None
+}
+
+fn display_import_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 pub fn save_project_as(

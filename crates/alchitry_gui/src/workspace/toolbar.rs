@@ -2,8 +2,8 @@ use std::sync::LazyLock;
 
 use super::{
     actions::{
-        FindInProject, LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile,
-        NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
+        FindInProject, ImportFiles, LaunchInteractiveSimulation, NewAcfFile, NewLucidFile,
+        NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenProject, OpenSettings,
         QuickOpen, ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy,
     },
@@ -277,6 +277,8 @@ impl WorkspaceShell {
                                             Box::new(NewSystemVerilogTestbench),
                                         )
                                         .separator()
+                                        .menu("Import Files", Box::new(ImportFiles))
+                                        .separator()
                                         .submenu("Navigate & Search", window, cx, |sub, _, _| {
                                             sub.menu("Quick Open…", Box::new(QuickOpen))
                                                 .menu(
@@ -289,6 +291,7 @@ impl WorkspaceShell {
                                                     Box::new(ReplaceInProject),
                                                 )
                                         })
+                                        .separator()
                                         .menu("Run Simulations", Box::new(RunSimulation))
                                         .menu(
                                             "Interactive Simulator",
