@@ -122,6 +122,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "view.open_register_interface"
             | "editor.format_document"
             | "editor.rename_symbol"
+            | "editor.find_references"
             | "workspace.quick_open"
             | "workspace.find_in_project"
             | "workspace.replace_in_project"
@@ -228,6 +229,7 @@ impl WorkspaceShell {
             "view.open_register_interface" => self.open_register_interface(window, cx),
             "editor.format_document" => self.format_active_editor(window, cx),
             "editor.rename_symbol" => self.rename_symbol_in_active_editor(window, cx),
+            "editor.find_references" => self.find_references_at_cursor(window, cx),
             "workspace.quick_open" => self.open_quick_open(window, cx),
             "workspace.find_in_project" => self.open_project_search(window, cx),
             "workspace.replace_in_project" => self.open_project_replace(window, cx),

@@ -1041,7 +1041,7 @@ const XCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
     ),
     (
         "editor.find_references",
-        PlatformDefaults::mac_and_other(&["cmd-shift-f"], &["ctrl-shift-f"]),
+        PlatformDefaults::mac_and_other(&["ctrl-shift-cmd-f"], &["ctrl-alt-g"]),
     ),
     ("editor.show_hover", PlatformDefaults::NONE),
     (
