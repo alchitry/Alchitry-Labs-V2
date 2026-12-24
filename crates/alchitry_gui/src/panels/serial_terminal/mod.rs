@@ -20,7 +20,7 @@ use alchitry_boards::Board;
 use alchitry_interface::UsbUtil;
 use gpui_kit::{
     base::{
-        Disableable, Selectable, TestSupportExt,
+        Disableable, TestSupportExt,
         input::{Escape, Replace, Search},
     },
     component::{
@@ -38,7 +38,7 @@ use gpui_kit::{
 
 use crate::{
     panels::editor::minimal_text_edit,
-    ui::{EditorSearchBar, fading_tab_close_button, tab_close_button},
+    ui::{EditorSearchBar, fading_tab_close_button, tab_close_button, toggle_button},
     workspace::WorkspaceShell,
 };
 
@@ -853,32 +853,6 @@ fn collect_detected_devices(
     devices
 }
 
-fn mode_button(id: &'static str, mode: DisplayMode, active: bool) -> Button {
-    Button::new(id)
-        .small()
-        .label(mode.label())
-        .selected(active)
-        .toggled(active)
-        .when(active, |button| button.primary())
-        .when(!active, |button| button.outline())
-}
-
-fn toggle_pill_button(
-    id: &'static str,
-    label: &'static str,
-    tooltip: &'static str,
-    active: bool,
-) -> Button {
-    Button::new(id)
-        .small()
-        .label(label)
-        .selected(active)
-        .toggled(active)
-        .tooltip(tooltip)
-        .when(active, |button| button.primary())
-        .when(!active, |button| button.outline())
-}
-
 impl Drop for SerialTerminalPanel {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.take() {
@@ -1015,11 +989,14 @@ impl Render for SerialTerminalPanel {
                             }),
                     )
                     .child(
-                        toggle_pill_button(
+                        toggle_button(
                             "serial-auto-reconnect-toggle",
                             "Reconnect on load",
-                            "Automatically pause serial connection during FPGA load and reconnect afterward",
                             auto_reconnect_on_load,
+                        )
+                        .small()
+                        .tooltip(
+                            "Automatically pause serial connection during FPGA load and reconnect afterward",
                         )
                         .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_reconnect(cx))),
                     )
@@ -1045,65 +1022,71 @@ impl Render for SerialTerminalPanel {
                     .border_b_1()
                     .border_color(border_color)
                     .child(
-                        mode_button(
+                        toggle_button(
                             "serial-mode-ascii",
-                            DisplayMode::Ascii,
+                            DisplayMode::Ascii.label(),
                             display_mode == DisplayMode::Ascii,
                         )
+                        .small()
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.set_display_mode(DisplayMode::Ascii, cx);
                         })),
                     )
                     .child(
-                        mode_button(
+                        toggle_button(
                             "serial-mode-hex",
-                            DisplayMode::Hex,
+                            DisplayMode::Hex.label(),
                             display_mode == DisplayMode::Hex,
                         )
+                        .small()
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.set_display_mode(DisplayMode::Hex, cx);
                         })),
                     )
                     .child(
-                        mode_button(
+                        toggle_button(
                             "serial-mode-hex-ascii",
-                            DisplayMode::HexAscii,
+                            DisplayMode::HexAscii.label(),
                             display_mode == DisplayMode::HexAscii,
                         )
+                        .small()
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.set_display_mode(DisplayMode::HexAscii, cx);
                         })),
                     )
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(border_color))
                     .child(
-                        toggle_pill_button(
+                        toggle_button(
                             "serial-timestamps-toggle",
                             "Timestamps",
-                            "Prefix each line/packet with [HH:MM:SS.mmm] in local time",
                             show_timestamps,
                         )
+                        .small()
+                        .tooltip("Prefix each line/packet with [HH:MM:SS.mmm] in local time")
                         .on_click(cx.listener(|panel, _, _, cx| panel.toggle_timestamps(cx))),
                     )
                     .child(
-                        toggle_pill_button(
+                        toggle_button(
                             "serial-local-echo-toggle",
                             "Local Echo",
-                            "Echo transmitted bytes into the terminal buffer",
                             local_echo,
                         )
+                        .small()
+                        .tooltip("Echo transmitted bytes into the terminal buffer")
                         .on_click(cx.listener(|panel, _, _, cx| panel.toggle_local_echo(cx))),
                     )
                     .child(
-                        toggle_pill_button(
+                        toggle_button(
                             "serial-autoscroll-toggle",
                             "Auto-Scroll",
-                            if auto_scroll {
-                                "Automatically scroll to bottom as new output arrives (click to disable)"
-                            } else {
-                                "Enable automatic scrolling and jump to bottom"
-                            },
                             auto_scroll,
                         )
+                        .small()
+                        .tooltip(if auto_scroll {
+                            "Automatically scroll to bottom as new output arrives (click to disable)"
+                        } else {
+                            "Enable automatic scrolling and jump to bottom"
+                        })
                         .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_scroll(cx))),
                     )
                     .child(div().flex_1())

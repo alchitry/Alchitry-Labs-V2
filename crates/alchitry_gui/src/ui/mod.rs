@@ -23,8 +23,8 @@ pub(crate) use animated_visibility::{VisibilityTransition, animated_visibility};
 #[allow(unused_imports)]
 pub(crate) use buttons::toggle_icon_button;
 pub(crate) use buttons::{
-    fading_tab_close_button, tab_close_button, titlebar_close_button, toolbar_action_button,
-    toolbar_icon_button,
+    fading_tab_close_button, tab_close_button, titlebar_close_button, toggle_button,
+    toolbar_action_button, toolbar_icon_button,
 };
 pub(crate) use card::{card, selectable_card};
 pub(crate) use dialog::{

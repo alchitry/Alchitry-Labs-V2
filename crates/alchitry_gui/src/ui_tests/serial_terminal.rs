@@ -523,3 +523,70 @@ fn serial_terminal_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut Tes
         .unwrap();
     cx.run_until_parked();
 }
+
+#[gpui_kit::test]
+fn serial_terminal_toggle_buttons_keep_constant_width(cx: &mut TestAppContext) {
+    let (window_handle, _shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("serial-terminal", cx);
+        window.render_frame(cx);
+
+        for id in [
+            "serial-auto-reconnect-toggle",
+            "serial-timestamps-toggle",
+            "serial-local-echo-toggle",
+            "serial-autoscroll-toggle",
+        ] {
+            let before = window.find(id).bounds();
+            window.click(id, cx);
+            window.render_frame(cx);
+            let after_toggle = window.find(id).bounds();
+            assert_eq!(
+                before.size.width, after_toggle.size.width,
+                "{id} width changed on toggle: before={:?}, after={:?}",
+                before.size, after_toggle.size
+            );
+            assert_eq!(
+                before.size.height, after_toggle.size.height,
+                "{id} height changed on toggle: before={:?}, after={:?}",
+                before.size, after_toggle.size
+            );
+
+            window.click(id, cx);
+            window.render_frame(cx);
+            let after_restore = window.find(id).bounds();
+            assert_eq!(
+                before.size.width, after_restore.size.width,
+                "{id} width changed on restore: before={:?}, after={:?}",
+                before.size, after_restore.size
+            );
+        }
+
+        let ascii_before = window.find("serial-mode-ascii").bounds();
+        let hex_before = window.find("serial-mode-hex").bounds();
+        let hex_ascii_before = window.find("serial-mode-hex-ascii").bounds();
+
+        window.click("serial-mode-hex", cx);
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find("serial-mode-ascii").bounds().size,
+            ascii_before.size,
+            "serial-mode-ascii size changed when deactivated"
+        );
+        assert_eq!(
+            window.find("serial-mode-hex").bounds().size,
+            hex_before.size,
+            "serial-mode-hex size changed when activated"
+        );
+        assert_eq!(
+            window.find("serial-mode-hex-ascii").bounds().origin.x,
+            hex_ascii_before.origin.x,
+            "serial-mode-hex-ascii shifted horizontally when switching display mode"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+}

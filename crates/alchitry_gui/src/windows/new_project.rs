@@ -18,7 +18,7 @@ use rfd::AsyncFileDialog;
 
 use crate::ui::{
     PathField, SmoothScrollExt, SmoothScrollHandle, ValidatedInput, dialog_footer, selectable_card,
-    smooth_vertical_scroll_region,
+    smooth_vertical_scroll_region, toggle_button,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -295,14 +295,11 @@ impl Render for NewProjectDialog {
             let mut row = div().flex().flex_wrap().gap_2();
             for (column_index, board) in row_boards.iter().copied().enumerate() {
                 let index = row_index * 4 + column_index;
-                let mut button =
-                    Button::new(format!("new-project-board-{index}")).label(board.name());
-                button = if board == self.selected_board {
-                    // Match the outline border so selecting a board never changes the row width.
-                    button.primary().border_1().border_color(cx.theme().primary)
-                } else {
-                    button.outline()
-                };
+                let button = toggle_button(
+                    format!("new-project-board-{index}"),
+                    board.name(),
+                    board == self.selected_board,
+                );
                 row =
                     row.child(button.on_click(cx.listener(move |this, _, window, cx| {
                         this.select_board(board, window, cx)

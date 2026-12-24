@@ -1043,12 +1043,16 @@ fn register_interface_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut 
         window.render_frame(cx);
         assert!(panel.read(cx).is_connected());
 
+        let reconnect_before = window.find("register-auto-reconnect-toggle").bounds();
         window.click("register-auto-reconnect-toggle", cx);
         window.render_frame(cx);
         assert!(!panel.read(cx).auto_reconnect_on_load());
+        let reconnect_after = window.find("register-auto-reconnect-toggle");
+        assert_eq!(reconnect_after.checked(), Some(false));
         assert_eq!(
-            window.find("register-auto-reconnect-toggle").checked(),
-            Some(false)
+            reconnect_before.size,
+            reconnect_after.bounds().size,
+            "register-auto-reconnect-toggle size changed when toggled"
         );
 
         shell.update(cx, |shell, cx| {

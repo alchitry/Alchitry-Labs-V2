@@ -36,7 +36,7 @@ use crate::{
         ActiveReorderDrag, BoundsObserver, DragSessionListener, MultiSliderOption,
         ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, VisibilityTransition,
         animated_visibility, fading_tab_close_button, multi_slider, tab_close_button,
-        toggle_icon_button, waveform_graph::DragPanInteraction,
+        toggle_button, toggle_icon_button, waveform_graph::DragPanInteraction,
     },
     workspace::WorkspaceShell,
 };
@@ -2165,17 +2165,16 @@ impl Render for RegisterInterfacePanel {
                     }),
             )
             .child(
-                Button::new("register-auto-reconnect-toggle")
-                    .flex_shrink_0()
-                    .label("Reconnect on load")
-                    .selected(auto_reconnect_on_load)
-                    .toggled(auto_reconnect_on_load)
-                    .tooltip(
-                        "Automatically pause register interface connection during FPGA load and reconnect afterward",
-                    )
-                    .when(auto_reconnect_on_load, |button| button.primary())
-                    .when(!auto_reconnect_on_load, |button| button.outline())
-                    .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_reconnect(cx))),
+                toggle_button(
+                    "register-auto-reconnect-toggle",
+                    "Reconnect on load",
+                    auto_reconnect_on_load,
+                )
+                .flex_shrink_0()
+                .tooltip(
+                    "Automatically pause register interface connection during FPGA load and reconnect afterward",
+                )
+                .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_reconnect(cx))),
             )
             .child(address_radix_slider)
             .child(labeled_field(

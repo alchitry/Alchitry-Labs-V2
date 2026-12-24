@@ -29,7 +29,7 @@ use crate::{
     language::highlight_code_block_with_palette,
     services::git::{self, GitFileEntry, GitRepoSnapshot, GitStatusKind},
     theme::SyntaxPalette,
-    ui::{SmoothScrollExt, SmoothScrollHandle},
+    ui::{SmoothScrollExt, SmoothScrollHandle, toggle_button},
     windows::SettingsSection,
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -1113,24 +1113,26 @@ impl Render for GitPanel {
         left_controls = left_controls
             .child(div().w(px(1.)).h(px(16.)).mx_0p5().bg(theme.border))
             .child(
-                Button::new("git-tab-changes")
-                    .small()
-                    .when(self.active_tab == GitPanelTab::Changes, |btn| btn.primary())
-                    .when(self.active_tab != GitPanelTab::Changes, |btn| btn.outline())
-                    .label(changes_tab_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_active_tab(GitPanelTab::Changes, cx);
-                    })),
+                toggle_button(
+                    "git-tab-changes",
+                    changes_tab_label,
+                    self.active_tab == GitPanelTab::Changes,
+                )
+                .small()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_active_tab(GitPanelTab::Changes, cx);
+                })),
             )
             .child(
-                Button::new("git-tab-history")
-                    .small()
-                    .when(self.active_tab == GitPanelTab::History, |btn| btn.primary())
-                    .when(self.active_tab != GitPanelTab::History, |btn| btn.outline())
-                    .label("History")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_active_tab(GitPanelTab::History, cx);
-                    })),
+                toggle_button(
+                    "git-tab-history",
+                    "History",
+                    self.active_tab == GitPanelTab::History,
+                )
+                .small()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_active_tab(GitPanelTab::History, cx);
+                })),
             );
 
         let summary_text = if snapshot.files.is_empty() {
@@ -1195,19 +1197,16 @@ impl Render for GitPanel {
                 let is_current = branch.is_current;
                 let panel = panel_handle.clone();
                 let shell = shell_handle.clone();
-                let mut btn =
-                    Button::new(("git-branch-option", index))
-                        .small()
-                        .label(if is_current {
-                            format!("✓ {name}")
-                        } else {
-                            name.clone()
-                        });
-                btn = if is_current {
-                    btn.primary()
-                } else {
-                    btn.outline()
-                };
+                let btn = toggle_button(
+                    ("git-branch-option", index),
+                    if is_current {
+                        format!("✓ {name}")
+                    } else {
+                        name.clone()
+                    },
+                    is_current,
+                )
+                .small();
                 list = list.child(btn.disabled(is_current).on_click(move |_, window, cx| {
                     run_switch_branch(panel.clone(), shell.clone(), name.clone(), window, cx);
                 }));
@@ -1433,53 +1432,57 @@ impl Render for GitPanel {
                                 .gap_1()
                                 .when(has_both, |this| {
                                     this.child(
-                                        Button::new("git-diff-unstaged")
-                                            .xsmall()
-                                            .when(!self.viewing_staged_diff, |btn| btn.primary())
-                                            .when(self.viewing_staged_diff, |btn| btn.outline())
-                                            .label("Unstaged")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        toggle_button(
+                                            "git-diff-unstaged",
+                                            "Unstaged",
+                                            !self.viewing_staged_diff,
+                                        )
+                                        .xsmall()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 this.set_viewing_staged(false, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
-                                        Button::new("git-diff-staged")
-                                            .xsmall()
-                                            .when(self.viewing_staged_diff, |btn| btn.primary())
-                                            .when(!self.viewing_staged_diff, |btn| btn.outline())
-                                            .label("Staged")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                        toggle_button(
+                                            "git-diff-staged",
+                                            "Staged",
+                                            self.viewing_staged_diff,
+                                        )
+                                        .xsmall()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
                                                 this.set_viewing_staged(true, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 })
                                 .child(
-                                    Button::new("git-diff-mode-unified")
-                                        .xsmall()
-                                        .when(self.diff_mode == DiffMode::Unified, |btn| {
-                                            btn.primary()
-                                        })
-                                        .when(self.diff_mode != DiffMode::Unified, |btn| {
-                                            btn.outline()
-                                        })
-                                        .label("Unified")
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    toggle_button(
+                                        "git-diff-mode-unified",
+                                        "Unified",
+                                        self.diff_mode == DiffMode::Unified,
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.set_diff_mode(DiffMode::Unified, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    Button::new("git-diff-mode-split")
-                                        .xsmall()
-                                        .when(self.diff_mode == DiffMode::Split, |btn| {
-                                            btn.primary()
-                                        })
-                                        .when(self.diff_mode != DiffMode::Split, |btn| {
-                                            btn.outline()
-                                        })
-                                        .label("Split")
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    toggle_button(
+                                        "git-diff-mode-split",
+                                        "Split",
+                                        self.diff_mode == DiffMode::Split,
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.set_diff_mode(DiffMode::Split, cx);
-                                        })),
+                                        },
+                                    )),
                                 ),
                         );
 
@@ -1621,18 +1624,19 @@ impl Render for GitPanel {
                     })
                     .cloned();
 
-                let right_pane = if let Some(commit) = selected_commit {
-                    let reset_disabled = commit.is_head && snapshot.files.is_empty();
-                    let commit_for_revert = commit.clone();
-                    let commit_for_reset = commit.clone();
-                    let revert_shell = shell_handle.clone();
-                    let reset_shell = shell_handle.clone();
-                    let commit_meta = format!(
-                        "{} · {} ({})",
-                        commit.author, commit.date_short, commit.relative_time
-                    );
+                let right_pane =
+                    if let Some(commit) = selected_commit {
+                        let reset_disabled = commit.is_head && snapshot.files.is_empty();
+                        let commit_for_revert = commit.clone();
+                        let commit_for_reset = commit.clone();
+                        let revert_shell = shell_handle.clone();
+                        let reset_shell = shell_handle.clone();
+                        let commit_meta = format!(
+                            "{} · {} ({})",
+                            commit.author, commit.date_short, commit.relative_time
+                        );
 
-                    let commit_header = div()
+                        let commit_header = div()
                         .flex_none()
                         .flex()
                         .items_center()
@@ -1737,86 +1741,80 @@ impl Render for GitPanel {
                                         }),
                                 )
                                 .child(
-                                    Button::new("git-diff-mode-unified")
-                                        .xsmall()
-                                        .when(self.diff_mode == DiffMode::Unified, |btn| {
-                                            btn.primary()
-                                        })
-                                        .when(self.diff_mode != DiffMode::Unified, |btn| {
-                                            btn.outline()
-                                        })
-                                        .label("Unified")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_diff_mode(DiffMode::Unified, cx);
-                                        })),
+                                    toggle_button(
+                                        "git-diff-mode-unified",
+                                        "Unified",
+                                        self.diff_mode == DiffMode::Unified,
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_diff_mode(DiffMode::Unified, cx);
+                                    })),
                                 )
                                 .child(
-                                    Button::new("git-diff-mode-split")
-                                        .xsmall()
-                                        .when(self.diff_mode == DiffMode::Split, |btn| {
-                                            btn.primary()
-                                        })
-                                        .when(self.diff_mode != DiffMode::Split, |btn| {
-                                            btn.outline()
-                                        })
-                                        .label("Split")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_diff_mode(DiffMode::Split, cx);
-                                        })),
+                                    toggle_button(
+                                        "git-diff-mode-split",
+                                        "Split",
+                                        self.diff_mode == DiffMode::Split,
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_diff_mode(DiffMode::Split, cx);
+                                    })),
                                 ),
                         );
 
-                    let diff_body = if let Some(empty_msg) = &self.commit_diff_empty_message {
+                        let diff_body = if let Some(empty_msg) = &self.commit_diff_empty_message {
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(empty_msg.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("git-commit-diff-viewer")
+                                .test_support()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(
+                                    Diff::new(&self.commit_diff_state)
+                                        .size_full()
+                                        .header_visible(true)
+                                        .line_number(true)
+                                        .syntax_highlight(true)
+                                        .change_indicator(DiffChangeIndicator::Signs)
+                                        .hover_highlight(DiffHoverHighlight::Line),
+                                )
+                                .into_any_element()
+                        };
+
                         div()
                             .flex_1()
-                            .min_h_0()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(commit_header)
+                            .child(diff_body)
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(empty_msg.clone())
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("git-commit-diff-viewer")
-                            .test_support()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_hidden()
-                            .child(
-                                Diff::new(&self.commit_diff_state)
-                                    .size_full()
-                                    .header_visible(true)
-                                    .line_number(true)
-                                    .syntax_highlight(true)
-                                    .change_indicator(DiffChangeIndicator::Signs)
-                                    .hover_highlight(DiffHoverHighlight::Line),
-                            )
-                            .into_any_element()
+                            .child("No commits yet — make a commit in Changes to see history here.")
                     };
-
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(commit_header)
-                        .child(diff_body)
-                } else {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("No commits yet — make a commit in Changes to see history here.")
-                };
 
                 (left_pane, right_pane)
             }

@@ -5,7 +5,7 @@ use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt, input::RopeExt as _},
     component::{
         ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
+        button::Button,
         checkbox::Checkbox,
         input::{Editor, NumberInput},
         radio::Radio,
@@ -25,7 +25,7 @@ use crate::{
         APP_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_SCALE, MAX_EDITOR_FONT_SIZE,
         MAX_UI_SCALE, MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE,
     },
-    ui::{EditorChrome, SmoothScrollEditor, form_error, section_description},
+    ui::{EditorChrome, SmoothScrollEditor, form_error, section_description, toggle_button},
 };
 
 use super::{SettingsSection, SettingsWindow};
@@ -537,12 +537,12 @@ impl SettingsWindow {
                                     presets.into_iter().map(|size| {
                                         let active =
                                             (self.editor_font_size - size as f32).abs() < 0.05;
-                                        let button = Button::new((
-                                            "settings-editor-font-size-preset",
-                                            size as usize,
-                                        ))
+                                        toggle_button(
+                                            ("settings-editor-font-size-preset", size as usize),
+                                            format!("{size} px"),
+                                            active,
+                                        )
                                         .small()
-                                        .label(format!("{size} px"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_editor_font_size(
                                                 size as f32,
@@ -551,12 +551,7 @@ impl SettingsWindow {
                                                 window,
                                                 cx,
                                             );
-                                        }));
-                                        if active {
-                                            button.primary()
-                                        } else {
-                                            button.outline()
-                                        }
+                                        }))
                                     }),
                                 ),
                             ),
@@ -726,12 +721,12 @@ impl SettingsWindow {
                                 div().flex().items_center().gap_1().children(
                                     presets.into_iter().map(|percent| {
                                         let active = scale_percent == percent;
-                                        let button = Button::new((
-                                            "settings-ui-scale-preset",
-                                            percent as usize,
-                                        ))
+                                        toggle_button(
+                                            ("settings-ui-scale-preset", percent as usize),
+                                            format!("{percent}%"),
+                                            active,
+                                        )
                                         .small()
-                                        .label(format!("{percent}%"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_ui_scale_percent(
                                                 percent as f32,
@@ -740,12 +735,7 @@ impl SettingsWindow {
                                                 window,
                                                 cx,
                                             );
-                                        }));
-                                        if active {
-                                            button.primary()
-                                        } else {
-                                            button.outline()
-                                        }
+                                        }))
                                     }),
                                 ),
                             ),

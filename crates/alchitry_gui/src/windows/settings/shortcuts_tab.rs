@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::{
     services::settings::KeymapPreset,
-    ui::section_description,
+    ui::{section_description, toggle_button},
     workspace::shortcuts::{
         SHORTCUTS, ShortcutCategory, ShortcutSpec, effective_bindings, effective_keystrokes,
         find_conflicts, is_modified,
@@ -66,18 +66,15 @@ impl SettingsWindow {
             .child(div().flex().flex_wrap().items_center().gap_1p5().children(
                 KeymapPreset::ALL.iter().copied().map(|preset| {
                     let active = self.keymap == preset;
-                    let button =
-                        Button::new(format!("settings-shortcuts-preset-{}", preset.id()))
-                            .small()
-                            .label(preset.label())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_keymap_preset(preset, cx);
-                            }));
-                    if active {
-                        button.primary()
-                    } else {
-                        button.outline()
-                    }
+                    toggle_button(
+                        format!("settings-shortcuts-preset-{}", preset.id()),
+                        preset.label(),
+                        active,
+                    )
+                    .small()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_keymap_preset(preset, cx);
+                    }))
                 }),
             ))
             .child(
