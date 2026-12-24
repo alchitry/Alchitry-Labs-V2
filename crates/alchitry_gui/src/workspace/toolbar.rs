@@ -5,7 +5,7 @@ use super::{
         FindInProject, LaunchInteractiveSimulation, NewAcfFile, NewLucidFile, NewPcfFile,
         NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenProject, OpenSettings,
-        QuickOpen, RunSimulation, SaveFiles, SaveProjectCopy,
+        QuickOpen, ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -228,6 +228,10 @@ impl WorkspaceShell {
                                                     Box::new(OpenCommandPalette),
                                                 )
                                                 .menu("Find in Project…", Box::new(FindInProject))
+                                                .menu(
+                                                    "Replace in Project…",
+                                                    Box::new(ReplaceInProject),
+                                                )
                                         })
                                         .menu("Run Simulations", Box::new(RunSimulation))
                                         .menu(

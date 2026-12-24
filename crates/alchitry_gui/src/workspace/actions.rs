@@ -40,7 +40,8 @@ actions!(
         ToggleBuildLogLineWrap,
         QuickOpen,
         OpenCommandPalette,
-        FindInProject
+        FindInProject,
+        ReplaceInProject
     ]
 );
 
@@ -95,6 +96,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "editor.format_document"
             | "workspace.quick_open"
             | "workspace.find_in_project"
+            | "workspace.replace_in_project"
     )
 }
 
@@ -136,6 +138,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_find_in_project))
+            .on_action(cx.listener(Self::on_replace_in_project))
     }
 
     pub(crate) fn execute_command_by_id(
@@ -186,6 +189,7 @@ impl WorkspaceShell {
             "editor.format_document" => self.format_active_editor(window, cx),
             "workspace.quick_open" => self.open_quick_open(window, cx),
             "workspace.find_in_project" => self.open_project_search(window, cx),
+            "workspace.replace_in_project" => self.open_project_replace(window, cx),
             _ => return false,
         }
         true
@@ -211,6 +215,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.open_project_search(window, cx);
+    }
+
+    fn on_replace_in_project(
+        &mut self,
+        _: &ReplaceInProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_project_replace(window, cx);
     }
 
     fn on_toggle_editor_line_wrap(
@@ -440,6 +453,7 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("Quick Open…", QuickOpen),
         MenuItem::action("Command Palette…", OpenCommandPalette),
         MenuItem::action("Find in Project…", FindInProject),
+        MenuItem::action("Replace in Project…", ReplaceInProject),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),

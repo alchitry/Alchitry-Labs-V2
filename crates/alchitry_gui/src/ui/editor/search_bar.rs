@@ -608,7 +608,8 @@ impl Render for EditorSearchBar {
             .on_action(cx.listener(Self::on_action_tab_prev))
             .font_family(cx.theme().font_family.clone())
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_start()
             .w_full()
             .py_2()
             .px_3()
@@ -616,149 +617,163 @@ impl Render for EditorSearchBar {
             .bg(cx.theme().popover)
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .gap_1p5()
-                    .child(div().flex_1().min_w(px(140.)).child(search_field))
-                    .child(
-                        toggle_icon_button(
-                            "search-case-sensitive",
-                            IconName::CaseSensitive,
-                            "Match Case",
-                            self.case_sensitive,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_case_sensitive(cx))),
-                    )
-                    .child(
-                        toggle_icon_button(
-                            "search-whole-word",
-                            IconName::WholeWord,
-                            "Match Whole Word",
-                            self.whole_word,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_whole_word(cx))),
-                    )
-                    .child(
-                        toggle_icon_button(
-                            "search-regex",
-                            Icon::default().path("alchitry/icons/regex.svg"),
-                            "Use Regular Expression",
-                            self.regex,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_regex(cx))),
-                    )
-                    .when(allow_replace, |this| {
-                        this.child(
-                            toggle_icon_button(
-                                "search-replace-mode",
-                                IconName::Replace,
-                                "Toggle Replace",
-                                self.replace_mode,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_replace_mode(window, cx);
-                                },
-                            )),
-                        )
-                    })
-                    .child(
-                        Button::new("search-prev")
-                            .ghost()
-                            .size_7()
-                            .p_0()
-                            .icon(IconName::ChevronLeft)
-                            .tooltip("Previous Match")
-                            .disabled(!has_matches)
-                            .on_click(cx.listener(|this, _, _, cx| this.prev_match(cx))),
-                    )
-                    .child(
-                        Button::new("search-next")
-                            .ghost()
-                            .size_7()
-                            .p_0()
-                            .icon(IconName::ChevronRight)
-                            .tooltip("Next Match")
-                            .disabled(!has_matches)
-                            .on_click(cx.listener(|this, _, _, cx| this.next_match(cx))),
-                    )
-                    .child(
-                        div()
-                            .id("search-match-count")
-                            .test_support()
-                            .min_w(px(72.))
-                            .px_1()
-                            .text_sm()
-                            .when_some(regex_error, |this, err| {
-                                this.tooltip(move |window, cx| {
-                                    Tooltip::new(err.clone()).build(window, cx)
-                                })
-                            })
-                            .child(Label::new(label).text_color(if has_error {
-                                cx.theme().danger
-                            } else if !has_matches {
-                                cx.theme().muted_foreground
-                            } else {
-                                cx.theme().foreground
-                            })),
-                    )
-                    .child(
-                        Button::new("search-close")
-                            .ghost()
-                            .size_7()
-                            .p_0()
-                            .icon(IconName::Close)
-                            .tooltip("Close")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close(true, window, cx);
-                            })),
-                    ),
-            )
-            .when(self.replace_mode && allow_replace, |this| {
+            .when(allow_replace, |this| {
                 this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .gap_1p5()
-                        .child(
-                            div().flex_1().min_w(px(140.)).child(
-                                Input::new(&self.replace_input)
-                                    .id("search-replace-input")
-                                    .focus_bordered(false)
-                                    .w_full()
-                                    .shadow_none(),
-                            ),
-                        )
-                        .child(
-                            Button::new("search-replace-one")
-                                .outline()
-                                .small()
-                                .label("Replace")
-                                .disabled(!has_matches)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.replace_current(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("search-replace-all")
-                                .outline()
-                                .small()
-                                .label("Replace All")
-                                .disabled(!has_matches)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.replace_all(window, cx);
-                                })),
-                        ),
+                    toggle_icon_button(
+                        "search-replace-mode",
+                        IconName::Replace,
+                        "Toggle Replace",
+                        self.replace_mode,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_replace_mode(window, cx);
+                    })),
                 )
             })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .gap_1p5()
+                            .child(div().flex_1().min_w(px(140.)).child(search_field))
+                            .child(
+                                toggle_icon_button(
+                                    "search-case-sensitive",
+                                    IconName::CaseSensitive,
+                                    "Match Case",
+                                    self.case_sensitive,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_case_sensitive(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                toggle_icon_button(
+                                    "search-whole-word",
+                                    IconName::WholeWord,
+                                    "Match Whole Word",
+                                    self.whole_word,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_whole_word(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                toggle_icon_button(
+                                    "search-regex",
+                                    Icon::default().path("alchitry/icons/regex.svg"),
+                                    "Use Regular Expression",
+                                    self.regex,
+                                    cx,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_regex(cx))),
+                            )
+                            .child(
+                                Button::new("search-prev")
+                                    .ghost()
+                                    .size_7()
+                                    .p_0()
+                                    .icon(IconName::ChevronLeft)
+                                    .tooltip("Previous Match")
+                                    .disabled(!has_matches)
+                                    .on_click(cx.listener(|this, _, _, cx| this.prev_match(cx))),
+                            )
+                            .child(
+                                Button::new("search-next")
+                                    .ghost()
+                                    .size_7()
+                                    .p_0()
+                                    .icon(IconName::ChevronRight)
+                                    .tooltip("Next Match")
+                                    .disabled(!has_matches)
+                                    .on_click(cx.listener(|this, _, _, cx| this.next_match(cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("search-match-count")
+                                    .test_support()
+                                    .min_w(px(72.))
+                                    .px_1()
+                                    .text_sm()
+                                    .when_some(regex_error, |this, err| {
+                                        this.tooltip(move |window, cx| {
+                                            Tooltip::new(err.clone()).build(window, cx)
+                                        })
+                                    })
+                                    .child(Label::new(label).text_color(if has_error {
+                                        cx.theme().danger
+                                    } else if !has_matches {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().foreground
+                                    })),
+                            )
+                            .child(
+                                Button::new("search-close")
+                                    .ghost()
+                                    .size_7()
+                                    .p_0()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close(true, window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(self.replace_mode && allow_replace, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .gap_1p5()
+                                .child(
+                                    div().flex_1().min_w(px(140.)).child(
+                                        Input::new(&self.replace_input)
+                                            .id("search-replace-input")
+                                            .focus_bordered(false)
+                                            .w_full()
+                                            .shadow_none(),
+                                    ),
+                                )
+                                .child(
+                                    Button::new("search-replace-one")
+                                        .outline()
+                                        .small()
+                                        .label("Replace")
+                                        .disabled(!has_matches)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.replace_current(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("search-replace-all")
+                                        .outline()
+                                        .small()
+                                        .label("Replace All")
+                                        .disabled(!has_matches)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.replace_all(window, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 }

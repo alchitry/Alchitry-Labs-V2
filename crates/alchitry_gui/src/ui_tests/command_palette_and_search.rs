@@ -471,3 +471,106 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn replace_in_project_shortcut_opens_replace_row_and_focuses_replace_with_selection(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    let (top_editor, search_panel) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                let top_file = shell
+                    .shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|doc| {
+                        !doc.read_only
+                            && doc
+                                .path
+                                .file_name()
+                                .is_some_and(|name| name == "alchitry_top.luc")
+                    })
+                    .expect("alchitry_top.luc should be loaded")
+                    .id;
+                let top_panel = shell
+                    .open_file(top_file, window, cx)
+                    .expect("alchitry_top.luc should open");
+                let top_editor = top_panel.read(cx).editor.clone();
+                let search_panel = shell.search_panel.clone();
+                (top_editor, search_panel)
+            })
+        })
+        .unwrap();
+
+    // Pressing JetBrains Cmd/Ctrl+Shift+R with an empty query expands replace and focuses query input.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.focus(&top_editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.press(&mod_key("shift-r"), cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find("project-search-panel").is_some());
+        assert!(search_panel.read(cx).is_replace_expanded());
+        assert!(window.try_find("project-search-replace-input").is_some());
+
+        window.input("clk", cx);
+        window.render_frame(cx);
+        assert_eq!(search_panel.read(cx).query_input.read(cx).value(), "clk");
+        assert_eq!(search_panel.read(cx).replace_input.read(cx).value(), "");
+
+        // Pressing Cmd/Ctrl+Shift+R with selected text in the editor populates query and focuses replace input.
+        let text = top_editor.read(cx).value().to_string();
+        let target = "alchitry_top";
+        let start = text
+            .find(target)
+            .expect("alchitry_top should exist in template");
+        top_editor.update(cx, |state, cx| {
+            state.set_selected_range(start..start + target.len(), cx);
+        });
+        window.focus(&top_editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+
+        window.press(&mod_key("shift-r"), cx);
+        window.render_frame(cx);
+        assert!(search_panel.read(cx).is_replace_expanded());
+        assert_eq!(search_panel.read(cx).query_input.read(cx).value(), target);
+
+        window.input("custom_top", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            search_panel.read(cx).query_input.read(cx).value(),
+            target,
+            "typing after Replace in Project with selection should go to replace input"
+        );
+        assert_eq!(
+            search_panel.read(cx).replace_input.read(cx).value(),
+            "custom_top"
+        );
+
+        // Find in Project collapses replace mode back to find-only.
+        window.press(&mod_key("shift-f"), cx);
+        window.render_frame(cx);
+        assert!(!search_panel.read(cx).is_replace_expanded());
+        assert!(window.try_find("project-search-replace-input").is_none());
+
+        // Switching to VS Code preset rebinds Replace in Project to Cmd/Ctrl+Shift+H.
+        crate::workspace::shortcuts::apply_keybindings(
+            crate::services::settings::KeymapPreset::VsCode,
+            &std::collections::BTreeMap::new(),
+            cx,
+        );
+        window.focus(&top_editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.press(&mod_key("shift-h"), cx);
+        window.render_frame(cx);
+        assert!(search_panel.read(cx).is_replace_expanded());
+        assert!(window.try_find("project-search-replace-input").is_some());
+    })
+    .unwrap();
+}

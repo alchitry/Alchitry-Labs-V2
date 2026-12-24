@@ -641,6 +641,19 @@ impl WorkspaceShell {
     }
 
     pub(crate) fn open_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_search_mode(false, window, cx);
+    }
+
+    pub(crate) fn open_project_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_search_mode(true, window, cx);
+    }
+
+    fn open_project_search_mode(
+        &mut self,
+        replace_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.command_palette.update(cx, |palette, cx| {
             palette.close(false, window, cx);
         });
@@ -658,7 +671,7 @@ impl WorkspaceShell {
             area.select_panel(search_id, window, cx);
         });
         self.search_panel.update(cx, |panel, cx| {
-            panel.activate_search(selected, window, cx);
+            panel.activate_search(selected, replace_mode, window, cx);
         });
         cx.notify();
     }

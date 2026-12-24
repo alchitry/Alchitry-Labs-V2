@@ -1206,6 +1206,7 @@ mod tests {
         assert!(ids.contains(&"build.build_project"));
         assert!(ids.contains(&"editor.format_document"));
         assert!(ids.contains(&"workspace.find_in_project"));
+        assert!(ids.contains(&"workspace.replace_in_project"));
         assert!(ids.contains(&"workspace.quick_open"));
         assert!(!ids.contains(&"workspace.command_palette"));
 

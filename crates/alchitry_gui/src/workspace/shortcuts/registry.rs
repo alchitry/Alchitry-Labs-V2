@@ -11,7 +11,7 @@ use crate::{
         NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, NextTab, OpenCommandPalette, OpenComponentLibrary,
         OpenProject, OpenRegisterInterface, OpenSerialTerminal, OpenSettings, PreviousTab,
-        QuickOpen, RunSimulation, SaveFiles, SaveProjectCopy, SplitEditorRight,
+        QuickOpen, ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy, SplitEditorRight,
         ToggleBuildLogLineWrap, ToggleEditorLineWrap, WORKSPACE_CONTEXT,
     },
 };
@@ -475,6 +475,15 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         baseline: false,
     },
     shortcut_spec! {
+        id: "workspace.replace_in_project",
+        label: "Replace in Project",
+        category: ShortcutCategory::CodeAndSearch,
+        action: ReplaceInProject,
+        contexts: &[WORKSPACE_CONTEXT],
+        defaults: PlatformDefaults::mac_and_other(&["cmd-shift-r"], &["ctrl-shift-r"]),
+        baseline: false,
+    },
+    shortcut_spec! {
         id: "editor.format_document",
         label: "Format Document",
         category: ShortcutCategory::CodeAndSearch,
@@ -826,6 +835,10 @@ const VSCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         PlatformDefaults::same(&["alt-z"]),
     ),
     (
+        "workspace.replace_in_project",
+        PlatformDefaults::mac_and_other(&["cmd-shift-h"], &["ctrl-shift-h"]),
+    ),
+    (
         "editor.format_document",
         PlatformDefaults {
             mac: &["shift-alt-f"],
@@ -895,6 +908,10 @@ const ECLIPSE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         PlatformDefaults::mac_and_other(&["cmd-shift-h"], &["ctrl-shift-h"]),
     ),
     (
+        "workspace.replace_in_project",
+        PlatformDefaults::mac_and_other(&["cmd-alt-shift-f"], &["ctrl-alt-h"]),
+    ),
+    (
         "editor.format_document",
         PlatformDefaults::mac_and_other(&["cmd-shift-f"], &["ctrl-shift-f"]),
     ),
@@ -946,6 +963,10 @@ const XCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
     (
         "workspace.quick_open",
         PlatformDefaults::mac_and_other(&["cmd-shift-o"], &["ctrl-shift-o"]),
+    ),
+    (
+        "workspace.replace_in_project",
+        PlatformDefaults::mac_and_other(&["cmd-alt-shift-f"], &["ctrl-alt-shift-f"]),
     ),
     (
         "editor.format_document",

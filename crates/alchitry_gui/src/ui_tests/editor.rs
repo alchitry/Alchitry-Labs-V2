@@ -601,6 +601,20 @@ fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut 
             "Replace shortcut should open search bar in replace mode"
         );
         assert!(window.try_find("search-replace-input").is_some());
+        let toggle_replace_bounds = window.find("search-replace-mode").bounds();
+        let search_input_bounds = window.find("search-query-input").bounds();
+        let replace_input_bounds = window.find("search-replace-input").bounds();
+        assert!(
+            toggle_replace_bounds.right() <= search_input_bounds.left(),
+            "toggle replace button ({toggle_replace_bounds:?}) should sit to the left of search input ({search_input_bounds:?})"
+        );
+        assert!(
+            (f32::from(replace_input_bounds.left()) - f32::from(search_input_bounds.left())).abs()
+                <= 1.0,
+            "replace input left ({:?}) should align with search input left ({:?})",
+            replace_input_bounds.left(),
+            search_input_bounds.left()
+        );
 
         // Pressing Replace again while focused inside the search bar must keep replace mode open.
         window.press(&mod_key("r"), cx);
