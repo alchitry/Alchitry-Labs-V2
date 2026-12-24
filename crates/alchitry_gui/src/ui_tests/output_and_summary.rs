@@ -254,6 +254,15 @@ fn output_panel_search_finds_navigates_and_disables_replace_mode(cx: &mut TestAp
 
         window.press("escape", cx);
         assert!(!search_bar.read(cx).is_open());
+
+        // Escape while focus is in the output editor also closes its open search bar.
+        window.press(&mod_key("f"), cx);
+        assert!(search_bar.read(cx).is_open());
+        window.focus(&output_editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!search_bar.read(cx).is_open());
     })
     .unwrap();
 }

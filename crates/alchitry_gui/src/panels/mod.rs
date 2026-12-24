@@ -3,10 +3,12 @@ pub(crate) mod editor;
 pub(crate) mod git;
 pub(crate) mod output;
 pub(crate) mod project;
+pub(crate) mod project_search;
 pub(crate) mod project_summary;
 pub(crate) mod register_interface;
 pub(crate) mod serial_terminal;
 pub(crate) mod simulation;
+pub(crate) mod sv_preview;
 pub(crate) mod welcome;
 
 pub(crate) use board_simulation::BoardSimulationPanel;
@@ -18,8 +20,10 @@ pub(crate) use output::OutputPanel;
 pub(crate) use project::ProjectPanel;
 #[cfg(test)]
 pub(crate) use project::SyncIpCores;
+pub(crate) use project_search::ProjectSearchPanel;
 pub(crate) use project_summary::ProjectSummaryPanel;
 pub(crate) use register_interface::RegisterInterfacePanel;
 pub(crate) use serial_terminal::SerialTerminalPanel;
 pub(crate) use simulation::SimulationPanel;
+pub(crate) use sv_preview::SvPreviewPanel;
 pub(crate) use welcome::EmptyEditorPanel;

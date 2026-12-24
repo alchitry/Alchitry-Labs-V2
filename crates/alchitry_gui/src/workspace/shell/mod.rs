@@ -24,8 +24,8 @@ use gpui_kit::{
 use crate::{
     panels::{
         BoardSimulationPanel, EditorTabPanel, EmptyEditorPanel, GitPanel, OutputPanel,
-        ProjectPanel, ProjectSummaryPanel, RegisterInterfacePanel, SerialTerminalPanel,
-        SimulationPanel, simulation::SimulationModel,
+        ProjectPanel, ProjectSearchPanel, ProjectSummaryPanel, RegisterInterfacePanel,
+        SerialTerminalPanel, SimulationPanel, SvPreviewPanel, simulation::SimulationModel,
     },
     services::{
         document::DocumentStore,
@@ -38,7 +38,10 @@ use crate::{
         AlchitryDockRenderer, FrameRateMonitor, FrameRateSample, SmoothScrollHandle,
         TabContextMenuHandler, TabHoverHandler, modal_backdrop, sash_handle_appearance,
     },
-    workspace::{SharedWorkspace, load_status::LoadUiState, shortcuts::apply_keybindings},
+    workspace::{
+        SharedWorkspace, command_palette::CommandPalette, load_status::LoadUiState,
+        shortcuts::apply_keybindings,
+    },
 };
 
 pub(crate) struct EditorTabEntry {
@@ -97,9 +100,12 @@ pub(crate) struct WorkspaceShell {
     pub(crate) register_interfaces: Vec<Entity<RegisterInterfacePanel>>,
     pub(crate) simulation_panels: Vec<Entity<SimulationPanel>>,
     pub(crate) board_simulations: Vec<Entity<BoardSimulationPanel>>,
+    pub(crate) sv_preview_panels: Vec<Entity<SvPreviewPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
     pub(crate) git_panel: Entity<GitPanel>,
+    pub(crate) search_panel: Entity<ProjectSearchPanel>,
+    pub(crate) command_palette: Entity<CommandPalette>,
     pub(crate) shared: SharedWorkspace,
     pub(crate) templates: Vec<Template>,
     pub(crate) rename_target_file: Option<FileId>,
@@ -136,7 +142,7 @@ pub(crate) struct WorkspaceShell {
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) project_open_id: u64,
     pub(crate) git_refresh_id: u64,
-    pub(super) autosave_task: Option<Task<()>>,
+    pub(crate) autosave_task: Option<Task<()>>,
     pub(super) project_file_fingerprint: Option<DiskFingerprint>,
     pub(super) project_file_deleted_warned: bool,
     pub(super) dismissed_external_hashes: std::collections::HashMap<FileId, u64>,
@@ -236,6 +242,10 @@ impl WorkspaceShell {
             .new(|cx| EmptyEditorPanel::new(cx.focus_handle(), shared.clone(), shell_weak.clone()));
         let output_panel = cx.new(|cx| OutputPanel::new(shared.clone(), window, cx));
         let git_panel = cx.new(|cx| GitPanel::new(shared.clone(), shell_weak.clone(), window, cx));
+        let search_panel =
+            cx.new(|cx| ProjectSearchPanel::new(shared.clone(), shell_weak.clone(), window, cx));
+        let command_palette =
+            cx.new(|cx| CommandPalette::new(shared.clone(), shell_weak.clone(), window, cx));
         let summary_panel = cx.new(|cx| ProjectSummaryPanel {
             focus_handle: cx.focus_handle(),
             shared: shared.clone(),
@@ -261,6 +271,10 @@ impl WorkspaceShell {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else if let Some(tab) = PanelHandle::of(panel)
                 .and_then(|handle| handle.view().downcast::<BoardSimulationPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<SvPreviewPanel>().ok())
             {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else {
@@ -307,7 +321,8 @@ impl WorkspaceShell {
         let output_tabs = DockLayout::tabs()
             .panel_view(panel_handle(summary_panel.clone()), cx)
             .panel_view(panel_handle(output_panel.clone()), cx)
-            .panel_view(panel_handle(git_panel.clone()), cx);
+            .panel_view(panel_handle(git_panel.clone()), cx)
+            .panel_view(panel_handle(search_panel.clone()), cx);
         output_dock_area.update(cx, |area, cx| {
             area.set_locked(true, window, cx);
             area.set_center(output_tabs, window, cx);
@@ -372,9 +387,12 @@ impl WorkspaceShell {
             register_interfaces: Vec::new(),
             simulation_panels: Vec::new(),
             board_simulations: Vec::new(),
+            sv_preview_panels: Vec::new(),
             summary_panel,
             output_panel,
             git_panel,
+            search_panel,
+            command_palette,
             shared,
             templates,
             rename_target_file: None,
@@ -535,6 +553,7 @@ impl WorkspaceShell {
         self.summary_panel.update(cx, |_, cx| cx.notify());
         self.output_panel.update(cx, |_, cx| cx.notify());
         self.git_panel.update(cx, |_, cx| cx.notify());
+        self.search_panel.update(cx, |_, cx| cx.notify());
         for panel in &self.serial_terminals {
             panel.update(cx, |_, cx| cx.notify());
         }
@@ -545,6 +564,12 @@ impl WorkspaceShell {
             panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
         }
         for panel in &self.board_simulations {
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+        }
+        for panel in &self.sv_preview_panels {
             panel.update(cx, |panel, cx| {
                 panel.notify_tab_group(cx);
                 cx.notify();
@@ -672,6 +697,7 @@ impl Render for WorkspaceShell {
         .child(self.render_titlebar(cx))
         .child(body)
         .child(self.render_status_bar(window, cx))
+        .child(self.command_palette.clone())
         .when(dialog_modal_blocked, |this| {
             this.child(modal_backdrop(
                 radii,

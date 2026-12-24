@@ -1,4 +1,5 @@
 pub(crate) mod actions;
+pub(crate) mod command_palette;
 pub(crate) mod load_status;
 mod shared;
 mod shell;

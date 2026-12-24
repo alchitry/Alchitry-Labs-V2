@@ -35,9 +35,10 @@ use crate::{
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, CreateSystemVerilogTestbench, NewAcfFile, NewLucidFile,
-            NewPcfFile, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
-            NewSystemVerilogTestbench, NewXdcFile,
+            CreateModuleTestbench, CreateSystemVerilogTestbench, ImportConstraintFiles,
+            ImportFiles, ImportSourceFiles, NewAcfFile, NewLucidFile, NewPcfFile,
+            NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
+            NewXdcFile,
         },
         workflows::project::module_names_in_document,
     },
@@ -249,11 +250,15 @@ fn build_new_file_menu(
     match category {
         Some(CategoryKind::Sources) => menu
             .menu("New Lucid File…", Box::new(NewLucidFile))
-            .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile)),
+            .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
+            .separator()
+            .menu("Import Source Files…", Box::new(ImportSourceFiles)),
         Some(CategoryKind::Constraints) => add_native_constraint_menu_items(
             menu.menu("New ACF File…", Box::new(NewAcfFile)),
             board_family,
-        ),
+        )
+        .separator()
+        .menu("Import Constraint Files…", Box::new(ImportConstraintFiles)),
         Some(CategoryKind::Testbenches) => menu
             .menu("Run All Testbenches", Box::new(RunAllTestbenches))
             .separator()
@@ -273,6 +278,8 @@ fn build_new_file_menu(
                     "New SystemVerilog Testbench…",
                     Box::new(NewSystemVerilogTestbench),
                 )
+                .separator()
+                .menu("Import Files…", Box::new(ImportFiles))
         }
     }
 }
@@ -507,6 +514,8 @@ impl ProjectPanel {
                             "New SystemVerilog Testbench…",
                             Box::new(NewSystemVerilogTestbench),
                         )
+                        .separator()
+                        .menu("Import Files…", Box::new(ImportFiles))
                 });
                 if is_deleted {
                     item.secondary_label("(missing)", cx.theme().danger)

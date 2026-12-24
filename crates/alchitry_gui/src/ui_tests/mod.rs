@@ -1,6 +1,7 @@
 //! End-to-end GPUI UI test suite for `alchitry_gui`.
 
 mod code_actions;
+mod command_palette_and_search;
 mod dock_layout;
 mod documents;
 mod editor;
@@ -20,5 +21,6 @@ mod shortcuts;
 mod simulation;
 mod status_bar;
 mod support;
+mod sv_preview;
 mod toolbar_and_builds;
 mod welcome;

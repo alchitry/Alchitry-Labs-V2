@@ -237,7 +237,12 @@ impl WorkspaceShell {
         self.dismissed_external_hashes.clear();
         *self.shared.session.borrow_mut() = Some(session);
         self.close_all_board_simulations(window, cx);
+        self.close_all_sv_previews(window, cx);
         self.reset_editor_tabs(window, cx);
+        self.command_palette
+            .update(cx, |palette, cx| palette.close(false, window, cx));
+        self.search_panel
+            .update(cx, |panel, cx| panel.on_project_changed(cx));
         if open_initial_file {
             self.settings_store
                 .set_last_project(Some(project_path.clone()));

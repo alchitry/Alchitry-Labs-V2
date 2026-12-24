@@ -9,8 +9,10 @@ use alchitry_boards::{Board, FpgaFamily};
 use alchitry_diagnostics::FileId;
 use alchitry_library::Template;
 use alchitry_project::{
-    CORES_DIR, FileRole, Language, ModuleDeclaration, NewFileKind, add_project_components,
-    copy_component_to_project, create_project_file, delete_project_file, module_declarations,
+    CORES_DIR, FileRole, ImportConflictPolicy, ImportFileCategory, ImportFileOptions,
+    ImportPlanEntry, ImportedFileDisposition, Language, ModuleDeclaration, NewFileKind,
+    add_project_components, copy_component_to_project, create_project_file, delete_project_file,
+    import_project_files, module_declarations, plan_project_file_imports,
     python_testbench_template, rename_project_file, save_project_as,
     system_verilog_testbench_template,
 };
@@ -677,6 +679,292 @@ impl WorkspaceShell {
         Ok(())
     }
 
+    pub(crate) fn begin_import_files(
+        &mut self,
+        category_filter: Option<ImportFileCategory>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let board = {
+            let session = self.shared.session.borrow();
+            let Some(session) = session.as_ref() else {
+                *self.shared.status.borrow_mut() =
+                    "Open a project before importing files.".to_owned();
+                cx.notify();
+                return;
+            };
+            session.info.board
+        };
+        let Some((dialog_id, project_revision)) = self.begin_dialog() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let paths =
+                configure_import_file_dialog(AsyncFileDialog::new(), category_filter, board)
+                    .pick_files()
+                    .await
+                    .map(|files| {
+                        files
+                            .into_iter()
+                            .map(|file| file.path().to_path_buf())
+                            .collect::<Vec<_>>()
+                    });
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if !shell.dialog_is_current(dialog_id, project_revision) {
+                    return;
+                }
+                shell.finish_dialog(dialog_id);
+                let Some(paths) = paths else {
+                    return;
+                };
+                if paths.is_empty() {
+                    return;
+                }
+                shell.import_files_from_paths(paths, category_filter, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_files_from_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        category_filter: Option<ImportFileCategory>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(project_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            *self.shared.status.borrow_mut() = "Open a project before importing files.".to_owned();
+            cx.notify();
+            return;
+        };
+
+        let plan = match plan_project_file_imports(&project_path, &paths, category_filter) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let message = format!("Could not import files: {error}");
+                *self.shared.status.borrow_mut() = message.clone();
+                self.open_confirmation_dialog(
+                    "Could Not Import Files",
+                    ConfirmationPrompt::info(message, "OK"),
+                    window,
+                    cx,
+                    |_, _, _, _| {},
+                );
+                cx.notify();
+                return;
+            }
+        };
+
+        let mut importable_paths = Vec::new();
+        let mut conflict_names = Vec::new();
+        let mut skipped_notes = Vec::new();
+
+        for entry in plan.entries {
+            match entry {
+                ImportPlanEntry::ReadyToCopy { source, .. }
+                | ImportPlanEntry::ReadyToRegisterInPlace { source, .. } => {
+                    importable_paths.push(source);
+                }
+                ImportPlanEntry::Conflict {
+                    source,
+                    relative_path,
+                    ..
+                } => {
+                    importable_paths.push(source);
+                    conflict_names.push(display_file_name(&relative_path));
+                }
+                ImportPlanEntry::AlreadyRegistered { source, .. } => {
+                    skipped_notes.push(format!(
+                        "{}: already in project",
+                        display_file_name(&source)
+                    ));
+                }
+                ImportPlanEntry::Invalid { source, reason } => {
+                    let name = display_file_name(&source);
+                    if reason.contains(&name) {
+                        skipped_notes.push(reason);
+                    } else {
+                        skipped_notes.push(format!("{name}: {reason}"));
+                    }
+                }
+            }
+        }
+
+        if importable_paths.is_empty() {
+            let message = if skipped_notes.len() == 1 {
+                skipped_notes[0].clone()
+            } else if !skipped_notes.is_empty() {
+                format!(
+                    "No files were imported:\n{}",
+                    skipped_notes
+                        .iter()
+                        .map(|note| format!("• {note}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            } else {
+                "No files were imported.".to_owned()
+            };
+            *self.shared.status.borrow_mut() = if skipped_notes.len() == 1 {
+                format!("Could not import file: {}", skipped_notes[0])
+            } else {
+                "No files were imported.".to_owned()
+            };
+            self.open_confirmation_dialog(
+                "Could Not Import Files",
+                ConfirmationPrompt::info(message, "OK"),
+                window,
+                cx,
+                |_, _, _, _| {},
+            );
+            cx.notify();
+            return;
+        }
+
+        if !conflict_names.is_empty() {
+            let (title, message) = if conflict_names.len() == 1 {
+                (
+                    "File Already Exists",
+                    format!(
+                        "\"{}\" already exists in the project. Do you want to replace it?",
+                        conflict_names[0]
+                    ),
+                )
+            } else {
+                (
+                    "Files Already Exist",
+                    format!(
+                        "The following files already exist in the project:\n{}\n\nDo you want to replace them?",
+                        conflict_names
+                            .iter()
+                            .map(|name| format!("• {name}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
+                )
+            };
+            let project_revision = self.project_revision;
+            self.open_confirmation_dialog(
+                title,
+                ConfirmationPrompt::new(message, "Replace", "Cancel").destructive(),
+                window,
+                cx,
+                move |shell, confirmed, window, cx| {
+                    if shell.project_revision == project_revision && confirmed {
+                        shell.execute_import_files(
+                            project_path,
+                            importable_paths,
+                            ImportFileOptions {
+                                category_filter,
+                                conflict_policy: ImportConflictPolicy::Overwrite,
+                            },
+                            skipped_notes,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            );
+            cx.notify();
+            return;
+        }
+
+        self.execute_import_files(
+            project_path,
+            importable_paths,
+            ImportFileOptions {
+                category_filter,
+                conflict_policy: ImportConflictPolicy::Error,
+            },
+            skipped_notes,
+            window,
+            cx,
+        );
+    }
+
+    fn execute_import_files(
+        &mut self,
+        project_path: PathBuf,
+        paths: Vec<PathBuf>,
+        options: ImportFileOptions,
+        skipped_notes: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match import_project_files(&project_path, &paths, options) {
+            Ok(imported) => {
+                if imported.is_empty() {
+                    *self.shared.status.borrow_mut() = "No files were imported.".to_owned();
+                    cx.notify();
+                    return;
+                }
+                let focus_path = imported.first().map(|item| item.path.clone());
+                let overwritten_paths: Vec<PathBuf> = imported
+                    .iter()
+                    .filter(|item| item.disposition == ImportedFileDisposition::Overwritten)
+                    .map(|item| item.path.clone())
+                    .collect();
+                let base_status = if imported.len() == 1 {
+                    format!("Imported {}", display_file_name(&imported[0].path))
+                } else {
+                    format!("Imported {} files", imported.len())
+                };
+                *self.shared.status.borrow_mut() = if skipped_notes.is_empty() {
+                    base_status
+                } else {
+                    format!("{base_status} ({} skipped)", skipped_notes.len())
+                };
+                self.refresh_project_with_changes_and_replaced(
+                    window,
+                    cx,
+                    focus_path,
+                    None,
+                    None,
+                    &overwritten_paths,
+                );
+                if !skipped_notes.is_empty() {
+                    let message = format!(
+                        "The following files were skipped:\n{}",
+                        skipped_notes
+                            .iter()
+                            .map(|note| format!("• {note}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    self.open_confirmation_dialog(
+                        "Some Files Were Skipped",
+                        ConfirmationPrompt::info(message, "OK"),
+                        window,
+                        cx,
+                        |_, _, _, _| {},
+                    );
+                }
+            }
+            Err(error) => {
+                let message = format!("Could not import files: {error}");
+                *self.shared.status.borrow_mut() = message.clone();
+                self.open_confirmation_dialog(
+                    "Could Not Import Files",
+                    ConfirmationPrompt::info(message, "OK"),
+                    window,
+                    cx,
+                    |_, _, _, _| {},
+                );
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn validate_new_file_name(
         &self,
         kind: NewFileKind,
@@ -1035,6 +1323,25 @@ impl WorkspaceShell {
         renamed: Option<(PathBuf, PathBuf)>,
         removed: Option<PathBuf>,
     ) -> bool {
+        self.refresh_project_with_changes_and_replaced(
+            window,
+            cx,
+            focus_path,
+            renamed,
+            removed,
+            &[],
+        )
+    }
+
+    fn refresh_project_with_changes_and_replaced(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        focus_path: Option<PathBuf>,
+        renamed: Option<(PathBuf, PathBuf)>,
+        removed: Option<PathBuf>,
+        replaced: &[PathBuf],
+    ) -> bool {
         self.prune_closed_editor_panels(cx);
         let remap_path = |path: PathBuf| -> Option<PathBuf> {
             if removed
@@ -1050,6 +1357,11 @@ impl WorkspaceShell {
             }
             Some(path)
         };
+        let is_replaced = |path: &Path| -> bool {
+            replaced
+                .iter()
+                .any(|replaced_path| paths_match(replaced_path, path))
+        };
         let (project_path, overlays, open_paths, active_path) = {
             let session = self.shared.session.borrow();
             let Some(session) = session.as_ref() else {
@@ -1060,7 +1372,7 @@ impl WorkspaceShell {
                 .documents
                 .borrow()
                 .iter()
-                .filter(|document| document.dirty)
+                .filter(|document| document.dirty && !is_replaced(&document.path))
                 .filter_map(|document| {
                     let path = remap_path(document.path.clone())?;
                     Some(DocumentOverlay {
@@ -1071,12 +1383,14 @@ impl WorkspaceShell {
                 })
                 .collect::<Vec<_>>();
             let documents = self.shared.documents.borrow();
-            let mut open_paths = Vec::new();
+            let mut open_paths = Vec::<PathBuf>::new();
             for entry in &self.editor_panels {
                 let file_id = entry.panel.read(cx).file;
                 if let Some(document) = documents.get(file_id)
                     && let Some(mapped) = remap_path(document.path.clone())
-                    && !open_paths.contains(&mapped)
+                    && !open_paths
+                        .iter()
+                        .any(|existing| paths_match(existing, &mapped))
                 {
                     open_paths.push(mapped);
                 }
@@ -1089,7 +1403,9 @@ impl WorkspaceShell {
                 })
             });
             if let Some(path) = focus_path.as_ref()
-                && !open_paths.contains(path)
+                && !open_paths
+                    .iter()
+                    .any(|existing| paths_match(existing, path))
             {
                 open_paths.push(path.clone());
             }
@@ -1116,7 +1432,7 @@ impl WorkspaceShell {
                         .documents
                         .borrow()
                         .iter()
-                        .find(|document| document.path == *path)
+                        .find(|document| paths_match(&document.path, path))
                         .map(|document| document.id)
                 })
                 .collect::<Vec<_>>();
@@ -1125,7 +1441,7 @@ impl WorkspaceShell {
                     .documents
                     .borrow()
                     .iter()
-                    .find(|document| document.path == path)
+                    .find(|document| paths_match(&document.path, &path))
                     .map(|document| document.id)
             });
             for id in ids {
@@ -1137,6 +1453,63 @@ impl WorkspaceShell {
         }
         self.notify_panels(cx);
         true
+    }
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    left == right
+        || left
+            .canonicalize()
+            .ok()
+            .zip(right.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn configure_import_file_dialog(
+    dialog: AsyncFileDialog,
+    category_filter: Option<ImportFileCategory>,
+    board: Option<Board>,
+) -> AsyncFileDialog {
+    let source_extensions: &[&str] = &["luc", "sv", "v", "svh", "vh"];
+    let constraint_extensions: &[&str] = match board.map(Board::family) {
+        Some(FpgaFamily::Artix7) => &["acf", "xdc"],
+        Some(FpgaFamily::Ice40) => &["acf", "pcf", "sdc"],
+        None => &["acf", "xdc", "pcf", "sdc"],
+    };
+
+    match category_filter {
+        Some(ImportFileCategory::Source) => dialog
+            .set_title("Import Source Files")
+            .add_filter("Source Files", source_extensions)
+            .add_filter("Lucid Files", &["luc"])
+            .add_filter("SystemVerilog / Verilog Files", &["sv", "v", "svh", "vh"]),
+        Some(ImportFileCategory::Constraint) => {
+            let dialog = dialog
+                .set_title("Import Constraint Files")
+                .add_filter("Constraint Files", constraint_extensions)
+                .add_filter("ACF Constraint Files", &["acf"]);
+            match board.map(Board::family) {
+                Some(FpgaFamily::Artix7) => dialog.add_filter("XDC Constraint Files", &["xdc"]),
+                Some(FpgaFamily::Ice40) => {
+                    dialog.add_filter("PCF / SDC Constraint Files", &["pcf", "sdc"])
+                }
+                None => dialog
+                    .add_filter("XDC Constraint Files", &["xdc"])
+                    .add_filter("PCF / SDC Constraint Files", &["pcf", "sdc"]),
+            }
+        }
+        None => {
+            let all_extensions: &[&str] = match board.map(Board::family) {
+                Some(FpgaFamily::Artix7) => &["luc", "sv", "v", "svh", "vh", "acf", "xdc"],
+                Some(FpgaFamily::Ice40) => &["luc", "sv", "v", "svh", "vh", "acf", "pcf", "sdc"],
+                None => &["luc", "sv", "v", "svh", "vh", "acf", "xdc", "pcf", "sdc"],
+            };
+            dialog
+                .set_title("Import Source / Constraint Files")
+                .add_filter("Source & Constraint Files", all_extensions)
+                .add_filter("Source Files", source_extensions)
+                .add_filter("Constraint Files", constraint_extensions)
+        }
     }
 }
 
