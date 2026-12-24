@@ -27,6 +27,7 @@ impl WorkspaceShell {
                 });
             }
         }
+        self.notify_sv_previews_document_changed(file, window, cx);
     }
 
     pub(in crate::workspace) fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,6 +243,11 @@ impl WorkspaceShell {
         for entry in &self.editor_panels {
             entry.panel.update(cx, |panel, cx| {
                 panel.apply_diagnostics(&event.diagnostics, cx);
+            });
+        }
+        for panel in &self.sv_preview_panels {
+            panel.update(cx, |panel, cx| {
+                panel.on_analysis_updated(cx);
             });
         }
         *self.shared.status.borrow_mut() = if let Some(error) = event.error {

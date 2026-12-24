@@ -39,6 +39,7 @@ actions!(
         ShowCodeActions,
         RenameSymbol,
         ToggleLineComment,
+        PreviewGeneratedSystemVerilog,
         SplitEditorRight,
         NextTab,
         PreviousTab,
@@ -91,6 +92,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "file.new_sdc"
             | "file.new_python_testbench"
             | "file.new_systemverilog_testbench"
+            | "file.import_files"
             | "app.open_settings"
             | "build.build_project"
             | "build.load_ram"
@@ -102,12 +104,14 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "view.next_tab"
             | "view.previous_tab"
             | "view.split_editor_right"
+            | "view.preview_generated_systemverilog"
             | "view.toggle_editor_line_wrap"
             | "view.toggle_build_log_line_wrap"
             | "view.open_component_library"
             | "view.open_serial_terminal"
             | "view.open_register_interface"
             | "editor.format_document"
+            | "editor.rename_symbol"
             | "workspace.quick_open"
             | "workspace.find_in_project"
             | "workspace.replace_in_project"
@@ -149,6 +153,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_show_code_actions))
             .on_action(cx.listener(Self::on_rename_symbol))
+            .on_action(cx.listener(Self::on_preview_generated_system_verilog))
             .on_action(cx.listener(Self::on_split_editor_right))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
@@ -185,6 +190,7 @@ impl WorkspaceShell {
             "file.new_systemverilog_testbench" => {
                 self.create_new_file(NewFileKind::SystemVerilogTest, window, cx)
             }
+            "file.import_files" => self.begin_import_files(None, window, cx),
             "app.open_settings" => self.open_settings(window, cx),
             "build.build_project" => self.start_build(window, cx),
             "build.load_ram" => self.start_load(LoadTarget::Ram, window, cx),
@@ -196,6 +202,9 @@ impl WorkspaceShell {
             "view.next_tab" => self.switch_tab(1, window, cx),
             "view.previous_tab" => self.switch_tab(-1, window, cx),
             "view.split_editor_right" => self.split_editor(window, cx),
+            "view.preview_generated_systemverilog" => {
+                self.open_sv_preview(window, cx);
+            }
             "view.toggle_editor_line_wrap" => {
                 self.toggle_line_wrap(LineWrapTarget::Editor, window, cx)
             }
@@ -206,6 +215,7 @@ impl WorkspaceShell {
             "view.open_serial_terminal" => self.open_serial_terminal(window, cx),
             "view.open_register_interface" => self.open_register_interface(window, cx),
             "editor.format_document" => self.format_active_editor(window, cx),
+            "editor.rename_symbol" => self.rename_symbol_in_active_editor(window, cx),
             "workspace.quick_open" => self.open_quick_open(window, cx),
             "workspace.find_in_project" => self.open_project_search(window, cx),
             "workspace.replace_in_project" => self.open_project_replace(window, cx),
@@ -462,6 +472,15 @@ impl WorkspaceShell {
         self.rename_symbol_in_active_editor(window, cx);
     }
 
+    fn on_preview_generated_system_verilog(
+        &mut self,
+        _: &PreviewGeneratedSystemVerilog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_sv_preview(window, cx);
+    }
+
     pub(crate) fn on_split_editor_right(
         &mut self,
         _: &SplitEditorRight,
@@ -509,6 +528,10 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("Command Palette…", OpenCommandPalette),
         MenuItem::action("Find in Project…", FindInProject),
         MenuItem::action("Replace in Project…", ReplaceInProject),
+        MenuItem::action(
+            "Preview Generated SystemVerilog",
+            PreviewGeneratedSystemVerilog,
+        ),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),

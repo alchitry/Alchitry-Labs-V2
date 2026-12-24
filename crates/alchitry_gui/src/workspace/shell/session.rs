@@ -174,6 +174,7 @@ impl WorkspaceShell {
         let project_board = session.info.board.map(|board| board.name().to_owned());
         *self.shared.session.borrow_mut() = Some(session);
         self.close_all_board_simulations(window, cx);
+        self.close_all_sv_previews(window, cx);
         self.reset_editor_tabs(window, cx);
         self.command_palette
             .update(cx, |palette, cx| palette.close(false, window, cx));

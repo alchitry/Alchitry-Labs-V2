@@ -25,8 +25,7 @@ use crate::{
     panels::{
         BoardSimulationPanel, EditorTabPanel, EmptyEditorPanel, GitPanel, OutputPanel,
         ProjectPanel, ProjectSearchPanel, ProjectSummaryPanel, RegisterInterfacePanel,
-        SerialTerminalPanel,
-        SimulationPanel, simulation::SimulationModel,
+        SerialTerminalPanel, SimulationPanel, SvPreviewPanel, simulation::SimulationModel,
     },
     services::{
         document::DocumentStore,
@@ -99,6 +98,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) register_interfaces: Vec<Entity<RegisterInterfacePanel>>,
     pub(crate) simulation_panels: Vec<Entity<SimulationPanel>>,
     pub(crate) board_simulations: Vec<Entity<BoardSimulationPanel>>,
+    pub(crate) sv_preview_panels: Vec<Entity<SvPreviewPanel>>,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
     pub(crate) git_panel: Entity<GitPanel>,
@@ -267,6 +267,10 @@ impl WorkspaceShell {
                 .and_then(|handle| handle.view().downcast::<BoardSimulationPanel>().ok())
             {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<SvPreviewPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else {
                 return;
             };
@@ -377,6 +381,7 @@ impl WorkspaceShell {
             register_interfaces: Vec::new(),
             simulation_panels: Vec::new(),
             board_simulations: Vec::new(),
+            sv_preview_panels: Vec::new(),
             summary_panel,
             output_panel,
             git_panel,
@@ -547,6 +552,12 @@ impl WorkspaceShell {
             panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
         }
         for panel in &self.board_simulations {
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+        }
+        for panel in &self.sv_preview_panels {
             panel.update(cx, |panel, cx| {
                 panel.notify_tab_group(cx);
                 cx.notify();

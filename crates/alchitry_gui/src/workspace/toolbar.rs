@@ -5,7 +5,8 @@ use super::{
         FindInProject, ImportFiles, LaunchInteractiveSimulation, NewAcfFile, NewLucidFile,
         NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenProject, OpenSettings,
-        QuickOpen, ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy,
+        PreviewGeneratedSystemVerilog, QuickOpen, ReplaceInProject, RunSimulation, SaveFiles,
+        SaveProjectCopy,
     },
     shell::WorkspaceShell,
 };
@@ -190,8 +191,10 @@ impl WorkspaceShell {
                                         let recent_projects =
                                             view.read(cx).settings_store.recent_projects().to_vec();
                                         let view_for_recent = view.clone();
+                                        let menu_max_h =
+                                            (window.viewport_size().height - px(96.)).max(px(240.));
                                         let mut menu = menu
-                                            .max_h(px(540.))
+                                            .max_h(menu_max_h)
                                             .menu("New Project", Box::new(NewProject))
                                             .menu("Open Project", Box::new(OpenProject))
                                             .submenu(
@@ -291,6 +294,10 @@ impl WorkspaceShell {
                                                     Box::new(ReplaceInProject),
                                                 )
                                         })
+                                        .menu(
+                                            "Preview Generated SystemVerilog",
+                                            Box::new(PreviewGeneratedSystemVerilog),
+                                        )
                                         .separator()
                                         .menu("Run Simulations", Box::new(RunSimulation))
                                         .menu(

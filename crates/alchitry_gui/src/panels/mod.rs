@@ -8,6 +8,7 @@ pub(crate) mod project_summary;
 pub(crate) mod register_interface;
 pub(crate) mod serial_terminal;
 pub(crate) mod simulation;
+pub(crate) mod sv_preview;
 pub(crate) mod welcome;
 
 pub(crate) use board_simulation::BoardSimulationPanel;
@@ -24,4 +25,5 @@ pub(crate) use project_summary::ProjectSummaryPanel;
 pub(crate) use register_interface::RegisterInterfacePanel;
 pub(crate) use serial_terminal::SerialTerminalPanel;
 pub(crate) use simulation::SimulationPanel;
+pub(crate) use sv_preview::SvPreviewPanel;
 pub(crate) use welcome::EmptyEditorPanel;

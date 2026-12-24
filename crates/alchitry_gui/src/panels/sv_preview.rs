@@ -1,0 +1,889 @@
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+use alchitry_diagnostics::FileId;
+use alchitry_project::Language;
+use gpui_kit::{
+    base::{
+        StyledExt, TestSupportExt,
+        input::{RopeExt as _, Search},
+    },
+    component::{
+        ActiveTheme, Disableable, Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
+        dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
+        input::{Editor, EditorState, TabSize, default_context_menu},
+    },
+    *,
+};
+
+use crate::{
+    language::highlighter_factory,
+    panels::editor::{code_editor_style, code_gutter_style, minimal_text_edit},
+    services::analysis::{SvPreviewDiagnostic, SvPreviewModule, SvPreviewOutput},
+    ui::{
+        EditorChrome, EditorSearchBar, SmoothEditorScroll, SmoothScrollEditor,
+        fading_tab_close_button, tab_close_button,
+    },
+    workspace::{SharedWorkspace, WorkspaceShell, actions::ToggleEditorLineWrap},
+};
+
+const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
+const MAX_BANNER_DIAGNOSTICS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SvPreviewStatus {
+    Idle,
+    Translating,
+    UpToDate,
+    Error,
+}
+
+pub(crate) struct SvPreviewPanel {
+    pub(crate) shared: SharedWorkspace,
+    pub(crate) source_file: Option<FileId>,
+    pub(crate) follow_active: bool,
+    pub(crate) editor: Entity<EditorState>,
+    pub(crate) search_bar: Entity<EditorSearchBar>,
+    smooth_scroll: SmoothEditorScroll,
+    pub(crate) status: SvPreviewStatus,
+    pub(crate) modules: Vec<SvPreviewModule>,
+    pub(crate) selected_module: Option<String>,
+    pub(crate) diagnostics: Vec<SvPreviewDiagnostic>,
+    pub(crate) error_message: Option<String>,
+    pub(crate) copied_feedback: bool,
+    copied_reset_task: Option<Task<()>>,
+    request_id: u64,
+    dependency_epoch: u64,
+    last_requested_key: Option<(u64, FileId, u64, u64)>,
+    translation_task: Option<Task<()>>,
+    shell: WeakEntity<WorkspaceShell>,
+    tab_group: Option<WeakEntity<TabGroup>>,
+    active_in_group: bool,
+    pub(crate) title_hovered: Rc<Cell<bool>>,
+}
+
+impl EventEmitter<PanelEvent> for SvPreviewPanel {}
+
+impl Focusable for SvPreviewPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl BasePanel for SvPreviewPanel {
+    fn panel_name(&self) -> &'static str {
+        "SvPreviewPanel"
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_in_group != active {
+            self.active_in_group = active;
+            self.notify_tab_group(cx);
+        }
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
+        self.tab_group = Some(group);
+    }
+}
+
+impl Panel for SvPreviewPanel {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self
+            .source_file_name()
+            .map(|name| format!("SV: {name}"))
+            .unwrap_or_else(|| "SystemVerilog Preview".to_owned());
+        let entity_id = cx.entity_id();
+        let close_visible = self.active_in_group || self.title_hovered.get();
+        let shell = self.shell.clone();
+
+        div()
+            .id("sv-preview-tab-title")
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(rems(0.5))
+            .child(div().id("sv-preview-tab-label").test_support().child(label))
+            .child(fading_tab_close_button(
+                ("sv-preview-tab-close-fade", entity_id.as_u64()),
+                close_visible,
+                tab_close_button(("close-sv-preview-tab", entity_id.as_u64()), cx).on_click(
+                    cx.listener(move |_, _, window, cx| {
+                        cx.stop_propagation();
+                        let shell = shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.close_sv_preview_panel(entity_id, window, cx);
+                            });
+                        });
+                    }),
+                ),
+            ))
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl SvPreviewPanel {
+    pub(crate) fn new(
+        shared: SharedWorkspace,
+        source_file: Option<FileId>,
+        shell: WeakEntity<WorkspaceShell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("systemverilog")
+                .searchable(false)
+                .line_number(true)
+                .folding(true)
+                .indent_guides(true)
+                .soft_wrap(shared.editor_line_wrap.get())
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                });
+            state.set_highlighter_factory(highlighter_factory(), cx);
+            state.set_highlighter("systemverilog", cx);
+            state.set_readonly(true, cx);
+            state
+        });
+        let search_bar = EditorSearchBar::new(&editor, window, cx);
+        let smooth_scroll = SmoothEditorScroll::new(&editor);
+        let mut panel = Self {
+            shared,
+            source_file,
+            follow_active: true,
+            editor,
+            search_bar,
+            smooth_scroll,
+            status: SvPreviewStatus::Idle,
+            modules: Vec::new(),
+            selected_module: None,
+            diagnostics: Vec::new(),
+            error_message: None,
+            copied_feedback: false,
+            copied_reset_task: None,
+            request_id: 0,
+            dependency_epoch: 0,
+            last_requested_key: None,
+            translation_task: None,
+            shell,
+            tab_group: None,
+            active_in_group: true,
+            title_hovered: Rc::new(Cell::new(false)),
+        };
+        panel.ensure_translation_current(window, cx);
+        panel
+    }
+
+    pub(crate) fn notify_tab_group(&self, cx: &mut App) {
+        if let Some(group) = &self.tab_group {
+            let _ = group.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    pub(crate) fn source_file_name(&self) -> Option<String> {
+        let file = self.source_file?;
+        self.shared
+            .documents
+            .borrow()
+            .get(file)
+            .and_then(|document| document.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn active_module(&self) -> Option<&SvPreviewModule> {
+        if let Some(selected) = &self.selected_module
+            && let Some(module) = self
+                .modules
+                .iter()
+                .find(|module| &module.lucid_name == selected)
+        {
+            return Some(module);
+        }
+        self.modules.first()
+    }
+
+    pub(crate) fn displayed_sv_text(&self) -> Option<&str> {
+        self.active_module().map(|module| module.text.as_str())
+    }
+
+    pub(crate) fn set_source_file(
+        &mut self,
+        file: Option<FileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.source_file == file {
+            self.ensure_translation_current(window, cx);
+            return;
+        }
+        self.source_file = file;
+        self.modules.clear();
+        self.selected_module = None;
+        self.diagnostics.clear();
+        self.error_message = None;
+        self.copied_feedback = false;
+        self.copied_reset_task = None;
+        self.last_requested_key = None;
+        self.translation_task = None;
+        self.status = SvPreviewStatus::Idle;
+        self.apply_editor_text("", false, window, cx);
+        self.notify_tab_group(cx);
+        self.ensure_translation_current(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_active_file_changed(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.follow_active {
+            return;
+        }
+        let is_lucid = self
+            .shared
+            .documents
+            .borrow()
+            .get(file)
+            .is_some_and(|document| document.language == Language::Lucid);
+        if is_lucid && self.source_file != Some(file) {
+            self.set_source_file(Some(file), window, cx);
+        }
+    }
+
+    pub(crate) fn on_document_changed(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_file) = self.source_file else {
+            return;
+        };
+        if file != source_file {
+            let affects_lucid = self.shared.documents.borrow().get(file).is_some_and(|doc| {
+                matches!(
+                    doc.language,
+                    Language::Lucid | Language::SystemVerilog | Language::SystemVerilogHeader
+                )
+            });
+            if !affects_lucid {
+                return;
+            }
+            self.dependency_epoch = self.dependency_epoch.wrapping_add(1);
+        }
+        self.ensure_translation_current(window, cx);
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn on_analysis_updated(&mut self, cx: &mut Context<Self>) {
+        if self.source_file.is_none() {
+            return;
+        }
+        // Only trigger an analysis-driven refresh if we are idle or previously failed
+        // due to a cross-file dependency; direct edits already trigger via `on_document_changed`.
+        if matches!(self.status, SvPreviewStatus::Idle | SvPreviewStatus::Error) {
+            self.dependency_epoch = self.dependency_epoch.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_follow_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_active = !self.follow_active;
+        let active = *self.shared.active_file.borrow();
+        if self.follow_active
+            && let Some(active) = active
+        {
+            self.on_active_file_changed(active, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_module(
+        &mut self,
+        lucid_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(module) = self
+            .modules
+            .iter()
+            .find(|module| module.lucid_name == lucid_name)
+            .cloned()
+        else {
+            return;
+        };
+        let same_module = self
+            .active_module()
+            .is_some_and(|current| current.lucid_name == module.lucid_name);
+        self.selected_module = Some(module.lucid_name);
+        self.apply_editor_text(&module.text, same_module, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn copy_sv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.displayed_sv_text().map(str::to_owned) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        *self.shared.status.borrow_mut() =
+            "Copied generated SystemVerilog to clipboard.".to_owned();
+        self.copied_feedback = true;
+        self.copied_reset_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(COPIED_FEEDBACK_DURATION)
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.copied_feedback = false;
+                cx.notify();
+            });
+        }));
+        let _ = self.shell.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_translation_current(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = *self.shared.active_file.borrow();
+        if self.follow_active
+            && let Some(active) = active
+            && self.source_file != Some(active)
+        {
+            let is_lucid = self
+                .shared
+                .documents
+                .borrow()
+                .get(active)
+                .is_some_and(|document| document.language == Language::Lucid);
+            if is_lucid {
+                self.set_source_file(Some(active), window, cx);
+                return;
+            }
+        }
+
+        let Some(file) = self.source_file else {
+            return;
+        };
+
+        let document_info = self
+            .shared
+            .documents
+            .borrow()
+            .get(file)
+            .map(|doc| (doc.revision, doc.language));
+
+        let Some((revision, language)) = document_info else {
+            self.translation_task = None;
+            self.last_requested_key = None;
+            self.status = SvPreviewStatus::Error;
+            self.diagnostics.clear();
+            self.error_message = Some("Source file is no longer in the workspace.".to_owned());
+            self.notify_tab_group(cx);
+            cx.notify();
+            return;
+        };
+
+        if language != Language::Lucid {
+            self.translation_task = None;
+            self.last_requested_key = None;
+            self.status = SvPreviewStatus::Error;
+            self.diagnostics.clear();
+            self.error_message =
+                Some("SystemVerilog preview is only available for Lucid (.luc) files.".to_owned());
+            cx.notify();
+            return;
+        }
+
+        let generation = self.shared.generation.get();
+        let key = (generation, file, revision, self.dependency_epoch);
+        if self.last_requested_key == Some(key) {
+            return;
+        }
+        self.last_requested_key = Some(key);
+
+        let receiver = {
+            let session_ref = self.shared.session.borrow();
+            let Some(session) = session_ref.as_ref() else {
+                self.status = SvPreviewStatus::Idle;
+                return;
+            };
+            session.analysis.translate_preview(file, revision)
+        };
+
+        self.request_id = self.request_id.wrapping_add(1);
+        let request_id = self.request_id;
+        self.status = SvPreviewStatus::Translating;
+        cx.notify();
+
+        self.translation_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = receiver.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |panel, window, cx| {
+                panel.apply_translation_result(request_id, generation, file, result, window, cx);
+            });
+        }));
+    }
+
+    fn apply_translation_result(
+        &mut self,
+        request_id: u64,
+        expected_generation: u64,
+        file: FileId,
+        result: Result<SvPreviewOutput, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.request_id != request_id
+            || self.shared.generation.get() != expected_generation
+            || self.source_file != Some(file)
+        {
+            return;
+        }
+
+        match result {
+            Ok(output) => {
+                if !output.diagnostics.is_empty() {
+                    self.status = SvPreviewStatus::Error;
+                    self.diagnostics = output.diagnostics;
+                    self.error_message = None;
+                } else {
+                    let had_content = !self.modules.is_empty();
+                    let previous_selected = self.selected_module.clone();
+                    self.modules = output.modules;
+                    self.diagnostics.clear();
+                    self.error_message = None;
+                    self.status = SvPreviewStatus::UpToDate;
+
+                    let next_selected = previous_selected
+                        .filter(|name| self.modules.iter().any(|module| &module.lucid_name == name))
+                        .or_else(|| self.modules.first().map(|module| module.lucid_name.clone()));
+                    let same_module = had_content && next_selected == self.selected_module;
+                    self.selected_module = next_selected;
+
+                    let next_text = self
+                        .active_module()
+                        .map(|module| module.text.clone())
+                        .unwrap_or_default();
+                    self.apply_editor_text(&next_text, same_module, window, cx);
+                }
+            }
+            Err(error) => {
+                self.status = SvPreviewStatus::Error;
+                self.diagnostics.clear();
+                self.error_message = Some(error);
+            }
+        }
+        self.notify_tab_group(cx);
+        cx.notify();
+    }
+
+    fn apply_editor_text(
+        &mut self,
+        updated_text: &str,
+        preserve_scroll: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.editor.read(cx).value().to_string();
+        if current == updated_text {
+            return;
+        }
+        let edit = minimal_text_edit(&current, updated_text);
+        self.editor.update(cx, |state, cx| {
+            let prev_scroll = state.scroll_offset();
+            let prev_scroll_y = state.scroll_y_f64();
+
+            state.set_readonly(false, cx);
+            if let Some((range, replacement)) = &edit {
+                let rope = state.text().clone();
+                let range_utf16 = rope.offset_to_offset_utf16(range.start)
+                    ..rope.offset_to_offset_utf16(range.end);
+                EntityInputHandler::replace_text_in_range(
+                    state,
+                    Some(range_utf16),
+                    replacement,
+                    window,
+                    cx,
+                );
+            } else {
+                state.set_value(updated_text.to_owned(), window, cx);
+            }
+            state.set_readonly(true, cx);
+
+            if preserve_scroll {
+                let effective = self
+                    .smooth_scroll
+                    .effective_offset(point(f64::from(f32::from(prev_scroll.x)), prev_scroll_y));
+                state.set_scroll_offset(point(px(effective.x as f32), px(effective.y as f32)), cx);
+                state.set_scroll_y_f64(effective.y, cx);
+            } else {
+                state.set_selected_range(0..0, cx);
+                state.set_scroll_offset(point(px(0.), px(0.)), cx);
+                state.set_scroll_y_f64(0.0, cx);
+            }
+        });
+        if !preserve_scroll {
+            self.smooth_scroll.stop();
+        }
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let source_name = self
+            .source_file_name()
+            .unwrap_or_else(|| "No Lucid file".to_owned());
+        let sv_file_name = self
+            .active_module()
+            .map(|module| module.sv_file_name.clone());
+
+        let (status_label, status_color) = match self.status {
+            SvPreviewStatus::UpToDate => ("Up to date", theme.success),
+            SvPreviewStatus::Translating => ("Translating", theme.primary),
+            SvPreviewStatus::Error => ("Error", theme.danger),
+            SvPreviewStatus::Idle => ("Idle", theme.muted_foreground),
+        };
+
+        let status_pill = div()
+            .id("sv-preview-status")
+            .test_support()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .bg(status_color.alpha(0.14))
+            .text_color(status_color)
+            .text_xs()
+            .font_semibold()
+            .child(status_label);
+
+        let selected_name = self.active_module().map(|module| module.lucid_name.clone());
+        let module_selector = (self.modules.len() > 1).then(|| {
+            let buttons: Vec<AnyElement> = self
+                .modules
+                .iter()
+                .enumerate()
+                .map(|(index, module)| {
+                    let is_selected = selected_name.as_deref() == Some(module.lucid_name.as_str());
+                    let module_name = module.lucid_name.clone();
+                    let variant = if is_selected {
+                        ButtonCustomVariant::new(cx)
+                            .color(theme.primary.alpha(0.18))
+                            .foreground(theme.primary)
+                            .hover(theme.primary.alpha(0.24))
+                            .hover_foreground(theme.primary)
+                            .active(theme.primary.alpha(0.30))
+                    } else {
+                        ButtonCustomVariant::new(cx)
+                            .color(theme.muted.alpha(0.45))
+                            .foreground(theme.muted_foreground)
+                            .hover(theme.muted)
+                            .hover_foreground(theme.foreground)
+                            .active(theme.border)
+                    };
+                    Button::new(("sv-preview-module", index))
+                        .custom(variant)
+                        .xsmall()
+                        .label(module.lucid_name.clone())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_module(&module_name, window, cx);
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .id("sv-preview-module-selector")
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(buttons)
+        });
+
+        let follow_variant = if self.follow_active {
+            ButtonCustomVariant::new(cx)
+                .color(theme.primary.alpha(0.18))
+                .foreground(theme.primary)
+                .hover(theme.primary.alpha(0.24))
+                .hover_foreground(theme.primary)
+                .active(theme.primary.alpha(0.30))
+        } else {
+            ButtonCustomVariant::new(cx)
+                .color(theme.muted.alpha(0.45))
+                .foreground(theme.muted_foreground)
+                .hover(theme.muted)
+                .hover_foreground(theme.foreground)
+                .active(theme.border)
+        };
+        let follow_button = Button::new("sv-preview-follow-toggle")
+            .custom(follow_variant)
+            .small()
+            .label("Follow Active Lucid File")
+            .tooltip("Auto-switch preview when focusing a different .luc tab")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_follow_active(window, cx);
+            }));
+
+        let has_sv = self.displayed_sv_text().is_some();
+        let copy_label = if self.copied_feedback {
+            "Copied"
+        } else {
+            "Copy SV"
+        };
+        let copy_button = Button::new("sv-preview-copy")
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(theme.muted.alpha(0.55))
+                    .foreground(theme.foreground)
+                    .hover(theme.muted)
+                    .hover_foreground(theme.foreground)
+                    .active(theme.border),
+            )
+            .small()
+            .disabled(!has_sv)
+            .label(copy_label)
+            .tooltip("Copy generated SystemVerilog to clipboard")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.copy_sv(window, cx);
+            }));
+
+        div()
+            .id("sv-preview-header")
+            .test_support()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .font_family(theme.font_family.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("sv-preview-source-file")
+                            .test_support()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child(source_name),
+                    )
+                    .children(sv_file_name.map(|sv_name| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("→ {sv_name}"))
+                    }))
+                    .children(module_selector)
+                    .child(status_pill),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(follow_button)
+                    .child(copy_button),
+            )
+            .into_any_element()
+    }
+
+    fn render_error_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.status != SvPreviewStatus::Error
+            && self.diagnostics.is_empty()
+            && self.error_message.is_none()
+        {
+            return None;
+        }
+        let theme = cx.theme();
+        let showing_last_good = self.displayed_sv_text().is_some();
+        let heading = if showing_last_good {
+            "Translation paused due to errors — showing last valid SystemVerilog"
+        } else {
+            "Cannot translate Lucid file due to errors"
+        };
+
+        let mut lines: Vec<String> = self
+            .diagnostics
+            .iter()
+            .take(MAX_BANNER_DIAGNOSTICS)
+            .map(|diag| {
+                format!(
+                    "Line {}:{} [{}] {}",
+                    diag.line, diag.column, diag.code, diag.message
+                )
+            })
+            .collect();
+        if self.diagnostics.len() > MAX_BANNER_DIAGNOSTICS {
+            lines.push(format!(
+                "+ {} more error(s)",
+                self.diagnostics.len() - MAX_BANNER_DIAGNOSTICS
+            ));
+        }
+        if let Some(error) = &self.error_message {
+            lines.push(error.clone());
+        }
+
+        Some(
+            div()
+                .id("sv-preview-error-banner")
+                .test_support()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_3()
+                .py_1p5()
+                .bg(theme.danger.alpha(0.10))
+                .border_b_1()
+                .border_color(theme.danger.alpha(0.35))
+                .font_family(theme.font_family.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.danger)
+                        .child(heading),
+                )
+                .children(
+                    lines
+                        .into_iter()
+                        .map(|line| div().text_xs().text_color(theme.foreground).child(line)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for SvPreviewPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_translation_current(window, cx);
+
+        let entity_id = cx.entity_id().as_u64();
+        let mono_font_family = cx.theme().mono_font_family.clone();
+        let mono_font_size = cx.theme().mono_font_size;
+        let editor_background = cx
+            .theme()
+            .highlight_theme
+            .style
+            .editor_background
+            .unwrap_or(cx.theme().background);
+        let menu_editor = self.editor.downgrade();
+        let line_wrap = self.shared.editor_line_wrap.clone();
+
+        let header = self.render_header(cx);
+        let error_banner = self.render_error_banner(cx);
+
+        let content: AnyElement = if self.displayed_sv_text().is_some() {
+            let editor_view = SmoothScrollEditor::new(
+                ("sv-preview-smooth-scroll-inner", entity_id),
+                &self.smooth_scroll,
+                Editor::new(&self.editor)
+                    .gutter_style(code_gutter_style(cx))
+                    .aria_label("Generated SystemVerilog preview")
+                    .size_full()
+                    .bordered(false)
+                    .rounded_none()
+                    .appearance(false)
+                    .readonly(true)
+                    .context_menu(move |menu, _, cx| {
+                        let menu = match menu_editor.upgrade() {
+                            Some(editor) => default_context_menu(
+                                menu,
+                                editor.read(cx).context_menu_capabilities(),
+                            )
+                            .separator(),
+                            None => menu,
+                        };
+                        menu.menu_with_check(
+                            "Wrap Lines",
+                            line_wrap.get(),
+                            Box::new(ToggleEditorLineWrap),
+                        )
+                    }),
+            );
+            let editor_chrome = EditorChrome::new(&self.editor, &self.smooth_scroll, editor_view)
+                .editor_style(Rc::new(code_editor_style));
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(editor_chrome)
+                .into_any_element()
+        } else {
+            let empty_message = match self.status {
+                SvPreviewStatus::Translating => "Translating Lucid to SystemVerilog…",
+                SvPreviewStatus::Error => {
+                    "Fix the errors above to generate SystemVerilog for this file."
+                }
+                SvPreviewStatus::UpToDate => "No Lucid modules or globals defined in this file.",
+                SvPreviewStatus::Idle => {
+                    "Open a Lucid (.luc) file to preview generated SystemVerilog."
+                }
+            };
+            div()
+                .id("sv-preview-empty-state")
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(cx.theme().font_family.clone())
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(empty_message)
+                .into_any_element()
+        };
+
+        div()
+            .id(("sv-preview-panel", entity_id))
+            .test_support()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(editor_background)
+            .font_family(mono_font_family)
+            .text_size(mono_font_size)
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.search_bar
+                    .update(cx, |bar, cx| bar.open(false, window, cx));
+            }))
+            .child(header)
+            .children(error_banner)
+            .child(self.search_bar.clone())
+            .child(content)
+    }
+}

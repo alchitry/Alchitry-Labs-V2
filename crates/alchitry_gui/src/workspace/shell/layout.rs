@@ -6,6 +6,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_diagnostics::FileId;
 use alchitry_library::ComponentLibrary;
+use alchitry_project::{FileRole, Language};
 use alchitry_sim::Simulator;
 use gpui_kit::{
     base::{Placement, dock::PanelInfo},
@@ -22,7 +23,7 @@ use gpui_kit::{
 use crate::{
     panels::{
         BoardSimulationPanel, DocumentChanged, DocumentFocusLost, EditorTabPanel,
-        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel,
+        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel, SvPreviewPanel,
         simulation::find_document_by_path,
     },
     services::{
@@ -69,6 +70,8 @@ impl WorkspaceShell {
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.board_simulations
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        self.sv_preview_panels
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
     }
 
     pub(super) fn reconcile_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -79,16 +82,21 @@ impl WorkspaceShell {
                 .any(|entry| entry.panel.read(cx).file == active)
         });
         if !active_valid {
-            *self.shared.active_file.borrow_mut() = self
+            let next_active = self
                 .editor_panels
                 .last()
                 .map(|entry| entry.panel.read(cx).file);
+            *self.shared.active_file.borrow_mut() = next_active;
+            if let Some(file) = next_active {
+                self.on_active_file_changed(file, window, cx);
+            }
         }
         if self.editor_panels.is_empty()
             && self.serial_terminals.is_empty()
             && self.register_interfaces.is_empty()
             && self.simulation_panels.is_empty()
             && self.board_simulations.is_empty()
+            && self.sv_preview_panels.is_empty()
         {
             self.ensure_editor_placeholder(window, cx);
         }
@@ -105,6 +113,7 @@ impl WorkspaceShell {
             || !self.register_interfaces.is_empty()
             || !self.simulation_panels.is_empty()
             || !self.board_simulations.is_empty()
+            || !self.sv_preview_panels.is_empty()
         {
             return;
         }
@@ -473,6 +482,10 @@ impl WorkspaceShell {
                 .board_simulations
                 .iter()
                 .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            || self
+                .sv_preview_panels
+                .iter()
+                .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
     }
 
     fn closable_panels_in_group(&self, node_id: NodeId, cx: &App) -> Vec<PanelId> {
@@ -533,6 +546,13 @@ impl WorkspaceShell {
             area.remove_panel(panel, window, cx);
         } else if let Some(panel) = self
             .board_simulations
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            .cloned()
+        {
+            area.remove_panel(panel, window, cx);
+        } else if let Some(panel) = self
+            .sv_preview_panels
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
             .cloned()
@@ -612,6 +632,205 @@ impl WorkspaceShell {
                 TabCloseScope::Right,
                 !has_right,
             ))
+    }
+
+    pub(crate) fn close_sv_preview_panel(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .sv_preview_panels
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_all_sv_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panels = std::mem::take(&mut self.sv_preview_panels);
+        if panels.is_empty() {
+            return;
+        }
+        self.dock_area.update(cx, |area, cx| {
+            for panel in panels {
+                area.remove_panel(panel, window, cx);
+            }
+        });
+        self.ensure_editor_placeholder(window, cx);
+    }
+
+    pub(crate) fn on_active_file_changed(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sv_preview_panels.is_empty() {
+            return;
+        }
+        self.prune_closed_editor_panels(cx);
+        for panel in self.sv_preview_panels.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.on_active_file_changed(file, window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn notify_sv_previews_document_changed(
+        &mut self,
+        file: FileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sv_preview_panels.is_empty() {
+            return;
+        }
+        self.prune_closed_editor_panels(cx);
+        for panel in self.sv_preview_panels.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.on_document_changed(file, window, cx);
+            });
+        }
+    }
+
+    fn target_lucid_file_for_preview(
+        &mut self,
+        window: &Window,
+        cx: &App,
+    ) -> (Option<FileId>, Option<Entity<EditorTabPanel>>) {
+        let active_panel = self.active_editor_panel(window, cx);
+        let is_lucid = |file: FileId| {
+            self.shared
+                .documents
+                .borrow()
+                .get(file)
+                .is_some_and(|doc| doc.language == Language::Lucid)
+        };
+        if let Some(panel) = &active_panel {
+            let file = panel.read(cx).file;
+            if is_lucid(file) {
+                return (Some(file), Some(panel.clone()));
+            }
+        }
+        if let Some(active) = *self.shared.active_file.borrow()
+            && is_lucid(active)
+        {
+            return (Some(active), active_panel);
+        }
+        if let Some(entry) = self
+            .editor_panels
+            .iter()
+            .find(|entry| is_lucid(entry.panel.read(cx).file))
+        {
+            return (Some(entry.panel.read(cx).file), Some(entry.panel.clone()));
+        }
+        let fallback = {
+            let docs = self.shared.documents.borrow();
+            docs.iter()
+                .find(|doc| doc.language == Language::Lucid && doc.role == FileRole::Source)
+                .or_else(|| docs.iter().find(|doc| doc.language == Language::Lucid))
+                .map(|doc| doc.id)
+        };
+        (fallback, active_panel)
+    }
+
+    pub(crate) fn open_sv_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SvPreviewPanel>> {
+        self.prune_closed_editor_panels(cx);
+        let (target_file, active_panel) = self.target_lucid_file_for_preview(window, cx);
+        let Some(target_file) = target_file else {
+            *self.shared.status.borrow_mut() =
+                "Open a Lucid (.luc) file to preview generated SystemVerilog.".to_owned();
+            cx.notify();
+            return None;
+        };
+
+        if let Some(existing) = self.sv_preview_panels.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(existing.entity_id()), window, cx);
+            });
+            existing.update(cx, |panel, cx| {
+                panel.set_source_file(Some(target_file), window, cx);
+            });
+            existing.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return Some(existing);
+        }
+
+        let shell = cx.entity().downgrade();
+        let shared = self.shared.clone();
+        let panel = cx.new(|cx| SvPreviewPanel::new(shared, Some(target_file), shell, window, cx));
+        let source_node = active_panel
+            .as_ref()
+            .and_then(|active_panel| {
+                self.dock_area
+                    .read(cx)
+                    .layout(DockPlacement::Center)
+                    .and_then(|tree| tree.find_panel_node(PanelId::from(active_panel.entity_id())))
+            })
+            .or_else(|| self.find_editor_target_group(window, cx));
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        let only_empty_open = self.editor_panels.is_empty()
+            && self.serial_terminals.is_empty()
+            && self.register_interfaces.is_empty()
+            && self.simulation_panels.is_empty()
+            && self.board_simulations.is_empty()
+            && self.sv_preview_panels.is_empty();
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(source_node) = source_node {
+                if only_empty_open && area.panel(empty_id).is_some() {
+                    area.set_center(
+                        DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                        window,
+                        cx,
+                    );
+                } else {
+                    area.add_panel_view(
+                        panel_handle(panel.clone()),
+                        DockPlacement::Center,
+                        None,
+                        window,
+                        cx,
+                    );
+                    area.move_panel(
+                        panel_id,
+                        InsertTarget::Split {
+                            node: source_node,
+                            placement: Placement::Right,
+                            size: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    if area.panel(empty_id).is_some() {
+                        area.remove_panel(empty_panel, window, cx);
+                    }
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.sv_preview_panels.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+        Some(panel)
     }
 
     pub(crate) fn open_board_simulation_panel(
@@ -998,6 +1217,12 @@ impl WorkspaceShell {
                         .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
                         .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
                 })
+                .or_else(|| {
+                    self.sv_preview_panels
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
                 .or_else(|| self.find_editor_target_group(window, cx))
         };
         let Some(node_id) = target_group else {
@@ -1028,13 +1253,15 @@ impl WorkspaceShell {
             .iter()
             .find(|entry| PanelId::from(entry.panel.entity_id()) == next_panel)
         {
-            *self.shared.active_file.borrow_mut() = Some(entry.panel.read(cx).file);
+            let file = entry.panel.read(cx).file;
+            *self.shared.active_file.borrow_mut() = Some(file);
             entry
                 .panel
                 .read(cx)
                 .editor
                 .focus_handle(cx)
                 .focus(window, cx);
+            self.on_active_file_changed(file, window, cx);
         } else if let Some(panel) = self
             .serial_terminals
             .iter()
@@ -1055,6 +1282,12 @@ impl WorkspaceShell {
             panel.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(panel) = self
             .board_simulations
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self
+            .sv_preview_panels
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
         {
@@ -1170,6 +1403,11 @@ impl WorkspaceShell {
         {
             return Some(node);
         }
+        if let Some(panel) = self.sv_preview_panels.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
+        {
+            return Some(node);
+        }
         tree.find_panel_node(PanelId::from(self.empty_editor_panel.entity_id()))
     }
 
@@ -1218,6 +1456,7 @@ impl WorkspaceShell {
     ) -> Option<Entity<EditorTabPanel>> {
         self.prune_closed_editor_panels(cx);
         *self.shared.active_file.borrow_mut() = Some(file);
+        self.on_active_file_changed(file, window, cx);
         if let Some(existing) = self
             .editor_panels
             .iter()
