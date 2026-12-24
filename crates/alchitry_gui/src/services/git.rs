@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use alchitry_toolchain::{GitBinary, locate_git};
@@ -135,7 +136,7 @@ impl GitRepoSnapshot {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GitWorkspaceState {
     pub(crate) binary: Option<GitBinary>,
-    pub(crate) snapshot: GitRepoSnapshot,
+    pub(crate) snapshot: Arc<GitRepoSnapshot>,
     pub(crate) revision: u64,
     /// Cached `HEAD` contents keyed by canonical (or normalized) file path.
     /// `None` value means the file is not present in `HEAD` (e.g. untracked or
@@ -344,7 +345,7 @@ pub(crate) fn load_head_contents(
     results
 }
 
-fn to_git_relative_path(path: &Path) -> String {
+pub(crate) fn to_git_relative_path(path: &Path) -> String {
     path.components()
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
@@ -453,6 +454,19 @@ pub(crate) fn switch_branch(
     Ok(())
 }
 
+const MAX_DIFF_BYTES: usize = 512 * 1024;
+const MAX_DIFF_LINES: usize = 8_000;
+
+fn format_diff_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{:.0} KiB", (bytes as f64 / KIB).max(1.0))
+    }
+}
+
 /// Computes a unified diff patch for `entry`.
 /// When `staged` is true, inspects staged index changes (`git diff --cached`).
 /// When `staged` is false, inspects unstaged worktree changes (or synthesizes a
@@ -463,8 +477,8 @@ pub(crate) fn file_diff(
     staged: bool,
     binary: &GitBinary,
 ) -> Result<String, String> {
-    if staged {
-        return run_git_text(
+    let patch = if staged {
+        run_git_text(
             binary,
             repo_root,
             &[
@@ -475,20 +489,41 @@ pub(crate) fn file_diff(
                 "--",
                 &entry.path,
             ],
-        );
-    }
-    if entry.is_untracked() {
+        )?
+    } else if entry.is_untracked() {
         return synthesize_untracked_diff(repo_root, &entry.path);
+    } else {
+        run_git_text(
+            binary,
+            repo_root,
+            &["diff", "--no-color", "--unified=3", "--", &entry.path],
+        )?
+    };
+    if patch.len() > MAX_DIFF_BYTES {
+        return Err(format!(
+            "Diff is too large to display ({}).",
+            format_diff_size(patch.len() as u64)
+        ));
     }
-    run_git_text(
-        binary,
-        repo_root,
-        &["diff", "--no-color", "--unified=3", "--", &entry.path],
-    )
+    let line_count = patch.bytes().filter(|&b| b == b'\n').count();
+    if line_count > MAX_DIFF_LINES {
+        return Err(format!(
+            "Diff is too large to display ({line_count} lines)."
+        ));
+    }
+    Ok(patch)
 }
 
 fn synthesize_untracked_diff(repo_root: &Path, rel_path: &str) -> Result<String, String> {
     let full_path = repo_root.join(rel_path);
+    let metadata = fs::metadata(&full_path)
+        .map_err(|error| format!("Could not read untracked file `{rel_path}`: {error}"))?;
+    if metadata.len() > MAX_DIFF_BYTES as u64 {
+        return Err(format!(
+            "File is too large to display diff ({}).",
+            format_diff_size(metadata.len())
+        ));
+    }
     let bytes = fs::read(&full_path)
         .map_err(|error| format!("Could not read untracked file `{rel_path}`: {error}"))?;
     let probe_len = bytes.len().min(8192);
@@ -510,6 +545,12 @@ fn synthesize_untracked_diff(repo_root: &Path, rel_path: &str) -> Result<String,
         .unwrap_or(&normalized)
         .split('\n')
         .collect();
+    if lines.len() > MAX_DIFF_LINES {
+        return Err(format!(
+            "File is too large to display diff ({} lines).",
+            lines.len()
+        ));
+    }
     let mut patch = format!(
         "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{} @@\n",
         lines.len()
@@ -1001,5 +1042,22 @@ mod tests {
         switch_branch(&temp.0, &initial_branch, &binary).unwrap();
         let snap = load_snapshot(Some(&temp.0), Some(&binary));
         assert_eq!(snap.branch.as_deref(), Some(initial_branch.as_str()));
+
+        // Oversized untracked files are rejected before reading into memory.
+        let huge = temp.0.join("huge.txt");
+        fs::write(&huge, vec![b'a'; 600 * 1024]).unwrap();
+        let snap = load_snapshot(Some(&temp.0), Some(&binary));
+        let huge_entry = snap.files.iter().find(|f| f.path == "huge.txt").unwrap();
+        let err = file_diff(
+            snap.repo_root.as_deref().unwrap(),
+            huge_entry,
+            false,
+            &binary,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("too large"),
+            "expected too-large message, got: {err}"
+        );
     }
 }

@@ -72,6 +72,7 @@ fn settings_toolchain_tab_shows_local_and_managed_git_installations(cx: &mut Tes
     let (main_window, shell) = workspace(cx);
     let shell_weak = shell.downgrade();
     let main_any = main_window.into();
+    let mut settings_view = None;
     let settings_window = cx.open_window(size(px(1000.), px(1100.)), |window, cx| {
         let view = cx.new(|cx| {
             SettingsWindow::new_with_toolchain(
@@ -83,14 +84,17 @@ fn settings_toolchain_tab_shows_local_and_managed_git_installations(cx: &mut Tes
                 cx,
             )
         });
+        settings_view = Some(view.clone());
         Root::new(view, window, cx)
     });
+    let settings_view = settings_view.unwrap();
 
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("settings-section-open-source", cx);
         window.render_frame(cx);
 
+        assert_eq!(settings_view.read(cx).section_title(), "External Tools");
         assert!(window.try_find("settings-toolchain-git-card").is_some());
         assert!(window.try_find("settings-toolchain-git-update").is_some());
         assert!(
@@ -441,4 +445,93 @@ fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppCo
     let standalone_dir = TestDirectory::new();
     init_repo(&standalone_dir.0, &git_bin).unwrap();
     assert!(standalone_dir.0.join(".git").exists());
+}
+
+#[gpui_kit::test]
+fn git_panel_virtualizes_large_modified_file_list(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    if locate_git().is_none() {
+        return;
+    }
+    let (directory, project_path) = project();
+    let project_dir = directory.0.join("project");
+    let extra_dir = project_dir.join("extra");
+    fs::create_dir_all(&extra_dir).unwrap();
+    for idx in 0..250 {
+        fs::write(
+            extra_dir.join(format!("file_{idx:03}.txt")),
+            format!("line {idx}\n"),
+        )
+        .unwrap();
+    }
+
+    let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(900.)));
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        let git_panel_id = PanelId::from(shell.read(cx).git_panel.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(git_panel_id, window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("git-init-repo", cx);
+        window.render_frame(cx);
+
+        let file_count = shell.read(cx).shared.git.borrow().snapshot.files.len();
+        assert!(file_count >= 250, "expected >= 250 files, got {file_count}");
+        let rendered_rows = shell.read(cx).git_panel.read(cx).last_rendered_file_rows();
+        assert!(
+            rendered_rows > 0 && rendered_rows < 40,
+            "expected virtualized file list to render only visible rows, rendered {rendered_rows} of {file_count}"
+        );
+
+        // Typing into commit message enables the Commit button without rendering all rows.
+        assert_eq!(window.find("git-commit-submit").disabled(), Some(true));
+        window.click("git-commit-input-wrap", cx);
+        window.input("Initial import", cx);
+        window.render_frame(cx);
+        assert_ne!(window.find("git-commit-submit").disabled(), Some(true));
+        let rendered_after_input = shell.read(cx).git_panel.read(cx).last_rendered_file_rows();
+        assert!(
+            rendered_after_input > 0 && rendered_after_input < 40,
+            "expected virtualized rows after commit input, rendered {rendered_after_input}"
+        );
+
+        // Scrolling via SmoothScrollHandle shifts the virtualized window without rendering all rows.
+        let (first_path, later_path) = {
+            let git = shell.read(cx).shared.git.borrow();
+            (
+                git.snapshot.files[0].path.clone(),
+                git.snapshot.files[100].path.clone(),
+            )
+        };
+        assert!(
+            window.try_find_by_label(&first_path).is_some(),
+            "expected first visible row {first_path} to be rendered (rendered_rows={rendered_after_input})"
+        );
+        assert!(window.try_find_by_label(&later_path).is_none());
+        shell
+            .read(cx)
+            .git_panel
+            .read(cx)
+            .scroll_file_list_to(px(-3000.));
+        window.render_frame(cx);
+        let rendered_after_scroll = shell.read(cx).git_panel.read(cx).last_rendered_file_rows();
+        assert!(
+            rendered_after_scroll > 0 && rendered_after_scroll < 40,
+            "expected virtualized rows after scroll, rendered {rendered_after_scroll}"
+        );
+        assert!(window.try_find_by_label(&first_path).is_none());
+        assert!(
+            window.try_find_by_label(&later_path).is_some(),
+            "expected scrolled row {later_path} to be rendered (rendered_rows={rendered_after_scroll})"
+        );
+    })
+    .unwrap();
 }

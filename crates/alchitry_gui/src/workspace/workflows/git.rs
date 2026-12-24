@@ -102,11 +102,11 @@ impl WorkspaceShell {
     ) {
         {
             let mut git = self.shared.git.borrow_mut();
-            let changed = git.snapshot != snapshot
+            let changed = *git.snapshot != snapshot
                 || git.head_contents != head_contents
                 || git.binary != binary;
             git.binary = binary;
-            git.snapshot = snapshot;
+            git.snapshot = std::sync::Arc::new(snapshot);
             git.head_contents = head_contents;
             if changed {
                 git.revision = git.revision.wrapping_add(1);

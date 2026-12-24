@@ -1101,10 +1101,7 @@ impl SettingsWindow {
                     SettingsGroup::Toolchains,
                     "Toolchains",
                     vec![
-                        self.section_tree_item(
-                            SettingsSection::OpenSource,
-                            "Open Source Toolchain",
-                        ),
+                        self.section_tree_item(SettingsSection::OpenSource, "External Tools"),
                         self.section_tree_item(SettingsSection::Vivado, "Vivado"),
                         self.section_tree_item(SettingsSection::IceCube, "iCEcube2"),
                     ],
@@ -1135,7 +1132,7 @@ impl SettingsWindow {
         div().p_2().text_sm().child(tree)
     }
 
-    fn section_title(&self) -> &'static str {
+    pub(crate) fn section_title(&self) -> &'static str {
         match self.selected_section {
             SettingsSection::Theme => "Theme",
             SettingsSection::UiScale => "UI Scale",
@@ -1143,7 +1140,7 @@ impl SettingsWindow {
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Shortcuts => "Shortcuts",
-            SettingsSection::OpenSource => "Open Source Toolchain",
+            SettingsSection::OpenSource => "External Tools",
             SettingsSection::Vivado => "Vivado",
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::StaleBuild => "Rebuild Stale Bin Files",

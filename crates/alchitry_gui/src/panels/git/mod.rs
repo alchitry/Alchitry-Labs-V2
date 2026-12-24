@@ -1,15 +1,25 @@
-use std::path::Path;
+#[cfg(test)]
+use std::cell::Cell;
+use std::{
+    collections::{HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    ops::Range,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Sizable,
+        ActiveTheme, Sizable, VirtualListScrollHandle,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement,
+        v_virtual_list,
     },
     prelude::FluentBuilder,
     *,
@@ -17,31 +27,64 @@ use gpui_kit::{
 
 use crate::{
     language::highlight_code_block_with_palette,
-    services::git::{self, GitFileEntry, GitStatusKind},
+    services::git::{self, GitFileEntry, GitRepoSnapshot, GitStatusKind},
     theme::SyntaxPalette,
     ui::{SmoothScrollExt, SmoothScrollHandle},
     windows::SettingsSection,
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
+const FILE_ROW_HEIGHT: Pixels = px(28.);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffSignature {
+    path: String,
+    staged: bool,
+    patch_hash: u64,
+    patch_len: usize,
+}
+
+enum LoadedDiff {
+    Files {
+        signature: DiffSignature,
+        files: Vec<DiffFile>,
+    },
+    Message {
+        signature: DiffSignature,
+        message: String,
+    },
+}
+
 pub(crate) struct GitPanel {
     focus_handle: FocusHandle,
     shared: SharedWorkspace,
     shell: WeakEntity<WorkspaceShell>,
     file_list_scroll: SmoothScrollHandle,
+    file_list_virtual_scroll: VirtualListScrollHandle,
+    file_list_item_sizes: Rc<Vec<Size<Pixels>>>,
+    openable_paths: HashSet<String>,
+    last_openable_key: Option<(u64, u64, usize)>,
+    cached_staged_count: usize,
+    cached_has_unstaged: bool,
     commit_input: Entity<InputState>,
+    commit_message_empty: bool,
     new_branch_input: Entity<InputState>,
     diff_state: Entity<DiffState>,
     selected_path: Option<String>,
+    selected_index: Option<usize>,
     viewing_staged_diff: bool,
     diff_mode: DiffMode,
     diff_empty_message: Option<String>,
+    diff_request_id: u64,
+    last_loaded_diff: Option<DiffSignature>,
     branch_menu_open: bool,
     creating_branch: bool,
     feedback: Option<String>,
     error: Option<String>,
     last_git_revision: u64,
     last_is_dark: bool,
+    #[cfg(test)]
+    last_rendered_file_rows: Cell<usize>,
     _commit_subscription: Subscription,
     _branch_subscription: Subscription,
 }
@@ -109,6 +152,9 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let is_dark = cx.theme().is_dark();
+        let file_list_scroll = SmoothScrollHandle::default();
+        let file_list_virtual_scroll =
+            VirtualListScrollHandle::from(file_list_scroll.scroll_handle().clone());
         let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message"));
         let new_branch_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New branch name"));
@@ -131,8 +177,13 @@ impl GitPanel {
                         run_commit(panel, shell, window, cx);
                     });
                 }
-                InputEvent::Change if this.error.take().is_some() => {
-                    cx.notify();
+                InputEvent::Change => {
+                    let is_empty = this.commit_input.read(cx).value().trim().is_empty();
+                    let cleared_error = this.error.take().is_some();
+                    if this.commit_message_empty != is_empty || cleared_error {
+                        this.commit_message_empty = is_empty;
+                        cx.notify();
+                    }
                 }
                 _ => {}
             },
@@ -161,20 +212,32 @@ impl GitPanel {
             focus_handle: cx.focus_handle(),
             shared,
             shell,
-            file_list_scroll: SmoothScrollHandle::default(),
+            file_list_scroll,
+            file_list_virtual_scroll,
+            file_list_item_sizes: Rc::new(Vec::new()),
+            openable_paths: HashSet::new(),
+            last_openable_key: None,
+            cached_staged_count: 0,
+            cached_has_unstaged: false,
             commit_input,
+            commit_message_empty: true,
             new_branch_input,
             diff_state,
             selected_path: None,
+            selected_index: None,
             viewing_staged_diff: false,
             diff_mode: DiffMode::Unified,
             diff_empty_message: None,
+            diff_request_id: 0,
+            last_loaded_diff: None,
             branch_menu_open: false,
             creating_branch: false,
             feedback: None,
             error: None,
             last_git_revision: 0,
             last_is_dark: is_dark,
+            #[cfg(test)]
+            last_rendered_file_rows: Cell::new(0),
             _commit_subscription: commit_subscription,
             _branch_subscription: branch_subscription,
         }
@@ -201,27 +264,93 @@ impl GitPanel {
         self.diff_state.read(cx).files().len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_rendered_file_rows(&self) -> usize {
+        self.last_rendered_file_rows.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_file_list_to(&self, y: Pixels) {
+        self.file_list_scroll
+            .scroll_handle()
+            .set_offset(point(px(0.), y));
+    }
+
+    fn refresh_openable_paths_if_needed(&mut self, git_revision: u64, repo_root: Option<&Path>) {
+        let generation = self.shared.generation.get();
+        let doc_count = self.shared.documents.borrow().iter().count();
+        let key = (git_revision, generation, doc_count);
+        if self.last_openable_key == Some(key) {
+            return;
+        }
+        self.last_openable_key = Some(key);
+        self.openable_paths.clear();
+        let Some(root) = repo_root else {
+            return;
+        };
+        let canonical_root = git::normalize_cache_path(root);
+        let documents = self.shared.documents.borrow();
+        self.openable_paths.reserve(doc_count);
+        for doc in documents.iter() {
+            let canonical_doc = git::normalize_cache_path(&doc.path);
+            if let Ok(rel) = canonical_doc.strip_prefix(&canonical_root) {
+                self.openable_paths
+                    .insert(normalize_openable_key(&git::to_git_relative_path(rel)));
+            }
+        }
+    }
+
+    fn is_path_openable(&self, rel_path: &str) -> bool {
+        if self.openable_paths.is_empty() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            self.openable_paths
+                .contains(&normalize_openable_key(rel_path))
+        }
+        #[cfg(not(windows))]
+        {
+            self.openable_paths.contains(rel_path)
+        }
+    }
+
+    fn update_cached_file_metadata(&mut self, revision: u64, snapshot: &GitRepoSnapshot) {
+        self.cached_staged_count = snapshot.staged_count();
+        self.cached_has_unstaged = snapshot.files.iter().any(GitFileEntry::is_unstaged);
+        if self.file_list_item_sizes.len() != snapshot.files.len() {
+            self.file_list_item_sizes =
+                Rc::new(vec![size(px(300.), FILE_ROW_HEIGHT); snapshot.files.len()]);
+        }
+        self.refresh_openable_paths_if_needed(revision, snapshot.repo_root.as_deref());
+    }
+
     fn sync_selection_and_diff(&mut self, cx: &mut Context<Self>) {
-        let (revision, repo_root, files, binary) = {
+        let (revision, snapshot, binary) = {
             let git = self.shared.git.borrow();
-            (
-                git.revision,
-                git.snapshot.repo_root.clone(),
-                git.snapshot.files.clone(),
-                git.binary.clone(),
-            )
+            (git.revision, Arc::clone(&git.snapshot), git.binary.clone())
         };
         self.last_git_revision = revision;
+        self.update_cached_file_metadata(revision, &snapshot);
 
-        let selected_entry = self
+        let selected = self
             .selected_path
             .as_deref()
-            .and_then(|path| files.iter().find(|entry| entry.path == path))
-            .or_else(|| files.first())
-            .cloned();
+            .and_then(|path| {
+                snapshot
+                    .files
+                    .binary_search_by(|entry| entry.path.as_str().cmp(path))
+                    .ok()
+                    .or_else(|| snapshot.files.iter().position(|entry| entry.path == path))
+            })
+            .or_else(|| (!snapshot.files.is_empty()).then_some(0));
 
+        self.selected_index = selected;
+        let selected_entry = selected.and_then(|idx| snapshot.files.get(idx)).cloned();
         self.selected_path = selected_entry.as_ref().map(|entry| entry.path.clone());
         let Some(entry) = selected_entry else {
+            self.diff_request_id = self.diff_request_id.wrapping_add(1);
+            self.last_loaded_diff = None;
             self.diff_empty_message = None;
             self.diff_state.update(cx, |state, cx| {
                 state.set_files(Vec::new(), cx);
@@ -236,56 +365,70 @@ impl GitPanel {
             self.viewing_staged_diff = true;
         }
 
-        let (Some(repo_root), Some(binary)) = (repo_root, binary) else {
+        let (Some(repo_root), Some(binary)) = (snapshot.repo_root.clone(), binary) else {
             return;
         };
-        self.load_diff_for_entry(&repo_root, &entry, self.viewing_staged_diff, &binary, cx);
+        self.load_diff_for_entry(repo_root, entry, self.viewing_staged_diff, binary, cx);
     }
 
     fn load_diff_for_entry(
         &mut self,
-        repo_root: &Path,
-        entry: &GitFileEntry,
+        repo_root: std::path::PathBuf,
+        entry: GitFileEntry,
         staged: bool,
-        binary: &alchitry_toolchain::GitBinary,
+        binary: alchitry_toolchain::GitBinary,
         cx: &mut Context<Self>,
     ) {
-        match git::file_diff(repo_root, entry, staged, binary) {
-            Ok(patch) => {
-                if patch.trim().is_empty() {
-                    self.diff_empty_message = Some("No text differences to display.".to_owned());
-                    self.diff_state
-                        .update(cx, |state, cx| state.set_files(Vec::new(), cx));
+        self.diff_request_id = self.diff_request_id.wrapping_add(1);
+        let request_id = self.diff_request_id;
+
+        #[cfg(test)]
+        {
+            let _ = request_id;
+            let loaded = compute_loaded_diff(&repo_root, &entry, staged, &binary);
+            self.apply_loaded_diff(loaded, cx);
+        }
+        #[cfg(not(test))]
+        {
+            let panel = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move { compute_loaded_diff(&repo_root, &entry, staged, &binary) })
+                    .await;
+                let _ = panel.update(cx, |this, cx| {
+                    if this.diff_request_id != request_id {
+                        return;
+                    }
+                    this.apply_loaded_diff(loaded, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn apply_loaded_diff(&mut self, loaded: LoadedDiff, cx: &mut Context<Self>) {
+        match loaded {
+            LoadedDiff::Files { signature, files } => {
+                if self.last_loaded_diff.as_ref() == Some(&signature)
+                    && self.diff_empty_message.is_none()
+                {
                     return;
                 }
-                let language = diff_language_for_path(&entry.path);
-                match DiffFile::parse(&patch) {
-                    Ok(mut parsed) if !parsed.is_empty() => {
-                        if let Some(lang) = language {
-                            parsed = parsed
-                                .into_iter()
-                                .map(|file| file.with_language(lang))
-                                .collect();
-                        }
-                        self.diff_empty_message = None;
-                        self.diff_state
-                            .update(cx, |state, cx| state.set_files(parsed, cx));
-                    }
-                    Ok(_) => {
-                        self.diff_empty_message =
-                            Some("No text differences to display.".to_owned());
-                        self.diff_state
-                            .update(cx, |state, cx| state.set_files(Vec::new(), cx));
-                    }
-                    Err(error) => {
-                        self.diff_empty_message = Some(format!("Could not parse diff: {error}"));
-                        self.diff_state
-                            .update(cx, |state, cx| state.set_files(Vec::new(), cx));
-                    }
-                }
+                self.last_loaded_diff = Some(signature);
+                self.diff_empty_message = None;
+                self.diff_state
+                    .update(cx, |state, cx| state.set_files(files, cx));
             }
-            Err(error) => {
-                self.diff_empty_message = Some(error);
+            LoadedDiff::Message { signature, message } => {
+                if self.last_loaded_diff.as_ref() == Some(&signature)
+                    && self.diff_empty_message.as_deref() == Some(message.as_str())
+                {
+                    return;
+                }
+                self.last_loaded_diff = Some(signature);
+                self.diff_empty_message = Some(message);
                 self.diff_state
                     .update(cx, |state, cx| state.set_files(Vec::new(), cx));
             }
@@ -316,6 +459,150 @@ impl GitPanel {
         self.diff_state
             .update(cx, |state, cx| state.set_mode(mode, cx));
         cx.notify();
+    }
+
+    fn render_file_rows(
+        &mut self,
+        visible_range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        #[cfg(test)]
+        self.last_rendered_file_rows.set(visible_range.len());
+
+        let snapshot = Arc::clone(&self.shared.git.borrow().snapshot);
+        let theme = cx.theme().clone();
+        let panel_handle = cx.entity().downgrade();
+        let shell_handle = self.shell.clone();
+        let hover_bg = theme.muted.alpha(0.5);
+
+        visible_range
+            .filter_map(|index| {
+                let entry = snapshot.files.get(index)?;
+                let selected = self.selected_path.as_deref() == Some(entry.path.as_str());
+                let path_for_select = entry.path.clone();
+                let path_for_stage = entry.path.clone();
+                let path_for_open = entry.path.clone();
+                let entry_for_discard = entry.clone();
+                let status = entry.primary_status();
+                let status_color = match status {
+                    GitStatusKind::Added | GitStatusKind::Untracked => theme.success,
+                    GitStatusKind::Deleted | GitStatusKind::Conflicted => theme.danger,
+                    GitStatusKind::Modified
+                    | GitStatusKind::Renamed
+                    | GitStatusKind::TypeChanged => theme.info,
+                };
+                let is_openable = self.is_path_openable(&entry.path);
+                let is_staged = entry.is_staged();
+                let is_unstaged = entry.is_unstaged();
+                let stage_panel = panel_handle.clone();
+                let stage_shell = shell_handle.clone();
+
+                let row = div()
+                    .id(("git-file-row-container", index))
+                    .w_full()
+                    .h(FILE_ROW_HEIGHT)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_1p5()
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .bg(if selected {
+                        theme.selection
+                    } else {
+                        theme.background.alpha(0.0)
+                    })
+                    .hover(move |this| if selected { this } else { this.bg(hover_bg) })
+                    .child(
+                        Checkbox::new(("git-file-stage", index))
+                            .checked(is_staged)
+                            .tooltip(if is_staged {
+                                "Staged · Click to unstage"
+                            } else {
+                                "Unstaged · Click to stage"
+                            })
+                            .on_click(move |checked, _, cx| {
+                                let Some(shell) = stage_shell.upgrade() else {
+                                    return;
+                                };
+                                let res = if *checked {
+                                    shell.update(cx, |shell, cx| {
+                                        shell.git_stage_file(&path_for_stage, cx)
+                                    })
+                                } else {
+                                    shell.update(cx, |shell, cx| {
+                                        shell.git_unstage_file(&path_for_stage, cx)
+                                    })
+                                };
+                                let _ = stage_panel.update(cx, |this, cx| {
+                                    this.error = res.err();
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .flex_none()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(status_color)
+                            .child(status.code()),
+                    )
+                    .child(
+                        div()
+                            .id(("git-file-row", index))
+                            .test_support()
+                            .aria_label(entry.path.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_file(path_for_select.clone(), cx);
+                            }))
+                            .child(entry.path.clone()),
+                    )
+                    .when(is_openable, |this| {
+                        this.child(
+                            Button::new(("git-file-open", index))
+                                .ghost()
+                                .xsmall()
+                                .label("Open")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let shell = this.shell.clone();
+                                    let path = path_for_open.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = shell.update(cx, |shell, cx| {
+                                            shell.git_open_repo_file(&path, window, cx);
+                                        });
+                                    });
+                                })),
+                        )
+                    })
+                    .when(is_unstaged, |this| {
+                        this.child(
+                            Button::new(("git-file-discard", index))
+                                .ghost()
+                                .xsmall()
+                                .label("Discard")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let shell = this.shell.clone();
+                                    let entry = entry_for_discard.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = shell.update(cx, |shell, cx| {
+                                            shell.confirm_git_discard_file(entry, window, cx);
+                                        });
+                                    });
+                                })),
+                        )
+                    })
+                    .into_any_element();
+                Some(row)
+            })
+            .collect()
     }
 
     fn render_empty_center(
@@ -370,13 +657,14 @@ impl Render for GitPanel {
             );
         }
 
-        let snapshot = self.shared.git.borrow().snapshot.clone();
+        let snapshot = Arc::clone(&self.shared.git.borrow().snapshot);
+        self.refresh_openable_paths_if_needed(current_revision, snapshot.repo_root.as_deref());
         if !snapshot.git_available {
             let shell = self.shell.clone();
             let button = Button::new("git-open-toolchain-settings")
                 .primary()
                 .small()
-                .label("Open Toolchain Settings…")
+                .label("Open External Tools Settings…")
                 .on_click(move |_, window, cx| {
                     let shell = shell.clone();
                     window.defer(cx, move |window, cx| {
@@ -388,7 +676,7 @@ impl Render for GitPanel {
                 .into_any_element();
             return self.render_empty_center(
                 "git-empty-missing-git",
-                "Git is not installed. Install Git on your system or download it in Settings → Open Source Toolchain.",
+                "Git is not installed. Install Git on your system or download it in Settings → External Tools.",
                 Some(button),
                 cx,
             );
@@ -618,8 +906,8 @@ impl Render for GitPanel {
         });
 
         // Left pane: changed files + commit box
-        let staged_count = snapshot.staged_count();
-        let has_unstaged = snapshot.files.iter().any(GitFileEntry::is_unstaged);
+        let staged_count = self.cached_staged_count;
+        let has_unstaged = self.cached_has_unstaged;
         let has_staged = staged_count > 0;
 
         let mut changes_header = div()
@@ -683,174 +971,47 @@ impl Render for GitPanel {
         }
         changes_header = changes_header.child(stage_actions);
 
-        let mut file_rows = div()
-            .id("git-file-list-scroll")
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .p_1()
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom_0()
-            .left_0()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis();
-
-        if snapshot.files.is_empty() {
-            file_rows = file_rows.child(
-                div()
-                    .px_2()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("No modified files."),
-            );
+        let file_list_body = if snapshot.files.is_empty() {
+            #[cfg(test)]
+            self.last_rendered_file_rows.set(0);
+            div()
+                .id("git-file-list-scroll")
+                .size_full()
+                .px_2()
+                .py_3()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("No modified files.")
+                .into_any_element()
         } else {
-            let repo_root = snapshot.repo_root.as_deref();
-            for (index, entry) in snapshot.files.iter().enumerate() {
-                let selected = self.selected_path.as_deref() == Some(entry.path.as_str());
-                let path_for_select = entry.path.clone();
-                let path_for_stage = entry.path.clone();
-                let path_for_open = entry.path.clone();
-                let entry_for_discard = entry.clone();
-                let status = entry.primary_status();
-                let status_color = match status {
-                    GitStatusKind::Added | GitStatusKind::Untracked => theme.success,
-                    GitStatusKind::Deleted | GitStatusKind::Conflicted => theme.danger,
-                    GitStatusKind::Modified
-                    | GitStatusKind::Renamed
-                    | GitStatusKind::TypeChanged => theme.info,
-                };
-                let is_openable = repo_root.is_some_and(|root| {
-                    let target = git::normalize_cache_path(&root.join(&entry.path));
-                    self.shared
-                        .documents
-                        .borrow()
-                        .iter()
-                        .any(|doc| git::normalize_cache_path(&doc.path) == target)
-                });
-                let is_staged = entry.is_staged();
-                let is_unstaged = entry.is_unstaged();
-                let hover_bg = theme.muted.alpha(0.5);
-                let stage_panel = panel_handle.clone();
-                let stage_shell = shell_handle.clone();
-
-                let row = div()
-                    .id(("git-file-row-container", index))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_1p5()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(if selected {
-                        theme.selection
-                    } else {
-                        theme.background.alpha(0.0)
-                    })
-                    .hover(move |this| if selected { this } else { this.bg(hover_bg) })
-                    .child(
-                        Checkbox::new(("git-file-stage", index))
-                            .checked(is_staged)
-                            .tooltip(if is_staged {
-                                "Staged · Click to unstage"
-                            } else {
-                                "Unstaged · Click to stage"
-                            })
-                            .on_click(move |checked, _, cx| {
-                                let Some(shell) = stage_shell.upgrade() else {
-                                    return;
-                                };
-                                let res = if *checked {
-                                    shell.update(cx, |shell, cx| {
-                                        shell.git_stage_file(&path_for_stage, cx)
-                                    })
-                                } else {
-                                    shell.update(cx, |shell, cx| {
-                                        shell.git_unstage_file(&path_for_stage, cx)
-                                    })
-                                };
-                                let _ = stage_panel.update(cx, |this, cx| {
-                                    this.error = res.err();
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(14.))
-                            .flex_none()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(status_color)
-                            .child(status.code()),
-                    )
-                    .child(
-                        div()
-                            .id(("git-file-row", index))
-                            .test_support()
-                            .aria_label(entry.path.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_file(path_for_select.clone(), cx);
-                            }))
-                            .child(entry.path.clone()),
-                    )
-                    .when(is_openable, |this| {
-                        this.child(
-                            Button::new(("git-file-open", index))
-                                .ghost()
-                                .xsmall()
-                                .label("Open")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let shell = this.shell.clone();
-                                    let path = path_for_open.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = shell.update(cx, |shell, cx| {
-                                            shell.git_open_repo_file(&path, window, cx);
-                                        });
-                                    });
-                                })),
-                        )
-                    })
-                    .when(is_unstaged, |this| {
-                        this.child(
-                            Button::new(("git-file-discard", index))
-                                .ghost()
-                                .xsmall()
-                                .label("Discard")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let shell = this.shell.clone();
-                                    let entry = entry_for_discard.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = shell.update(cx, |shell, cx| {
-                                            shell.confirm_git_discard_file(entry, window, cx);
-                                        });
-                                    });
-                                })),
-                        )
-                    });
-                file_rows = file_rows.child(row);
-            }
-        }
+            v_virtual_list(
+                cx.entity(),
+                "git-file-list-scroll",
+                self.file_list_item_sizes.clone(),
+                move |this, visible_range, _window, cx| this.render_file_rows(visible_range, cx),
+            )
+            .track_scroll(&self.file_list_virtual_scroll)
+            .size_full()
+            .p_1()
+            .gap_0p5()
+            .overflow_x_hidden()
+            .smooth_scroll(&self.file_list_scroll)
+            .into_any_element()
+        };
 
         let file_scroll_region = div()
             .id("git-file-list")
             .test_support()
             .flex_1()
             .min_h_0()
+            .w_full()
             .relative()
             .overflow_hidden()
-            .child(file_rows.smooth_scroll(&self.file_list_scroll))
-            .vertical_scrollbar(self.file_list_scroll.scroll_handle());
+            .child(file_list_body)
+            .vertical_scrollbar(&self.file_list_virtual_scroll);
 
         let commit_message_empty = self.commit_input.read(cx).value().trim().is_empty();
+        self.commit_message_empty = commit_message_empty;
         let can_commit = !snapshot.files.is_empty() && !commit_message_empty;
         let commit_label = if staged_count > 0 {
             format!("Commit ({staged_count} staged)")
@@ -902,9 +1063,18 @@ impl Render for GitPanel {
 
         // Right pane: Diff viewer
         let selected_entry = self
-            .selected_path
-            .as_deref()
-            .and_then(|path| snapshot.files.iter().find(|entry| entry.path == path));
+            .selected_index
+            .and_then(|idx| snapshot.files.get(idx))
+            .filter(|entry| Some(entry.path.as_str()) == self.selected_path.as_deref())
+            .or_else(|| {
+                self.selected_path.as_deref().and_then(|path| {
+                    snapshot
+                        .files
+                        .binary_search_by(|entry| entry.path.as_str().cmp(path))
+                        .ok()
+                        .and_then(|idx| snapshot.files.get(idx))
+                })
+            });
 
         let right_pane = if let Some(entry) = selected_entry {
             let has_both = entry.is_staged() && entry.is_unstaged();
@@ -1100,6 +1270,7 @@ fn run_commit(
             Ok(summary) => {
                 this.error = None;
                 this.feedback = Some(summary);
+                this.commit_message_empty = true;
                 this.commit_input.update(cx, |input, cx| {
                     input.set_value(String::new(), window, cx);
                 });
@@ -1183,6 +1354,73 @@ fn run_switch_branch(
         }
         cx.notify();
     });
+}
+
+fn compute_loaded_diff(
+    repo_root: &Path,
+    entry: &GitFileEntry,
+    staged: bool,
+    binary: &alchitry_toolchain::GitBinary,
+) -> LoadedDiff {
+    let make_sig = |payload: &str| {
+        let mut hasher = DefaultHasher::new();
+        payload.hash(&mut hasher);
+        DiffSignature {
+            path: entry.path.clone(),
+            staged,
+            patch_hash: hasher.finish(),
+            patch_len: payload.len(),
+        }
+    };
+    match git::file_diff(repo_root, entry, staged, binary) {
+        Ok(patch) => {
+            let signature = make_sig(&patch);
+            if patch.trim().is_empty() {
+                return LoadedDiff::Message {
+                    signature,
+                    message: "No text differences to display.".to_owned(),
+                };
+            }
+            let language = diff_language_for_path(&entry.path);
+            match DiffFile::parse(&patch) {
+                Ok(mut parsed) if !parsed.is_empty() => {
+                    if let Some(lang) = language {
+                        parsed = parsed
+                            .into_iter()
+                            .map(|file| file.with_language(lang))
+                            .collect();
+                    }
+                    LoadedDiff::Files {
+                        signature,
+                        files: parsed,
+                    }
+                }
+                Ok(_) => LoadedDiff::Message {
+                    signature,
+                    message: "No text differences to display.".to_owned(),
+                },
+                Err(error) => LoadedDiff::Message {
+                    signature,
+                    message: format!("Could not parse diff: {error}"),
+                },
+            }
+        }
+        Err(error) => LoadedDiff::Message {
+            signature: make_sig(&error),
+            message: error,
+        },
+    }
+}
+
+fn normalize_openable_key(rel_path: &str) -> String {
+    #[cfg(windows)]
+    {
+        rel_path.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        rel_path.to_owned()
+    }
 }
 
 fn make_diff_highlighter(

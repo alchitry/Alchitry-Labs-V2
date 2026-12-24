@@ -21,13 +21,13 @@ pub(crate) fn build(
     let toolchain = Toolchain::locate().map_err(|missing| BuildError::MissingTool {
         tool: "Alchitry open source toolchain".to_owned(),
         detail: format!(
-            "{}. Install an Open Source Toolchain in Settings > Open Source Toolchain.",
+            "{}. Install an Open Source Toolchain in Settings > External Tools.",
             missing.hint
         ),
     })?;
     require(&toolchain, Profile::Ice40).map_err(|error| BuildError::MissingTool {
         tool: "Alchitry open source toolchain".to_owned(),
-        detail: format!("{error}. Install the Ice40 profile in Settings > Open Source Toolchain."),
+        detail: format!("{error}. Install the Ice40 profile in Settings > External Tools."),
     })?;
 
     let inputs = source_files(&prepared.source_directory)?;

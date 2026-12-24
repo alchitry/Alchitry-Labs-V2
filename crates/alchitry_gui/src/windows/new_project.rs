@@ -39,7 +39,8 @@ fn project_name_error(name: &str, workspace_text: &str) -> Option<String> {
     None
 }
 
-pub(crate) const GIT_UNAVAILABLE_TOOLTIP: &str = "Git is not available. Install Git on your system or download it in Settings → Open Source Toolchain.";
+pub(crate) const GIT_UNAVAILABLE_TOOLTIP: &str =
+    "Git is not available. Install Git on your system or download it in Settings → External Tools.";
 
 pub(crate) struct NewProjectDialog {
     shell: WeakEntity<WorkspaceShell>,
