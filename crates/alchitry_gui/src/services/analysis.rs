@@ -1417,7 +1417,8 @@ module first_mod (input x, output y) {
         let top_file = workspace
             .upsert_file("source/top.luc", top_text, FileRole::Source)
             .unwrap();
-        let controller = AnalysisController::new(workspace, [child_file, top_file], Vec::new());
+        let controller =
+            AnalysisController::new(workspace, [child_file, top_file], Vec::new(), None);
 
         // Cross-file references on port `dout`, including cursor right at the end of `dout`.
         let dout_end = top_text.find("inst.dout").unwrap() + "inst.dout".len();
