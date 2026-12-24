@@ -30,7 +30,7 @@ struct PackageMeta {
     description: &'static str,
 }
 
-const PACKAGES: [PackageMeta; 3] = [
+const PACKAGES: [PackageMeta; 4] = [
     PackageMeta {
         id: PackageId::OssCad,
         title: "OSS CAD Suite",
@@ -45,6 +45,11 @@ const PACKAGES: [PackageMeta; 3] = [
         id: PackageId::Ty,
         title: "Ty",
         description: "Python type checking and completions for testbenches.",
+    },
+    PackageMeta {
+        id: PackageId::Git,
+        title: "Git",
+        description: "Version control for diffs, commits, branches, and new project repositories.",
     },
 ];
 
@@ -302,6 +307,10 @@ impl SettingsWindow {
             {
                 let version = snapshot.active_version.as_deref().unwrap_or("detected");
                 let tag = source.label(meta.id);
+                let detail = match &snapshot.active_detail {
+                    Some(path) => format!("{path} · Managed outside Alchitry Labs"),
+                    None => "Managed outside Alchitry Labs".to_owned(),
+                };
                 list = list.child(
                     div()
                         .flex()
@@ -323,7 +332,7 @@ impl SettingsWindow {
                             div()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("Managed outside Alchitry Labs"),
+                                .child(detail),
                         ),
                 );
             }

@@ -614,6 +614,17 @@ impl SmoothScrollExt for Stateful<Div> {
     }
 }
 
+impl SmoothScrollExt for gpui_kit::component::VirtualList {
+    fn smooth_scroll(self, handle: &SmoothScrollHandle) -> SmoothScrollArea {
+        SmoothScrollArea {
+            handle: handle.handle.clone(),
+            smooth: handle.state.clone(),
+            map_vertical_wheel_to_horizontal: false,
+            child: self.into_any_element(),
+        }
+    }
+}
+
 pub(crate) struct SmoothScrollArea {
     handle: ScrollHandle,
     smooth: Rc<RefCell<SmoothScrollState>>,

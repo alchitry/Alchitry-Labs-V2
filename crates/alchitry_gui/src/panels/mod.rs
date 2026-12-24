@@ -1,5 +1,6 @@
 pub(crate) mod board_simulation;
 pub(crate) mod editor;
+pub(crate) mod git;
 pub(crate) mod output;
 pub(crate) mod project;
 pub(crate) mod project_summary;
@@ -12,6 +13,7 @@ pub(crate) use board_simulation::BoardSimulationPanel;
 pub(crate) use editor::{
     DocumentChanged, DocumentFocusLost, EditorTabPanel, code_editor_style, code_gutter_style,
 };
+pub(crate) use git::GitPanel;
 pub(crate) use output::OutputPanel;
 pub(crate) use project::ProjectPanel;
 #[cfg(test)]

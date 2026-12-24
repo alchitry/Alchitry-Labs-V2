@@ -9,13 +9,22 @@ use crate::ui::{
     AlchitryDialogOptions, TelemetryConsentChoice, TelemetryConsentDialog, open_alchitry_dialog,
 };
 
-use crate::windows::SettingsWindow;
+use crate::windows::{SettingsSection, SettingsWindow};
 
 use crate::workspace::{WorkspaceShell, shortcuts::apply_keybindings};
 
 impl WorkspaceShell {
     pub(in crate::workspace) fn open_settings(
         &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_at(SettingsSection::Theme, window, cx);
+    }
+
+    pub(crate) fn open_settings_at(
+        &mut self,
+        initial_section: SettingsSection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -40,9 +49,11 @@ impl WorkspaceShell {
                         crate::services::toolchain::ToolchainManager::with_stores(stores),
                         window,
                         cx,
-                    );
+                    )
+                    .with_initial_section(initial_section);
                 }
                 SettingsWindow::new(dialog_shell, main_window, settings, window, cx)
+                    .with_initial_section(initial_section)
             },
         );
     }

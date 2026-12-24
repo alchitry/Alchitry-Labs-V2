@@ -4,7 +4,7 @@ use alchitry_boards::Board;
 use alchitry_library::list_templates;
 use alchitry_project::default_board_bitstream_xdc;
 use alchitry_toolchain::{
-    InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
+    GitStore, InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
     SmokeReport, Store, TyStore, supported_profiles,
 };
 use gpui_kit::{
@@ -41,6 +41,7 @@ fn empty_stores(dir: &TestDirectory) -> Stores {
         openxc7_user: OpenXc7Store::at(dir.0.join("openxc7"), InstallKind::User),
         openxc7_dev: OpenXc7Store::at(dir.0.join("openxc7-dev"), InstallKind::Dev),
         ty_user: TyStore::at(dir.0.join("ty")),
+        git_user: GitStore::at(dir.0.join("git")),
         use_host_env: false,
     }
 }

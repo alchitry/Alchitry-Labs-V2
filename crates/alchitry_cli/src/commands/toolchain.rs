@@ -6,10 +6,10 @@ use std::{
 };
 
 use alchitry_toolchain::{
-    CancelToken, CxxStatus, InstallStage, Installed, Installer, OpenXc7Store, OssCadLatest, Pinned,
-    Platform, Profile, Progress, Release, ReleaseSource, Store, Toolchain, TySource, check_updates,
-    default_profiles_for_host, detect_cxx, install_openxc7, install_ty, locate_openxc7, locate_ty,
-    supported_profiles,
+    CancelToken, CxxStatus, GitSource, InstallStage, Installed, Installer, OpenXc7Store,
+    OssCadLatest, Pinned, Platform, Profile, Progress, Release, ReleaseSource, Store, Toolchain,
+    TySource, check_updates, default_profiles_for_host, detect_cxx, install_git, install_openxc7,
+    install_ty, locate_git, locate_openxc7, locate_ty, supported_profiles,
 };
 use serde::Serialize;
 
@@ -38,27 +38,28 @@ pub(crate) fn run(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         Some("use") => use_install(&args[1..]),
         Some("remove") => remove(&args[1..]),
         Some("ty") => ty(&args[1..]),
+        Some("git") => git(&args[1..]),
         _ => Err(toolchain_usage_error().into()),
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TyAction {
+enum ToolAction {
     Status,
     Install,
 }
 
-fn parse_ty_action(args: &[String]) -> Result<TyAction, Box<dyn Error>> {
+fn parse_tool_action(args: &[String]) -> Result<ToolAction, Box<dyn Error>> {
     match args {
-        [action] if action == "status" => Ok(TyAction::Status),
-        [action] if action == "install" => Ok(TyAction::Install),
+        [action] if action == "status" => Ok(ToolAction::Status),
+        [action] if action == "install" => Ok(ToolAction::Install),
         _ => Err(toolchain_usage_error().into()),
     }
 }
 
 fn ty(args: &[String]) -> Result<i32, Box<dyn Error>> {
-    match parse_ty_action(args)? {
-        TyAction::Status => {
+    match parse_tool_action(args)? {
+        ToolAction::Status => {
             match locate_ty() {
                 Some(binary) => {
                     let source = match binary.source {
@@ -72,7 +73,7 @@ fn ty(args: &[String]) -> Result<i32, Box<dyn Error>> {
             }
             Ok(0)
         }
-        TyAction::Install => {
+        ToolAction::Install => {
             let cancel = CancelToken::default();
             let handler = cancel.clone();
             let _ = ctrlc::set_handler(move || handler.cancel());
@@ -81,6 +82,40 @@ fn ty(args: &[String]) -> Result<i32, Box<dyn Error>> {
             progress.finish();
             let binary = result?;
             println!("Installed ty at {}", binary.path.display());
+            Ok(0)
+        }
+    }
+}
+
+fn git(args: &[String]) -> Result<i32, Box<dyn Error>> {
+    match parse_tool_action(args)? {
+        ToolAction::Status => {
+            match locate_git() {
+                Some(binary) => {
+                    let source = match binary.source {
+                        GitSource::Env => "ALCHITRY_GIT",
+                        GitSource::User => "PATH",
+                        GitSource::Managed => "managed store",
+                    };
+                    let version = binary
+                        .version()
+                        .map(|ver| format!(" v{ver}"))
+                        .unwrap_or_default();
+                    println!("git{version} found at {} ({source})", binary.path.display());
+                }
+                None => println!("git is not installed; run `alchitry toolchain git install`"),
+            }
+            Ok(0)
+        }
+        ToolAction::Install => {
+            let cancel = CancelToken::default();
+            let handler = cancel.clone();
+            let _ = ctrlc::set_handler(move || handler.cancel());
+            let progress = LineProgress::default();
+            let result = install_git(&progress, &cancel);
+            progress.finish();
+            let binary = result?;
+            println!("Installed git at {}", binary.path.display());
             Ok(0)
         }
     }
@@ -530,7 +565,7 @@ mod tests {
 
     #[cfg(unix)]
     use super::paths_match;
-    use super::{TyAction, parse_profiles, parse_ty_action};
+    use super::{ToolAction, parse_profiles, parse_tool_action};
 
     #[test]
     fn parse_profiles_deduplicates_trims_and_rejects_empty_or_unknown() {
@@ -545,18 +580,18 @@ mod tests {
     }
 
     #[test]
-    fn ty_command_accepts_only_status_and_install() {
+    fn tool_command_accepts_only_status_and_install() {
         assert_eq!(
-            parse_ty_action(&["status".to_owned()]).unwrap(),
-            TyAction::Status
+            parse_tool_action(&["status".to_owned()]).unwrap(),
+            ToolAction::Status
         );
         assert_eq!(
-            parse_ty_action(&["install".to_owned()]).unwrap(),
-            TyAction::Install
+            parse_tool_action(&["install".to_owned()]).unwrap(),
+            ToolAction::Install
         );
-        assert!(parse_ty_action(&[]).is_err());
-        assert!(parse_ty_action(&["remove".to_owned()]).is_err());
-        assert!(parse_ty_action(&["install".to_owned(), "--force".to_owned()]).is_err());
+        assert!(parse_tool_action(&[]).is_err());
+        assert!(parse_tool_action(&["remove".to_owned()]).is_err());
+        assert!(parse_tool_action(&["install".to_owned(), "--force".to_owned()]).is_err());
     }
 
     #[cfg(unix)]

@@ -50,7 +50,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum SettingsSection {
+pub(crate) enum SettingsSection {
     Theme,
     UiScale,
     EditorTextSize,
@@ -165,6 +165,11 @@ impl SettingsWindow {
             window,
             cx,
         )
+    }
+
+    pub(crate) fn with_initial_section(mut self, section: SettingsSection) -> Self {
+        self.selected_section = section;
+        self
     }
 
     pub(crate) fn new_with_toolchain(
@@ -619,6 +624,7 @@ impl SettingsWindow {
             PackageId::OssCad => "OSS CAD Suite",
             PackageId::OpenXc7 => "openXC7",
             PackageId::Ty => "Ty",
+            PackageId::Git => "Git",
         };
         let prompt = ConfirmationPrompt::new(
             format!(
@@ -755,6 +761,9 @@ impl SettingsWindow {
                 self.toolchain_progress = None;
                 self.toolchain_message = Some(message);
                 self.toolchain_error = None;
+                let _ = self.shell.update(cx, |shell, cx| {
+                    shell.refresh_git_status(cx);
+                });
             }
             ToolchainEvent::Failed { message, snapshot } => {
                 self.toolchain_manager.finish_operation();
@@ -1092,10 +1101,7 @@ impl SettingsWindow {
                     SettingsGroup::Toolchains,
                     "Toolchains",
                     vec![
-                        self.section_tree_item(
-                            SettingsSection::OpenSource,
-                            "Open Source Toolchain",
-                        ),
+                        self.section_tree_item(SettingsSection::OpenSource, "External Tools"),
                         self.section_tree_item(SettingsSection::Vivado, "Vivado"),
                         self.section_tree_item(SettingsSection::IceCube, "iCEcube2"),
                     ],
@@ -1126,7 +1132,7 @@ impl SettingsWindow {
         div().p_2().text_sm().child(tree)
     }
 
-    fn section_title(&self) -> &'static str {
+    pub(crate) fn section_title(&self) -> &'static str {
         match self.selected_section {
             SettingsSection::Theme => "Theme",
             SettingsSection::UiScale => "UI Scale",
@@ -1134,7 +1140,7 @@ impl SettingsWindow {
             SettingsSection::LineWrap => "Line Wrapping",
             SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Shortcuts => "Shortcuts",
-            SettingsSection::OpenSource => "Open Source Toolchain",
+            SettingsSection::OpenSource => "External Tools",
             SettingsSection::Vivado => "Vivado",
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::StaleBuild => "Rebuild Stale Bin Files",

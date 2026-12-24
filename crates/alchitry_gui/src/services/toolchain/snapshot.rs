@@ -1,6 +1,7 @@
 use alchitry_toolchain::{
-    InstallKind, Installed, InstalledOpenXc7, Pinned, Platform, Profile, Release, ReleaseSource,
-    TySource, locate_ty_in, openxc7_release, supported_profiles, ty_version, ty_version_of,
+    GitBinary, GitSource, InstallKind, Installed, InstalledOpenXc7, Pinned, Platform, Profile,
+    Release, ReleaseSource, TySource, git_version, git_version_of, locate_git_in, locate_ty_in,
+    openxc7_release, supported_profiles, ty_version, ty_version_of,
 };
 
 use super::{DownloadSource, DownloadedVersion, PackageSnapshot, Stores, ToolchainSnapshot};
@@ -15,6 +16,7 @@ pub(super) fn snapshot_for_stores(
         oss_cad: oss_cad_snapshot(stores, located_oss_cad.as_ref(), oss_cad_candidate),
         openxc7: openxc7_snapshot(stores, located_openxc7.as_ref()),
         ty: ty_snapshot(stores),
+        git: git_snapshot(stores),
     }
 }
 
@@ -109,6 +111,9 @@ fn oss_cad_snapshot(
         update_available,
         active_version: located.map(|installed| installed.release.date.clone()),
         active_source: located.map(|installed| install_kind_source(installed.kind)),
+        active_detail: located
+            .filter(|installed| installed.kind == InstallKind::Override)
+            .map(|installed| installed.root.display().to_string()),
         downloads,
     }
 }
@@ -170,6 +175,9 @@ pub(super) fn openxc7_snapshot(
         update_available,
         active_version: located.map(|installed| installed.version.clone()),
         active_source: located.map(|installed| install_kind_source(installed.kind)),
+        active_detail: located
+            .filter(|installed| installed.kind == InstallKind::Override)
+            .map(|installed| installed.root.display().to_string()),
         downloads,
     }
 }
@@ -224,23 +232,25 @@ fn ty_snapshot_with_located(
         })
         .collect::<Vec<_>>();
 
-    let (active_version, active_source) = match &located {
+    let (active_version, active_source, active_detail) = match &located {
         Some(binary) if binary.source == TySource::Env => (
             ty_version_of(&binary.path).or_else(|| Some("custom".to_owned())),
             Some(DownloadSource::Env),
+            Some(binary.path.display().to_string()),
         ),
         Some(binary) if binary.source == TySource::User => (
             ty_version_of(&binary.path).or_else(|| Some("system".to_owned())),
             Some(DownloadSource::Path),
+            Some(binary.path.display().to_string()),
         ),
         Some(_) => {
             let version = downloads
                 .iter()
                 .find(|download| download.active)
                 .map(|download| download.version.clone());
-            (version, Some(DownloadSource::User))
+            (version, Some(DownloadSource::User), None)
         }
-        None => (None, None),
+        None => (None, None, None),
     };
 
     let newest_downloaded = downloads.first().map(|download| download.version.as_str());
@@ -260,6 +270,95 @@ fn ty_snapshot_with_located(
         update_available,
         active_version,
         active_source,
+        active_detail,
+        downloads,
+    }
+}
+
+pub(super) fn git_snapshot(stores: &Stores) -> PackageSnapshot {
+    let located = if stores.use_host_env {
+        locate_git_in(&stores.git_user)
+    } else {
+        stores.git_user.active().map(|installed| GitBinary {
+            path: installed.path,
+            root: Some(installed.root),
+            source: GitSource::Managed,
+        })
+    };
+    git_snapshot_with_located(stores, located)
+}
+
+fn git_snapshot_with_located(stores: &Stores, located: Option<GitBinary>) -> PackageSnapshot {
+    let supported = Platform::host().is_ok();
+    let pinned_version = git_version().ok();
+    let external_override = located
+        .as_ref()
+        .is_some_and(|binary| binary.source != GitSource::Managed);
+    let active_managed_path = located
+        .as_ref()
+        .filter(|binary| binary.source == GitSource::Managed)
+        .map(|binary| binary.path.clone());
+
+    let downloads = stores
+        .git_user
+        .list()
+        .into_iter()
+        .map(|installed| {
+            let is_active = active_managed_path
+                .as_ref()
+                .is_some_and(|path| path == &installed.path);
+            DownloadedVersion {
+                id: installed.version.clone(),
+                version: installed.version,
+                source: DownloadSource::User,
+                size_bytes: installed.size_bytes,
+                detail: None,
+                active: is_active,
+                can_activate: !is_active && !external_override,
+                can_remove: true,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let (active_version, active_source, active_detail) = match &located {
+        Some(binary) if binary.source == GitSource::Env => (
+            git_version_of(&binary.path).or_else(|| Some("custom".to_owned())),
+            Some(DownloadSource::Env),
+            Some(binary.path.display().to_string()),
+        ),
+        Some(binary) if binary.source == GitSource::User => (
+            git_version_of(&binary.path).or_else(|| Some("system".to_owned())),
+            Some(DownloadSource::Path),
+            Some(binary.path.display().to_string()),
+        ),
+        Some(_) => {
+            let version = downloads
+                .iter()
+                .find(|download| download.active)
+                .map(|download| download.version.clone());
+            (version, Some(DownloadSource::User), None)
+        }
+        None => (None, None, None),
+    };
+
+    let newest_downloaded = downloads.first().map(|download| download.version.as_str());
+    let update_available = if external_override || newest_downloaded.is_none() {
+        None
+    } else {
+        pinned_version.as_ref().and_then(|pinned| {
+            newest_downloaded
+                .is_some_and(|newest| version_is_older(newest, pinned))
+                .then(|| pinned.clone())
+        })
+    };
+
+    PackageSnapshot {
+        supported,
+        pinned_version,
+        update_available,
+        active_version,
+        active_source,
+        active_detail,
         downloads,
     }
 }
@@ -295,11 +394,13 @@ mod tests {
     };
 
     use alchitry_toolchain::{
-        InstallKind, Installed, OpenXc7Store, Platform, Profile, Release, SmokeReport, Store,
-        TyBinary, TySource, TyStore,
+        GitBinary, GitSource, GitStore, InstallKind, Installed, OpenXc7Store, Platform, Profile,
+        Release, SmokeReport, Store, TyBinary, TySource, TyStore,
     };
 
-    use super::{oss_cad_snapshot, ty_snapshot_with_located, version_is_older};
+    use super::{
+        git_snapshot_with_located, oss_cad_snapshot, ty_snapshot_with_located, version_is_older,
+    };
     use crate::services::toolchain::{DownloadSource, Stores};
 
     fn isolated_stores(tag: &str) -> (PathBuf, Stores) {
@@ -316,6 +417,7 @@ mod tests {
             openxc7_user: OpenXc7Store::at(root.join("openxc7"), InstallKind::User),
             openxc7_dev: OpenXc7Store::at(root.join("openxc7-dev"), InstallKind::Dev),
             ty_user: TyStore::at(root.join("ty")),
+            git_user: GitStore::at(root.join("git")),
             use_host_env: false,
         };
         (root, stores)
@@ -425,6 +527,54 @@ mod tests {
         assert_eq!(user_snap.active_source, Some(DownloadSource::Path));
         assert_eq!(user_snap.active_version.as_deref(), Some("system"));
         assert_eq!(user_snap.update_available, None);
+        assert!(!user_snap.downloads[0].can_activate);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_snapshot_distinguishes_env_and_path_external_overrides() {
+        let (root, stores) = isolated_stores("git-sources");
+        let managed_bin = if cfg!(windows) {
+            stores.git_user.root().join("2.40.0/cmd/git.exe")
+        } else {
+            stores.git_user.root().join("2.40.0/bin/git")
+        };
+        fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+        fs::write(&managed_bin, b"git").unwrap();
+
+        let env_path = root.join("nonexistent-env-git");
+        let env_snap = git_snapshot_with_located(
+            &stores,
+            Some(GitBinary {
+                path: env_path.clone(),
+                root: None,
+                source: GitSource::Env,
+            }),
+        );
+        assert_eq!(env_snap.active_source, Some(DownloadSource::Env));
+        assert_eq!(env_snap.active_version.as_deref(), Some("custom"));
+        assert_eq!(
+            env_snap.active_detail.as_deref(),
+            Some(env_path.to_string_lossy().as_ref())
+        );
+        assert!(!env_snap.downloads[0].can_activate);
+
+        let user_path = root.join("nonexistent-path-git");
+        let user_snap = git_snapshot_with_located(
+            &stores,
+            Some(GitBinary {
+                path: user_path.clone(),
+                root: None,
+                source: GitSource::User,
+            }),
+        );
+        assert_eq!(user_snap.active_source, Some(DownloadSource::Path));
+        assert_eq!(user_snap.active_version.as_deref(), Some("system"));
+        assert_eq!(
+            user_snap.active_detail.as_deref(),
+            Some(user_path.to_string_lossy().as_ref())
+        );
         assert!(!user_snap.downloads[0].can_activate);
 
         let _ = fs::remove_dir_all(root);

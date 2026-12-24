@@ -4,7 +4,7 @@ mod snapshot;
 use std::thread;
 
 use alchitry_toolchain::{
-    CancelToken, OpenXc7Store, Release, Store, Toolchain, TyStore, locate_openxc7,
+    CancelToken, GitStore, OpenXc7Store, Release, Store, Toolchain, TyStore, locate_openxc7,
 };
 
 use actions::run_action;
@@ -15,16 +15,18 @@ pub(crate) enum PackageId {
     OssCad,
     OpenXc7,
     Ty,
+    Git,
 }
 
 impl PackageId {
-    pub(crate) const ALL: [Self; 3] = [Self::OssCad, Self::OpenXc7, Self::Ty];
+    pub(crate) const ALL: [Self; 4] = [Self::OssCad, Self::OpenXc7, Self::Ty, Self::Git];
 
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::OssCad => "oss-cad",
             Self::OpenXc7 => "openxc7",
             Self::Ty => "ty",
+            Self::Git => "git",
         }
     }
 }
@@ -46,6 +48,7 @@ impl DownloadSource {
                 PackageId::OssCad => "Env: ALCHITRY_TOOLCHAIN",
                 PackageId::OpenXc7 => "Env: ALCHITRY_OPENXC7",
                 PackageId::Ty => "Env: ALCHITRY_TY",
+                PackageId::Git => "Env: ALCHITRY_GIT",
             },
             Self::Path => "System PATH",
         }
@@ -71,6 +74,7 @@ pub(crate) struct PackageSnapshot {
     pub update_available: Option<String>,
     pub active_version: Option<String>,
     pub active_source: Option<DownloadSource>,
+    pub active_detail: Option<String>,
     pub downloads: Vec<DownloadedVersion>,
 }
 
@@ -92,6 +96,7 @@ pub(crate) struct ToolchainSnapshot {
     pub oss_cad: PackageSnapshot,
     pub openxc7: PackageSnapshot,
     pub ty: PackageSnapshot,
+    pub git: PackageSnapshot,
 }
 
 impl ToolchainSnapshot {
@@ -100,6 +105,7 @@ impl ToolchainSnapshot {
             PackageId::OssCad => &self.oss_cad,
             PackageId::OpenXc7 => &self.openxc7,
             PackageId::Ty => &self.ty,
+            PackageId::Git => &self.git,
         }
     }
 
@@ -181,6 +187,7 @@ pub(crate) struct Stores {
     pub(crate) openxc7_user: OpenXc7Store,
     pub(crate) openxc7_dev: OpenXc7Store,
     pub(crate) ty_user: TyStore,
+    pub(crate) git_user: GitStore,
     /// When false (unit/UI tests), snapshot resolves active tools strictly from the
     /// injected stores rather than probing the host environment or PATH.
     pub(crate) use_host_env: bool,
@@ -194,6 +201,7 @@ impl Stores {
             openxc7_user: OpenXc7Store::user(),
             openxc7_dev: OpenXc7Store::dev(),
             ty_user: TyStore::user(),
+            git_user: GitStore::user(),
             use_host_env: true,
         }
     }
@@ -332,8 +340,8 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use alchitry_toolchain::{
-        InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile, Release,
-        SmokeReport, Store, TyStore, supported_profiles,
+        GitStore, InstallKind, Installed, InstalledOpenXc7, OpenXc7Store, Platform, Profile,
+        Release, SmokeReport, Store, TyStore, supported_profiles,
     };
 
     use super::{
@@ -353,6 +361,7 @@ mod tests {
             openxc7_user: OpenXc7Store::at(root.join("openxc7"), InstallKind::User),
             openxc7_dev: OpenXc7Store::at(root.join("openxc7-dev"), InstallKind::Dev),
             ty_user: TyStore::at(root.join("ty")),
+            git_user: GitStore::at(root.join("git")),
             use_host_env: false,
         };
         (root, stores)

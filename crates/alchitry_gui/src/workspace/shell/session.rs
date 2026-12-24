@@ -201,6 +201,7 @@ impl WorkspaceShell {
         if !restored_layout && let Some(file) = active_file {
             self.open_file(file, window, cx);
         }
+        self.refresh_git_status(cx);
         #[cfg(not(test))]
         if let Some(events) = analysis_events {
             let shell = cx.entity().downgrade();

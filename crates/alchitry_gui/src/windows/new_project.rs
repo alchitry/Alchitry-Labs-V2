@@ -7,9 +7,11 @@ use gpui_kit::{
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
+    prelude::FluentBuilder,
     *,
 };
 use rfd::AsyncFileDialog;
@@ -37,12 +39,17 @@ fn project_name_error(name: &str, workspace_text: &str) -> Option<String> {
     None
 }
 
+pub(crate) const GIT_UNAVAILABLE_TOOLTIP: &str =
+    "Git is not available. Install Git on your system or download it in Settings → External Tools.";
+
 pub(crate) struct NewProjectDialog {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
     templates: Vec<Template>,
     selected_template: Option<usize>,
     selected_board: Board,
+    git_available: bool,
+    create_git_repo: bool,
     scroll: SmoothScrollHandle,
     template_scroll: SmoothScrollHandle,
     name_input: Entity<InputState>,
@@ -61,6 +68,7 @@ impl NewProjectDialog {
         main_window: AnyWindowHandle,
         templates: Vec<Template>,
         workspace: PathBuf,
+        git_available: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -120,6 +128,8 @@ impl NewProjectDialog {
             templates,
             selected_template,
             selected_board,
+            git_available,
+            create_git_repo: git_available,
             scroll: SmoothScrollHandle::default(),
             template_scroll: SmoothScrollHandle::default(),
             name_input,
@@ -252,14 +262,16 @@ impl NewProjectDialog {
             return;
         };
         let board = self.selected_board;
+        let create_git_repo = self.git_available && self.create_git_repo;
 
         let result = self.main_window.update(cx, |_, main_window, cx| {
             self.shell.update(cx, |shell, cx| {
-                shell.create_project_from_template(
+                shell.create_project_from_template_with_git(
                     template,
                     name,
                     board,
                     workspace,
+                    create_git_repo,
                     main_window,
                     cx,
                 )
@@ -368,6 +380,19 @@ impl Render for NewProjectDialog {
                 cx.listener(|this, _, window, cx| this.choose_destination(window, cx)),
             )
             .render(cx);
+        let git_checkbox = Checkbox::new("new-project-create-git-repo")
+            .label("Create Git repository")
+            .checked(self.create_git_repo)
+            .disabled(!self.git_available)
+            .when(!self.git_available, |checkbox| {
+                checkbox.tooltip(GIT_UNAVAILABLE_TOOLTIP)
+            })
+            .on_click(cx.listener(|this, checked, _, cx| {
+                if this.git_available {
+                    this.create_git_repo = *checked;
+                    cx.notify();
+                }
+            }));
         let form = div()
             .min_h_full()
             .flex()
@@ -382,7 +407,8 @@ impl Render for NewProjectDialog {
             .child(div().text_sm().child("Board"))
             .child(board_rows)
             .child(div().text_sm().child("Template"))
-            .child(template_list);
+            .child(template_list)
+            .child(git_checkbox);
         let mut footer_message = div().flex_1().min_w_0();
         if let Some(error) = &self.error {
             footer_message = footer_message.child(
@@ -509,6 +535,7 @@ mod tests {
                 window.window_handle(),
                 templates,
                 PathBuf::from("/tmp"),
+                true,
                 window,
                 cx,
             )
