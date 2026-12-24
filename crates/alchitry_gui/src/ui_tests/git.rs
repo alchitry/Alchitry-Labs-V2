@@ -654,3 +654,193 @@ fn git_panel_branch_switch_error_opens_dialog_instead_of_toolbar_error(cx: &mut 
 
     assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
 }
+
+#[gpui_kit::test]
+fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    if locate_git().is_none() {
+        return;
+    }
+    let (directory, project_path) = project();
+    let project_dir = directory.0.join("project");
+    let top_path = project_dir.join("source/alchitry_top.luc");
+    let v1_source = "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8h01\n    }\n}\n";
+    let v2_source = "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8h02\n    }\n}\n";
+    let v3_source = "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8h03\n    }\n}\n";
+    fs::write(&top_path, v1_source).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(900.)));
+    cx.run_until_parked();
+
+    let (v1_oid, v2_oid, v3_oid) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                shell.git_init_repository(cx).unwrap();
+            });
+            configure_test_git_identity(&project_dir);
+            shell.update(cx, |shell, cx| {
+                shell.git_commit("Commit v1", cx).unwrap();
+                let v1 = shell
+                    .shared
+                    .git
+                    .borrow()
+                    .snapshot
+                    .head_oid
+                    .clone()
+                    .expect("v1 oid");
+
+                fs::write(&top_path, v2_source).unwrap();
+                shell.refresh_git_status(cx);
+                shell.git_commit("Commit v2", cx).unwrap();
+                let v2 = shell
+                    .shared
+                    .git
+                    .borrow()
+                    .snapshot
+                    .head_oid
+                    .clone()
+                    .expect("v2 oid");
+
+                fs::write(&top_path, v3_source).unwrap();
+                shell.refresh_git_status(cx);
+                shell.git_commit("Commit v3", cx).unwrap();
+                let v3 = shell
+                    .shared
+                    .git
+                    .borrow()
+                    .snapshot
+                    .head_oid
+                    .clone()
+                    .expect("v3 oid");
+
+                let git_panel_id = PanelId::from(shell.git_panel.entity_id());
+                shell.output_dock_area.update(cx, |area, cx| {
+                    area.select_panel(git_panel_id, window, cx);
+                });
+                (v1, v2, v3)
+            })
+        })
+        .unwrap();
+
+    // Verify Refresh button is removed and History tab shows commits + diff viewer.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("git-refresh-button").is_none());
+        assert!(window.try_find("git-tab-changes").is_some());
+        assert!(window.try_find("git-tab-history").is_some());
+
+        window.click("git-tab-history", cx);
+        window.render_frame(cx);
+
+        assert!(window.try_find("git-commit-list").is_some());
+        assert!(window.try_find("git-commit-diff-viewer").is_some());
+        assert_eq!(
+            shell.read(cx).git_panel.read(cx).selected_commit_oid(),
+            Some(v3_oid.as_str())
+        );
+        assert!(shell.read(cx).git_panel.read(cx).commit_diff_file_count(cx) >= 1);
+        // Reset to Here is disabled on clean HEAD.
+        assert_eq!(window.find("git-commit-reset").disabled(), Some(true));
+
+        // Select Commit v2 and verify selection and diff update.
+        window.click(("git-commit-row", 1usize), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).git_panel.read(cx).selected_commit_oid(),
+            Some(v2_oid.as_str())
+        );
+        assert_ne!(window.find("git-commit-reset").disabled(), Some(true));
+
+        // Select HEAD (v3) and click Revert to undo v3 via a new revert commit.
+        window.click(("git-commit-row", 0usize), cx);
+        window.render_frame(cx);
+        window.click("git-commit-revert", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let revert_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("revert confirmation dialog should open");
+    fit_dialog_window(cx, revert_dialog);
+    cx.run_until_parked();
+    cx.update_window(revert_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("confirmation-cancel").is_some());
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // After reverting v3, file contents match v2 and history now has 4 commits.
+    assert_eq!(fs::read_to_string(&top_path).unwrap(), v2_source);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let editor_panel = shell.read(cx).editor_panels[0].panel.clone();
+        assert_eq!(
+            editor_panel.read(cx).editor.read(cx).text().to_string(),
+            v2_source,
+            "open editor should reload reverted file contents"
+        );
+        {
+            let commits = &shell.read(cx).shared.git.borrow().snapshot.commits;
+            assert_eq!(commits.len(), 4);
+            assert!(commits[0].subject.contains("Revert"));
+            assert_eq!(commits[3].oid, v1_oid);
+        }
+
+        // Scroll to the initial commit (v1, now index 3) and click Reset to Here.
+        shell
+            .read(cx)
+            .git_panel
+            .read(cx)
+            .scroll_commit_list_to(px(-120.));
+        window.render_frame(cx);
+        window.click(("git-commit-row", 3usize), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).git_panel.read(cx).selected_commit_oid(),
+            Some(v1_oid.as_str())
+        );
+        window.click("git-commit-reset", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let reset_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("reset confirmation dialog should open");
+    fit_dialog_window(cx, reset_dialog);
+    cx.run_until_parked();
+    cx.update_window(reset_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("confirmation-cancel").is_some());
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // After hard-resetting to v1, file contents and open editor match v1 and only v1 remains.
+    assert_eq!(fs::read_to_string(&top_path).unwrap(), v1_source);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let editor_panel = shell.read(cx).editor_panels[0].panel.clone();
+        assert_eq!(
+            editor_panel.read(cx).editor.read(cx).text().to_string(),
+            v1_source,
+            "open editor should reload reset file contents"
+        );
+        let commits = &shell.read(cx).shared.git.borrow().snapshot.commits;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].oid, v1_oid);
+        assert!(commits[0].is_head);
+        assert_eq!(window.find("git-commit-reset").disabled(), Some(true));
+    })
+    .unwrap();
+}

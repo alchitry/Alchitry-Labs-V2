@@ -90,6 +90,18 @@ pub(crate) struct GitBranchInfo {
     pub(crate) is_current: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitCommitInfo {
+    pub(crate) oid: String,
+    pub(crate) short_oid: String,
+    pub(crate) subject: String,
+    pub(crate) author: String,
+    pub(crate) date_short: String,
+    pub(crate) relative_time: String,
+    pub(crate) is_head: bool,
+    pub(crate) is_merge: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GitLineChangeKind {
     Added,
@@ -119,6 +131,7 @@ pub(crate) struct GitRepoSnapshot {
     pub(crate) head_oid: Option<String>,
     pub(crate) has_commits: bool,
     pub(crate) branches: Vec<GitBranchInfo>,
+    pub(crate) commits: Vec<GitCommitInfo>,
     pub(crate) files: Vec<GitFileEntry>,
     pub(crate) error: Option<String>,
 }
@@ -291,6 +304,12 @@ pub(crate) fn load_snapshot(
         );
     }
 
+    let commits = if has_commits {
+        load_commits(&repo_root, head_oid.as_deref(), binary)
+    } else {
+        Vec::new()
+    };
+
     let (files, error) = match run_git_bytes(
         binary,
         &repo_root,
@@ -309,9 +328,66 @@ pub(crate) fn load_snapshot(
         head_oid,
         has_commits,
         branches,
+        commits,
         files,
         error,
     }
+}
+
+const MAX_COMMIT_HISTORY: &str = "200";
+
+fn load_commits(
+    repo_root: &Path,
+    head_oid: Option<&str>,
+    binary: &GitBinary,
+) -> Vec<GitCommitInfo> {
+    run_git_text(
+        binary,
+        repo_root,
+        &[
+            "log",
+            "-n",
+            MAX_COMMIT_HISTORY,
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cs%x1f%cr%x1f%P%x1e",
+        ],
+    )
+    .ok()
+    .map(|text| parse_commit_log(&text, head_oid))
+    .unwrap_or_default()
+}
+
+pub(crate) fn parse_commit_log(text: &str, head_oid: Option<&str>) -> Vec<GitCommitInfo> {
+    text.split('\x1e')
+        .filter_map(|record| {
+            let record = record.trim_start_matches(['\r', '\n']);
+            if record.is_empty() {
+                return None;
+            }
+            let mut fields = record.split('\x1f');
+            let oid = fields.next()?.trim().to_owned();
+            if oid.is_empty() {
+                return None;
+            }
+            let short_oid = fields.next()?.trim().to_owned();
+            let subject = fields.next()?.to_owned();
+            let author = fields.next()?.to_owned();
+            let date_short = fields.next()?.trim().to_owned();
+            let relative_time = fields.next()?.trim().to_owned();
+            let parents = fields.next().unwrap_or_default();
+            let is_merge = parents.split_whitespace().count() > 1;
+            let is_head = head_oid.is_some_and(|head| head == oid);
+            Some(GitCommitInfo {
+                oid,
+                short_oid,
+                subject,
+                author,
+                date_short,
+                relative_time,
+                is_head,
+                is_merge,
+            })
+        })
+        .collect()
 }
 
 /// Loads `HEAD` contents for a set of file paths within `repo_root`.
@@ -454,6 +530,54 @@ pub(crate) fn switch_branch(
     Ok(())
 }
 
+/// Creates a new commit that undoes the changes introduced by `oid`.
+/// If the revert fails mid-operation (for example due to a conflict), any
+/// in-progress revert state is aborted so the repository stays clean.
+pub(crate) fn revert_commit(
+    repo_root: &Path,
+    oid: &str,
+    is_merge: bool,
+    binary: &GitBinary,
+) -> Result<(), String> {
+    let trimmed = oid.trim();
+    if trimmed.is_empty() {
+        return Err("Select a commit to revert.".to_owned());
+    }
+    let result = if is_merge {
+        run_git_text(
+            binary,
+            repo_root,
+            &["revert", "--no-edit", "-m", "1", trimmed],
+        )
+    } else {
+        run_git_text(binary, repo_root, &["revert", "--no-edit", trimmed])
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            if run_git_text(binary, repo_root, &["rev-parse", "--verify", "REVERT_HEAD"]).is_ok() {
+                let _ = run_git_text(binary, repo_root, &["revert", "--abort"]);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Hard-resets `HEAD` (and the current branch) as well as tracked working tree
+/// files to `oid`.
+pub(crate) fn reset_to_commit(
+    repo_root: &Path,
+    oid: &str,
+    binary: &GitBinary,
+) -> Result<(), String> {
+    let trimmed = oid.trim();
+    if trimmed.is_empty() {
+        return Err("Select a commit to reset to.".to_owned());
+    }
+    run_git_text(binary, repo_root, &["reset", "--hard", trimmed])?;
+    Ok(())
+}
+
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 const MAX_DIFF_LINES: usize = 8_000;
 
@@ -465,6 +589,22 @@ fn format_diff_size(bytes: u64) -> String {
     } else {
         format!("{:.0} KiB", (bytes as f64 / KIB).max(1.0))
     }
+}
+
+fn validate_diff_size(patch: String) -> Result<String, String> {
+    if patch.len() > MAX_DIFF_BYTES {
+        return Err(format!(
+            "Diff is too large to display ({}).",
+            format_diff_size(patch.len() as u64)
+        ));
+    }
+    let line_count = patch.bytes().filter(|&b| b == b'\n').count();
+    if line_count > MAX_DIFF_LINES {
+        return Err(format!(
+            "Diff is too large to display ({line_count} lines)."
+        ));
+    }
+    Ok(patch)
 }
 
 /// Computes a unified diff patch for `entry`.
@@ -499,19 +639,30 @@ pub(crate) fn file_diff(
             &["diff", "--no-color", "--unified=3", "--", &entry.path],
         )?
     };
-    if patch.len() > MAX_DIFF_BYTES {
-        return Err(format!(
-            "Diff is too large to display ({}).",
-            format_diff_size(patch.len() as u64)
-        ));
-    }
-    let line_count = patch.bytes().filter(|&b| b == b'\n').count();
-    if line_count > MAX_DIFF_LINES {
-        return Err(format!(
-            "Diff is too large to display ({line_count} lines)."
-        ));
-    }
-    Ok(patch)
+    validate_diff_size(patch)
+}
+
+/// Computes a unified diff patch showing all file changes introduced by `oid`.
+pub(crate) fn commit_diff(
+    repo_root: &Path,
+    oid: &str,
+    binary: &GitBinary,
+) -> Result<String, String> {
+    let patch = run_git_text(
+        binary,
+        repo_root,
+        &[
+            "show",
+            "--format=",
+            "--patch",
+            "--no-color",
+            "--unified=3",
+            "-m",
+            "--first-parent",
+            oid,
+        ],
+    )?;
+    validate_diff_size(patch)
 }
 
 fn synthesize_untracked_diff(repo_root: &Path, rel_path: &str) -> Result<String, String> {
@@ -835,9 +986,10 @@ mod tests {
     use alchitry_toolchain::locate_git;
 
     use super::{
-        GitLineChange, GitLineChangeKind, GitStatusKind, commit, create_branch, diff_lines,
-        discard_file, file_diff, init_repo, load_head_contents, load_snapshot, parse_porcelain_z,
-        stage_file, switch_branch, unstage_file,
+        GitLineChange, GitLineChangeKind, GitStatusKind, commit, commit_diff, create_branch,
+        diff_lines, discard_file, file_diff, init_repo, load_head_contents, load_snapshot,
+        parse_commit_log, parse_porcelain_z, reset_to_commit, revert_commit, stage_file,
+        switch_branch, unstage_file,
     };
 
     struct TempDir(PathBuf);
@@ -1059,5 +1211,112 @@ mod tests {
             err.contains("too large"),
             "expected too-large message, got: {err}"
         );
+    }
+
+    #[test]
+    fn parse_commit_log_extracts_metadata_head_and_merge_flags() {
+        let raw = concat!(
+            "aaaa1111\x1faaaa111\x1fMerge branch 'feat'\x1fAlice\x1f2026-12-24\x1f5 minutes ago\x1fbbbb2222 cccc3333\x1e\n",
+            "bbbb2222\x1fbbbb222\x1fFix UART | timing\x1fBob\x1f2026-12-23\x1f1 day ago\x1fdddd4444\x1e\n",
+            "dddd4444\x1fdddd444\x1fInitial commit\x1fBob\x1f2026-12-22\x1f2 days ago\x1f\x1e\n",
+        );
+        let commits = parse_commit_log(raw, Some("aaaa1111"));
+        assert_eq!(commits.len(), 3);
+        assert!(commits[0].is_head);
+        assert!(commits[0].is_merge);
+        assert_eq!(commits[0].short_oid, "aaaa111");
+        assert_eq!(commits[0].subject, "Merge branch 'feat'");
+
+        assert!(!commits[1].is_head);
+        assert!(!commits[1].is_merge);
+        assert_eq!(commits[1].subject, "Fix UART | timing");
+        assert_eq!(commits[1].author, "Bob");
+        assert_eq!(commits[1].date_short, "2026-12-23");
+        assert_eq!(commits[1].relative_time, "1 day ago");
+
+        assert!(!commits[2].is_head);
+        assert!(!commits[2].is_merge);
+        assert_eq!(commits[2].oid, "dddd4444");
+    }
+
+    #[test]
+    fn git_commit_history_diff_revert_and_reset_rollback() {
+        let Some(binary) = locate_git() else {
+            return;
+        };
+        let temp = TempDir::new("history-rollback");
+        init_repo(&temp.0, &binary).unwrap();
+        assert!(
+            binary
+                .command()
+                .current_dir(&temp.0)
+                .args(["config", "user.name", "Alchitry Test"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            binary
+                .command()
+                .current_dir(&temp.0)
+                .args(["config", "user.email", "test@alchitry.com"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let top = temp.0.join("top.luc");
+        fs::write(&top, "module top () {\n    // v1\n}\n").unwrap();
+        commit(&temp.0, "Commit v1", true, &binary).unwrap();
+
+        fs::write(&top, "module top () {\n    // v2\n}\n").unwrap();
+        commit(&temp.0, "Commit v2", true, &binary).unwrap();
+
+        fs::write(&top, "module top () {\n    // v3\n}\n").unwrap();
+        commit(&temp.0, "Commit v3", true, &binary).unwrap();
+
+        let snap = load_snapshot(Some(&temp.0), Some(&binary));
+        assert_eq!(snap.commits.len(), 3);
+        assert_eq!(snap.commits[0].subject, "Commit v3");
+        assert!(snap.commits[0].is_head);
+        assert_eq!(snap.commits[1].subject, "Commit v2");
+        assert!(!snap.commits[1].is_head);
+        assert_eq!(snap.commits[2].subject, "Commit v1");
+
+        // Commit diff shows changes introduced by commit v2.
+        let v2_patch = commit_diff(&temp.0, &snap.commits[1].oid, &binary).unwrap();
+        assert!(v2_patch.contains("-    // v1"));
+        assert!(v2_patch.contains("+    // v2"));
+
+        // Reverting v2 while v3 edited the same line conflicts and must abort cleanly.
+        let conflict_err = revert_commit(&temp.0, &snap.commits[1].oid, false, &binary);
+        assert!(conflict_err.is_err());
+        let after_abort = load_snapshot(Some(&temp.0), Some(&binary));
+        assert!(
+            after_abort.files.is_empty(),
+            "failed revert must abort cleanly and leave working tree clean"
+        );
+
+        // Reverting HEAD (v3) succeeds and restores v2 contents as a new commit.
+        revert_commit(&temp.0, &snap.commits[0].oid, false, &binary).unwrap();
+        assert_eq!(
+            fs::read_to_string(&top).unwrap(),
+            "module top () {\n    // v2\n}\n"
+        );
+        let after_revert = load_snapshot(Some(&temp.0), Some(&binary));
+        assert_eq!(after_revert.commits.len(), 4);
+        assert!(after_revert.commits[0].subject.contains("Revert"));
+
+        // Resetting back to v1 moves HEAD to v1 and restores v1 file contents.
+        let v1_oid = snap.commits[2].oid.clone();
+        reset_to_commit(&temp.0, &v1_oid, &binary).unwrap();
+        assert_eq!(
+            fs::read_to_string(&top).unwrap(),
+            "module top () {\n    // v1\n}\n"
+        );
+        let after_reset = load_snapshot(Some(&temp.0), Some(&binary));
+        assert_eq!(after_reset.commits.len(), 1);
+        assert_eq!(after_reset.commits[0].oid, v1_oid);
+        assert!(after_reset.commits[0].is_head);
     }
 }

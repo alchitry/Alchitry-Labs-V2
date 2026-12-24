@@ -7,9 +7,10 @@ use gpui_kit::*;
 
 use crate::{
     services::git::{
-        self, GitFileEntry, GitRepoSnapshot, commit as git_commit_op,
+        self, GitCommitInfo, GitFileEntry, GitRepoSnapshot, commit as git_commit_op,
         create_branch as git_create_branch_op, discard_file as git_discard_file_op,
         init_repo as git_init_repo_op, load_head_contents, load_snapshot,
+        reset_to_commit as git_reset_to_commit_op, revert_commit as git_revert_commit_op,
         stage_all as git_stage_all_op, stage_file as git_stage_file_op,
         switch_branch as git_switch_branch_op, unstage_all as git_unstage_all_op,
         unstage_file as git_unstage_file_op,
@@ -284,6 +285,143 @@ impl WorkspaceShell {
         let (repo_root, binary) = self.require_git_repo()?;
         git_switch_branch_op(&repo_root, name, &binary)?;
         *self.shared.status.borrow_mut() = format!("Switched to branch '{}'.", name.trim());
+        self.reload_documents_from_disk_after_git(window, cx);
+        self.refresh_git_status(cx);
+        Ok(())
+    }
+
+    pub(crate) fn confirm_git_revert_commit(
+        &mut self,
+        commit: GitCommitInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = format!(
+            "Create a new commit that undoes '{}' ({})?",
+            commit.subject, commit.short_oid
+        );
+        let prompt = ConfirmationPrompt::new(message, "Revert", "Cancel");
+        let shell_weak = cx.entity().downgrade();
+        self.open_confirmation_dialog(
+            "Revert Commit",
+            prompt,
+            window,
+            cx,
+            move |shell, confirmed, window, cx| {
+                if !confirmed {
+                    return;
+                }
+                match shell.git_revert_commit_now(&commit, window, cx) {
+                    Ok(()) => {
+                        let summary = format!("Reverted commit {}.", commit.short_oid);
+                        *shell.shared.status.borrow_mut() = summary.clone();
+                        shell
+                            .git_panel
+                            .update(cx, |panel, cx| panel.set_feedback(summary, cx));
+                    }
+                    Err(error) => {
+                        let detail = format!(
+                            "Could not revert commit {} ('{}'):\n\n{error}",
+                            commit.short_oid, commit.subject
+                        );
+                        let shell_for_dialog = shell_weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell_for_dialog.update(cx, |shell, cx| {
+                                shell.show_git_error_dialog(
+                                    "Could Not Revert Commit",
+                                    detail,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    fn git_revert_commit_now(
+        &mut self,
+        commit: &GitCommitInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let _ = self.shared.documents.borrow_mut().save_all();
+        let (repo_root, binary) = self.require_git_repo()?;
+        git_revert_commit_op(&repo_root, &commit.oid, commit.is_merge, &binary)?;
+        self.reload_documents_from_disk_after_git(window, cx);
+        self.refresh_git_status(cx);
+        Ok(())
+    }
+
+    pub(crate) fn confirm_git_reset_to_commit(
+        &mut self,
+        commit: GitCommitInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_label = {
+            let git = self.shared.git.borrow();
+            match (git.snapshot.detached, git.snapshot.branch.as_deref()) {
+                (false, Some(branch)) => format!("branch '{branch}'"),
+                _ => "HEAD".to_owned(),
+            }
+        };
+        let message = format!(
+            "Reset {target_label} to commit {} ('{}')?\n\nThis will discard all commits after it and any uncommitted changes to tracked files. This cannot be undone.",
+            commit.short_oid, commit.subject
+        );
+        let prompt = ConfirmationPrompt::new(message, "Reset", "Cancel").destructive();
+        let shell_weak = cx.entity().downgrade();
+        self.open_confirmation_dialog(
+            "Reset to Commit",
+            prompt,
+            window,
+            cx,
+            move |shell, confirmed, window, cx| {
+                if !confirmed {
+                    return;
+                }
+                match shell.git_reset_to_commit_now(&commit, window, cx) {
+                    Ok(()) => {
+                        let summary = format!("Reset to commit {}.", commit.short_oid);
+                        *shell.shared.status.borrow_mut() = summary.clone();
+                        shell
+                            .git_panel
+                            .update(cx, |panel, cx| panel.set_feedback(summary, cx));
+                    }
+                    Err(error) => {
+                        let detail = format!(
+                            "Could not reset to commit {} ('{}'):\n\n{error}",
+                            commit.short_oid, commit.subject
+                        );
+                        let shell_for_dialog = shell_weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell_for_dialog.update(cx, |shell, cx| {
+                                shell.show_git_error_dialog(
+                                    "Could Not Reset to Commit",
+                                    detail,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                }
+            },
+        );
+    }
+
+    fn git_reset_to_commit_now(
+        &mut self,
+        commit: &GitCommitInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let _ = self.shared.documents.borrow_mut().save_all();
+        let (repo_root, binary) = self.require_git_repo()?;
+        git_reset_to_commit_op(&repo_root, &commit.oid, &binary)?;
         self.reload_documents_from_disk_after_git(window, cx);
         self.refresh_git_status(cx);
         Ok(())
