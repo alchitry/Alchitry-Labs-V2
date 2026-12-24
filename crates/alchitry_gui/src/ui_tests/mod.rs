@@ -13,6 +13,7 @@ mod loader;
 mod output_and_summary;
 mod project_creation;
 mod project_panel;
+mod refactoring;
 mod register_interface;
 mod scrolling_and_minimap;
 mod serial_terminal;

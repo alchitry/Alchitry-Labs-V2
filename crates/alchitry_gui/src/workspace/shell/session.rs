@@ -120,6 +120,7 @@ impl WorkspaceShell {
         self.project_open_id = self.project_open_id.wrapping_add(1);
         let project_revision = self.project_revision;
         self.pending_dialog = None;
+        self.dismiss_references_overlay();
         self.board_picker_open = false;
         self.backend_picker_open = false;
         self.load_status = None;

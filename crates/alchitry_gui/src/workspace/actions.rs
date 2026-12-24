@@ -38,6 +38,7 @@ actions!(
         FormatDocument,
         ShowCodeActions,
         RenameSymbol,
+        FindReferences,
         ToggleLineComment,
         PreviewGeneratedSystemVerilog,
         SplitEditorRight,
@@ -58,6 +59,14 @@ actions!(
 )]
 #[action(namespace = alchitry_gui)]
 pub struct RenameSymbolAt {
+    pub offset: usize,
+}
+
+#[derive(
+    Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
+)]
+#[action(namespace = alchitry_gui)]
+pub struct FindReferencesAt {
     pub offset: usize,
 }
 
@@ -113,6 +122,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "view.open_register_interface"
             | "editor.format_document"
             | "editor.rename_symbol"
+            | "editor.find_references"
             | "workspace.quick_open"
             | "workspace.find_in_project"
             | "workspace.replace_in_project"
@@ -155,6 +165,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_show_code_actions))
             .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(cx.listener(Self::on_preview_generated_system_verilog))
+            .on_action(cx.listener(Self::on_find_references))
             .on_action(cx.listener(Self::on_split_editor_right))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
@@ -218,6 +229,7 @@ impl WorkspaceShell {
             "view.open_register_interface" => self.open_register_interface(window, cx),
             "editor.format_document" => self.format_active_editor(window, cx),
             "editor.rename_symbol" => self.rename_symbol_in_active_editor(window, cx),
+            "editor.find_references" => self.find_references_at_cursor(window, cx),
             "workspace.quick_open" => self.open_quick_open(window, cx),
             "workspace.find_in_project" => self.open_project_search(window, cx),
             "workspace.replace_in_project" => self.open_project_replace(window, cx),
@@ -490,6 +502,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.open_sv_preview(window, cx);
+    }
+
+    fn on_find_references(
+        &mut self,
+        _: &FindReferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_references_at_cursor(window, cx);
     }
 
     pub(crate) fn on_split_editor_right(

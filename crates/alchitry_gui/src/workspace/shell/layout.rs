@@ -1398,7 +1398,7 @@ impl WorkspaceShell {
         self.ensure_editor_placeholder(window, cx);
     }
 
-    pub(super) fn active_editor_panel(
+    pub(in crate::workspace) fn active_editor_panel(
         &mut self,
         window: &Window,
         cx: &App,

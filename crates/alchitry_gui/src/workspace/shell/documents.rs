@@ -1004,6 +1004,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_references_overlay();
         let Some(panel) = self.active_editor_panel(window, cx) else {
             return;
         };
