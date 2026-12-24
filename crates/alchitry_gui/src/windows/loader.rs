@@ -177,6 +177,7 @@ pub(crate) struct LoaderWindow {
     browse_pending: bool,
     pub(crate) dialog_window: Option<AnyWindowHandle>,
     dialog_window_pending: bool,
+    switching_window_mode: bool,
     _keystroke_interceptor: Subscription,
     _poll_task: Option<Task<()>>,
     load_animation_task: Option<Task<()>>,
@@ -326,6 +327,7 @@ impl LoaderWindow {
             browse_pending: false,
             dialog_window: None,
             dialog_window_pending: false,
+            switching_window_mode: false,
             _keystroke_interceptor: keystroke_interceptor,
             _poll_task: poll_task,
             load_animation_task: None,
@@ -842,18 +844,37 @@ impl LoaderWindow {
     }
 
     pub(crate) fn switch_to_labs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_job.is_some() {
+        if self.active_job.is_some() || self.switching_window_mode {
             return;
         }
+        self.switching_window_mode = true;
         self.save_window_state(window);
+        let previous_mode = self.settings_store.settings().window_mode;
         self.settings_store.set_window_mode(AppWindowMode::Labs);
         let settings = self.settings_store.settings().clone();
-        if let Some(dialog_window) = self.dialog_window.take() {
-            let _ = dialog_window.update(cx, |_, dialog, _| dialog.remove_window());
-        }
         crate::windows::warm_component_catalog();
-        open_labs_window(&settings, cx);
-        window.remove_window();
+        let open_task = open_labs_window(&settings, cx);
+        let current_window = window.window_handle();
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok((labs_window, _)) => {
+                let _ = this.update(cx, |loader, cx| {
+                    if let Some(dialog_window) = loader.dialog_window.take() {
+                        let _ = dialog_window.update(cx, |_, dialog, _| dialog.remove_window());
+                    }
+                });
+                let _ = current_window.update(cx, |_, window, _| window.remove_window());
+                let _ = labs_window.update(cx, |_, window, _| window.activate_window());
+            }
+            Err(error) => {
+                let _ = this.update(cx, |loader, cx| {
+                    loader.switching_window_mode = false;
+                    loader.settings_store.set_window_mode(previous_mode);
+                    loader.status_message = format!("Could not open Alchitry Labs: {error}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1961,7 +1982,7 @@ pub(crate) fn open_loader_window(
     saved_settings: &ToolSettings,
     initial_bin: Option<PathBuf>,
     cx: &mut App,
-) {
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<LoaderWindow>)>> {
     let options = loader_window_options(saved_settings.loader_window.as_ref(), cx);
     open_window(options, cx, |window, cx| {
         let loader = cx.new(|cx| LoaderWindow::new(initial_bin, window, cx));
@@ -1973,5 +1994,4 @@ pub(crate) fn open_loader_window(
         });
         loader
     })
-    .detach_and_log_err(cx);
 }

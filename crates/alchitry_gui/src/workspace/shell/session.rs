@@ -34,6 +34,9 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.switching_window_mode {
+            return;
+        }
         if self.active_job.is_some() {
             *self.shared.status.borrow_mut() =
                 "Finish or cancel the active job before switching to Alchitry Loader.".to_owned();
@@ -47,16 +50,40 @@ impl WorkspaceShell {
             window,
             cx,
             |shell, window, cx| {
+                if shell.switching_window_mode {
+                    return;
+                }
+                shell.switching_window_mode = true;
                 shell.save_workspace_state(window, cx);
+                let previous_mode = shell.settings_store.settings().window_mode;
                 shell
                     .settings_store
                     .set_window_mode(crate::services::settings::AppWindowMode::Loader);
                 let settings = shell.settings_store.settings().clone();
-                if let Some(dialog_window) = shell.dialog_window.take() {
-                    let _ = dialog_window.update(cx, |_, dialog, _| dialog.remove_window());
-                }
-                crate::windows::open_loader_window(&settings, None, cx);
-                window.remove_window();
+                let open_task = crate::windows::open_loader_window(&settings, None, cx);
+                let current_window = window.window_handle();
+                cx.spawn(async move |this, cx| match open_task.await {
+                    Ok((loader_window, _)) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            if let Some(dialog_window) = shell.dialog_window.take() {
+                                let _ =
+                                    dialog_window.update(cx, |_, dialog, _| dialog.remove_window());
+                            }
+                        });
+                        let _ = current_window.update(cx, |_, window, _| window.remove_window());
+                        let _ = loader_window.update(cx, |_, window, _| window.activate_window());
+                    }
+                    Err(error) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            shell.switching_window_mode = false;
+                            shell.settings_store.set_window_mode(previous_mode);
+                            *shell.shared.status.borrow_mut() =
+                                format!("Could not open Alchitry Loader: {error}");
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             },
         );
     }

@@ -107,6 +107,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) settings_store: SettingsStore,
     pub(crate) dialog_window: Option<AnyWindowHandle>,
     pub(crate) dialog_window_pending: bool,
+    pub(super) switching_window_mode: bool,
     pub(crate) template_error: Option<String>,
     pub(crate) _dock_subscription: Subscription,
     _horizontal_resize_subscription: Subscription,
@@ -378,6 +379,7 @@ impl WorkspaceShell {
             settings_store,
             dialog_window: None,
             dialog_window_pending: false,
+            switching_window_mode: false,
             template_error,
             _dock_subscription: dock_subscription,
             _keystroke_interceptor: keystroke_interceptor,
@@ -737,7 +739,7 @@ impl LaunchConfig {
 pub(crate) fn open_labs_window(
     saved_settings: &crate::services::settings::ToolSettings,
     cx: &mut App,
-) {
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<WorkspaceShell>)>> {
     let mut window_options = TitleBar::window_options();
     window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
     if let Some(saved) = saved_settings.layout.window.clone() {
@@ -767,7 +769,6 @@ pub(crate) fn open_labs_window(
         });
         shell
     })
-    .detach_and_log_err(cx);
 }
 
 pub(crate) fn run(saved_settings: SettingsStore, launch: LaunchConfig) {
@@ -792,14 +793,15 @@ pub(crate) fn run(saved_settings: SettingsStore, launch: LaunchConfig) {
                         .name("alchitry-primitive-sv-warm".to_owned())
                         .spawn(alchitry_project::warm_primitive_sv_cache)
                         .ok();
-                    open_labs_window(saved_settings.settings(), cx);
+                    open_labs_window(saved_settings.settings(), cx).detach_and_log_err(cx);
                 }
                 AppWindowMode::Loader => {
                     crate::windows::open_loader_window(
                         saved_settings.settings(),
                         launch.initial_bin,
                         cx,
-                    );
+                    )
+                    .detach_and_log_err(cx);
                 }
             }
         });

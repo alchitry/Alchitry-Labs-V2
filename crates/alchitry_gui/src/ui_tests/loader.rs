@@ -87,6 +87,14 @@ fn launch_config_parses_flags_and_file_extensions() {
 #[gpui_kit::test]
 fn labs_main_menu_places_switch_to_loader_last_and_opens_loader(cx: &mut TestAppContext) {
     let (main_window, shell) = workspace(cx);
+    let closed_remaining_counts = Rc::new(RefCell::new(Vec::new()));
+    let observed_counts = closed_remaining_counts.clone();
+    let _closed_sub = cx.update(|cx| {
+        cx.on_window_closed(move |cx, _| {
+            observed_counts.borrow_mut().push(cx.windows().len());
+        })
+    });
+
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("application-menu", cx);
@@ -105,16 +113,24 @@ fn labs_main_menu_places_switch_to_loader_last_and_opens_loader(cx: &mut TestApp
         cx.update(|cx| shell.read(cx).settings_store.settings().window_mode),
         AppWindowMode::Loader
     );
+    assert_eq!(
+        *closed_remaining_counts.borrow(),
+        vec![1],
+        "Labs window must close only after the Loader window is already open (otherwise GPUI quits on empty windows)"
+    );
 
     let open_windows = cx.update(|cx| cx.windows());
+    assert_eq!(
+        open_windows.len(),
+        1,
+        "only the new Loader window should remain open after switching"
+    );
     assert!(
-        open_windows.iter().any(|handle| {
-            cx.update_window(*handle, |_, window, cx| {
-                window.render_frame(cx);
-                window.try_find("alchitry-loader-root").is_some()
-            })
-            .unwrap_or(false)
-        }),
+        cx.update_window(open_windows[0], |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("alchitry-loader-root").is_some()
+        })
+        .unwrap_or(false),
         "switching from Labs should open the Loader window"
     );
 }
@@ -122,6 +138,14 @@ fn labs_main_menu_places_switch_to_loader_last_and_opens_loader(cx: &mut TestApp
 #[gpui_kit::test]
 fn loader_has_no_serial_terminal_button_and_switches_back_to_labs(cx: &mut TestAppContext) {
     let (window_handle, loader) = loader_window(cx, ToolSettings::default(), None);
+    let closed_remaining_counts = Rc::new(RefCell::new(Vec::new()));
+    let observed_counts = closed_remaining_counts.clone();
+    let _closed_sub = cx.update(|cx| {
+        cx.on_window_closed(move |cx, _| {
+            observed_counts.borrow_mut().push(cx.windows().len());
+        })
+    });
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("serial-terminal").is_none());
@@ -137,6 +161,26 @@ fn loader_has_no_serial_terminal_button_and_switches_back_to_labs(cx: &mut TestA
     assert_eq!(
         cx.update(|cx| loader.read(cx).settings_store.settings().window_mode),
         AppWindowMode::Labs
+    );
+    assert_eq!(
+        *closed_remaining_counts.borrow(),
+        vec![1],
+        "Loader window must close only after the Labs window is already open (otherwise GPUI quits on empty windows)"
+    );
+
+    let open_windows = cx.update(|cx| cx.windows());
+    assert_eq!(
+        open_windows.len(),
+        1,
+        "only the new Labs window should remain open after switching"
+    );
+    assert!(
+        cx.update_window(open_windows[0], |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("application-menu").is_some()
+        })
+        .unwrap_or(false),
+        "switching from Loader should open the Labs window"
     );
 }
 
