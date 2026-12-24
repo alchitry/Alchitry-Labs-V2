@@ -29,6 +29,7 @@ use crate::{
     },
     services::{
         document::DocumentStore,
+        file_watcher::DiskFingerprint,
         git::GitWorkspaceState,
         jobs::{JobControl, LoadTarget},
         settings::{LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode},
@@ -79,6 +80,7 @@ pub(super) struct ProjectPanelCacheKey {
     diagnostic_count: usize,
     sim_run_id: u64,
     sim_test_count: usize,
+    external_state_revision: u64,
 }
 
 pub(crate) struct WorkspaceShell {
@@ -135,6 +137,9 @@ pub(crate) struct WorkspaceShell {
     pub(crate) project_open_id: u64,
     pub(crate) git_refresh_id: u64,
     pub(super) autosave_task: Option<Task<()>>,
+    pub(super) project_file_fingerprint: Option<DiskFingerprint>,
+    pub(super) project_file_deleted_warned: bool,
+    pub(super) dismissed_external_hashes: std::collections::HashMap<FileId, u64>,
     _activation_subscription: Subscription,
     frame_rate: FrameRateMonitor,
     pub(crate) displayed_fps: FrameRateSample,
@@ -404,6 +409,9 @@ impl WorkspaceShell {
             project_open_id: 0,
             git_refresh_id: 0,
             autosave_task: None,
+            project_file_fingerprint: None,
+            project_file_deleted_warned: false,
+            dismissed_external_hashes: std::collections::HashMap::new(),
             _activation_subscription: activation_subscription,
             frame_rate,
             displayed_fps,
@@ -450,10 +458,12 @@ impl WorkspaceShell {
             let window_handle = window.window_handle();
             cx.spawn(async move |_, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1500))
+                        .await;
                     let updated = window_handle.update(cx, |_, window, cx| {
                         weak_shell.update(cx, |shell, cx| {
-                            shell.check_external_changes(window, cx);
+                            shell.check_external_file_changes(window, cx);
                         })
                     });
                     if updated.is_err() {
@@ -568,6 +578,7 @@ impl Render for WorkspaceShell {
             diagnostic_count: self.shared.diagnostics.borrow().len(),
             sim_run_id,
             sim_test_count,
+            external_state_revision: self.shared.documents.borrow().external_state_revision(),
         };
         let project_panel_changed = self.project_panel_cache_key != Some(cache_key);
         self.project_panel_cache_key = Some(cache_key);

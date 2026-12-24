@@ -73,6 +73,11 @@ enum AnalysisRequest {
         revision: u64,
         sequence: u64,
     },
+    Remove {
+        file: FileId,
+        path: PathBuf,
+        sequence: u64,
+    },
     Completion {
         file: FileId,
         offset: TextSize,
@@ -267,6 +272,18 @@ impl AnalysisController {
                 text,
                 role,
                 revision,
+                sequence,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(sequence)
+    }
+
+    pub fn remove_document(&self, file: FileId, path: PathBuf) -> Result<u64, String> {
+        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        self.sender
+            .send(AnalysisRequest::Remove {
+                file,
+                path,
                 sequence,
             })
             .map_err(|error| error.to_string())?;
@@ -519,6 +536,24 @@ impl WorkerState {
                     diagnostics: latest_diagnostics,
                     hierarchy: latest_hierarchy,
                     error,
+                });
+            }
+            AnalysisRequest::Remove {
+                file,
+                path,
+                sequence: request_sequence,
+            } => {
+                workspace.remove_file(&path);
+                revisions.remove(&file);
+                let latest_diagnostics = workspace.diagnostics();
+                if let Ok(mut current) = diagnostics.lock() {
+                    *current = latest_diagnostics.clone();
+                }
+                let _ = events.send_blocking(AnalysisEvent {
+                    generation,
+                    sequence: request_sequence,
+                    diagnostics: latest_diagnostics,
+                    error: None,
                 });
             }
             AnalysisRequest::Completion {

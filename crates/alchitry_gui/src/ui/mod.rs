@@ -28,10 +28,10 @@ pub(crate) use buttons::{
 };
 pub(crate) use card::{card, selectable_card};
 pub(crate) use dialog::{
-    AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, PathField, StaleBuildChoice,
-    StaleBuildDialog, StaleBuildPrompt, TelemetryConsentChoice, TelemetryConsentDialog,
-    ValidatedInput, dialog_footer, form_error, modal_backdrop, open_alchitry_dialog,
-    path_input_state, section_description,
+    AlchitryDialogOptions, ChoiceDialog, ChoicePrompt, ConfirmationDialog, ConfirmationPrompt,
+    DialogChoice, PathField, StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt,
+    TelemetryConsentChoice, TelemetryConsentDialog, ValidatedInput, dialog_footer, form_error,
+    modal_backdrop, open_alchitry_dialog, path_input_state, section_description,
 };
 pub(crate) use dock_skin::{
     AlchitryDockRenderer, TabContextMenuHandler, TabHoverHandler, sash_handle_appearance,

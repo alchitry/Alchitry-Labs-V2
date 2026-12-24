@@ -27,7 +27,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    services::jobs::SimulationJobConfig,
+    services::{document::ExternalFileState, jobs::SimulationJobConfig},
     ui::{
         SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
         sash_handle_appearance,
@@ -379,32 +379,49 @@ impl ProjectPanel {
                 let is_active = active_file == Some(id);
                 let severity = file_severities.get(&id).copied();
                 let default_color = cx.theme().foreground;
-                let text_color = severity_color(severity, default_color, cx);
                 let target_cell = self.context_target_file.clone();
                 let action_context = self.focus_handle.clone();
                 let shared = self.shared.clone();
                 let renamable = file.renamable;
                 let deletable = file.deletable;
                 let read_only = file.read_only;
-                let test_badge = shared
+                let (is_deleted, test_badge) = shared
                     .documents
                     .borrow()
                     .get(id)
-                    .filter(|doc| doc.role == FileRole::Test)
-                    .and_then(|doc| shared.simulation.borrow().file_status(&doc.path));
+                    .map(|doc| {
+                        let deleted = doc.external_state == ExternalFileState::DeletedOnDisk;
+                        let badge = (doc.role == FileRole::Test)
+                            .then(|| shared.simulation.borrow().file_status(&doc.path))
+                            .flatten();
+                        (deleted, badge)
+                    })
+                    .unwrap_or((false, None));
+                let text_color = if is_deleted {
+                    cx.theme().danger
+                } else {
+                    severity_color(severity, default_color, cx)
+                };
+                let icon = if is_deleted {
+                    IconName::CircleAlert
+                } else {
+                    IconName::File
+                };
+                let aria_label = match (is_active, is_deleted) {
+                    (true, true) => "Active missing project file",
+                    (false, true) => "Missing project file",
+                    (true, false) => "Active project file",
+                    (false, false) => "Project file",
+                };
                 let item = TreeItem::leaf(
                     format!("project-file:{}", id.0),
                     format!("project-file-{}", id.0),
                     label,
                 )
-                .icon(IconName::File)
+                .icon(icon)
                 .text_color(text_color)
                 .selected(is_active)
-                .aria_label(if is_active {
-                    "Active project file"
-                } else {
-                    "Project file"
-                })
+                .aria_label(aria_label)
                 .on_click(move |this: &mut ProjectPanel, _, window, cx| {
                     *this.shared.active_file.borrow_mut() = Some(id);
                     let _ = this.shell.update(cx, |shell, cx| {
@@ -413,25 +430,27 @@ impl ProjectPanel {
                 })
                 .context_menu(move |menu| {
                     target_cell.set(Some(id));
-                    let (module_names, is_runnable_test) = shared
+                    let (module_names, is_runnable_test, is_deleted_now) = shared
                         .documents
                         .borrow()
                         .get(id)
                         .map(|doc| {
-                            let runnable = doc.role == FileRole::Test
+                            let deleted = doc.external_state == ExternalFileState::DeletedOnDisk;
+                            let runnable = !deleted
+                                && doc.role == FileRole::Test
                                 && matches!(
                                     doc.language,
                                     Language::Python | Language::SystemVerilog
                                 );
-                            let modules = if doc.role == FileRole::Test {
+                            let modules = if doc.role == FileRole::Test || deleted {
                                 Vec::new()
                             } else {
                                 module_names_in_document(doc)
                             };
-                            (modules, runnable)
+                            (modules, runnable, deleted)
                         })
                         .unwrap_or_default();
-                    let delete_label = if read_only {
+                    let delete_label = if read_only || is_deleted_now {
                         "Remove from Project"
                     } else {
                         "Delete…"
@@ -446,7 +465,7 @@ impl ProjectPanel {
                         menu = menu.separator().menu_with_enable(
                             "Rename…",
                             Box::new(RenameContextFile),
-                            renamable,
+                            renamable && !is_deleted_now,
                         );
                         if deletable {
                             menu = menu.menu(delete_label, Box::new(DeleteContextFile));
@@ -489,14 +508,18 @@ impl ProjectPanel {
                             Box::new(NewSystemVerilogTestbench),
                         )
                 });
-                match test_badge {
-                    Some(TestStatus::Passed | TestStatus::ExpectedFailure) => {
-                        item.secondary_label("✓", cx.theme().success)
+                if is_deleted {
+                    item.secondary_label("(missing)", cx.theme().danger)
+                } else {
+                    match test_badge {
+                        Some(TestStatus::Passed | TestStatus::ExpectedFailure) => {
+                            item.secondary_label("✓", cx.theme().success)
+                        }
+                        Some(TestStatus::Failed | TestStatus::Errored) => {
+                            item.secondary_label("✕", cx.theme().danger)
+                        }
+                        _ => item,
                     }
-                    Some(TestStatus::Failed | TestStatus::Errored) => {
-                        item.secondary_label("✕", cx.theme().danger)
-                    }
-                    _ => item,
                 }
             }
             TreeNode::IpCore {
