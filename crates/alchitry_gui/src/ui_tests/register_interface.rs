@@ -1,9 +1,12 @@
 use std::{
+    cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use alchitry_boards::Board;
 use alchitry_interface::{Result as InterfaceResult, SerialDevice};
 use gpui_kit::{
     AppContext, Entity, TestAppContext, WindowHandle, base::Root, component::ActiveTheme,
@@ -12,11 +15,14 @@ use gpui_kit::{
 
 use crate::{
     panels::{RegisterInterfacePanel, register_interface::Radix},
-    services::settings::{SavedPane, SavedTab},
+    services::{
+        jobs::{JobEvent, JobHandle},
+        settings::{SavedPane, SavedTab},
+    },
     workspace::WorkspaceShell,
 };
 
-use super::support::{workspace, workspace_with_width};
+use super::support::{open_project_for_ui_test, project, workspace, workspace_with_width};
 
 struct SharedMockState {
     registers: HashMap<u32, i32>,
@@ -873,6 +879,7 @@ fn register_rows_and_toolbar_scroll_horizontally_without_wrapping(cx: &mut TestA
         let device_bottom = f32::from(window.find("register-device-selector").bounds().bottom());
         for id in [
             "register-connect-toggle",
+            "register-auto-reconnect-toggle",
             "register-add-address",
             "register-toggle-labels",
             "register-toggle-config",
@@ -899,4 +906,168 @@ fn register_rows_and_toolbar_scroll_horizontally_without_wrapping(cx: &mut TestA
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn register_interface_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_proj_dir, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    let device_available = Rc::new(Cell::new(true));
+    let connect_count = Rc::new(Cell::new(0usize));
+    let load_senders: Rc<RefCell<Vec<async_channel::Sender<JobEvent>>>> =
+        Rc::new(RefCell::new(Vec::new()));
+
+    let device_available_hook = device_available.clone();
+    let connect_count_hook = connect_count.clone();
+    let load_senders_hook = load_senders.clone();
+
+    let panel = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.test_load_hook = Some(Rc::new(RefCell::new(move |_target| {
+                    let (tx, job) = JobHandle::for_test();
+                    load_senders_hook.borrow_mut().push(tx);
+                    job
+                })));
+                open_project_for_ui_test(shell, project_path, window, cx);
+            });
+            window.render_frame(cx);
+            window.click("register-interface", cx);
+            window.render_frame(cx);
+
+            let panel = shell.read(cx).register_interfaces[0].clone();
+            panel.update(cx, |panel, cx| {
+                panel.test_connect_hook =
+                    Some(Rc::new(RefCell::new(move |_board, _index, _baud| {
+                        let n = connect_count_hook.get() + 1;
+                        connect_count_hook.set(n);
+                        if device_available_hook.get() {
+                            let (mock_device, _) =
+                                MockRegisterSerial::new([(0, (n * 100) as i32)], None);
+                            Ok(Box::new(mock_device) as Box<dyn SerialDevice>)
+                        } else {
+                            Err("device unplugged".to_owned())
+                        }
+                    })));
+                panel.set_selected_device_for_test(Some((Board::Au, 0)), cx);
+                panel.connect_for_test(cx);
+                panel.add_register(0, window, cx);
+                panel.trigger_read(0, cx);
+            });
+            window.render_frame(cx);
+            assert!(panel.read(cx).auto_reconnect_on_load());
+            let reconnect_btn = window.find("register-auto-reconnect-toggle");
+            assert_eq!(reconnect_btn.label(), Some("Reconnect on load"));
+            assert_eq!(reconnect_btn.checked(), Some(true));
+            assert!(panel.read(cx).is_connected());
+            assert!(panel.read(cx).rows[0].running);
+            assert_eq!(connect_count.get(), 1);
+            panel
+        })
+        .unwrap();
+
+    // 1. Start a mocked LoadToRam job: register interface pauses gracefully and clears running flag.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            let (tx, job) = JobHandle::for_test();
+            load_senders.borrow_mut().push(tx);
+            shell.launch_load_job(job, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(!panel.read(cx).is_connected());
+        assert!(!panel.read(cx).rows[0].running);
+        assert_eq!(panel.read(cx).status(), "Paused during FPGA load…");
+    })
+    .unwrap();
+
+    // Complete load job: register interface automatically reconnects and reads work on the new session.
+    let first_sender = load_senders.borrow_mut().remove(0);
+    first_sender
+        .send_blocking(JobEvent::Finished {
+            message: "Loaded RAM".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(panel.read(cx).is_connected());
+        assert_eq!(panel.read(cx).status(), "Reconnected");
+        assert_eq!(connect_count.get(), 2);
+
+        panel.update(cx, |panel, cx| {
+            panel.trigger_read(0, cx);
+            panel.step_test_device(cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(panel.read(cx).rows[0].value_state.value, 200);
+    })
+    .unwrap();
+
+    // 2. Device disappears during EraseFlash load: reconnect reports clean error status.
+    device_available.set(false);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("erase", cx);
+        window.render_frame(cx);
+        assert!(!panel.read(cx).is_connected());
+        assert_eq!(panel.read(cx).status(), "Paused during FPGA load…");
+    })
+    .unwrap();
+
+    let second_sender = load_senders.borrow_mut().remove(0);
+    second_sender
+        .send_blocking(JobEvent::Finished {
+            message: "Flash erased".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!panel.read(cx).is_connected());
+        assert_eq!(
+            panel.read(cx).status(),
+            "Reconnect failed: device unplugged"
+        );
+    })
+    .unwrap();
+
+    // 3. Disabling "Reconnect on load" leaves the register interface connected during load.
+    device_available.set(true);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| panel.connect_for_test(cx));
+        window.render_frame(cx);
+        assert!(panel.read(cx).is_connected());
+
+        window.click("register-auto-reconnect-toggle", cx);
+        window.render_frame(cx);
+        assert!(!panel.read(cx).auto_reconnect_on_load());
+        assert_eq!(
+            window.find("register-auto-reconnect-toggle").checked(),
+            Some(false)
+        );
+
+        shell.update(cx, |shell, cx| {
+            let (tx, job) = JobHandle::for_test();
+            load_senders.borrow_mut().push(tx);
+            shell.launch_load_job(job, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(panel.read(cx).is_connected());
+        assert_eq!(panel.read(cx).status(), "Connected");
+    })
+    .unwrap();
+
+    let third_sender = load_senders.borrow_mut().remove(0);
+    third_sender
+        .send_blocking(JobEvent::Finished {
+            message: "Done".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
 }

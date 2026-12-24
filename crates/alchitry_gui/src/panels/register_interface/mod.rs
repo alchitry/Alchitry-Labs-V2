@@ -57,8 +57,18 @@ pub(crate) fn test_switch_colors(
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;
 const GRAPH_HEIGHT_PX: f32 = 160.0;
 
+#[cfg(test)]
+pub(crate) type TestRegisterConnectHook = Rc<
+    RefCell<
+        dyn FnMut(Board, usize, u32) -> Result<Box<dyn alchitry_interface::SerialDevice>, String>,
+    >,
+>;
+
 struct RegisterConnection {
     id: u64,
+    board: Board,
+    index: usize,
+    baud: u32,
     stop: Arc<AtomicBool>,
     tx: async_channel::Sender<RegisterCommand>,
     #[cfg(test)]
@@ -126,6 +136,8 @@ pub(crate) struct RegisterInterfacePanel {
     pub(crate) collecting_values: bool,
     pub(crate) show_config: bool,
     pub(crate) show_labels: bool,
+    auto_reconnect_on_load: bool,
+    paused_for_load: Option<(Board, usize, u32)>,
     status: String,
     toolbar_scroll: SmoothScrollHandle,
     scroll: SmoothScrollHandle,
@@ -134,6 +146,8 @@ pub(crate) struct RegisterInterfacePanel {
     tab_group: Option<WeakEntity<TabGroup>>,
     pub(crate) title_hovered: Rc<Cell<bool>>,
     _subscriptions: Vec<Subscription>,
+    #[cfg(test)]
+    pub(crate) test_connect_hook: Option<TestRegisterConnectHook>,
 }
 
 impl EventEmitter<PanelEvent> for RegisterInterfacePanel {}
@@ -282,6 +296,8 @@ impl RegisterInterfacePanel {
             collecting_values: false,
             show_config: true,
             show_labels: false,
+            auto_reconnect_on_load: true,
+            paused_for_load: None,
             status: "Searching for attached boards…".to_owned(),
             toolbar_scroll: SmoothScrollHandle::default(),
             scroll: SmoothScrollHandle::default(),
@@ -290,6 +306,8 @@ impl RegisterInterfacePanel {
             tab_group: None,
             title_hovered: Rc::new(Cell::new(false)),
             _subscriptions: vec![addr_sub],
+            #[cfg(test)]
+            test_connect_hook: None,
         };
         panel.refresh_devices(cx);
         panel
@@ -306,6 +324,31 @@ impl RegisterInterfacePanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn auto_reconnect_on_load(&self) -> bool {
+        self.auto_reconnect_on_load
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_selected_device_for_test(
+        &mut self,
+        device: Option<(Board, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_device = device;
+        if let Some(device) = device
+            && !self.devices.contains(&device)
+        {
+            self.devices.push(device);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&mut self, cx: &mut Context<Self>) {
+        self.connect(cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn scroll_handle(&self) -> &ScrollHandle {
         self.scroll.scroll_handle()
     }
@@ -318,9 +361,12 @@ impl RegisterInterfacePanel {
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
+            if self.test_connect_hook.is_some() {
+                return;
+            }
             self.devices.clear();
             self.selected_device = None;
-            if self.connection.is_none() {
+            if self.connection.is_none() && self.paused_for_load.is_none() {
                 self.status = "No Alchitry boards found".to_owned();
             }
             cx.notify();
@@ -343,19 +389,12 @@ impl RegisterInterfacePanel {
                 let _ = panel.update(cx, |panel, cx| {
                     match result {
                         Ok(found) => {
-                            let mut devices = found
-                                .into_iter()
-                                .filter_map(|(board, count)| board.map(|board| (board, count)))
-                                .flat_map(|(board, count)| {
-                                    (0..count).map(move |index| (board, index))
-                                })
-                                .collect::<Vec<_>>();
-                            devices.sort_by_key(|(board, index)| (board.name(), *index));
+                            let devices = collect_detected_devices(found);
                             panel.selected_device = panel
                                 .selected_device
                                 .filter(|device| devices.contains(device))
                                 .or_else(|| devices.first().copied());
-                            if panel.connection.is_none() {
+                            if panel.connection.is_none() && panel.paused_for_load.is_none() {
                                 panel.status = if devices.is_empty() {
                                     "No Alchitry boards found".to_owned()
                                 } else {
@@ -365,7 +404,7 @@ impl RegisterInterfacePanel {
                             panel.devices = devices;
                         }
                         Err(error) => {
-                            if panel.connection.is_none() {
+                            if panel.connection.is_none() && panel.paused_for_load.is_none() {
                                 panel.status = format!("Device scan failed: {error}");
                             }
                         }
@@ -397,17 +436,66 @@ impl RegisterInterfacePanel {
             return;
         };
 
+        self.paused_for_load = None;
+        self.establish_connection(board, index, baud, "Connected", cx);
+    }
+
+    fn establish_connection(
+        &mut self,
+        board: Board,
+        index: usize,
+        baud: u32,
+        connected_status: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(previous) = self.connection.take() {
             previous.stop.store(true, Ordering::Relaxed);
         }
         self.next_connection_id = self.next_connection_id.wrapping_add(1);
         let connection_id = self.next_connection_id;
         let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
         let watched = self.watched_addresses();
         let collecting = self.collecting_values;
+
+        #[cfg(test)]
+        if let Some(hook) = self.test_connect_hook.clone() {
+            match (hook.borrow_mut())(board, index, baud) {
+                Ok(device) => {
+                    self.connection = Some(RegisterConnection {
+                        id: connection_id,
+                        board,
+                        index,
+                        baud,
+                        stop,
+                        tx: cmd_tx,
+                        test_harness: Some(TestWorkerHarness {
+                            device,
+                            watched,
+                            collecting,
+                            time_origin: std::time::Instant::now(),
+                            commands: cmd_rx,
+                            event_tx,
+                            event_rx,
+                        }),
+                    });
+                    self.status = connected_status.to_owned();
+                }
+                Err(error) => {
+                    self.status = if connected_status == "Reconnected" {
+                        format!("Reconnect failed: {error}")
+                    } else {
+                        format!("Serial connection failed: {error}")
+                    };
+                }
+            }
+            self.notify_tab_group(cx);
+            cx.notify();
+            return;
+        }
+
+        let thread_stop = stop.clone();
         thread::spawn(move || {
             register_worker(
                 board,
@@ -422,12 +510,15 @@ impl RegisterInterfacePanel {
         });
         self.connection = Some(RegisterConnection {
             id: connection_id,
+            board,
+            index,
+            baud,
             stop,
             tx: cmd_tx,
             #[cfg(test)]
             test_harness: None,
         });
-        self.status = "Connected".to_owned();
+        self.status = connected_status.to_owned();
         self.listen_for_events(connection_id, event_rx, cx);
         self.notify_tab_group(cx);
         cx.notify();
@@ -439,9 +530,19 @@ impl RegisterInterfacePanel {
         device: Box<dyn alchitry_interface::SerialDevice>,
         cx: &mut Context<Self>,
     ) {
+        self.paused_for_load = None;
         if let Some(previous) = self.connection.take() {
             previous.stop.store(true, Ordering::Relaxed);
         }
+        let (board, index) = self.selected_device.unwrap_or((Board::Au, 0));
+        let baud = self
+            .baud_input
+            .read(cx)
+            .value()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_BAUD_RATE);
         self.next_connection_id = self.next_connection_id.wrapping_add(1);
         let connection_id = self.next_connection_id;
         let stop = Arc::new(AtomicBool::new(false));
@@ -451,6 +552,9 @@ impl RegisterInterfacePanel {
         let collecting = self.collecting_values;
         self.connection = Some(RegisterConnection {
             id: connection_id,
+            board,
+            index,
+            baud,
             stop,
             tx: cmd_tx,
             test_harness: Some(TestWorkerHarness {
@@ -502,6 +606,7 @@ impl RegisterInterfacePanel {
     }
 
     pub(crate) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.paused_for_load = None;
         if let Some(connection) = self.connection.take() {
             connection.stop.store(true, Ordering::Relaxed);
         }
@@ -510,6 +615,102 @@ impl RegisterInterfacePanel {
         }
         self.status = "Disconnected".to_owned();
         self.notify_tab_group(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn pause_for_load(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_reconnect_on_load {
+            return;
+        }
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        connection.stop.store(true, Ordering::Relaxed);
+        for row in &mut self.rows {
+            row.running = false;
+        }
+        self.paused_for_load = Some((connection.board, connection.index, connection.baud));
+        self.status = "Paused during FPGA load…".to_owned();
+        self.notify_tab_group(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn resume_after_load(&mut self, cx: &mut Context<Self>) {
+        let Some((board, index, baud)) = self.paused_for_load.take() else {
+            return;
+        };
+        if !self.auto_reconnect_on_load || self.connection.is_some() {
+            return;
+        }
+
+        #[cfg(test)]
+        if self.test_connect_hook.is_some() {
+            self.establish_connection(board, index, baud, "Reconnected", cx);
+        }
+
+        #[cfg(not(test))]
+        {
+            self.status = "Reconnecting…".to_owned();
+            self.notify_tab_group(cx);
+            cx.notify();
+
+            let panel = cx.entity().downgrade();
+            let (sender, receiver) = async_channel::bounded(1);
+            thread::spawn(move || {
+                // Brief settle time after FPGA programming before reopening the FTDI UART channel.
+                thread::sleep(Duration::from_millis(150));
+                let _lock = UsbUtil::lock()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
+            });
+            cx.spawn(async move |_, cx| {
+                let Ok(result) = receiver.recv().await else {
+                    return;
+                };
+                let _ = panel.update(cx, |panel, cx| {
+                    if panel.connection.is_some()
+                        || !panel.auto_reconnect_on_load
+                        || panel.paused_for_load.is_some()
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(found) => {
+                            let devices = collect_detected_devices(found);
+                            let target = (board, index);
+                            panel.devices = devices.clone();
+                            if devices.contains(&target) {
+                                panel.selected_device = Some(target);
+                                panel.establish_connection(board, index, baud, "Reconnected", cx);
+                            } else {
+                                panel.selected_device = devices.first().copied();
+                                panel.status = format!(
+                                    "Reconnect failed: {} · {} is no longer available",
+                                    board.name(),
+                                    index + 1
+                                );
+                                panel.notify_tab_group(cx);
+                                cx.notify();
+                            }
+                        }
+                        Err(error) => {
+                            panel.status = format!("Reconnect failed: {error}");
+                            panel.notify_tab_group(cx);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn toggle_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.auto_reconnect_on_load = !self.auto_reconnect_on_load;
+        if !self.auto_reconnect_on_load && self.paused_for_load.take().is_some() {
+            self.status = "Disconnected".to_owned();
+        }
         cx.notify();
     }
 
@@ -1004,6 +1205,19 @@ impl RegisterInterfacePanel {
             let _ = group.update(cx, |_, cx| cx.notify());
         }
     }
+}
+
+#[cfg(not(test))]
+fn collect_detected_devices(
+    found: std::collections::HashMap<Option<Board>, usize>,
+) -> Vec<(Board, usize)> {
+    let mut devices = found
+        .into_iter()
+        .filter_map(|(board, count)| board.map(|board| (board, count)))
+        .flat_map(|(board, count)| (0..count).map(move |index| (board, index)))
+        .collect::<Vec<_>>();
+    devices.sort_by_key(|(board, index)| (board.name(), *index));
+    devices
 }
 
 impl Drop for RegisterInterfacePanel {
@@ -1782,6 +1996,7 @@ impl Render for RegisterInterfacePanel {
         let collecting = self.collecting_values;
         let show_labels = self.show_labels;
         let show_config = self.show_config;
+        let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let address_radix = self.address_state.radix;
 
         let address_input_view = {
@@ -1948,6 +2163,19 @@ impl Render for RegisterInterfacePanel {
                             .outline()
                             .on_click(cx.listener(|panel, _, _, cx| panel.connect(cx)))
                     }),
+            )
+            .child(
+                Button::new("register-auto-reconnect-toggle")
+                    .flex_shrink_0()
+                    .label("Reconnect on load")
+                    .selected(auto_reconnect_on_load)
+                    .toggled(auto_reconnect_on_load)
+                    .tooltip(
+                        "Automatically pause register interface connection during FPGA load and reconnect afterward",
+                    )
+                    .when(auto_reconnect_on_load, |button| button.primary())
+                    .when(!auto_reconnect_on_load, |button| button.outline())
+                    .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_reconnect(cx))),
             )
             .child(address_radix_slider)
             .child(labeled_field(
