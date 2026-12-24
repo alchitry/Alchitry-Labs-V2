@@ -553,3 +553,124 @@ fn editor_search_bar_reports_invalid_regex_and_escape_restores_editor_focus(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn editor_toggle_line_comment_single_line_advances_cursor_and_supports_undo(
+    cx: &mut TestAppContext,
+) {
+    let source = "module alchitry_top (input clk) {\n    always {\n        sig a\n        sig b\n        sig c\n    }\n}\n";
+    let (_directory, _top_path, window_handle, _shell, editor) =
+        open_top_editor_with_source(cx, source);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let focus_handle = editor.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        let sig_a_offset = source.find("sig a").unwrap() + 2; // column 10 ("        si|g a")
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(sig_a_offset..sig_a_offset, cx);
+        });
+        window.render_frame(cx);
+
+        window.press(&mod_key("/"), cx);
+        window.render_frame(cx);
+
+        let after_first = editor.read(cx).value().to_string();
+        assert_eq!(
+            after_first,
+            "module alchitry_top (input clk) {\n    always {\n        // sig a\n        sig b\n        sig c\n    }\n}\n"
+        );
+        let sig_b_offset = after_first.find("sig b").unwrap() + 2;
+        assert_eq!(editor.read(cx).selected_range(), sig_b_offset..sig_b_offset);
+
+        // Pressing again comments `sig b` and moves the cursor down to `sig c`.
+        window.press(&mod_key("/"), cx);
+        window.render_frame(cx);
+
+        let after_second = editor.read(cx).value().to_string();
+        assert_eq!(
+            after_second,
+            "module alchitry_top (input clk) {\n    always {\n        // sig a\n        // sig b\n        sig c\n    }\n}\n"
+        );
+        let sig_c_offset = after_second.find("sig c").unwrap() + 2;
+        assert_eq!(editor.read(cx).selected_range(), sig_c_offset..sig_c_offset);
+
+        // Each comment action is its own undo step.
+        window.press(&mod_key("z"), cx);
+        window.render_frame(cx);
+        assert_eq!(editor.read(cx).value().to_string(), after_first);
+
+        window.press(&mod_key("z"), cx);
+        window.render_frame(cx);
+        assert_eq!(editor.read(cx).value().to_string(), source);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_toggle_line_comment_multi_line_selection_preserves_selection_and_caret(
+    cx: &mut TestAppContext,
+) {
+    let source = "module alchitry_top (input clk) {\n    always {\n        sig a\n        sig b\n        sig c\n    }\n}\n";
+    let (_directory, _top_path, window_handle, _shell, editor) =
+        open_top_editor_with_source(cx, source);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let focus_handle = editor.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+        let sel_start = source.find("sig a").unwrap();
+        let sel_end = source.find("sig b").unwrap() + 5;
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(sel_start..sel_end, cx);
+        });
+        window.render_frame(cx);
+
+        window.press(&mod_key("/"), cx);
+        window.render_frame(cx);
+
+        let commented = editor.read(cx).value().to_string();
+        assert_eq!(
+            commented,
+            "module alchitry_top (input clk) {\n    always {\n        // sig a\n        // sig b\n        sig c\n    }\n}\n"
+        );
+        let expected_start = commented.find("sig a").unwrap();
+        let expected_end = commented.find("sig b").unwrap() + 5;
+        assert_eq!(
+            editor.read(cx).selected_range(),
+            expected_start..expected_end,
+            "multi-line selection should stay on the commented lines"
+        );
+        assert_eq!(
+            editor.read(cx).cursor_position().line,
+            3,
+            "caret should remain on the last selected line instead of advancing"
+        );
+
+        // Pressing Ctrl+/ again immediately uncomments without re-selecting and restores selection.
+        window.press(&mod_key("/"), cx);
+        window.render_frame(cx);
+
+        assert_eq!(editor.read(cx).value().to_string(), source);
+        assert_eq!(editor.read(cx).selected_range(), sel_start..sel_end);
+        assert_eq!(editor.read(cx).cursor_position().line, 3);
+
+        // Undo reverts back to the commented state.
+        window.press(&mod_key("z"), cx);
+        window.render_frame(cx);
+        assert_eq!(editor.read(cx).value().to_string(), commented);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_toggle_line_comment_ignores_search_bar_focus(cx: &mut TestAppContext) {
+    let (_directory, window_handle, editor, search_bar) =
+        open_search_bar_with_source(cx, SEARCH_FIXTURE);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(search_bar.read(cx).is_open());
+        window.press(&mod_key("/"), cx);
+        window.render_frame(cx);
+        assert_eq!(editor.read(cx).value().to_string(), SEARCH_FIXTURE);
+    })
+    .unwrap();
+}

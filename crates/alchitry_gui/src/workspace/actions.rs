@@ -35,6 +35,7 @@ actions!(
         FormatDocument,
         ShowCodeActions,
         RenameSymbol,
+        ToggleLineComment,
         SplitEditorRight,
         NextTab,
         PreviousTab,

@@ -1,4 +1,5 @@
 mod code_actions;
+mod commenting;
 mod diagnostics;
 mod formatting;
 mod hover;
@@ -55,12 +56,14 @@ use crate::{
         actions::{
             CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument, RenameSymbol,
             RenameSymbolAt, ShowCodeActions, SplitEditorRight, ToggleEditorLineWrap,
+            ToggleLineComment,
         },
         workflows::project::find_module_declaration,
     },
 };
 
 use code_actions::{CodeActionsMenu, PanelCodeActionProvider};
+use commenting::{compute_toggle_line_comment, line_comment_prefix};
 use diagnostics::severity_rank;
 pub(crate) use formatting::minimal_text_edit;
 use formatting::{editor_language, map_offset_across_format, word_at_offset};
@@ -661,6 +664,44 @@ impl EditorTabPanel {
         });
     }
 
+    pub(crate) fn toggle_line_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((language, read_only)) = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|doc| (doc.language, doc.read_only))
+        else {
+            return;
+        };
+        if read_only {
+            self.notify_read_only_edit_attempt(window, cx);
+            return;
+        }
+        let Some(prefix) = line_comment_prefix(language) else {
+            return;
+        };
+        let (text, selections) = {
+            let state = self.editor.read(cx);
+            (state.value().to_string(), state.selections())
+        };
+        let Some(edit) = compute_toggle_line_comment(&text, &selections, prefix) else {
+            return;
+        };
+        self.editor.update(cx, |state, cx| {
+            let rope = state.text();
+            let range_utf16 = rope.offset_to_offset_utf16(edit.replace_range.start)
+                ..rope.offset_to_offset_utf16(edit.replace_range.end);
+            state.replace_text_in_range(Some(range_utf16), &edit.replacement, window, cx);
+            if edit.new_selections.len() == 1 {
+                let (range, reversed) = edit.new_selections[0].clone();
+                state.set_selected_range_with_direction(range, reversed, cx);
+            } else {
+                state.set_selections(edit.new_selections, cx);
+            }
+        });
+    }
+
     pub(crate) fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
             return;
@@ -1002,6 +1043,9 @@ impl Render for EditorTabPanel {
             .flex_1()
             .min_h_0()
             .w_full()
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.toggle_line_comment(window, cx);
+            }))
             .when(read_only, |row| {
                 row.on_action(cx.listener(|this, _: &Backspace, window, cx| {
                     this.notify_read_only_edit_attempt(window, cx);
