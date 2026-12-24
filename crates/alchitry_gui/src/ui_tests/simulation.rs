@@ -1236,22 +1236,66 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
 
     let (_directory, window_handle, _shell, panel) = mount_board_sim_panel(cx, binding, snapshot);
 
+    let send_key = |window: &mut gpui_kit::Window,
+                    cx: &mut gpui_kit::App,
+                    key: &str,
+                    key_char: Option<&str>| {
+        let keystroke = gpui_kit::Keystroke {
+            modifiers: Default::default(),
+            key: key.to_owned(),
+            key_char: key_char.map(str::to_owned),
+        };
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::KeyUpEvent { keystroke }),
+            cx,
+        );
+        window.render_frame(cx);
+    };
+
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("board-sim-uart-toggle").is_some());
         assert!(window.try_find("board-sim-uart-drawer").is_none());
 
-        // Open Virtual UART drawer and verify received bytes display.
+        // Open Virtual UART pane: appears in a vertical split on the right of the board.
         window.click("board-sim-uart-toggle", cx);
         window.render_frame(cx);
-        assert!(window.try_find("board-sim-uart-drawer").is_some());
+        let stage_bounds = window.find("board-sim-stage").bounds();
+        let uart_bounds = window.find("board-sim-uart-drawer").bounds();
+        assert!(
+            uart_bounds.left() >= stage_bounds.right() - gpui_kit::px(2.0),
+            "expected Virtual UART pane on the right of board stage (stage={stage_bounds:?}, uart={uart_bounds:?})"
+        );
         assert!(window.try_find("board-sim-uart-log").is_some());
+        assert!(window.try_find("board-sim-uart-send-input").is_none());
+        assert!(window.try_find("board-sim-uart-send").is_none());
+        assert!(window.try_find("board-sim-uart-newline").is_none());
         assert_eq!(panel.read(cx).uart_rx_text(), "Boot OK\n");
+        let uart_editor = panel.read(cx).uart_editor().clone();
+        assert_eq!(uart_editor.read(cx).value().as_ref(), "Boot OK\n");
 
-        // Clear log.
+        // Clear log clears both backing buffer and displayed terminal editor.
         window.click("board-sim-uart-clear", cx);
         window.render_frame(cx);
         assert_eq!(panel.read(cx).uart_rx_text(), "");
+        assert_eq!(uart_editor.read(cx).value().as_ref(), "");
+
+        // Carriage return overwrites cleanly via TerminalBuffer.
+        let mut updated = running_io_snapshot();
+        updated.uart_rx_bytes = b"hi\rYO\n".to_vec();
+        panel.update(cx, |panel, cx| {
+            panel.apply_test_snapshot(updated, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(uart_editor.read(cx).value().as_ref(), "YO\n");
 
         // Configure divider to 50 cyc/bit.
         window.click("board-sim-uart-cpb-input", cx);
@@ -1265,35 +1309,69 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
 
-        // Send text without newline.
-        window.click("board-sim-uart-send-input", cx);
-        window.input("hello", cx);
-        window.render_frame(cx);
-        window.click("board-sim-uart-send", cx);
+        // Type directly into the Virtual UART terminal without any Send button.
+        // Keys overlapping board shortcuts (r, p, ., up, space, enter) must send UART bytes instead.
+        let uart_editor = panel.read(cx).uart_editor().clone();
+        window.focus(&uart_editor.focus_handle(cx), cx);
         window.render_frame(cx);
 
-        // Enable +NL and send another message.
-        window.click("board-sim-uart-newline", cx);
-        window.render_frame(cx);
-        window.click("board-sim-uart-send-input", cx);
-        window.input("cmd", cx);
-        window.render_frame(cx);
-        window.click("board-sim-uart-send", cx);
+        for (key, key_char) in [
+            ("j", Some("J")),
+            ("r", Some("r")),
+            ("p", Some("p")),
+            (".", Some(".")),
+            ("up", None),
+            ("down", None),
+            ("left", None),
+            ("right", None),
+            ("backspace", None),
+            ("tab", None),
+            ("escape", None),
+            ("space", Some(" ")),
+            ("enter", None),
+        ] {
+            send_key(window, cx, key, key_char);
+        }
+
+        // Paste text via Ctrl/Cmd+V queues normalized bytes directly to UART.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("Justin\r\n".to_owned()));
+        window.press(&mod_key("v"), cx);
         window.render_frame(cx);
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
-        assert!(
-            commands.contains(&SimCommand::SetUartCyclesPerBit(50)),
-            "expected SetUartCyclesPerBit(50) in {commands:?}"
+        assert_eq!(
+            commands,
+            vec![
+                SimCommand::SetUartCyclesPerBit(50),
+                SimCommand::SendUart(b"J".to_vec()),
+                SimCommand::SendUart(b"r".to_vec()),
+                SimCommand::SendUart(b"p".to_vec()),
+                SimCommand::SendUart(b".".to_vec()),
+                SimCommand::SendUart(b"\x1b[A".to_vec()),
+                SimCommand::SendUart(b"\x1b[B".to_vec()),
+                SimCommand::SendUart(b"\x1b[D".to_vec()),
+                SimCommand::SendUart(b"\x1b[C".to_vec()),
+                SimCommand::SendUart(vec![0x08]),
+                SimCommand::SendUart(vec![b'\t']),
+                SimCommand::SendUart(vec![0x1b]),
+                SimCommand::SendUart(b" ".to_vec()),
+                SimCommand::SendUart(b"\n".to_vec()),
+                SimCommand::SendUart(b"Justin\n".to_vec()),
+            ]
         );
-        assert!(
-            commands.contains(&SimCommand::SendUart(b"hello".to_vec())),
-            "expected SendUart(hello) in {commands:?}"
+        assert!(panel.read(cx).is_running());
+
+        // Copy shortcut still reaches the read-only editor without transmitting 'c'.
+        uart_editor.update(cx, |state, cx| {
+            state.set_selected_range(0..2, cx);
+        });
+        window.render_frame(cx);
+        window.press(&mod_key("c"), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("YO".to_owned())
         );
-        assert!(
-            commands.contains(&SimCommand::SendUart(b"cmd\n".to_vec())),
-            "expected SendUart(cmd\\n) in {commands:?}"
-        );
+        assert_eq!(panel.read(cx).sent_commands.borrow().len(), commands.len());
     })
     .unwrap();
 }

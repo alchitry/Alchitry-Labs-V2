@@ -617,9 +617,12 @@ fn emit_cycle_body(
             "{ind}        uart_rx_shift = {{1'b1, uart_rx_shift[9:1]}};"
         )
         .unwrap();
+        // Hold high for one extra idle/stop bit (11 bit times total) so back-to-back
+        // queued bytes give receivers/echo paths like Alchitry's uart_tx (10*cpb + 1 cycles)
+        // enough margin to return to idle without dropping alternating bytes.
         writeln!(
             sv,
-            "{ind}        if (uart_rx_bit >= 10) uart_rx_active = 1'b0;"
+            "{ind}        if (uart_rx_bit >= 11) uart_rx_active = 1'b0;"
         )
         .unwrap();
         writeln!(sv, "{ind}    end").unwrap();
@@ -1010,6 +1013,10 @@ mod tests {
         assert!(sv.contains("else if (cmd == \"U\") begin"), "{sv}");
         assert!(sv.contains("else if (cmd == \"T\") begin"), "{sv}");
         assert!(sv.contains("uart_rx_fifo[0:1023]"), "{sv}");
+        assert!(
+            sv.contains("if (uart_rx_bit >= 11) uart_rx_active = 1'b0;"),
+            "{sv}"
+        );
         assert!(sv.contains("uart_tx_state"), "{sv}");
         assert!(sv.contains("$display(\"U %02x\", uart_tx_byte)"), "{sv}");
     }

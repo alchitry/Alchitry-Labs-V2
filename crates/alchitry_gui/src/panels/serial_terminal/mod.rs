@@ -42,8 +42,7 @@ use crate::{
     workspace::WorkspaceShell,
 };
 
-#[allow(unused_imports)]
-pub(crate) use buffer::TerminalBuffer;
+pub(crate) use buffer::{TerminalBuffer, feed_utf8_bytes};
 #[cfg(test)]
 pub(crate) use buffer::{DisplayMode, Timestamp};
 #[cfg(not(test))]

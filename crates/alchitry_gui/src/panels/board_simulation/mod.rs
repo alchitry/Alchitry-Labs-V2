@@ -17,8 +17,8 @@ use std::{
 use alchitry_boards::{Board, ConverterVersion};
 use alchitry_library::ComponentLibrary;
 use alchitry_sim::{
-    BoardBinding, BoardSnapshot, DEFAULT_UART_CYCLES_PER_BIT, InteractiveSim, SimCommand,
-    Simulator, TestKind, TestReport, TestStatus, stage,
+    BoardBinding, BoardSnapshot, DEFAULT_UART_CYCLES_PER_BIT, InteractiveSim, MAX_UART_LOG_BYTES,
+    SimCommand, Simulator, TestKind, TestReport, TestStatus, stage,
 };
 use alchitry_toolchain::Toolchain;
 use gpui_kit::{
@@ -27,16 +27,27 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
+        input::{
+            Editor, EditorState, GutterStyle, Input, InputEvent, InputState, RopeExt,
+            default_context_menu,
+        },
         menu::{DropdownMenu, PopupMenuItem},
+        resizable::{ResizableState, h_resizable, resizable_panel},
     },
     prelude::FluentBuilder as _,
     *,
 };
 
 use crate::{
+    panels::{
+        editor::minimal_text_edit,
+        serial_terminal::{TerminalBuffer, feed_utf8_bytes},
+    },
     services::project::load_saved_workspace_with_library,
-    ui::{PanelToolbar, fading_tab_close_button, svg_image::ScalableSvgLayer, tab_close_button},
+    ui::{
+        PanelToolbar, fading_tab_close_button, sash_handle_appearance, svg_image::ScalableSvgLayer,
+        tab_close_button,
+    },
     workspace::WorkspaceShell,
 };
 
@@ -47,6 +58,8 @@ const DEFAULT_TARGET_RATE_HZ: u64 = 10_000;
 const DEFAULT_CAPTURE_CYCLES: u64 = 1_000;
 const CAPTURE_CYCLE_PRESETS: &[u64] = &[250, 500, 1_000, 2_000, 5_000];
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+actions!(alchitry_board_simulation, [ClearBoardSimUart]);
 
 #[allow(clippy::large_enum_variant)]
 enum BoardSimPhase {
@@ -78,13 +91,17 @@ pub(crate) struct BoardSimulationPanel {
     _rate_subscription: Subscription,
     rate_valid: bool,
     uart_open: bool,
-    uart_send_input: Entity<InputState>,
-    _uart_send_subscription: Subscription,
+    uart_resizable: Entity<ResizableState>,
+    uart_editor: Entity<EditorState>,
+    _uart_keystroke_interceptor: Subscription,
+    uart_buffer: TerminalBuffer,
+    uart_pending_utf8: Vec<u8>,
+    uart_fed_bytes: usize,
+    uart_needs_sync: bool,
     uart_cpb: u32,
     uart_cpb_input: Entity<InputState>,
     _uart_cpb_subscription: Subscription,
     uart_cpb_valid: bool,
-    uart_append_newline: bool,
     uart_seen_bytes: usize,
     capture_cycles: u64,
     capture_counter: u64,
@@ -222,7 +239,7 @@ impl BoardSimulationPanel {
     ) -> (
         Entity<InputState>,
         Subscription,
-        Entity<InputState>,
+        Entity<EditorState>,
         Subscription,
         Entity<InputState>,
         Subscription,
@@ -255,17 +272,30 @@ impl BoardSimulationPanel {
             },
         );
 
-        let uart_send_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Send text to usb_rx…"));
-        let uart_send_subscription = cx.subscribe_in(
-            &uart_send_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_uart_send(window, cx);
-                }
-            },
-        );
+        let uart_editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .searchable(false)
+                .line_number(false)
+                .soft_wrap(true)
+                .default_value("");
+            editor.set_readonly(true, cx);
+            editor
+        });
+        let panel_window_id = window.window_handle().window_id();
+        let panel_for_uart_keys = cx.entity().downgrade();
+        let uart_keystroke_interceptor = cx.intercept_keystrokes(move |event, event_window, cx| {
+            if event_window.window_handle().window_id() != panel_window_id {
+                return;
+            }
+            let handled = panel_for_uart_keys
+                .update(cx, |this, cx| {
+                    this.handle_uart_keystroke(&event.keystroke, event_window, cx)
+                })
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        });
 
         let uart_cpb_input = cx.new(|cx| InputState::new(window, cx).placeholder("cyc/bit"));
         uart_cpb_input.update(cx, |input, cx| {
@@ -301,8 +331,8 @@ impl BoardSimulationPanel {
         (
             rate_input,
             rate_subscription,
-            uart_send_input,
-            uart_send_subscription,
+            uart_editor,
+            uart_keystroke_interceptor,
             uart_cpb_input,
             uart_cpb_subscription,
             blur_subscription,
@@ -322,12 +352,13 @@ impl BoardSimulationPanel {
         let (
             rate_input,
             rate_subscription,
-            uart_send_input,
-            uart_send_subscription,
+            uart_editor,
+            uart_keystroke_interceptor,
             uart_cpb_input,
             uart_cpb_subscription,
             blur_subscription,
         ) = Self::build_inputs(&focus_handle, window, cx);
+        let uart_resizable = cx.new(|_| ResizableState::default());
 
         let initial_spec = BoardVisualSpec::for_board(board, None);
         let main_svg = ScalableSvgLayer::new(initial_spec.asset_path);
@@ -346,13 +377,17 @@ impl BoardSimulationPanel {
             _rate_subscription: rate_subscription,
             rate_valid: true,
             uart_open: false,
-            uart_send_input,
-            _uart_send_subscription: uart_send_subscription,
+            uart_resizable,
+            uart_editor,
+            _uart_keystroke_interceptor: uart_keystroke_interceptor,
+            uart_buffer: TerminalBuffer::default(),
+            uart_pending_utf8: Vec::new(),
+            uart_fed_bytes: 0,
+            uart_needs_sync: false,
             uart_cpb: DEFAULT_UART_CYCLES_PER_BIT,
             uart_cpb_input,
             _uart_cpb_subscription: uart_cpb_subscription,
             uart_cpb_valid: true,
-            uart_append_newline: false,
             uart_seen_bytes: 0,
             capture_cycles: DEFAULT_CAPTURE_CYCLES,
             capture_counter: 0,
@@ -391,12 +426,24 @@ impl BoardSimulationPanel {
         let (
             rate_input,
             rate_subscription,
-            uart_send_input,
-            uart_send_subscription,
+            uart_editor,
+            uart_keystroke_interceptor,
             uart_cpb_input,
             uart_cpb_subscription,
             blur_subscription,
         ) = Self::build_inputs(&focus_handle, window, cx);
+        let uart_resizable = cx.new(|_| ResizableState::default());
+
+        let mut uart_buffer = TerminalBuffer::default();
+        let mut uart_pending_utf8 = Vec::new();
+        let uart_fed_bytes = initial_snapshot.uart_rx_bytes.len();
+        if uart_fed_bytes > 0 {
+            feed_utf8_bytes(
+                &mut uart_pending_utf8,
+                &mut uart_buffer,
+                &initial_snapshot.uart_rx_bytes,
+            );
+        }
 
         let io_version = binding.io.as_ref().map(|io| io.version);
         let spec = BoardVisualSpec::for_board(binding.board, io_version);
@@ -416,13 +463,17 @@ impl BoardSimulationPanel {
             _rate_subscription: rate_subscription,
             rate_valid: true,
             uart_open: false,
-            uart_send_input,
-            _uart_send_subscription: uart_send_subscription,
+            uart_resizable,
+            uart_editor,
+            _uart_keystroke_interceptor: uart_keystroke_interceptor,
+            uart_buffer,
+            uart_pending_utf8,
+            uart_fed_bytes,
+            uart_needs_sync: uart_fed_bytes > 0,
             uart_cpb: DEFAULT_UART_CYCLES_PER_BIT,
             uart_cpb_input,
             _uart_cpb_subscription: uart_cpb_subscription,
             uart_cpb_valid: true,
-            uart_append_newline: false,
             uart_seen_bytes: 0,
             capture_cycles: DEFAULT_CAPTURE_CYCLES,
             capture_counter: 0,
@@ -489,7 +540,7 @@ impl BoardSimulationPanel {
     fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.rate_input.read(cx).focus_handle(cx).is_focused(window)
             || self
-                .uart_send_input
+                .uart_editor
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -621,8 +672,8 @@ impl BoardSimulationPanel {
         }
     }
 
-    fn submit_uart_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let can_send = matches!(
+    fn can_send_uart(&self) -> bool {
+        matches!(
             &self.phase,
             BoardSimPhase::Running {
                 binding,
@@ -630,23 +681,139 @@ impl BoardSimulationPanel {
                 ..
             } if snapshot.crashed.is_none()
                 && binding.uart.as_ref().is_some_and(|u| u.rx.is_some())
-        );
-        if !can_send {
+        )
+    }
+
+    fn send_uart_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if bytes.is_empty() || !self.can_send_uart() {
             return;
-        }
-        let text = self.uart_send_input.read(cx).value().to_string();
-        if text.is_empty() && !self.uart_append_newline {
-            return;
-        }
-        let mut bytes = text.into_bytes();
-        if self.uart_append_newline {
-            bytes.push(b'\n');
         }
         self.send_sim_command(SimCommand::SendUart(bytes));
-        self.uart_send_input.update(cx, |input, cx| {
-            input.set_value(String::new(), window, cx);
-        });
         cx.notify();
+    }
+
+    fn handle_uart_keystroke(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.uart_open
+            || !self.can_send_uart()
+            || !self
+                .uart_editor
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return false;
+        }
+        if is_paste_keystroke(keystroke) {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let normalized = text.replace("\r\n", "\n");
+                if !normalized.is_empty() {
+                    self.send_uart_bytes(normalized.into_bytes(), cx);
+                }
+            }
+            return true;
+        }
+        if let Some(bytes) = uart_bytes_for_keystroke(keystroke) {
+            self.send_uart_bytes(bytes, cx);
+            return true;
+        }
+        false
+    }
+
+    fn stop_uart_key_propagation(
+        &mut self,
+        event: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_send_uart() {
+            return;
+        }
+        if is_paste_keystroke(&event.keystroke)
+            || uart_bytes_for_keystroke(&event.keystroke).is_some()
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    fn reset_uart_buffer(&mut self) {
+        self.uart_buffer.clear();
+        self.uart_pending_utf8.clear();
+        self.uart_fed_bytes = 0;
+        self.uart_seen_bytes = 0;
+        self.uart_needs_sync = true;
+    }
+
+    fn ingest_uart_bytes(&mut self, prev_bytes: &[u8], next_bytes: &[u8]) {
+        if prev_bytes.len() == self.uart_fed_bytes
+            && next_bytes.len() > self.uart_fed_bytes
+            && next_bytes.len() < MAX_UART_LOG_BYTES
+        {
+            feed_utf8_bytes(
+                &mut self.uart_pending_utf8,
+                &mut self.uart_buffer,
+                &next_bytes[self.uart_fed_bytes..],
+            );
+            self.uart_fed_bytes = next_bytes.len();
+            self.uart_needs_sync = true;
+        } else if next_bytes != prev_bytes {
+            self.uart_buffer.clear();
+            self.uart_pending_utf8.clear();
+            if !next_bytes.is_empty() {
+                feed_utf8_bytes(
+                    &mut self.uart_pending_utf8,
+                    &mut self.uart_buffer,
+                    next_bytes,
+                );
+            }
+            self.uart_fed_bytes = next_bytes.len();
+            self.uart_needs_sync = true;
+        }
+    }
+
+    fn synchronize_uart_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.uart_needs_sync {
+            return;
+        }
+        self.uart_needs_sync = false;
+        let updated_text = self.uart_buffer.text();
+        let current_text = self.uart_editor.read(cx).value().to_string();
+        let cursor = self.uart_buffer.cursor_offset().min(updated_text.len());
+        if current_text != updated_text
+            && let Some((range, replacement)) = minimal_text_edit(&current_text, &updated_text)
+        {
+            self.uart_editor.update(cx, |state, cx| {
+                let had_selection = state
+                    .selections()
+                    .iter()
+                    .any(|(selection, _)| !selection.is_empty());
+                state.set_readonly(false, cx);
+                let rope = state.text();
+                let range_utf16 = rope.offset_to_offset_utf16(range.start)
+                    ..rope.offset_to_offset_utf16(range.end);
+                state.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
+                state.set_readonly(true, cx);
+                if !had_selection {
+                    state.set_selected_range(cursor..cursor, cx);
+                }
+                state.set_scroll_y_f64(-1_000_000_000.0, cx);
+            });
+        } else {
+            self.uart_editor.update(cx, |state, cx| {
+                let had_selection = state
+                    .selections()
+                    .iter()
+                    .any(|(selection, _)| !selection.is_empty());
+                if !had_selection {
+                    state.set_selected_range(cursor..cursor, cx);
+                }
+                state.set_scroll_y_f64(-1_000_000_000.0, cx);
+            });
+        }
     }
 
     fn clear_uart_log(&mut self, cx: &mut Context<Self>) {
@@ -655,7 +822,7 @@ impl BoardSimulationPanel {
                 sim.clear_uart_rx();
             }
             snapshot.uart_rx_bytes.clear();
-            self.uart_seen_bytes = 0;
+            self.reset_uart_buffer();
             cx.notify();
         }
     }
@@ -708,7 +875,7 @@ impl BoardSimulationPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (changed, status_changed, completed_capture) = match &mut self.phase {
+        let (changed, status_changed, completed_capture, uart_update) = match &mut self.phase {
             BoardSimPhase::Running {
                 binding, snapshot, ..
             } => {
@@ -722,14 +889,20 @@ impl BoardSimulationPanel {
                     .as_ref()
                     .filter(|cap| cap.id > self.last_handled_capture_id)
                     .map(|cap| (cap.clone(), binding.clone()));
+                let uart_update = (latest.uart_rx_bytes != snapshot.uart_rx_bytes)
+                    .then(|| (snapshot.uart_rx_bytes.clone(), latest.uart_rx_bytes.clone()));
                 *snapshot = latest;
                 if self.uart_open {
                     self.uart_seen_bytes = snapshot.uart_rx_bytes.len();
                 }
-                (true, status_changed, completed_capture)
+                (true, status_changed, completed_capture, uart_update)
             }
             _ => return false,
         };
+
+        if let Some((prev, next)) = uart_update {
+            self.ingest_uart_bytes(&prev, &next);
+        }
 
         if let Some((cap, binding)) = completed_capture {
             self.last_handled_capture_id = cap.id;
@@ -771,7 +944,7 @@ impl BoardSimulationPanel {
         self.capturing_wave = false;
         self.last_handled_capture_id = 0;
         self.capture_status = None;
-        self.uart_seen_bytes = 0;
+        self.reset_uart_buffer();
         self.keyboard_buttons_held = [false; 5];
         self.keyboard_reset_held = false;
         *self.interaction.borrow_mut() = BoardInteractionState::default();
@@ -928,7 +1101,7 @@ impl BoardSimulationPanel {
                     snapshot.uart_rx_bytes.clear();
                     snapshot.last_capture = None;
                     snapshot.crashed = None;
-                    self.uart_seen_bytes = 0;
+                    self.reset_uart_buffer();
                     self.capturing_wave = false;
                     self.last_handled_capture_id = 0;
                     self.capture_status = None;
@@ -977,12 +1150,12 @@ impl BoardSimulationPanel {
 
     #[cfg(test)]
     pub(crate) fn uart_rx_text(&self) -> String {
-        match &self.phase {
-            BoardSimPhase::Running { snapshot, .. } => {
-                String::from_utf8_lossy(&snapshot.uart_rx_bytes).into_owned()
-            }
-            _ => String::new(),
-        }
+        self.uart_buffer.text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uart_editor(&self) -> &Entity<EditorState> {
+        &self.uart_editor
     }
 
     #[cfg(test)]
@@ -1196,17 +1369,18 @@ impl BoardSimulationPanel {
         }
         .icon(Icon::default().path("alchitry/icons/terminal.svg"))
         .tooltip(if has_uart {
-            "Toggle Virtual UART console (usb_rx / usb_tx)"
+            "Toggle Virtual UART terminal (usb_rx / usb_tx)"
         } else {
-            "Toggle Virtual UART console"
+            "Toggle Virtual UART terminal"
         })
         .disabled(!is_live_phase)
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(|this, _, window, cx| {
             this.uart_open = !this.uart_open;
-            if this.uart_open
-                && let BoardSimPhase::Running { snapshot, .. } = &this.phase
-            {
-                this.uart_seen_bytes = snapshot.uart_rx_bytes.len();
+            if this.uart_open {
+                if let BoardSimPhase::Running { snapshot, .. } = &this.phase {
+                    this.uart_seen_bytes = snapshot.uart_rx_bytes.len();
+                }
+                this.uart_editor.read(cx).focus_handle(cx).focus(window, cx);
             }
             cx.notify();
         }));
@@ -1394,40 +1568,45 @@ impl BoardSimulationPanel {
             (None, Some(tx)) => format!("RX: unbound · TX: {}", tx.port),
             (None, None) => "No usb_rx / usb_tx pins bound".to_owned(),
         };
-        let can_send = rx_bound.is_some() && snapshot.crashed.is_none();
-        let received_text = String::from_utf8_lossy(&snapshot.uart_rx_bytes).into_owned();
-        let has_rx_data = !received_text.is_empty();
+        let has_rx_data = !snapshot.uart_rx_bytes.is_empty();
         let cpb_valid = self.uart_cpb_valid;
-        let append_nl = self.uart_append_newline;
-
-        let drawer_btn = |id: &'static str, label: &'static str, highlighted: bool| {
-            let bg = if highlighted {
-                theme.primary.alpha(0.24)
-            } else {
-                theme.muted.alpha(0.45)
-            };
-            Button::new(id)
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(bg)
-                        .foreground(theme.foreground)
-                        .hover(theme.muted)
-                        .hover_foreground(theme.foreground)
-                        .active(theme.border),
-                )
-                .small()
-                .label(label)
+        let footer_hint = if snapshot.crashed.is_some() {
+            "Simulation stopped"
+        } else if rx_bound.is_none() {
+            "usb_rx is not bound (receive only)"
+        } else if !snapshot.running {
+            "Paused · typed text queues until resumed or stepped"
+        } else {
+            "Type in terminal to send · Ctrl/Cmd+V pastes to queue"
         };
+        let editor_state = self.uart_editor.clone();
+        let editor = Editor::new(&self.uart_editor)
+            .gutter_style(GutterStyle::default())
+            .aria_label("Virtual UART terminal output")
+            .size_full()
+            .bordered(false)
+            .appearance(false)
+            .readonly(true)
+            .context_menu(move |menu, _, cx| {
+                let capabilities = editor_state.read(cx).context_menu_capabilities();
+                default_context_menu(menu, capabilities)
+                    .separator()
+                    .menu("Clear All", Box::new(ClearBoardSimUart))
+            });
 
         Some(
             div()
                 .id("board-sim-uart-drawer")
                 .test_support()
-                .h(px(192.0))
-                .w_full()
+                .on_action(cx.listener(|this, _: &ClearBoardSimUart, _, cx| {
+                    this.clear_uart_log(cx);
+                }))
+                .size_full()
+                .min_w_0()
+                .min_h_0()
                 .flex()
                 .flex_col()
-                .border_t_1()
+                .border_l_1()
                 .border_color(theme.border)
                 .bg(theme.background)
                 .child(
@@ -1444,8 +1623,8 @@ impl BoardSimulationPanel {
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap_2()
+                                .flex_col()
+                                .min_w_0()
                                 .child(
                                     div()
                                         .text_xs()
@@ -1456,10 +1635,42 @@ impl BoardSimulationPanel {
                                 .child(
                                     div()
                                         .text_xs()
+                                        .truncate()
                                         .text_color(theme.muted_foreground)
                                         .child(pin_summary),
                                 ),
                         )
+                        .child(
+                            Button::new("board-sim-uart-close")
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(theme.muted.alpha(0.35))
+                                        .foreground(theme.foreground)
+                                        .hover(theme.muted)
+                                        .hover_foreground(theme.foreground)
+                                        .active(theme.border),
+                                )
+                                .small()
+                                .icon(Icon::default().path("alchitry/icons/close.svg"))
+                                .tooltip("Hide Virtual UART")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.uart_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.title_bar.alpha(0.6))
                         .child(
                             div()
                                 .flex()
@@ -1487,32 +1698,24 @@ impl BoardSimulationPanel {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child("cyc/bit"),
-                                )
-                                .child(
-                                    drawer_btn("board-sim-uart-clear", "Clear", false)
-                                        .disabled(!has_rx_data)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_uart_log(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("board-sim-uart-close")
-                                        .custom(
-                                            ButtonCustomVariant::new(cx)
-                                                .color(theme.muted.alpha(0.35))
-                                                .foreground(theme.foreground)
-                                                .hover(theme.muted)
-                                                .hover_foreground(theme.foreground)
-                                                .active(theme.border),
-                                        )
-                                        .small()
-                                        .icon(Icon::default().path("alchitry/icons/close.svg"))
-                                        .tooltip("Hide Virtual UART")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.uart_open = false;
-                                            cx.notify();
-                                        })),
                                 ),
+                        )
+                        .child(
+                            Button::new("board-sim-uart-clear")
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(theme.muted.alpha(0.45))
+                                        .foreground(theme.foreground)
+                                        .hover(theme.muted)
+                                        .hover_foreground(theme.foreground)
+                                        .active(theme.border),
+                                )
+                                .small()
+                                .label("Clear")
+                                .disabled(!has_rx_data)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_uart_log(cx);
+                                })),
                         ),
                 )
                 .child(
@@ -1522,59 +1725,19 @@ impl BoardSimulationPanel {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scroll()
-                        .px_2p5()
-                        .py_1p5()
-                        .font_family("JetBrains Mono")
-                        .text_xs()
-                        .bg(theme.background)
-                        .text_color(if has_rx_data {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(if has_rx_data {
-                            received_text
-                        } else {
-                            "Waiting for UART TX data from usb_tx…".to_owned()
-                        }),
+                        .capture_key_down(cx.listener(Self::stop_uart_key_propagation))
+                        .child(editor),
                 )
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
                         .px_2p5()
-                        .py_1p5()
+                        .py_1()
                         .border_t_1()
                         .border_color(theme.border)
                         .bg(theme.title_bar.alpha(0.6))
-                        .child(
-                            div()
-                                .id("board-sim-uart-send-input")
-                                .test_support()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.uart_send_input).small()),
-                        )
-                        .child(
-                            drawer_btn("board-sim-uart-newline", "+NL", append_nl)
-                                .tooltip("Append newline (\\n) on Send")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.uart_append_newline = !this.uart_append_newline;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("board-sim-uart-send")
-                                .primary()
-                                .small()
-                                .label("Send")
-                                .disabled(!can_send)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_uart_send(window, cx);
-                                })),
-                        ),
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(footer_hint),
                 )
                 .into_any_element(),
         )
@@ -1617,7 +1780,10 @@ impl BoardSimulationPanel {
 }
 
 impl Render for BoardSimulationPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.uart_open {
+            self.synchronize_uart_editor(window, cx);
+        }
         let theme = cx.theme().clone();
         let (board, io_version, has_io) = self.current_board_and_io();
         let spec = BoardVisualSpec::for_board(board, io_version);
@@ -1626,7 +1792,8 @@ impl Render for BoardSimulationPanel {
             BoardSimPhase::Compiling { message, .. } => div()
                 .id("board-sim-compiling")
                 .test_support()
-                .flex_1()
+                .size_full()
+                .min_w_0()
                 .min_h_0()
                 .flex()
                 .flex_col()
@@ -1644,7 +1811,8 @@ impl Render for BoardSimulationPanel {
             BoardSimPhase::Error { message, .. } => div()
                 .id("board-sim-error")
                 .test_support()
-                .flex_1()
+                .size_full()
+                .min_w_0()
                 .min_h_0()
                 .p_6()
                 .flex()
@@ -1719,9 +1887,9 @@ impl Render for BoardSimulationPanel {
                     .id("board-sim-stage")
                     .test_support()
                     .relative()
-                    .flex_1()
+                    .size_full()
+                    .min_w_0()
                     .min_h_0()
-                    .w_full()
                     .overflow_hidden()
                     .bg(theme.background)
                     .on_mouse_down(
@@ -1837,6 +2005,22 @@ impl Render for BoardSimulationPanel {
             }
         };
 
+        let content = if let Some(uart_pane) = self.render_uart_drawer(cx) {
+            h_resizable("board-sim-uart-split")
+                .with_state(&self.uart_resizable)
+                .with_handle_appearance(sash_handle_appearance())
+                .child(resizable_panel().child(body))
+                .child(
+                    resizable_panel()
+                        .size(px(340.0))
+                        .size_range(px(240.0)..px(720.0))
+                        .child(uart_pane),
+                )
+                .into_any_element()
+        } else {
+            body
+        };
+
         div()
             .id("board-simulation-panel")
             .test_support()
@@ -1849,8 +2033,14 @@ impl Render for BoardSimulationPanel {
             .flex_col()
             .bg(theme.background)
             .child(self.render_controller_bar(cx))
-            .child(body)
-            .children(self.render_uart_drawer(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(content),
+            )
             .child(self.render_footer(cx))
     }
 }
@@ -1864,6 +2054,38 @@ fn io_button_for_key(key: &str) -> Option<usize> {
         "left" => Some(3),
         "right" => Some(4),
         _ => None,
+    }
+}
+
+fn is_paste_keystroke(keystroke: &Keystroke) -> bool {
+    let mods = &keystroke.modifiers;
+    let key = keystroke.key.as_str();
+    if cfg!(target_os = "macos") {
+        mods.platform && !mods.control && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("v")
+    } else {
+        mods.control && !mods.platform && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("v")
+    }
+}
+
+fn uart_bytes_for_keystroke(keystroke: &Keystroke) -> Option<Vec<u8>> {
+    let mods = &keystroke.modifiers;
+    if mods.control || mods.platform {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "enter" => Some(vec![b'\n']),
+        "space" => Some(vec![b' ']),
+        "backspace" => Some(vec![0x08]),
+        "tab" => Some(vec![b'\t']),
+        "escape" => Some(vec![0x1b]),
+        "up" => Some(b"\x1b[A".to_vec()),
+        "down" => Some(b"\x1b[B".to_vec()),
+        "right" => Some(b"\x1b[C".to_vec()),
+        "left" => Some(b"\x1b[D".to_vec()),
+        _ => keystroke
+            .key_char
+            .as_ref()
+            .map(|character| character.as_bytes().to_vec()),
     }
 }
 

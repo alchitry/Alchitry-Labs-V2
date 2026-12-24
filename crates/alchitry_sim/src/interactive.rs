@@ -92,7 +92,8 @@ impl UartRxEncoder {
     pub fn tick(&mut self) -> bool {
         let level = if !self.active {
             if let Some(byte) = self.fifo.pop_front() {
-                // 10-bit 8N1 frame: start(0) + 8 data bits LSB-first + stop(1).
+                // 10-bit 8N1 frame (start(0) + 8 data bits LSB-first + stop(1)) plus one
+                // idle bit period (11 bit times total) to match the SV harness spacing.
                 self.shift = (1u16 << 9) | (u16::from(byte) << 1);
                 self.active = true;
                 self.bit_index = 0;
@@ -111,7 +112,7 @@ impl UartRxEncoder {
                 self.cycle_counter = 0;
                 self.bit_index += 1;
                 self.shift = (1u16 << 9) | (self.shift >> 1);
-                if self.bit_index >= 10 {
+                if self.bit_index >= 11 {
                     self.active = false;
                 }
             }
@@ -1926,7 +1927,7 @@ mod tests {
 
             enc.enqueue(message);
             let mut received = Vec::new();
-            let total_ticks = (message.len() as u32) * 10 * cpb + cpb * 4;
+            let total_ticks = (message.len() as u32) * 11 * cpb + cpb * 4;
             for _ in 0..total_ticks {
                 let line = enc.tick();
                 if let Some(byte) = dec.sample(line) {
@@ -1965,6 +1966,137 @@ mod tests {
             }
         }
         assert_eq!(got, vec![0x42]);
+    }
+
+    #[test]
+    fn virtual_uart_encoder_paces_back_to_back_bytes_for_unbuffered_alchitry_echo() {
+        // Mirrors Alchitry's library `uart_rx.luc` -> unbuffered `Hello RAM` echo -> `uart_tx.luc`,
+        // where `uart_tx` stays busy for 10 * CLK_PER_BIT + 1 cycles per transmitted byte.
+        let message = b"Justin";
+        for cpb in [4u32, 10, 50, 100] {
+            let mut enc = UartRxEncoder::new(cpb);
+            let mut dec = UartTxDecoder::new(cpb);
+            enc.enqueue(message);
+
+            let mut rxd = 0b111u8;
+            let mut rx_state = 0u8; // 0=IDLE, 1=WAIT_HALF, 2=WAIT_FULL, 3=WAIT_HIGH
+            let mut rx_ctr = 0u32;
+            let mut rx_bit = 0u32;
+            let mut rx_saved = 0u8;
+            let mut rx_new = false;
+
+            let mut tx_state = 0u8; // 0=IDLE, 1=START, 2=DATA, 3=STOP
+            let mut tx_ctr = 0u32;
+            let mut tx_bit = 0u32;
+            let mut tx_saved = 0u8;
+
+            let mut echoed = Vec::new();
+            let mut dropped = 0usize;
+            let total_cycles = (message.len() as u32) * 12 * cpb + 20 * cpb;
+
+            for _ in 0..total_cycles {
+                let usb_rx = enc.tick();
+                let new_tx = rx_new;
+                let tx_data = rx_saved;
+                if new_tx && tx_state != 0 {
+                    dropped += 1;
+                }
+
+                // uart_rx rising edge.
+                let rxd_msb = (rxd >> 2) & 1;
+                rxd = ((rxd << 1) | u8::from(usb_rx)) & 0b111;
+                rx_new = false;
+                match rx_state {
+                    0 => {
+                        rx_bit = 0;
+                        rx_ctr = 0;
+                        if rxd_msb == 0 {
+                            rx_state = 1;
+                        }
+                    }
+                    1 => {
+                        if rx_ctr == (cpb >> 1) {
+                            rx_ctr = 0;
+                            rx_state = 2;
+                        } else {
+                            rx_ctr += 1;
+                        }
+                    }
+                    2 => {
+                        if rx_ctr == cpb - 1 {
+                            rx_saved = (rxd_msb << 7) | (rx_saved >> 1);
+                            rx_ctr = 0;
+                            if rx_bit == 7 {
+                                rx_bit = 0;
+                                rx_state = 3;
+                                rx_new = true;
+                            } else {
+                                rx_bit += 1;
+                            }
+                        } else {
+                            rx_ctr += 1;
+                        }
+                    }
+                    _ => {
+                        if rxd_msb == 1 {
+                            rx_state = 0;
+                        }
+                    }
+                }
+
+                // uart_tx rising edge.
+                let tx_reg = match tx_state {
+                    0 => {
+                        tx_bit = 0;
+                        tx_ctr = 0;
+                        if new_tx {
+                            tx_saved = tx_data;
+                            tx_state = 1;
+                        }
+                        true
+                    }
+                    1 => {
+                        if tx_ctr == cpb - 1 {
+                            tx_ctr = 0;
+                            tx_state = 2;
+                        } else {
+                            tx_ctr += 1;
+                        }
+                        false
+                    }
+                    2 => {
+                        let bit_out = ((tx_saved >> tx_bit) & 1) != 0;
+                        if tx_ctr == cpb - 1 {
+                            tx_ctr = 0;
+                            if tx_bit == 7 {
+                                tx_bit = 0;
+                                tx_state = 3;
+                            } else {
+                                tx_bit += 1;
+                            }
+                        } else {
+                            tx_ctr += 1;
+                        }
+                        bit_out
+                    }
+                    _ => {
+                        if tx_ctr == cpb - 1 {
+                            tx_state = 0;
+                        } else {
+                            tx_ctr += 1;
+                        }
+                        true
+                    }
+                };
+
+                if let Some(byte) = dec.sample(tx_reg) {
+                    echoed.push(byte);
+                }
+            }
+
+            assert_eq!(dropped, 0, "echo dropped bytes for cpb={cpb}");
+            assert_eq!(echoed, message, "echo mismatch for cpb={cpb}");
+        }
     }
 
     #[test]

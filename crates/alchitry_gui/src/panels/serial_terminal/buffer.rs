@@ -609,8 +609,7 @@ fn byte_offset_for_column(text: &str, column: usize) -> usize {
         .map_or(text.len(), |(offset, _)| offset)
 }
 
-#[cfg(test)]
-pub(super) fn feed_utf8_bytes(pending: &mut Vec<u8>, buffer: &mut TerminalBuffer, bytes: &[u8]) {
+pub(crate) fn feed_utf8_bytes(pending: &mut Vec<u8>, buffer: &mut TerminalBuffer, bytes: &[u8]) {
     feed_utf8_bytes_with_meta(pending, buffer, bytes, None);
 }
 
