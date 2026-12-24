@@ -8,9 +8,10 @@ use std::{
 };
 
 use alchitry_boards::FpgaFamily;
-use alchitry_build::board_bin_path;
+use alchitry_build::board_bitstream_path;
 use alchitry_interface::{
-    LoadStage, LogListener, ProgressBarHandle, UsbUtil, erase, load_file, set_log_listener,
+    LoadStage, LogListener, ProgressBarHandle, UsbUtil, erase, load_file, prepare_bitstream,
+    set_log_listener,
 };
 
 use crate::services::project::load_saved_workspace;
@@ -52,20 +53,42 @@ pub(super) fn run_load(
             detail: None,
         })?;
 
-        let (bin_path, file_name, total_bytes) = if target == LoadTarget::Erase {
-            (None, None, None)
+        let (bitstream_path, file_name, total_bytes, preflight_error) = if target
+            == LoadTarget::Erase
+        {
+            (None, None, None, None)
         } else {
             let build_dir = info
                 .path
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("build");
-            let bin_path = board_bin_path(build_dir, board);
-            let file_name = bin_path
+            let bitstream_path = board_bitstream_path(build_dir, board);
+            let file_name = bitstream_path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
-            let total_bytes = std::fs::metadata(&bin_path).ok().map(|meta| meta.len());
-            (Some(bin_path), file_name, total_bytes)
+            let (total_bytes, preflight_error) = if bitstream_path.is_file() {
+                match std::fs::read(&bitstream_path) {
+                    Ok(bytes) => match prepare_bitstream(board, &bytes, Some(&bitstream_path)) {
+                        Ok(prepared) => (Some(prepared.payload.len() as u64), None),
+                        Err(err) => (Some(bytes.len() as u64), Some(err.to_string())),
+                    },
+                    Err(err) => (
+                        std::fs::metadata(&bitstream_path)
+                            .ok()
+                            .map(|meta| meta.len()),
+                        Some(err.to_string()),
+                    ),
+                }
+            } else {
+                (None, None)
+            };
+            (
+                Some(bitstream_path),
+                file_name,
+                total_bytes,
+                preflight_error,
+            )
         };
 
         let _ = events.send_blocking(JobEvent::Load(LoadEvent::Started {
@@ -86,17 +109,26 @@ pub(super) fn run_load(
             });
         }
 
-        if let Some(bin_path) = &bin_path
-            && !bin_path.is_file()
+        if let Some(bitstream_path) = &bitstream_path
+            && !bitstream_path.is_file()
         {
             return Err(LoadFailure {
                 kind: LoadFailureKind::MissingBitstream,
                 title: "No bitstream built".to_owned(),
                 summary: format!(
                     "Bitstream not found at {}. Build the project first.",
-                    bin_path.display()
+                    bitstream_path.display()
                 ),
                 detail: None,
+            });
+        }
+
+        if let Some(error) = preflight_error {
+            return Err(LoadFailure {
+                kind: LoadFailureKind::Other,
+                title: "Invalid bitstream".to_owned(),
+                summary: error.clone(),
+                detail: Some(error),
             });
         }
 
@@ -138,7 +170,7 @@ pub(super) fn run_load(
             LoadTarget::Ram => load_file(
                 board,
                 0,
-                bin_path.as_deref().ok_or_else(|| LoadFailure {
+                bitstream_path.as_deref().ok_or_else(|| LoadFailure {
                     kind: LoadFailureKind::MissingBitstream,
                     title: "Missing bitstream".to_owned(),
                     summary: "Missing bitstream path.".to_owned(),
@@ -149,7 +181,7 @@ pub(super) fn run_load(
             LoadTarget::Flash => load_file(
                 board,
                 0,
-                bin_path.as_deref().ok_or_else(|| LoadFailure {
+                bitstream_path.as_deref().ok_or_else(|| LoadFailure {
                     kind: LoadFailureKind::MissingBitstream,
                     title: "Missing bitstream".to_owned(),
                     summary: "Missing bitstream path.".to_owned(),

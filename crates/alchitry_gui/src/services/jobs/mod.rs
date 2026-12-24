@@ -543,8 +543,10 @@ mod tests {
     fn cu_ram_load_is_rejected_with_flash_guidance_before_hardware_access() {
         let temp = TestDirectory::new();
         let project = create_cu_project(&temp.0);
-        let bin_path =
-            alchitry_build::board_bin_path(project.parent().unwrap().join("build"), Board::Cu);
+        let bin_path = alchitry_build::board_bitstream_path(
+            project.parent().unwrap().join("build"),
+            Board::Cu,
+        );
         fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
         fs::write(&bin_path, b"dummy bitstream").unwrap();
 
@@ -553,6 +555,26 @@ mod tests {
             panic!("expected a failed load job");
         };
         assert!(error.contains("flash"), "error was: {error}");
+    }
+
+    #[test]
+    fn au_load_rejects_invalid_bit_before_hardware_access() {
+        let temp = TestDirectory::new();
+        let project = create_cu_project(&temp.0);
+        alchitry_project::set_project_board(&project, Board::Au).unwrap();
+        let bit_path = alchitry_build::board_bitstream_path(
+            project.parent().unwrap().join("build"),
+            Board::Au,
+        );
+        assert_eq!(bit_path.extension().and_then(|e| e.to_str()), Some("bit"));
+        fs::create_dir_all(bit_path.parent().unwrap()).unwrap();
+        fs::write(&bit_path, b"corrupt bit file").unwrap();
+
+        let job = JobHandle::load(project, LoadTarget::Ram);
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected a failed load job");
+        };
+        assert!(error.contains("Invalid bitstream"), "error was: {error}");
     }
 
     #[test]

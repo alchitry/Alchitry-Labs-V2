@@ -1,5 +1,7 @@
+use std::path::Path;
 use std::time::Duration;
 
+use crate::bitstream::{is_bit_path, is_xilinx_bit};
 use crate::error::{InterfaceError, Result};
 use crate::log::{LoadStage, Log};
 use crate::usb::board_loader::BoardLoader;
@@ -343,10 +345,27 @@ impl BoardLoader for LatticeSpi {
         Ok(())
     }
 
+    fn write_bin_file(&mut self, bin_file: &Path, flash: bool) -> Result<()> {
+        if is_bit_path(bin_file) {
+            return Err(InterfaceError::Unsupported(
+                "Xilinx .bit files are not supported on Lattice iCE40 boards; provide a raw .bin file"
+                    .into(),
+            ));
+        }
+        let data = std::fs::read(bin_file)?;
+        self.write_bin(&data, flash)
+    }
+
     fn write_bin(&mut self, bin_data: &[u8], flash: bool) -> Result<()> {
         if !flash {
             return Err(InterfaceError::Unsupported(
                 "Lattice chips only support programming the Flash".into(),
+            ));
+        }
+        if is_xilinx_bit(bin_data) {
+            return Err(InterfaceError::Unsupported(
+                "Xilinx .bit files are not supported on Lattice iCE40 boards; provide a raw .bin file"
+                    .into(),
             ));
         }
         Log::stage(LoadStage::ReadingFlashId);

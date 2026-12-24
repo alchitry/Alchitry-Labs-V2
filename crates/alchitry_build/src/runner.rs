@@ -78,6 +78,23 @@ pub fn board_bin_path(build_dir: impl AsRef<Path>, board: Board) -> PathBuf {
         .join(format!("{}.bin", sanitized_board_name(board)))
 }
 
+/// Returns the canonical built bitstream path for `board` inside `build_dir`:
+/// `<sanitized_board>.bit` for Xilinx Artix-7 boards and `<sanitized_board>.bin`
+/// for Lattice iCE40 boards.
+pub fn board_bitstream_path(build_dir: impl AsRef<Path>, board: Board) -> PathBuf {
+    let extension = board_bitstream_extension(board);
+    build_dir
+        .as_ref()
+        .join(format!("{}.{extension}", sanitized_board_name(board)))
+}
+
+fn board_bitstream_extension(board: Board) -> &'static str {
+    match board.family() {
+        FpgaFamily::Artix7 => "bit",
+        FpgaFamily::Ice40 => "bin",
+    }
+}
+
 pub(crate) fn run_prepared(
     prepared: PreparedBuild,
     config: &BuildConfig,
@@ -109,7 +126,7 @@ pub(crate) fn run_prepared(
         icestorm::build(&prepared, cancelled, &mut capture_output)?
     } else {
         remove_if_exists(&prepared.directory.join("alchitry_nextpnr.json"))?;
-        remove_if_exists(&board_bin_path(&prepared.directory, prepared.board))?;
+        remove_if_exists(&board_bitstream_path(&prepared.directory, prepared.board))?;
         remove_if_exists(&build_meta_path(&prepared.directory, prepared.board))?;
         let icecube_paths = tools::resolve_icecube_paths(config.icecube_path.as_deref())?;
         let license = tools::resolve_icecube_license(config.icecube_license.as_deref())?;
@@ -149,33 +166,38 @@ pub(crate) fn run_prepared(
         });
     }
     let reports = read_build_reports(&prepared.directory, prepared.board, Some(&captured_output));
-    let board_bin_destination = board_bin_path(&prepared.directory, prepared.board);
+    let expected_extension = board_bitstream_extension(prepared.board);
+    let board_bitstream_destination = board_bitstream_path(&prepared.directory, prepared.board);
     let allow_direct_oss_output = match prepared.board.family() {
         FpgaFamily::Ice40 => config.ice40_backend == Ice40Backend::OpenSource,
         FpgaFamily::Artix7 => config.artix7_backend == Artix7Backend::OpenSource,
     };
-    let bitstream = find_bitstream(&prepared, &board_bin_destination, allow_direct_oss_output)
-        .map(|bitstream| {
-            if bitstream
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
-            {
-                if bitstream != board_bin_destination {
-                    fs::copy(&bitstream, &board_bin_destination)?;
-                }
-                write_build_meta(
-                    &prepared.directory,
-                    prepared.board,
-                    &board_bin_destination,
-                    prepared.started_at,
-                );
-                Ok::<PathBuf, BuildError>(board_bin_destination)
-            } else {
-                Ok::<PathBuf, BuildError>(bitstream)
+    let bitstream = find_bitstream(
+        &prepared,
+        &board_bitstream_destination,
+        allow_direct_oss_output,
+    )
+    .map(|bitstream| {
+        if bitstream
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(expected_extension))
+        {
+            if bitstream != board_bitstream_destination {
+                fs::copy(&bitstream, &board_bitstream_destination)?;
             }
-        })
-        .transpose()?;
+            write_build_meta(
+                &prepared.directory,
+                prepared.board,
+                &board_bitstream_destination,
+                prepared.started_at,
+            );
+            Ok::<PathBuf, BuildError>(board_bitstream_destination)
+        } else {
+            Ok::<PathBuf, BuildError>(bitstream)
+        }
+    })
+    .transpose()?;
     Ok(BuildResult {
         prepared,
         status,
@@ -234,6 +256,7 @@ fn remove_stale_open_source_outputs(directory: &Path, board: Board) -> Result<()
         directory.join("alchitry_nextpnr.json"),
         directory.join("alchitry.bit"),
         directory.join("alchitry.bin"),
+        board_bitstream_path(directory, board),
         board_bin_path(directory, board),
         build_meta_path(directory, board),
     ] {
@@ -316,16 +339,16 @@ fn find_utilization_report(directory: &Path) -> Option<PathBuf> {
 
 fn find_bitstream(
     prepared: &PreparedBuild,
-    board_bin_destination: &Path,
-    allow_direct_ice40_output: bool,
+    board_bitstream_destination: &Path,
+    allow_direct_oss_output: bool,
 ) -> Option<PathBuf> {
-    if allow_direct_ice40_output && board_bin_destination.is_file() {
-        return Some(board_bin_destination.to_path_buf());
+    if allow_direct_oss_output && board_bitstream_destination.is_file() {
+        return Some(board_bitstream_destination.to_path_buf());
     }
     if prepared.board.family() == FpgaFamily::Artix7 {
         for candidate in [
-            prepared.directory.join("alchitry.bin"),
             prepared.directory.join("alchitry.bit"),
+            prepared.directory.join("alchitry.bin"),
         ] {
             if candidate.is_file() {
                 return Some(candidate);
@@ -344,7 +367,7 @@ fn find_bitstream(
         }
     }
     find_file_path(&prepared.directory, |path| {
-        path != board_bin_destination
+        path != board_bitstream_destination
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -396,8 +419,9 @@ mod tests {
     use alchitry_boards::Board;
 
     use super::{
-        board_bin_path, find_bitstream, find_timing_report, find_utilization_report,
-        read_build_reports, remove_stale_open_source_outputs, sanitized_board_name,
+        board_bin_path, board_bitstream_path, find_bitstream, find_timing_report,
+        find_utilization_report, read_build_reports, remove_stale_open_source_outputs,
+        sanitized_board_name,
     };
     use crate::{PreparedBuild, freshness::build_meta_path};
 
@@ -446,13 +470,33 @@ mod tests {
     }
 
     #[test]
-    fn board_bin_path_and_sanitized_board_name_normalize_board_names() {
+    fn board_bitstream_path_and_sanitized_board_name_normalize_board_names() {
         assert_eq!(sanitized_board_name(Board::Cu), "alchitry_cu");
         assert_eq!(sanitized_board_name(Board::AuV2T50), "alchitry_au_v2_50t");
         assert_eq!(sanitized_board_name(Board::AuPlus), "alchitry_au_");
         assert_eq!(
             board_bin_path(Path::new("/project/build"), Board::Cu),
             PathBuf::from("/project/build/alchitry_cu.bin")
+        );
+        assert_eq!(
+            board_bitstream_path(Path::new("/project/build"), Board::Cu),
+            PathBuf::from("/project/build/alchitry_cu.bin")
+        );
+        assert_eq!(
+            board_bitstream_path(Path::new("/project/build"), Board::CuV2),
+            PathBuf::from("/project/build/alchitry_cu_v2.bin")
+        );
+        assert_eq!(
+            board_bitstream_path(Path::new("/project/build"), Board::Au),
+            PathBuf::from("/project/build/alchitry_au.bit")
+        );
+        assert_eq!(
+            board_bitstream_path(Path::new("/project/build"), Board::AuV2T50),
+            PathBuf::from("/project/build/alchitry_au_v2_50t.bit")
+        );
+        assert_eq!(
+            board_bitstream_path(Path::new("/project/build"), Board::PtV2T100),
+            PathBuf::from("/project/build/alchitry_pt_v2_100t.bit")
         );
     }
 
@@ -479,8 +523,8 @@ mod tests {
         let temp = TempDir::new("bitstream-variants");
         let root = temp.path();
 
-        // Direct open-source output takes precedence when enabled.
-        let board_bin = board_bin_path(root, Board::Cu);
+        // Direct open-source output takes precedence when enabled (iCE40 .bin and Artix-7 .bit).
+        let board_bin = board_bitstream_path(root, Board::Cu);
         fs::write(&board_bin, "oss").unwrap();
         let cu_prepared = fixture_prepared(root, Board::Cu);
         assert_eq!(
@@ -488,29 +532,39 @@ mod tests {
             Some(board_bin.clone())
         );
 
-        // Artix-7 prefers alchitry.bin over alchitry.bit.
+        let au_oss_dir = root.join("au-oss");
+        fs::create_dir_all(&au_oss_dir).unwrap();
+        let au_oss_bit = board_bitstream_path(&au_oss_dir, Board::Au);
+        fs::write(&au_oss_bit, "oss-bit").unwrap();
+        let au_oss_prepared = fixture_prepared(&au_oss_dir, Board::Au);
+        assert_eq!(
+            find_bitstream(&au_oss_prepared, &au_oss_bit, true),
+            Some(au_oss_bit)
+        );
+
+        // Artix-7 prefers alchitry.bit over alchitry.bin.
         let au_dir = root.join("au");
         fs::create_dir_all(&au_dir).unwrap();
-        let au_board_bin = board_bin_path(&au_dir, Board::Au);
+        let au_board_bit = board_bitstream_path(&au_dir, Board::Au);
         let au_prepared = fixture_prepared(&au_dir, Board::Au);
-        let bit = au_dir.join("alchitry.bit");
-        fs::write(&bit, "bit").unwrap();
-        assert_eq!(
-            find_bitstream(&au_prepared, &au_board_bin, false),
-            Some(bit)
-        );
         let bin = au_dir.join("alchitry.bin");
         fs::write(&bin, "bin").unwrap();
         assert_eq!(
-            find_bitstream(&au_prepared, &au_board_bin, false),
+            find_bitstream(&au_prepared, &au_board_bit, false),
             Some(bin)
         );
+        let bit = au_dir.join("alchitry.bit");
+        fs::write(&bit, "bit").unwrap();
+        assert_eq!(
+            find_bitstream(&au_prepared, &au_board_bit, false),
+            Some(bit)
+        );
 
-        // Generic fallback finds nested .bit/.bin while skipping board_bin_destination.
+        // Generic fallback finds nested .bit/.bin while skipping board_bitstream_destination.
         let fallback_dir = root.join("fallback");
         let nested = fallback_dir.join("sub");
         fs::create_dir_all(&nested).unwrap();
-        let fallback_dest = board_bin_path(&fallback_dir, Board::Cu);
+        let fallback_dest = board_bitstream_path(&fallback_dir, Board::Cu);
         fs::write(&fallback_dest, "stale").unwrap();
         let other = nested.join("custom.bin");
         fs::write(&other, "fresh").unwrap();
@@ -647,6 +701,7 @@ mod tests {
             root.join("alchitry_nextpnr.json"),
             root.join("alchitry.bit"),
             root.join("alchitry.bin"),
+            root.join("alchitry_au.bit"),
             root.join("alchitry_au.bin"),
             meta.clone(),
         ] {
@@ -658,6 +713,7 @@ mod tests {
         assert!(!root.join("alchitry_nextpnr.json").exists());
         assert!(!root.join("alchitry.bit").exists());
         assert!(!root.join("alchitry.bin").exists());
+        assert!(!root.join("alchitry_au.bit").exists());
         assert!(!root.join("alchitry_au.bin").exists());
         assert!(!meta.exists());
     }
@@ -707,5 +763,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(missing_err, BuildError::MissingTool { .. }));
+
+        // Succeeding Vivado stub emitting alchitry.bit copies it to alchitry_au.bit and writes build_meta.
+        let ok_dir = TempDir::new("run-prepared-ok");
+        let ok_root = ok_dir.path();
+        let ok_stub = ok_root.join("ok_vivado.sh");
+        fs::write(&ok_stub, "#!/bin/sh\nprintf 'bitdata' > alchitry.bit\n").unwrap();
+        fs::set_permissions(&ok_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_config = BuildConfig {
+            vivado_path: Some(ok_stub),
+            artix7_backend: Artix7Backend::Vivado,
+            ..BuildConfig::default()
+        };
+        let result = run_prepared(
+            fixture_prepared(ok_root, Board::Au),
+            &ok_config,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        let expected_bit = board_bitstream_path(ok_root, Board::Au);
+        assert_eq!(result.bitstream, Some(expected_bit.clone()));
+        assert_eq!(fs::read(&expected_bit).unwrap(), b"bitdata");
+        assert!(build_meta_path(ok_root, Board::Au).is_file());
     }
 }

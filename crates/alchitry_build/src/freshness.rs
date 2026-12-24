@@ -8,17 +8,17 @@ use alchitry_boards::Board;
 use alchitry_project::{FileRole, IpCoreInfo, ProjectInfo};
 
 use crate::{
-    runner::{board_bin_path, sanitized_board_name},
+    runner::{board_bitstream_path, sanitized_board_name},
     stage::{is_absolute_reference, resolve_relative_reference, xci_file_references},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BitstreamStatus {
-    /// No `.bin` file exists for the project's currently selected board (or no board is selected).
+    /// No built bitstream exists for the project's currently selected board (or no board is selected).
     Missing,
-    /// The `.bin` file exists and is up to date with all project build inputs.
+    /// The built bitstream exists and is up to date with all project build inputs.
     Fresh,
-    /// The `.bin` file exists, but one or more project build inputs are missing or newer than the build.
+    /// The built bitstream exists, but one or more project build inputs are missing or newer than the build.
     Stale,
 }
 
@@ -31,25 +31,25 @@ pub(crate) fn build_meta_path(build_dir: impl AsRef<Path>, board: Board) -> Path
 pub(crate) fn write_build_meta(
     build_dir: &Path,
     board: Board,
-    bin_path: &Path,
+    bitstream_path: &Path,
     started_at: SystemTime,
 ) {
-    let Ok(bin_meta) = fs::metadata(bin_path) else {
+    let Ok(bitstream_meta) = fs::metadata(bitstream_path) else {
         return;
     };
-    let Ok(bin_mtime) = bin_meta.modified() else {
+    let Ok(bitstream_mtime) = bitstream_meta.modified() else {
         return;
     };
-    let Ok(bin_since_epoch) = bin_mtime.duration_since(UNIX_EPOCH) else {
+    let Ok(bitstream_since_epoch) = bitstream_mtime.duration_since(UNIX_EPOCH) else {
         return;
     };
     let Ok(started_since_epoch) = started_at.duration_since(UNIX_EPOCH) else {
         return;
     };
     let payload = serde_json::json!({
-        "bin_len": bin_meta.len(),
-        "bin_mtime_secs": bin_since_epoch.as_secs(),
-        "bin_mtime_nanos": bin_since_epoch.subsec_nanos(),
+        "bin_len": bitstream_meta.len(),
+        "bin_mtime_secs": bitstream_since_epoch.as_secs(),
+        "bin_mtime_nanos": bitstream_since_epoch.subsec_nanos(),
         "started_secs": started_since_epoch.as_secs(),
         "started_nanos": started_since_epoch.subsec_nanos(),
     });
@@ -61,18 +61,18 @@ pub(crate) fn write_build_meta(
 fn read_matching_build_start(
     build_dir: &Path,
     board: Board,
-    bin_len: u64,
-    bin_mtime: SystemTime,
+    bitstream_len: u64,
+    bitstream_mtime: SystemTime,
 ) -> Option<SystemTime> {
-    let bin_since_epoch = bin_mtime.duration_since(UNIX_EPOCH).ok()?;
+    let bitstream_since_epoch = bitstream_mtime.duration_since(UNIX_EPOCH).ok()?;
     let text = fs::read_to_string(build_meta_path(build_dir, board)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let recorded_len = value.get("bin_len")?.as_u64()?;
     let recorded_secs = value.get("bin_mtime_secs")?.as_u64()?;
     let recorded_nanos = u32::try_from(value.get("bin_mtime_nanos")?.as_u64()?).ok()?;
-    if recorded_len != bin_len
-        || recorded_secs != bin_since_epoch.as_secs()
-        || recorded_nanos != bin_since_epoch.subsec_nanos()
+    if recorded_len != bitstream_len
+        || recorded_secs != bitstream_since_epoch.as_secs()
+        || recorded_nanos != bitstream_since_epoch.subsec_nanos()
     {
         return None;
     }
@@ -81,24 +81,26 @@ fn read_matching_build_start(
     UNIX_EPOCH.checked_add(Duration::new(started_secs, started_nanos))
 }
 
-/// Checks whether the built `.bin` file for the project's board is missing, fresh, or stale.
+/// Checks whether the built bitstream (`.bit` for Artix-7, `.bin` for iCE40) for the project's
+/// board is missing, fresh, or stale.
 pub fn bitstream_status(info: &ProjectInfo, build_dir: impl AsRef<Path>) -> BitstreamStatus {
     let Some(board) = info.board else {
         return BitstreamStatus::Missing;
     };
     let build_dir = build_dir.as_ref();
-    let bin_path = board_bin_path(build_dir, board);
-    let Ok(bin_meta) = fs::metadata(&bin_path) else {
+    let bitstream_path = board_bitstream_path(build_dir, board);
+    let Ok(bitstream_meta) = fs::metadata(&bitstream_path) else {
         return BitstreamStatus::Missing;
     };
-    if !bin_meta.is_file() {
+    if !bitstream_meta.is_file() {
         return BitstreamStatus::Missing;
     }
-    let Ok(bin_mtime) = bin_meta.modified() else {
+    let Ok(bitstream_mtime) = bitstream_meta.modified() else {
         return BitstreamStatus::Stale;
     };
-    let reference_time = read_matching_build_start(build_dir, board, bin_meta.len(), bin_mtime)
-        .map_or(bin_mtime, |started| bin_mtime.min(started));
+    let reference_time =
+        read_matching_build_start(build_dir, board, bitstream_meta.len(), bitstream_mtime)
+            .map_or(bitstream_mtime, |started| bitstream_mtime.min(started));
 
     if is_input_newer_or_missing(&info.path, reference_time) {
         return BitstreamStatus::Stale;
@@ -128,8 +130,8 @@ pub fn bitstream_status(info: &ProjectInfo, build_dir: impl AsRef<Path>) -> Bits
     BitstreamStatus::Fresh
 }
 
-/// Returns `true` when a `.bin` file exists for the project's board and is older than one or more
-/// build inputs.
+/// Returns `true` when a built bitstream exists for the project's board and is older than one or
+/// more build inputs.
 pub fn is_bitstream_stale(info: &ProjectInfo, build_dir: impl AsRef<Path>) -> bool {
     bitstream_status(info, build_dir) == BitstreamStatus::Stale
 }
@@ -229,7 +231,7 @@ mod tests {
         BitstreamStatus, bitstream_status, build_meta_path, is_bitstream_stale, is_ip_core_stale,
         write_build_meta,
     };
-    use crate::board_bin_path;
+    use crate::board_bitstream_path;
 
     struct TestDir(PathBuf);
 
@@ -295,17 +297,17 @@ mod tests {
     }
 
     fn write_bin(build_dir: &Path, board: Board, mtime: SystemTime) -> PathBuf {
-        let bin = board_bin_path(build_dir, board);
-        fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        fs::write(&bin, b"bitstream").unwrap();
-        set_mtime(&bin, mtime);
-        bin
+        let bitstream = board_bitstream_path(build_dir, board);
+        fs::create_dir_all(bitstream.parent().unwrap()).unwrap();
+        fs::write(&bitstream, b"bitstream").unwrap();
+        set_mtime(&bitstream, mtime);
+        bitstream
     }
 
     #[test]
     fn missing_and_fresh_bitstream_statuses_are_detected() {
         let dir = TestDir::new();
-        let (info, build_dir) = setup_project(&dir.0);
+        let (mut info, build_dir) = setup_project(&dir.0);
 
         assert_eq!(
             bitstream_status(&info, &build_dir),
@@ -313,18 +315,29 @@ mod tests {
         );
         assert!(!is_bitstream_stale(&info, &build_dir));
 
-        write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+        let au_bit = write_bin(&build_dir, Board::Au, time_at(1_700_000_100));
+        assert_eq!(au_bit.extension().and_then(|e| e.to_str()), Some("bit"));
         assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
         assert!(!is_bitstream_stale(&info, &build_dir));
+
+        // iCE40 boards track .bin bitstreams.
+        info.board = Some(Board::Cu);
+        assert_eq!(
+            bitstream_status(&info, &build_dir),
+            BitstreamStatus::Missing
+        );
+        let cu_bin = write_bin(&build_dir, Board::Cu, time_at(1_700_000_100));
+        assert_eq!(cu_bin.extension().and_then(|e| e.to_str()), Some("bin"));
+        assert_eq!(bitstream_status(&info, &build_dir), BitstreamStatus::Fresh);
     }
 
     #[test]
-    fn missing_board_or_directory_at_bin_path_reports_missing() {
+    fn missing_board_or_directory_at_bitstream_path_reports_missing() {
         let dir = TestDir::new();
         let (mut info, build_dir) = setup_project(&dir.0);
 
-        let bin_as_dir = board_bin_path(&build_dir, Board::Au);
-        fs::create_dir_all(&bin_as_dir).unwrap();
+        let bitstream_as_dir = board_bitstream_path(&build_dir, Board::Au);
+        fs::create_dir_all(&bitstream_as_dir).unwrap();
         assert_eq!(
             bitstream_status(&info, &build_dir),
             BitstreamStatus::Missing

@@ -4,7 +4,7 @@ Hardware communication, FPGA programming, and UART Register Interface protocol l
 
 ## Responsibilities
 
-- **Board programming & flash management:** Implements `BoardLoader` and high-level helpers (`load_file`, `load_bytes`, `erase`, and `*_with_backend` variants) to configure FPGA volatile RAM or program/erase onboard SPI flash across Xilinx Artix-7 (`XilinxJtag`) and Lattice iCE40 (`LatticeSpi`) boards.
+- **Board programming & flash management:** Implements `BoardLoader` and high-level helpers (`load_file`, `load_bytes`, `erase`, and `*_with_backend` variants) to configure FPGA volatile RAM or program/erase onboard SPI flash across Xilinx Artix-7 (`XilinxJtag`, supporting both `.bit` with part validation and raw `.bin`) and Lattice iCE40 (`LatticeSpi`, raw `.bin`) boards.
 - **FTDI & USB transport backends:** Abstracts FTDI communication behind the `Ftdi` trait with runtime-selectable backends (`FtdiD2xx` via dynamically loaded D2XX libraries and `FtdiLibUsb` via `rusb`), plus `UsbUtil` for device discovery, locking, and backend selection.
 - **Low-level FPGA protocols:** Implements FTDI MPSSE (`Mpsse`), IEEE 1149.1 JTAG state machine and shifting (`Jtag`, `JtagState`), Xilinx JTAG configuration (`XilinxJtag`), Lattice SPI flash programming (`LatticeSpi`), and FTDI EEPROM generation (`eeprom`).
 - **UART Register Interface protocol (`register_interface`):** Implements wire framing, contiguous-range batching, and single/burst read & write operations (`write_register`, `read_register`, `read_registers`, `group_contiguous_ranges`, `chunk_range`, `encode_*`) for Alchitry's `reg_interface.luc` UART protocol.
@@ -14,6 +14,7 @@ Hardware communication, FPGA programming, and UART Register Interface protocol l
 
 ## Key Modules
 
+- `src/bitstream.rs` — Xilinx `.bit` TLV header parser, part compatibility checks, and `.bit`/`.bin` bitstream preparation helpers.
 - `src/board.rs` — `BoardHardwareExt`, USB descriptors, JTAG IDs, and embedded flash bridge bitstreams.
 - `src/register_interface.rs` — UART Register Interface wire protocol and serial read/write client helpers.
 - `src/alchitry_ft.rs` — High-level `AlchitryFt` interface for FT600/FT601 boards.

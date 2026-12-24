@@ -7,7 +7,7 @@ use std::{
 };
 
 use alchitry_boards::{Board, FpgaFamily};
-use alchitry_build::board_bin_path;
+use alchitry_build::board_bitstream_path;
 use alchitry_interface::{
     ALL_BOARDS, StdoutLogger, UsbBackend, UsbUtil, erase, erase_with_backend, load_file,
     load_file_with_backend, set_log_listener,
@@ -17,7 +17,7 @@ use alchitry_project::Workspace;
 
 use crate::cli::{has_extension, load_project_workspace, next_arg_str, parse_board};
 
-pub(crate) const LOAD_USAGE: &str = "usage: alchitry load <file.bin | project.alp> [--board <board>] [--index <n>] [--ram | --flash] [--backend d2xx|libusb]";
+pub(crate) const LOAD_USAGE: &str = "usage: alchitry load <file.bit | file.bin | project.alp> [--board <board>] [--index <n>] [--ram | --flash] [--backend d2xx|libusb]";
 pub(crate) const ERASE_USAGE: &str =
     "usage: alchitry erase [--board <board>] [--index <n>] [--backend d2xx|libusb]";
 pub(crate) const BOARDS_USAGE: &str = "usage: alchitry boards [--backend d2xx|libusb]";
@@ -267,7 +267,7 @@ pub(crate) fn run_boards(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
 
 pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let parsed = parse_load_args(args)?;
-    let (board, bin_path) = if has_extension(&parsed.target, "alp") {
+    let (board, bitstream_path) = if has_extension(&parsed.target, "alp") {
         let mut workspace = Workspace::new();
         let info =
             load_project_workspace(&mut workspace, &parsed.target, &ComponentLibrary::default())?;
@@ -282,7 +282,7 @@ pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("build");
-        (board, board_bin_path(build_dir, board))
+        (board, board_bitstream_path(build_dir, board))
     } else {
         let board = resolve_target_board(parsed.board, parsed.backend)?;
         (board, parsed.target)
@@ -295,10 +295,19 @@ pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         )
         .into());
     }
-    if !bin_path.is_file() {
+    if has_extension(&bitstream_path, "bit") && board.family() == FpgaFamily::Ice40 {
+        return Err(IoError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "loading .bit files to {board} is not supported; provide a raw .bin file instead"
+            ),
+        )
+        .into());
+    }
+    if !bitstream_path.is_file() {
         return Err(IoError::new(
             ErrorKind::NotFound,
-            format!("bitstream not found at {}", bin_path.display()),
+            format!("bitstream not found at {}", bitstream_path.display()),
         )
         .into());
     }
@@ -306,9 +315,9 @@ pub(crate) fn run_load(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     set_log_listener(Some(Arc::new(StdoutLogger)));
     let loaded = match parsed.backend {
         Some(backend) => {
-            load_file_with_backend(board, parsed.index, &bin_path, parsed.flash, backend)?
+            load_file_with_backend(board, parsed.index, &bitstream_path, parsed.flash, backend)?
         }
-        None => load_file(board, parsed.index, &bin_path, parsed.flash)?,
+        None => load_file(board, parsed.index, &bitstream_path, parsed.flash)?,
     };
     set_log_listener(None);
     if !loaded {
@@ -336,19 +345,29 @@ pub(crate) fn run_erase(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, ffi::OsString};
+    use std::{collections::HashMap, ffi::OsString, fs, path::PathBuf};
 
     use alchitry_boards::Board;
     use alchitry_interface::UsbBackend;
 
-    use super::{parse_backend, parse_erase_args, parse_load_args, resolve_detected_board};
+    use super::{
+        LOAD_USAGE, parse_backend, parse_erase_args, parse_load_args, resolve_detected_board,
+        run_load,
+    };
 
     fn os_args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
 
     #[test]
-    fn load_parser_rejects_conflicting_modes_duplicate_targets_and_bad_values() {
+    fn load_parser_accepts_bit_and_bin_and_rejects_invalid_combinations() {
+        assert!(LOAD_USAGE.contains("file.bit"));
+        assert!(LOAD_USAGE.contains("file.bin"));
+
+        let parsed_bit = parse_load_args(&os_args(&["alchitry_au.bit", "--ram"])).unwrap();
+        assert_eq!(parsed_bit.target, PathBuf::from("alchitry_au.bit"));
+        assert!(!parsed_bit.flash);
+
         assert!(parse_load_args(&os_args(&["a.bin", "--flash", "--ram"])).is_err());
         assert!(parse_load_args(&os_args(&["a.bin", "--ram", "--flash"])).is_err());
         assert!(parse_load_args(&os_args(&["a.bin", "b.bin"])).is_err());
@@ -361,6 +380,28 @@ mod tests {
         assert_eq!(parse_backend("D2XX").unwrap(), UsbBackend::D2xx);
         assert_eq!(parse_backend("LibUsb").unwrap(), UsbBackend::LibUsb);
         assert!(parse_backend("invalid").is_err());
+    }
+
+    #[test]
+    fn run_load_rejects_bit_on_ice40_and_invalid_bit_before_usb() {
+        let bit_path =
+            std::env::temp_dir().join(format!("alchitry-cli-load-test-{}.bit", std::process::id()));
+        fs::write(&bit_path, b"not a valid bit file").unwrap();
+
+        let bit_str = bit_path.to_str().unwrap();
+        let cu_err = run_load(&os_args(&[bit_str, "--board", "Cu"])).unwrap_err();
+        assert!(
+            cu_err.to_string().contains("not supported"),
+            "unexpected error: {cu_err}"
+        );
+
+        let au_err = run_load(&os_args(&[bit_str, "--board", "Au"])).unwrap_err();
+        assert!(
+            au_err.to_string().contains("Invalid bitstream"),
+            "unexpected error: {au_err}"
+        );
+
+        let _ = fs::remove_file(&bit_path);
     }
 
     #[test]

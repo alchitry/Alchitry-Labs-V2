@@ -65,7 +65,7 @@ pub(super) fn vivado_script(
         }
     }
     script.push_str(&format!(
-        "synth_design -top {} -part {} -include_dirs [list {}]\nopt_design\nplace_design\nroute_design\nreport_utilization -file {}\nreport_timing_summary -file {} -max_paths 10\nwrite_bitstream -bin_file -force {}\n",
+        "synth_design -top {} -part {} -include_dirs [list {}]\nopt_design\nplace_design\nroute_design\nreport_utilization -file {}\nreport_timing_summary -file {} -max_paths 10\nwrite_bitstream -force {}\n",
         tcl_text(top),
         board.fpga_part(),
         tcl(source_directory),
@@ -401,7 +401,8 @@ mod tests {
         assert!(clk < upgrade && mig < upgrade);
         assert!(upgrade < generate && generate < synth_ip && synth_ip < synth);
         assert!(vivado.contains("IS_LOCKED"));
-        assert!(vivado.contains("write_bitstream -bin_file -force {/build/alchitry.bit}"));
+        assert!(vivado.contains("write_bitstream -force {/build/alchitry.bit}"));
+        assert!(!vivado.contains("-bin_file"));
     }
 
     #[test]
@@ -446,9 +447,9 @@ mod tests {
         );
         assert!(vivado.contains("-include_dirs [list {/tmp/space test/My Project/source}]"));
         assert!(vivado.contains("-file {/tmp/space test/My Project/timing_summary_routed.rpt}"));
-        assert!(vivado.contains(
-            "write_bitstream -bin_file -force {/tmp/space test/My Project/alchitry.bit}"
-        ));
+        assert!(
+            vivado.contains("write_bitstream -force {/tmp/space test/My Project/alchitry.bit}")
+        );
     }
 
     #[test]

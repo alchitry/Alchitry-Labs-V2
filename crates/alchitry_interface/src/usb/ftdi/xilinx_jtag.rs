@@ -1,7 +1,9 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use alchitry_boards::Board;
 
+use crate::bitstream::prepare_bitstream;
 use crate::board::BoardHardwareExt;
 use crate::error::{InterfaceError, Result};
 use crate::log::{LoadStage, Log};
@@ -191,23 +193,7 @@ impl XilinxJtag {
         std::thread::sleep(Duration::from_millis(100));
         self.wait_while_busy()
     }
-}
-
-impl BoardLoader for XilinxJtag {
-    fn erase_flash(&mut self) -> Result<()> {
-        self.load_bridge()?;
-        if self.board != Board::Au && self.board != Board::AuPlus {
-            self.get_id_code()?;
-        }
-        self.erase()?;
-        Log::stage(LoadStage::ResettingFpga);
-        self.set_ir(Instruction::Jprogram)?;
-        self.jtag.reset_state()?;
-        Log::println("Done.");
-        Ok(())
-    }
-
-    fn write_bin(&mut self, bin_data: &[u8], flash: bool) -> Result<()> {
+    fn write_raw_bin(&mut self, bin_data: &[u8], flash: bool) -> Result<()> {
         Log::stage(LoadStage::CheckingIdcode);
         Log::println("Checking IDCODE...");
         let id_code = self.board.id_code().ok_or_else(|| {
@@ -263,7 +249,7 @@ impl BoardLoader for XilinxJtag {
             Log::stage(LoadStage::LoadingRam {
                 total_bytes: bin_data.len() as u64,
             });
-            Log::println("Loading bin...");
+            Log::println("Loading bitstream...");
             self.load_bin(bin_data, Some("Loading RAM"))?;
             Log::stage(LoadStage::ResettingFpga);
         }
@@ -271,5 +257,37 @@ impl BoardLoader for XilinxJtag {
         self.jtag.reset_state()?;
         Log::println("Done.");
         Ok(())
+    }
+}
+
+impl BoardLoader for XilinxJtag {
+    fn erase_flash(&mut self) -> Result<()> {
+        self.load_bridge()?;
+        if self.board != Board::Au && self.board != Board::AuPlus {
+            self.get_id_code()?;
+        }
+        self.erase()?;
+        Log::stage(LoadStage::ResettingFpga);
+        self.set_ir(Instruction::Jprogram)?;
+        self.jtag.reset_state()?;
+        Log::println("Done.");
+        Ok(())
+    }
+
+    fn write_bin_file(&mut self, bin_file: &Path, flash: bool) -> Result<()> {
+        let data = std::fs::read(bin_file)?;
+        let prepared = prepare_bitstream(self.board, &data, Some(bin_file))?;
+        if let Some(summary) = prepared.header.as_ref().and_then(|h| h.summary()) {
+            Log::println(format!("Parsed .bit header ({summary})"));
+        }
+        self.write_raw_bin(prepared.payload, flash)
+    }
+
+    fn write_bin(&mut self, bin_data: &[u8], flash: bool) -> Result<()> {
+        let prepared = prepare_bitstream(self.board, bin_data, None)?;
+        if let Some(summary) = prepared.header.as_ref().and_then(|h| h.summary()) {
+            Log::println(format!("Parsed .bit header ({summary})"));
+        }
+        self.write_raw_bin(prepared.payload, flash)
     }
 }
