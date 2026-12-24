@@ -1,20 +1,24 @@
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::LazyLock};
 
+use alchitry_diagnostics::FileId;
 use gpui_kit::{
     base::{
-        TestSupportExt,
+        Disableable, StyledExt, TestSupportExt,
         input::{Escape, Replace, Search},
     },
     component::{
-        ActiveTheme,
+        ActiveTheme, Icon, IconName, Sizable,
+        button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         input::{
             Editor, EditorState, RopeExt, TextDecoration, TextDecorationCollection,
             default_context_menu,
         },
     },
+    prelude::FluentBuilder as _,
     *,
 };
+use regex::Regex;
 
 use crate::{
     panels::editor::minimal_text_edit,
@@ -23,11 +27,150 @@ use crate::{
         EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor,
         horizontal_only_scrollbar_renderer,
     },
-    workspace::{SharedWorkspace, actions::ToggleBuildLogLineWrap},
+    workspace::{BuildState, SharedWorkspace, WorkspaceShell, actions::ToggleBuildLogLineWrap},
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LogSeverityFilter {
+    #[default]
+    All,
+    WarningsAndErrors,
+    Errors,
+}
+
+impl LogSeverityFilter {
+    pub(crate) fn matches(self, severity: LogLineSeverity) -> bool {
+        match self {
+            Self::All => true,
+            Self::WarningsAndErrors => {
+                matches!(severity, LogLineSeverity::Warning | LogLineSeverity::Error)
+            }
+            Self::Errors => matches!(severity, LogLineSeverity::Error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogLineSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BuildStage {
+    Translate,
+    Synthesize,
+    PlaceAndRoute,
+    Bitstream,
+}
+
+impl BuildStage {
+    const ALL: [Self; 4] = [
+        Self::Translate,
+        Self::Synthesize,
+        Self::PlaceAndRoute,
+        Self::Bitstream,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Translate => "Translate",
+            Self::Synthesize => "Synthesize",
+            Self::PlaceAndRoute => "Place & Route",
+            Self::Bitstream => "Bitstream",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildStageOutcome {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BuildStageProgress {
+    pub(crate) stage: BuildStage,
+    pub(crate) outcome: BuildStageOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageStepState {
+    Pending,
+    Active,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl BuildStageProgress {
+    fn step_state(self, step: BuildStage) -> StageStepState {
+        match self.outcome {
+            BuildStageOutcome::Succeeded => StageStepState::Completed,
+            BuildStageOutcome::Running => {
+                if step < self.stage {
+                    StageStepState::Completed
+                } else if step == self.stage {
+                    StageStepState::Active
+                } else {
+                    StageStepState::Pending
+                }
+            }
+            BuildStageOutcome::Failed => {
+                if step < self.stage {
+                    StageStepState::Completed
+                } else if step == self.stage {
+                    StageStepState::Failed
+                } else {
+                    StageStepState::Pending
+                }
+            }
+            BuildStageOutcome::Cancelled => {
+                if step < self.stage {
+                    StageStepState::Completed
+                } else if step == self.stage {
+                    StageStepState::Cancelled
+                } else {
+                    StageStepState::Pending
+                }
+            }
+        }
+    }
+
+    pub(crate) fn aria_label(self) -> String {
+        let status = match self.outcome {
+            BuildStageOutcome::Running => "running",
+            BuildStageOutcome::Succeeded => "succeeded",
+            BuildStageOutcome::Failed => "failed",
+            BuildStageOutcome::Cancelled => "cancelled",
+        };
+        format!("Build stage: {} ({status})", self.stage.label())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedFileRef {
+    pub(crate) range: Range<usize>,
+    pub(crate) path: String,
+    pub(crate) line: u32,
+    pub(crate) col: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LogFileLink {
+    pub(crate) range: Range<usize>,
+    pub(crate) line_range: Range<usize>,
+    pub(crate) file: FileId,
+    pub(crate) line: u32,
+    pub(crate) col: Option<u32>,
+}
 
 pub(crate) struct OutputPanel {
     pub(crate) shared: SharedWorkspace,
+    shell: WeakEntity<WorkspaceShell>,
     pub(crate) editor: Entity<EditorState>,
     pub(crate) search_bar: Entity<EditorSearchBar>,
     smooth_scroll: SmoothEditorScroll,
@@ -37,9 +180,15 @@ pub(crate) struct OutputPanel {
     cached_char_advance: Option<(SharedString, Pixels, f64)>,
     empty_markers: Rc<Vec<(usize, Hsla)>>,
     decorations: TextDecorationCollection,
-    last_decoration_colors: Option<(Hsla, Hsla)>,
+    last_decoration_colors: Option<(Hsla, Hsla, Hsla)>,
     last_header_text: String,
     last_job_text: String,
+    severity_filter: LogSeverityFilter,
+    last_filter: LogSeverityFilter,
+    last_raw_fingerprint: Option<(usize, usize, u64)>,
+    last_documents_count: usize,
+    last_generation: u64,
+    links: Vec<LogFileLink>,
     #[cfg(test)]
     render_count: std::cell::Cell<usize>,
 }
@@ -50,8 +199,14 @@ impl OutputPanel {
         self.render_count.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn links(&self) -> &[LogFileLink] {
+        &self.links
+    }
+
     pub(crate) fn new(
         shared: SharedWorkspace,
+        shell: WeakEntity<WorkspaceShell>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -75,6 +230,7 @@ impl OutputPanel {
         let smooth_scroll = SmoothEditorScroll::new(&editor);
         Self {
             shared,
+            shell,
             editor,
             search_bar,
             smooth_scroll,
@@ -87,50 +243,152 @@ impl OutputPanel {
             last_decoration_colors: None,
             last_header_text: String::new(),
             last_job_text: String::new(),
+            severity_filter: LogSeverityFilter::All,
+            last_filter: LogSeverityFilter::All,
+            last_raw_fingerprint: None,
+            last_documents_count: 0,
+            last_generation: 0,
+            links: Vec::new(),
             #[cfg(test)]
             render_count: std::cell::Cell::new(0),
         }
     }
 
+    pub(crate) fn set_severity_filter(
+        &mut self,
+        filter: LogSeverityFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.severity_filter != filter {
+            self.severity_filter = filter;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_log(&mut self, cx: &mut Context<Self>) {
+        self.shared.job_output.borrow_mut().clear();
+        cx.notify();
+    }
+
+    pub(crate) fn copy_log(&self, cx: &mut Context<Self>) {
+        if self.last_job_text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.last_job_text.clone()));
+    }
+
+    fn link_at_offset(&self, offset: usize) -> Option<&LogFileLink> {
+        self.links
+            .iter()
+            .find(|link| offset >= link.range.start && offset <= link.range.end)
+    }
+
+    fn link_on_line_at_offset(&self, offset: usize) -> Option<&LogFileLink> {
+        self.links
+            .iter()
+            .find(|link| offset >= link.line_range.start && offset <= link.line_range.end)
+    }
+
+    fn navigate_to_link(&self, link: &LogFileLink, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        let file = link.file;
+        let line = link.line;
+        let col = link.col;
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.open_file_at_line_col(file, line, col, window, cx);
+            });
+        });
+    }
+
     /// The build log only shows the output of the most recent job; live analysis
     /// diagnostics belong to the project summary.
-    fn build_output_content(&self, cx: &App) -> (String, String, Vec<TextDecoration>) {
+    fn build_output_content(
+        &self,
+        cx: &App,
+    ) -> (String, String, Vec<TextDecoration>, Vec<LogFileLink>) {
         let header_text = String::new();
         let mut decorations = Vec::new();
+        let mut links = Vec::new();
         let mut job_text = String::new();
-        for (index, line) in self.shared.job_output.borrow().iter().enumerate() {
-            if index > 0 {
+        let link_color = cx.theme().link;
+        let raw_lines = self.shared.job_output.borrow();
+        let mut displayed_index = 0usize;
+        for line in raw_lines.iter() {
+            let severity = classify_log_line(line);
+            if !self.severity_filter.matches(severity) {
+                continue;
+            }
+            if displayed_index > 0 {
                 job_text.push('\n');
             }
+            displayed_index += 1;
             let start = job_text.len();
             job_text.push_str(line);
+            let end = job_text.len();
             if let Some(color) = log_line_color(line, cx) {
                 decorations.push(TextDecoration::new(
-                    start..job_text.len(),
+                    start..end,
                     HighlightStyle {
                         color: Some(color),
                         ..Default::default()
                     },
                 ));
             }
+            for reference in parse_file_references(line) {
+                if let Some(file) = resolve_project_file(&reference.path, &self.shared) {
+                    let link_range = (start + reference.range.start)..(start + reference.range.end);
+                    decorations.push(TextDecoration::new(
+                        link_range.clone(),
+                        HighlightStyle {
+                            color: Some(link_color),
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(link_color),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                    links.push(LogFileLink {
+                        range: link_range,
+                        line_range: start..end,
+                        file,
+                        line: reference.line,
+                        col: reference.col,
+                    });
+                }
+            }
         }
-        (header_text, job_text, decorations)
+        (header_text, job_text, decorations, links)
     }
 
     fn synchronize_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let decoration_colors = (cx.theme().danger, cx.theme().warning);
+        let decoration_colors = (cx.theme().danger, cx.theme().warning, cx.theme().link);
+        let raw_fingerprint = lines_fingerprint(&self.shared.job_output.borrow());
+        let documents_count = self.shared.documents.borrow().iter().count();
+        let generation = self.shared.generation.get();
         if self.last_header_text.is_empty()
             && self.last_decoration_colors == Some(decoration_colors)
-            && job_output_matches_text(&self.shared.job_output.borrow(), &self.last_job_text)
+            && self.last_filter == self.severity_filter
+            && self.last_raw_fingerprint == Some(raw_fingerprint)
+            && self.last_documents_count == documents_count
+            && self.last_generation == generation
+            && (self.severity_filter != LogSeverityFilter::All
+                || job_output_matches_text(&self.shared.job_output.borrow(), &self.last_job_text))
         {
             return;
         }
-        let (header_text, job_text, decorations) = self.build_output_content(cx);
+        let (header_text, job_text, decorations, links) = self.build_output_content(cx);
+        self.last_filter = self.severity_filter;
+        self.last_raw_fingerprint = Some(raw_fingerprint);
+        self.last_documents_count = documents_count;
+        self.last_generation = generation;
+        self.links = links;
+
         if header_text == self.last_header_text && job_text == self.last_job_text {
-            if self.last_decoration_colors != Some(decoration_colors) {
-                self.decorations.set(decorations, cx);
-                self.last_decoration_colors = Some(decoration_colors);
-            }
+            self.decorations.set(decorations, cx);
+            self.last_decoration_colors = Some(decoration_colors);
             return;
         }
         let full_text = format!("{header_text}{job_text}");
@@ -245,6 +503,209 @@ impl OutputPanel {
         }
         self.last_header_text = header_text;
         self.last_job_text = job_text;
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let border = theme.border;
+        let bg = theme.background;
+        let muted_fg = theme.muted_foreground;
+        let hover_bg = theme.muted;
+        let active_bg = theme.accent;
+        let active_fg = theme.accent_foreground;
+        let danger = theme.danger;
+        let warning = theme.warning;
+        let success = theme.success;
+        let primary = theme.primary;
+        let foreground = theme.foreground;
+
+        let (total_lines, warning_count, error_count, stage_progress) = {
+            let raw_lines = self.shared.job_output.borrow();
+            let mut warnings = 0usize;
+            let mut errors = 0usize;
+            for line in raw_lines.iter() {
+                match classify_log_line(line) {
+                    LogLineSeverity::Error => errors += 1,
+                    LogLineSeverity::Warning => warnings += 1,
+                    LogLineSeverity::Info => {}
+                }
+            }
+            let last_build = self.shared.last_build.borrow();
+            let progress = detect_build_stage(&raw_lines, last_build.as_ref());
+            (raw_lines.len(), warnings, errors, progress)
+        };
+        let warnings_plus_count = warning_count + error_count;
+
+        let filter_pill = |id: &'static str,
+                           label: String,
+                           aria: &'static str,
+                           target: LogSeverityFilter,
+                           accent: Option<Hsla>,
+                           cx: &mut Context<Self>| {
+            let active = self.severity_filter == target;
+            let text_color = if active {
+                active_fg
+            } else {
+                accent.unwrap_or(muted_fg)
+            };
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(aria)
+                .flex()
+                .items_center()
+                .h(rems(1.5))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(if active { primary } else { border })
+                .bg(if active { active_bg } else { bg })
+                .text_xs()
+                .text_color(text_color)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .when(!active, |pill| pill.hover(move |pill| pill.bg(hover_bg)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_severity_filter(target, cx);
+                }))
+                .child(label)
+        };
+
+        let all_label = if total_lines > 0 {
+            format!("All ({total_lines})")
+        } else {
+            "All".to_owned()
+        };
+        let warn_label = if warnings_plus_count > 0 {
+            format!("Warnings+ ({warnings_plus_count})")
+        } else {
+            "Warnings+".to_owned()
+        };
+        let err_label = if error_count > 0 {
+            format!("Errors ({error_count})")
+        } else {
+            "Errors".to_owned()
+        };
+
+        let filter_group = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(filter_pill(
+                "output-filter-all",
+                all_label,
+                "Filter build log: All",
+                LogSeverityFilter::All,
+                None,
+                cx,
+            ))
+            .child(filter_pill(
+                "output-filter-warnings",
+                warn_label,
+                "Filter build log: Warnings+",
+                LogSeverityFilter::WarningsAndErrors,
+                (warnings_plus_count > 0).then_some(warning),
+                cx,
+            ))
+            .child(filter_pill(
+                "output-filter-errors",
+                err_label,
+                "Filter build log: Errors",
+                LogSeverityFilter::Errors,
+                (error_count > 0).then_some(danger),
+                cx,
+            ));
+
+        let stage_bar = stage_progress.map(|progress| {
+            let aria = progress.aria_label();
+            let mut row = div()
+                .id("output-build-stage-progress")
+                .test_support()
+                .aria_label(aria)
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .overflow_hidden()
+                .whitespace_nowrap();
+            for (index, step) in BuildStage::ALL.into_iter().enumerate() {
+                if index > 0 {
+                    row = row.child(div().text_color(muted_fg.alpha(0.6)).child("›"));
+                }
+                let state = progress.step_state(step);
+                let (color, marker, bold) = match state {
+                    StageStepState::Completed => (success, "✓ ", false),
+                    StageStepState::Active => (primary, "● ", true),
+                    StageStepState::Failed => (danger, "✕ ", true),
+                    StageStepState::Cancelled => (warning, "− ", false),
+                    StageStepState::Pending => (muted_fg.alpha(0.6), "", false),
+                };
+                row = row.child(
+                    div()
+                        .text_color(color)
+                        .when(bold, |el| el.font_semibold())
+                        .child(format!("{marker}{}", step.label())),
+                );
+            }
+            row
+        });
+
+        let copy_disabled = self.last_job_text.is_empty();
+        let clear_disabled = total_lines == 0;
+        let copy_tooltip = if self.severity_filter == LogSeverityFilter::All {
+            "Copy build log to clipboard"
+        } else {
+            "Copy filtered build log to clipboard"
+        };
+
+        let actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("output-copy-log")
+                    .ghost()
+                    .xsmall()
+                    .disabled(copy_disabled)
+                    .icon(Icon::new(IconName::Copy).size(rems(0.8)))
+                    .label("Copy Log")
+                    .tooltip(copy_tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_log(cx);
+                    })),
+            )
+            .child(
+                Button::new("output-clear-log")
+                    .ghost()
+                    .xsmall()
+                    .disabled(clear_disabled)
+                    .icon(Icon::new(IconName::Close).size(rems(0.8)))
+                    .label("Clear")
+                    .tooltip("Clear build log")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_log(cx);
+                    })),
+            );
+
+        div()
+            .id("output-toolbar")
+            .test_support()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(foreground)
+            .child(filter_group)
+            .children(stage_bar)
+            .child(actions)
     }
 }
 
@@ -378,12 +839,39 @@ impl Render for OutputPanel {
                     )
                 }),
         );
+        let editor_container = div()
+            .flex_1()
+            .h_full()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    if this.links.is_empty() {
+                        return;
+                    }
+                    let (offset, has_selection) = {
+                        let state = this.editor.read(cx);
+                        let (offset, _) = state.index_for_mouse_position(event.position);
+                        (offset, !state.selected_range().is_empty())
+                    };
+                    let target = if event.click_count >= 2 {
+                        this.link_on_line_at_offset(offset).cloned()
+                    } else if !has_selection {
+                        this.link_at_offset(offset).cloned()
+                    } else {
+                        None
+                    };
+                    if let Some(link) = target {
+                        this.navigate_to_link(&link, window, cx);
+                    }
+                }),
+            )
+            .child(editor_view);
         let mut output_row = div()
             .flex()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(div().flex_1().h_full().child(editor_view));
+            .child(editor_container);
         if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
             output_row = output_row.child(
                 div()
@@ -395,6 +883,7 @@ impl Render for OutputPanel {
                     .child(minimap),
             );
         }
+        let toolbar = self.render_toolbar(cx);
         div()
             .id("output-region")
             .flex()
@@ -419,9 +908,25 @@ impl Render for OutputPanel {
                     cx.propagate();
                 }
             }))
+            .child(toolbar)
             .child(self.search_bar.clone())
             .child(output_row)
     }
+}
+
+fn lines_fingerprint(lines: &[String]) -> (usize, usize, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut total_bytes = 0usize;
+    for line in lines {
+        total_bytes += line.len();
+        for &byte in line.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= u64::from(b'\n');
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (lines.len(), total_bytes, hash)
 }
 
 fn job_output_matches_text(lines: &[String], text: &str) -> bool {
@@ -450,15 +955,309 @@ fn job_output_matches_text(lines: &[String], text: &str) -> bool {
     offset == bytes.len()
 }
 
-fn log_line_color(line: &str, cx: &App) -> Option<Hsla> {
+pub(crate) fn classify_log_line(line: &str) -> LogLineSeverity {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("ERROR") || trimmed.starts_with("Job failed") {
-        Some(cx.theme().danger)
-    } else if trimmed.starts_with("CRITICAL WARNING") || trimmed.starts_with("WARNING") {
-        Some(cx.theme().warning)
+    if trimmed.starts_with("ERROR")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("error:")
+        || trimmed.starts_with("FATAL")
+        || trimmed.starts_with("Job failed")
+        || trimmed.starts_with("@E:")
+        || trimmed.contains(": error:")
+    {
+        LogLineSeverity::Error
+    } else if trimmed.starts_with("CRITICAL WARNING")
+        || trimmed.starts_with("WARNING")
+        || trimmed.starts_with("Warning:")
+        || trimmed.starts_with("warning:")
+        || trimmed.starts_with("@W:")
+        || trimmed.contains(": warning:")
+    {
+        LogLineSeverity::Warning
     } else {
-        None
+        LogLineSeverity::Info
     }
+}
+
+fn log_line_color(line: &str, cx: &App) -> Option<Hsla> {
+    match classify_log_line(line) {
+        LogLineSeverity::Error => Some(cx.theme().danger),
+        LogLineSeverity::Warning => Some(cx.theme().warning),
+        LogLineSeverity::Info => None,
+    }
+}
+
+pub(crate) fn detect_stage_in_line(line: &str) -> Option<BuildStage> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("write_bitstream")
+        || lower.contains("writing bitstream")
+        || lower.contains("starting icepack")
+        || lower.contains("icepack ")
+        || lower.contains("starting fasm2frames")
+        || lower.contains("fasm2frames")
+        || lower.contains("starting xc7frames2bit")
+        || lower.contains("xc7frames2bit")
+        || lower.contains("running bitmap")
+        || lower.contains("bitmap ")
+        || lower.starts_with("bitstream:")
+        || lower.starts_with("build completed:")
+    {
+        return Some(BuildStage::Bitstream);
+    }
+    if lower.contains("opt_design")
+        || lower.contains("place_design")
+        || lower.contains("route_design")
+        || lower.contains("phys_opt_design")
+        || lower.contains("report_timing_summary")
+        || lower.contains("report_utilization")
+        || lower.contains("starting nextpnr")
+        || lower.contains("nextpnr-ice40")
+        || lower.contains("nextpnr-xilinx")
+        || lower.contains("sbtplacer")
+        || lower.contains("sbrouter")
+        || lower.contains("icecube2 placer")
+        || lower.contains("icecube2 packer")
+        || lower.contains("icecube2 router")
+    {
+        return Some(BuildStage::PlaceAndRoute);
+    }
+    if lower.contains("synth_design")
+        || lower.contains("synth_ip")
+        || lower.contains("starting yosys")
+        || lower.contains("yosys ")
+        || lower.contains("icecube2 synthesis")
+        || lower.contains("synpwrap")
+        || lower.contains("synplify")
+        || lower.contains("edifparser")
+    {
+        return Some(BuildStage::Synthesize);
+    }
+    if lower.contains("create_project")
+        || lower.contains("read_verilog")
+        || lower.contains("read_xdc")
+        || lower.contains("translating")
+        || lower.contains("staging sources")
+    {
+        return Some(BuildStage::Translate);
+    }
+    None
+}
+
+pub(crate) fn detect_build_stage(
+    lines: &[String],
+    build_state: Option<&BuildState>,
+) -> Option<BuildStageProgress> {
+    let mut highest_stage: Option<BuildStage> = None;
+    for line in lines {
+        if let Some(stage) = detect_stage_in_line(line) {
+            highest_stage = Some(match highest_stage {
+                Some(current) => current.max(stage),
+                None => stage,
+            });
+        }
+    }
+    match build_state {
+        Some(BuildState::Running) => Some(BuildStageProgress {
+            stage: highest_stage.unwrap_or(BuildStage::Translate),
+            outcome: BuildStageOutcome::Running,
+        }),
+        Some(BuildState::Succeeded { .. }) => Some(BuildStageProgress {
+            stage: BuildStage::Bitstream,
+            outcome: BuildStageOutcome::Succeeded,
+        }),
+        Some(BuildState::Failed(_)) => Some(BuildStageProgress {
+            stage: highest_stage.unwrap_or(BuildStage::Translate),
+            outcome: BuildStageOutcome::Failed,
+        }),
+        Some(BuildState::Cancelled) => Some(BuildStageProgress {
+            stage: highest_stage.unwrap_or(BuildStage::Translate),
+            outcome: BuildStageOutcome::Cancelled,
+        }),
+        Some(BuildState::Previous { .. }) | None => highest_stage.map(|stage| BuildStageProgress {
+            stage,
+            outcome: if stage == BuildStage::Bitstream {
+                BuildStageOutcome::Succeeded
+            } else {
+                BuildStageOutcome::Running
+            },
+        }),
+    }
+}
+
+static PYTHON_TRACEBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"File "([^"\r\n]+\.(?:py|luc|sv|svh|v|vh|acf|xdc|pcf|sdc|alp|xci))", line (\d+)"#)
+        .expect("valid python file reference regex")
+});
+
+static QUOTED_FILE_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""([^"\r\n]+\.(?:luc|sv|svh|v|vh|acf|xdc|pcf|sdc|py|alp|xci))":(\d+)(?::(\d+))?"#)
+        .expect("valid quoted file reference regex")
+});
+
+static FILE_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)((?:[A-Za-z]:[\\/]|[\\/])?[A-Za-z0-9_.\-\\/]+\.(?:luc|sv|svh|v|vh|acf|xdc|pcf|sdc|py|alp|xci)):(\d+)(?::(\d+))?"#,
+    )
+    .expect("valid file reference regex")
+});
+
+pub(crate) fn parse_file_references(line: &str) -> Vec<ParsedFileRef> {
+    let mut results: Vec<ParsedFileRef> = Vec::new();
+    let overlaps = |range: &Range<usize>, existing: &[ParsedFileRef]| {
+        existing
+            .iter()
+            .any(|item| range.start < item.range.end && item.range.start < range.end)
+    };
+
+    for caps in PYTHON_TRACEBACK_RE.captures_iter(line) {
+        let Some(full) = caps.get(0) else { continue };
+        let Some(path_match) = caps.get(1) else {
+            continue;
+        };
+        let Ok(line_num) = caps[2].parse::<u32>() else {
+            continue;
+        };
+        if line_num == 0 {
+            continue;
+        }
+        let range = full.range();
+        if !overlaps(&range, &results) {
+            results.push(ParsedFileRef {
+                range,
+                path: path_match.as_str().to_owned(),
+                line: line_num,
+                col: None,
+            });
+        }
+    }
+
+    for caps in QUOTED_FILE_REF_RE.captures_iter(line) {
+        let Some(full) = caps.get(0) else { continue };
+        let Some(path_match) = caps.get(1) else {
+            continue;
+        };
+        let Ok(line_num) = caps[2].parse::<u32>() else {
+            continue;
+        };
+        if line_num == 0 {
+            continue;
+        }
+        let col = caps
+            .get(3)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .filter(|c| *c > 0);
+        let range = full.range();
+        if !overlaps(&range, &results) {
+            results.push(ParsedFileRef {
+                range,
+                path: path_match.as_str().to_owned(),
+                line: line_num,
+                col,
+            });
+        }
+    }
+
+    for caps in FILE_REF_RE.captures_iter(line) {
+        let Some(full) = caps.get(0) else { continue };
+        let Some(path_match) = caps.get(1) else {
+            continue;
+        };
+        let Ok(line_num) = caps[2].parse::<u32>() else {
+            continue;
+        };
+        if line_num == 0 {
+            continue;
+        }
+        let col = caps
+            .get(3)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .filter(|c| *c > 0);
+        let range = full.range();
+        if !overlaps(&range, &results) {
+            results.push(ParsedFileRef {
+                range,
+                path: path_match.as_str().to_owned(),
+                line: line_num,
+                col,
+            });
+        }
+    }
+
+    results.sort_by_key(|item| item.range.start);
+    results
+}
+
+fn normalize_path_str(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').replace('\\', "/");
+    trimmed.strip_prefix("./").unwrap_or(&trimmed).to_owned()
+}
+
+fn strip_staged_numeric_prefix(file_name: &str) -> &str {
+    if let Some((prefix, rest)) = file_name.split_once('_')
+        && !prefix.is_empty()
+        && prefix.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return rest;
+    }
+    file_name
+}
+
+pub(crate) fn resolve_project_file(path_str: &str, shared: &SharedWorkspace) -> Option<FileId> {
+    let normalized = normalize_path_str(path_str);
+    if normalized.is_empty() {
+        return None;
+    }
+    let root = shared
+        .session
+        .borrow()
+        .as_ref()
+        .and_then(|session| session.info.path.parent().map(Path::to_path_buf));
+    let documents = shared.documents.borrow();
+
+    // 1. Exact path match (normalized) or project-root joined match.
+    for doc in documents.iter() {
+        let doc_norm = normalize_path_str(&doc.path.to_string_lossy());
+        if doc_norm == normalized {
+            return Some(doc.id);
+        }
+        if let Some(root) = &root
+            && let Ok(rel) = doc.path.strip_prefix(root)
+        {
+            let rel_norm = normalize_path_str(&rel.to_string_lossy());
+            if rel_norm == normalized {
+                return Some(doc.id);
+            }
+        }
+    }
+
+    // 2. Suffix match (e.g. `source/foo.luc` matching `/tmp/proj/source/foo.luc`).
+    let suffix = format!("/{normalized}");
+    for doc in documents.iter() {
+        let doc_norm = normalize_path_str(&doc.path.to_string_lossy());
+        if doc_norm.ends_with(&suffix) {
+            return Some(doc.id);
+        }
+    }
+
+    // 3. Basename match (including staged build names like `0_alchitry_top.sv` -> `alchitry_top.sv` / `alchitry_top.luc`).
+    let file_name = normalized.rsplit('/').next()?;
+    let unprefixed = strip_staged_numeric_prefix(file_name);
+    for doc in documents.iter() {
+        if let Some(doc_name) = doc.path.file_name().and_then(|n| n.to_str())
+            && (doc_name == file_name || doc_name == unprefixed)
+        {
+            return Some(doc.id);
+        }
+    }
+    if let Some(stem) = unprefixed.strip_suffix(".sv") {
+        let lucid_name = format!("{stem}.luc");
+        for doc in documents.iter() {
+            if doc.path.file_name().and_then(|n| n.to_str()) == Some(lucid_name.as_str()) {
+                return Some(doc.id);
+            }
+        }
+    }
+    None
 }
 
 fn adjust_selection_for_edit(
@@ -485,7 +1284,12 @@ fn adjust_selection_for_edit(
 mod tests {
     use gpui_kit::{TestAppContext, component::ActiveTheme};
 
-    use super::{adjust_selection_for_edit, job_output_matches_text, log_line_color};
+    use super::{
+        BuildStage, BuildStageOutcome, BuildStageProgress, LogLineSeverity, LogSeverityFilter,
+        adjust_selection_for_edit, classify_log_line, detect_build_stage, job_output_matches_text,
+        log_line_color, parse_file_references,
+    };
+    use crate::workspace::BuildState;
 
     #[test]
     fn job_output_matches_text_checks_empty_single_and_multiline_logs() {
@@ -537,5 +1341,147 @@ mod tests {
             assert_eq!(log_line_color("INFO: writing bitstream", cx), None);
             assert_eq!(log_line_color("Normal output with ERROR inside", cx), None);
         });
+    }
+
+    #[test]
+    fn classify_log_line_and_severity_filter_cover_toolchains() {
+        assert_eq!(
+            classify_log_line("ERROR: [Synth 8-123] syntax error [source/top.sv:14]"),
+            LogLineSeverity::Error
+        );
+        assert_eq!(
+            classify_log_line("@E: CS187 :\"source/top.sv\":12:0:12:5|syntax error"),
+            LogLineSeverity::Error
+        );
+        assert_eq!(
+            classify_log_line("source/foo.sv:12:4: error: undeclared identifier"),
+            LogLineSeverity::Error
+        );
+        assert_eq!(
+            classify_log_line("WARNING: [Constraints 18-5210] no constraints"),
+            LogLineSeverity::Warning
+        );
+        assert_eq!(
+            classify_log_line("source/foo.sv:8:2: warning: unused net"),
+            LogLineSeverity::Warning
+        );
+        assert_eq!(
+            classify_log_line("INFO: synth_design completed"),
+            LogLineSeverity::Info
+        );
+
+        assert!(LogSeverityFilter::All.matches(LogLineSeverity::Info));
+        assert!(LogSeverityFilter::All.matches(LogLineSeverity::Warning));
+        assert!(LogSeverityFilter::All.matches(LogLineSeverity::Error));
+        assert!(!LogSeverityFilter::WarningsAndErrors.matches(LogLineSeverity::Info));
+        assert!(LogSeverityFilter::WarningsAndErrors.matches(LogLineSeverity::Warning));
+        assert!(LogSeverityFilter::WarningsAndErrors.matches(LogLineSeverity::Error));
+        assert!(!LogSeverityFilter::Errors.matches(LogLineSeverity::Info));
+        assert!(!LogSeverityFilter::Errors.matches(LogLineSeverity::Warning));
+        assert!(LogSeverityFilter::Errors.matches(LogLineSeverity::Error));
+    }
+
+    #[test]
+    fn parse_file_references_extracts_common_toolchain_patterns() {
+        let refs = parse_file_references("ERROR: undeclared signal at source/foo.luc:12:4");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].path, "source/foo.luc");
+        assert_eq!(refs[0].line, 12);
+        assert_eq!(refs[0].col, Some(4));
+
+        let bracketed = parse_file_references(
+            "ERROR: [Synth 8-6859] multi-driven net [/tmp/proj/source/top.sv:42]",
+        );
+        assert_eq!(bracketed.len(), 1);
+        assert_eq!(bracketed[0].path, "/tmp/proj/source/top.sv");
+        assert_eq!(bracketed[0].line, 42);
+        assert_eq!(bracketed[0].col, None);
+
+        let paren = parse_file_references("ERROR: invalid constraint (alchitry.acf:15)");
+        assert_eq!(paren.len(), 1);
+        assert_eq!(paren[0].path, "alchitry.acf");
+        assert_eq!(paren[0].line, 15);
+        assert_eq!(paren[0].col, None);
+
+        let synplify = parse_file_references("@E: CS187 :\"source/top.sv\":12:5:12:8|syntax error");
+        assert_eq!(synplify.len(), 1);
+        assert_eq!(synplify[0].path, "source/top.sv");
+        assert_eq!(synplify[0].line, 12);
+        assert_eq!(synplify[0].col, Some(5));
+
+        let python =
+            parse_file_references("  File \"/tmp/proj/testbench/test_a.py\", line 18, in run");
+        assert_eq!(python.len(), 1);
+        assert_eq!(python[0].path, "/tmp/proj/testbench/test_a.py");
+        assert_eq!(python[0].line, 18);
+
+        let windows = parse_file_references(r"ERROR: C:\proj\source\blinker.luc:9:2 failed");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].path, r"C:\proj\source\blinker.luc");
+        assert_eq!(windows[0].line, 9);
+        assert_eq!(windows[0].col, Some(2));
+
+        // Timestamps and non-file colons must not match.
+        assert!(parse_file_references("INFO: [Synth 8-6155] done at 12:34:56").is_empty());
+    }
+
+    #[test]
+    fn detect_build_stage_tracks_vivado_yosys_nextpnr_and_icecube_flows() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(detect_build_stage(&empty, None), None);
+        assert_eq!(
+            detect_build_stage(&empty, Some(&BuildState::Running)),
+            Some(BuildStageProgress {
+                stage: BuildStage::Translate,
+                outcome: BuildStageOutcome::Running,
+            })
+        );
+
+        let vivado = vec![
+            "create_project -in_memory -part xc7a35tftg256-1".to_owned(),
+            "Command: synth_design -top alchitry_top".to_owned(),
+            "Command: place_design".to_owned(),
+        ];
+        assert_eq!(
+            detect_build_stage(&vivado, Some(&BuildState::Running)),
+            Some(BuildStageProgress {
+                stage: BuildStage::PlaceAndRoute,
+                outcome: BuildStageOutcome::Running,
+            })
+        );
+
+        let yosys_fail = vec![
+            "Starting Yosys (slang)...".to_owned(),
+            "ERROR: syntax".to_owned(),
+        ];
+        assert_eq!(
+            detect_build_stage(
+                &yosys_fail,
+                Some(&BuildState::Failed("Yosys failed".to_owned()))
+            ),
+            Some(BuildStageProgress {
+                stage: BuildStage::Synthesize,
+                outcome: BuildStageOutcome::Failed,
+            })
+        );
+
+        let ice_done = vec![
+            "Starting Yosys (slang)...".to_owned(),
+            "Starting nextpnr-ice40...".to_owned(),
+            "Starting icepack...".to_owned(),
+        ];
+        assert_eq!(
+            detect_build_stage(
+                &ice_done,
+                Some(&BuildState::Succeeded {
+                    timing: None,
+                    utilization: None,
+                })
+            ),
+            Some(BuildStageProgress {
+                stage: BuildStage::Bitstream,
+                outcome: BuildStageOutcome::Succeeded,
+            })
+        );
     }
 }

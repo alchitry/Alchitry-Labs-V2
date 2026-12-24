@@ -1014,3 +1014,256 @@ fn project_summary_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
         "project summary: expected smooth scroll to settle near {target_y}, got {prev_y}"
     );
 }
+
+#[gpui_kit::test]
+fn output_panel_filters_by_severity_copies_and_clears_while_preserving_raw_log(
+    cx: &mut TestAppContext,
+) {
+    let (window_handle, shell) = workspace(cx);
+    let output_editor = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                *shell.shared.job_output.borrow_mut() = vec![
+                    "INFO: starting build".to_owned(),
+                    "WARNING: unused signal `tmp`".to_owned(),
+                    "INFO: synthesizing design".to_owned(),
+                    "ERROR: syntax error in top module".to_owned(),
+                ];
+                shell.output_panel.update(cx, |_, cx| cx.notify());
+            });
+            let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+            let output_dock = shell.read(cx).output_dock_area.clone();
+            output_dock.update(cx, |area, cx| {
+                area.select_panel(output_id, window, cx);
+            });
+            window.render_frame(cx);
+            shell.read(cx).output_panel.read(cx).editor.clone()
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            output_editor.read(cx).value().lines().count(),
+            4,
+            "All filter should display every line"
+        );
+
+        // Filter to Warnings+ (preserves full raw job_output).
+        window.click("output-filter-warnings", cx);
+        window.render_frame(cx);
+        let warnings_text = output_editor.read(cx).value().to_string();
+        assert_eq!(
+            warnings_text,
+            "WARNING: unused signal `tmp`\nERROR: syntax error in top module"
+        );
+        assert_eq!(shell.read(cx).shared.job_output.borrow().len(), 4);
+
+        // Copy Log copies the filtered view to clipboard.
+        window.click("output-copy-log", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(warnings_text)
+        );
+
+        // Filter to Errors only.
+        window.click("output-filter-errors", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            output_editor.read(cx).value().as_ref(),
+            "ERROR: syntax error in top module"
+        );
+
+        // Switching back to All restores all 4 lines.
+        window.click("output-filter-all", cx);
+        window.render_frame(cx);
+        assert_eq!(output_editor.read(cx).value().lines().count(), 4);
+
+        // Clear empties both raw job_output and editor view.
+        window.click("output-clear-log", cx);
+        window.render_frame(cx);
+        assert!(shell.read(cx).shared.job_output.borrow().is_empty());
+        assert_eq!(output_editor.read(cx).value().as_ref(), "");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn output_panel_shows_build_stage_and_jumps_to_clicked_file_line_link(cx: &mut TestAppContext) {
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(900.)));
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
+            *shell.shared.job_output.borrow_mut() = vec![
+                "Starting Yosys (slang)...".to_owned(),
+                "Starting nextpnr-ice40...".to_owned(),
+                "ERROR: invalid net in source/alchitry_top.luc:3:5".to_owned(),
+            ];
+            shell.output_panel.update(cx, |_, cx| cx.notify());
+        });
+        let output_id = PanelId::from(shell.read(cx).output_panel.entity_id());
+        let output_dock = shell.read(cx).output_dock_area.clone();
+        output_dock.update(cx, |area, cx| {
+            area.select_panel(output_id, window, cx);
+        });
+        window.render_frame(cx);
+
+        let stage = window.find("output-build-stage-progress");
+        assert!(stage.visible());
+        assert_eq!(stage.label(), Some("Build stage: Place & Route (running)"));
+
+        let output_panel = shell.read(cx).output_panel.clone();
+        let links = output_panel.read(cx).links().to_vec();
+        assert_eq!(links.len(), 1, "expected parsed link in build output");
+        assert_eq!(links[0].line, 3);
+        assert_eq!(links[0].col, Some(5));
+
+        let editor = output_panel.read(cx).editor.clone();
+        let bounds = editor
+            .read(cx)
+            .range_to_bounds(&links[0].range)
+            .expect("link span should have laid-out bounds");
+        let click_pos = bounds.center();
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: click_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: click_pos,
+                modifiers: Default::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = shell.read(cx).editor_panels[0].panel.clone();
+        let (line, col, _) = panel.read(cx).cursor_status(cx);
+        assert_eq!((line, col), (3, 5));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn project_summary_filters_problems_and_displays_enriched_timing(cx: &mut TestAppContext) {
+    let (_directory, window_handle, shell) = setup_project_with_diagnostics(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let summary = shell.read(cx).summary_panel.clone();
+        let total = summary.read(cx).problems().len();
+        assert!(total >= 2, "expected both error and warning diagnostics");
+
+        // Filter to Errors only.
+        window.click("summary-filter-errors", cx);
+        window.render_frame(cx);
+        let filtered_errors = summary.read(cx).filtered_problems(cx);
+        assert!(!filtered_errors.is_empty());
+        assert!(
+            filtered_errors
+                .iter()
+                .all(|problem| problem.severity == alchitry_diagnostics::Severity::Error)
+        );
+        assert!(window.try_find(("summary-problem", 0usize)).is_some());
+        assert!(
+            window
+                .try_find(("summary-problem", filtered_errors.len()))
+                .is_none()
+        );
+
+        // Filter to Warnings only.
+        window.click("summary-filter-warnings", cx);
+        window.render_frame(cx);
+        let filtered_warnings = summary.read(cx).filtered_problems(cx);
+        assert!(!filtered_warnings.is_empty());
+        assert!(
+            filtered_warnings
+                .iter()
+                .all(|problem| problem.severity == alchitry_diagnostics::Severity::Warning)
+        );
+
+        // Restore All and filter by text query.
+        window.click("summary-filter-all", cx);
+        window.render_frame(cx);
+        let filter_input = summary.read(cx).filter_input.clone();
+        filter_input.update(cx, |input, cx| {
+            input.set_value("warn_sig", window, cx);
+        });
+        window.render_frame(cx);
+        let query_matches = summary.read(cx).filtered_problems(cx);
+        assert!(!query_matches.is_empty());
+        assert!(
+            query_matches
+                .iter()
+                .all(|problem| problem.message.to_ascii_lowercase().contains("warn_sig"))
+        );
+
+        // Non-matching query displays the empty filtered state.
+        filter_input.update(cx, |input, cx| {
+            input.set_value("definitely_no_such_signal_xyz", window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("summary-problems-empty").visible());
+
+        // Enriched timing shows estimated Fmax, failing endpoints, and critical path details.
+        shell.update(cx, |shell, cx| {
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                timing: Some(TimingSummary {
+                    constraints_met: false,
+                    wns_ns: Some(-1.25),
+                    tns_ns: Some(-4.5),
+                    period_ns: Some(10.0),
+                    fmax_mhz: Some(88.9),
+                    failing_endpoints: Some(3),
+                    worst_path: Some(alchitry_build::TimingPathSummary {
+                        slack_ns: Some(-1.25),
+                        source: Some("alu_reg[0]/C".to_owned()),
+                        destination: Some("acc_reg[31]/D".to_owned()),
+                        data_path_delay_ns: Some(11.05),
+                        logic_levels: Some(8),
+                    }),
+                    ..Default::default()
+                }),
+                utilization: None,
+            });
+            shell.summary_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        let timing_label = window.find("summary-timing").label().unwrap().to_owned();
+        assert!(timing_label.contains("Timing not met"), "{timing_label}");
+        assert!(timing_label.contains("Fmax 88.9 MHz"), "{timing_label}");
+        assert!(
+            timing_label.contains("3 failing endpoints"),
+            "{timing_label}"
+        );
+        let path_label = window
+            .find("summary-timing-path")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(
+            path_label.contains("alu_reg[0]/C → acc_reg[31]/D")
+                && path_label.contains("11.05 ns")
+                && path_label.contains("8 logic levels"),
+            "unexpected timing path label: {path_label}"
+        );
+    })
+    .unwrap();
+}

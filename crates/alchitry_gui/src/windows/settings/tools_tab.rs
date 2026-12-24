@@ -622,6 +622,37 @@ impl SettingsWindow {
                             ),
                     );
             }
+            SettingsSection::UiOptions => {
+                form = form
+                    .child(section_description(
+                        "Configure optional user interface indicators and display options.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Checkbox::new("settings-show-fps")
+                                    .label("Show frame rate (FPS) indicator")
+                                    .checked(self.show_fps)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.show_fps = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl_6()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Displays the live rendering frame rate in the right corner of the status bar.",
+                                    ),
+                            ),
+                    );
+            }
             SettingsSection::UiScale => {
                 let scale_percent = (self.ui_scale * 100.0).round() as u32;
                 let is_default = (self.ui_scale - DEFAULT_UI_SCALE).abs() < 0.001;

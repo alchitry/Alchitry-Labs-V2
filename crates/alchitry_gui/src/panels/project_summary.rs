@@ -4,10 +4,12 @@ use alchitry_diagnostics::{Diagnostic, FileId, Severity};
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
-        ActiveTheme,
+        ActiveTheme, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
+        input::{Input, InputEvent, InputState},
         scroll::ScrollableElement,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
@@ -17,11 +19,32 @@ use crate::{
     workspace::{BuildState, SharedWorkspace, WorkspaceShell},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProblemSeverityFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+}
+
+impl ProblemSeverityFilter {
+    pub(crate) fn matches(self, severity: Severity) -> bool {
+        match self {
+            Self::All => true,
+            Self::Errors => severity == Severity::Error,
+            Self::Warnings => severity == Severity::Warning,
+        }
+    }
+}
+
 pub(crate) struct ProjectSummaryPanel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) shared: SharedWorkspace,
     pub(crate) shell: WeakEntity<WorkspaceShell>,
     pub(crate) scroll: SmoothScrollHandle,
+    pub(crate) severity_filter: ProblemSeverityFilter,
+    pub(crate) filter_input: Entity<InputState>,
+    _filter_subscription: Subscription,
 }
 
 /// One live analysis problem as listed in the project summary.
@@ -43,7 +66,59 @@ fn severity_rank(severity: Severity) -> u8 {
     }
 }
 
+pub(crate) fn filter_problems(
+    problems: &[SummaryProblem],
+    severity: ProblemSeverityFilter,
+    query: &str,
+) -> Vec<SummaryProblem> {
+    let query = query.trim().to_ascii_lowercase();
+    problems
+        .iter()
+        .filter(|problem| {
+            severity.matches(problem.severity)
+                && (query.is_empty()
+                    || problem.message.to_ascii_lowercase().contains(&query)
+                    || problem.location.to_ascii_lowercase().contains(&query))
+        })
+        .cloned()
+        .collect()
+}
+
 impl ProjectSummaryPanel {
+    pub(crate) fn new(
+        shared: SharedWorkspace,
+        shell: WeakEntity<WorkspaceShell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter problems…"));
+        let filter_subscription = cx.subscribe(&filter_input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        Self {
+            focus_handle: cx.focus_handle(),
+            shared,
+            shell,
+            scroll: SmoothScrollHandle::default(),
+            severity_filter: ProblemSeverityFilter::All,
+            filter_input,
+            _filter_subscription: filter_subscription,
+        }
+    }
+
+    pub(crate) fn set_severity_filter(
+        &mut self,
+        filter: ProblemSeverityFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.severity_filter != filter {
+            self.severity_filter = filter;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn problems(&self) -> Vec<SummaryProblem> {
         let session = self.shared.session.borrow();
         let Some(session) = session.as_ref() else {
@@ -51,6 +126,13 @@ impl ProjectSummaryPanel {
         };
         let documents = self.shared.documents.borrow();
         collect_summary_problems(session, &documents)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filtered_problems(&self, cx: &App) -> Vec<SummaryProblem> {
+        let all = self.problems();
+        let query = self.filter_input.read(cx).value();
+        filter_problems(&all, self.severity_filter, &query)
     }
 }
 
@@ -279,7 +361,7 @@ impl Render for ProjectSummaryPanel {
             .aria_label(format!("Build status: {build_status}"))
             .text_color(build_status_color)
             .child(format!("Build · {build_status}"));
-        let timing_line = if let Some(timing) = timing {
+        let (timing_line, timing_path_line) = if let Some(timing) = timing {
             let mut label = format!(
                 "Timing {}",
                 if timing.constraints_met {
@@ -294,29 +376,76 @@ impl Render for ProjectSummaryPanel {
             if let Some(tns) = timing.tns_ns {
                 label.push_str(&format!(" · TNS {tns:.3} ns"));
             }
-            Some(
-                div()
-                    .id("summary-timing")
-                    .test_support()
-                    .aria_label(label.clone())
-                    .text_color(if timing.constraints_met {
-                        theme.success
-                    } else {
-                        theme.danger
-                    })
-                    .child(label),
+            if let Some(fmax) = timing.estimated_fmax_mhz() {
+                label.push_str(&format!(" · Fmax {fmax:.1} MHz"));
+            }
+            if let Some(failing) = timing.failing_endpoints.filter(|&count| count > 0) {
+                label.push_str(&format!(
+                    " · {} failing endpoint{}",
+                    failing,
+                    if failing == 1 { "" } else { "s" }
+                ));
+            }
+            let path_line = timing.worst_path.as_ref().and_then(|path| {
+                let endpoints = match (&path.source, &path.destination) {
+                    (Some(src), Some(dst)) => format!("{src} → {dst}"),
+                    (Some(src), None) => src.clone(),
+                    (None, Some(dst)) => dst.clone(),
+                    (None, None) => return None,
+                };
+                let mut detail = format!("Critical path: {endpoints}");
+                if let Some(delay) = path.data_path_delay_ns {
+                    detail.push_str(&format!(" · {delay:.2} ns"));
+                }
+                if let Some(levels) = path.logic_levels {
+                    detail.push_str(&format!(
+                        " · {levels} logic level{}",
+                        if levels == 1 { "" } else { "s" }
+                    ));
+                }
+                Some(
+                    div()
+                        .id("summary-timing-path")
+                        .test_support()
+                        .aria_label(detail.clone())
+                        .text_xs()
+                        .text_color(if timing.constraints_met {
+                            muted
+                        } else {
+                            theme.danger
+                        })
+                        .child(detail),
+                )
+            });
+            (
+                Some(
+                    div()
+                        .id("summary-timing")
+                        .test_support()
+                        .aria_label(label.clone())
+                        .text_color(if timing.constraints_met {
+                            theme.success
+                        } else {
+                            theme.danger
+                        })
+                        .child(label),
+                ),
+                path_line,
             )
         } else if build_started && matches!(build_status.as_str(), "Succeeded" | "Previous build") {
-            Some(
-                div()
-                    .id("summary-timing")
-                    .test_support()
-                    .aria_label("Timing report not found")
-                    .text_color(muted)
-                    .child("Timing report not found"),
+            (
+                Some(
+                    div()
+                        .id("summary-timing")
+                        .test_support()
+                        .aria_label("Timing report not found")
+                        .text_color(muted)
+                        .child("Timing report not found"),
+                ),
+                None,
             )
         } else {
-            None
+            (None, None)
         };
         let utilization_rows = utilization
             .map(|summary| {
@@ -439,67 +568,211 @@ impl Render for ProjectSummaryPanel {
             .child(status_line.font_semibold())
             .children(sim_line)
             .children(timing_line)
+            .children(timing_path_line)
             .child(div().flex().flex_wrap().gap_2().children(utilization_rows));
-        let rows = problems.into_iter().enumerate().map(|(index, problem)| {
-            let (label, color) = match problem.severity {
-                Severity::Error => ("Error", theme.danger),
-                Severity::Warning => ("Warning", theme.warning),
-                Severity::Info => ("Info", theme.info),
+
+        let border = theme.border;
+        let bg = theme.background;
+        let active_bg = theme.accent;
+        let active_fg = theme.accent_foreground;
+        let primary = theme.primary;
+        let danger = theme.danger;
+        let warning_color = theme.warning;
+        let info_color = theme.info;
+        let total_problems = problems.len();
+        let filter_query = self.filter_input.read(cx).value().to_string();
+        let filtered_problems = filter_problems(&problems, self.severity_filter, &filter_query);
+
+        let filter_chip = |id: &'static str,
+                           label: String,
+                           aria: &'static str,
+                           target: ProblemSeverityFilter,
+                           accent: Option<Hsla>,
+                           cx: &mut Context<Self>| {
+            let active = self.severity_filter == target;
+            let text_color = if active {
+                active_fg
+            } else {
+                accent.unwrap_or(muted)
             };
-            let shell = self.shell.clone();
-            let shared = self.shared.clone();
-            let file = problem.file;
-            let offset = problem.offset;
-            let regenerate_ip_core = problem.regenerate_ip_core;
             div()
-                .id(("summary-problem", index))
+                .id(id)
                 .test_support()
-                .aria_label(format!("{label}: {}", problem.message))
+                .aria_label(aria)
                 .flex()
-                .items_baseline()
-                .gap_2()
+                .items_center()
+                .h(rems(1.5))
                 .px_2()
-                .py_0p5()
                 .rounded_sm()
+                .border_1()
+                .border_color(if active { primary } else { border })
+                .bg(if active { active_bg } else { bg })
+                .text_xs()
+                .text_color(text_color)
+                .whitespace_nowrap()
                 .cursor_pointer()
-                .hover(move |row| row.bg(hover_bg))
-                // The label column scales with the window's rem size (which tracks the
-                // theme font size) so a larger UI font cannot split it onto two lines.
-                .child(
-                    div()
-                        .id(("summary-problem-label", index))
-                        .test_support()
-                        .flex_none()
-                        .w(rems(4.))
-                        .whitespace_nowrap()
-                        .text_color(color)
-                        .child(label),
-                )
-                .child(div().flex_1().min_w_0().child(problem.message))
-                .child(div().flex_none().text_color(muted).child(problem.location))
-                .on_click(move |_, window, cx| {
-                    let shell = shell.clone();
-                    let shared = shared.clone();
-                    let regenerate_ip_core = regenerate_ip_core.clone();
-                    // Navigate after this panel's listener has released it.
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |shell, cx| {
-                            if let Some(core_name) = regenerate_ip_core {
-                                shell.request_regenerate_ip_core(&core_name, window, cx);
-                                return;
-                            }
-                            *shared.active_file.borrow_mut() = Some(file);
-                            if let Some(panel) = shell.open_file(file, window, cx) {
-                                let editor = panel.read(cx).editor.clone();
-                                editor.update(cx, |state, cx| {
-                                    let offset = offset.min(state.text().len());
-                                    state.set_selected_range(offset..offset, cx);
-                                });
-                            }
-                        });
-                    });
-                })
+                .when(!active, |chip| chip.hover(move |chip| chip.bg(hover_bg)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_severity_filter(target, cx);
+                }))
+                .child(label)
+        };
+
+        let problems_header = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .pb_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("summary-problem-count")
+                            .test_support()
+                            .font_semibold()
+                            .aria_label(format!(
+                                "Problems: {}, {}",
+                                plural(errors, "error"),
+                                plural(warnings, "warning")
+                            ))
+                            .child(format!(
+                                "Problems · {} · {}",
+                                plural(errors, "error"),
+                                plural(warnings, "warning")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(filter_chip(
+                                "summary-filter-all",
+                                if total_problems > 0 {
+                                    format!("All ({total_problems})")
+                                } else {
+                                    "All".to_owned()
+                                },
+                                "Filter problems: All",
+                                ProblemSeverityFilter::All,
+                                None,
+                                cx,
+                            ))
+                            .child(filter_chip(
+                                "summary-filter-errors",
+                                if errors > 0 {
+                                    format!("Errors ({errors})")
+                                } else {
+                                    "Errors".to_owned()
+                                },
+                                "Filter problems: Errors",
+                                ProblemSeverityFilter::Errors,
+                                (errors > 0).then_some(danger),
+                                cx,
+                            ))
+                            .child(filter_chip(
+                                "summary-filter-warnings",
+                                if warnings > 0 {
+                                    format!("Warnings ({warnings})")
+                                } else {
+                                    "Warnings".to_owned()
+                                },
+                                "Filter problems: Warnings",
+                                ProblemSeverityFilter::Warnings,
+                                (warnings > 0).then_some(warning_color),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div().w(px(220.)).max_w_full().child(
+                    Input::new(&self.filter_input)
+                        .id("summary-problem-filter")
+                        .small()
+                        .cleanable(true),
+                ),
+            );
+
+        let empty_filtered = (total_problems > 0 && filtered_problems.is_empty()).then(|| {
+            div()
+                .id("summary-problems-empty")
+                .test_support()
+                .px_2()
+                .py_1()
+                .text_color(muted)
+                .child("No matching problems.")
         });
+
+        let rows = filtered_problems
+            .into_iter()
+            .enumerate()
+            .map(|(index, problem)| {
+                let (label, color) = match problem.severity {
+                    Severity::Error => ("Error", danger),
+                    Severity::Warning => ("Warning", warning_color),
+                    Severity::Info => ("Info", info_color),
+                };
+                let shell = self.shell.clone();
+                let shared = self.shared.clone();
+                let file = problem.file;
+                let offset = problem.offset;
+                let regenerate_ip_core = problem.regenerate_ip_core;
+                div()
+                    .id(("summary-problem", index))
+                    .test_support()
+                    .aria_label(format!("{label}: {}", problem.message))
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover_bg))
+                    // The label column scales with the window's rem size (which tracks the
+                    // theme font size) so a larger UI font cannot split it onto two lines.
+                    .child(
+                        div()
+                            .id(("summary-problem-label", index))
+                            .test_support()
+                            .flex_none()
+                            .w(rems(4.))
+                            .whitespace_nowrap()
+                            .text_color(color)
+                            .child(label),
+                    )
+                    .child(div().flex_1().min_w_0().child(problem.message))
+                    .child(div().flex_none().text_color(muted).child(problem.location))
+                    .on_click(move |_, window, cx| {
+                        let shell = shell.clone();
+                        let shared = shared.clone();
+                        let regenerate_ip_core = regenerate_ip_core.clone();
+                        // Navigate after this panel's listener has released it.
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                if let Some(core_name) = regenerate_ip_core {
+                                    shell.request_regenerate_ip_core(&core_name, window, cx);
+                                    return;
+                                }
+                                *shared.active_file.borrow_mut() = Some(file);
+                                if let Some(panel) = shell.open_file(file, window, cx) {
+                                    let editor = panel.read(cx).editor.clone();
+                                    editor.update(cx, |state, cx| {
+                                        let offset = offset.min(state.text().len());
+                                        state.set_selected_range(offset..offset, cx);
+                                    });
+                                }
+                            });
+                        });
+                    })
+            });
         div()
             .id("project-summary-region")
             .test_support()
@@ -523,25 +796,7 @@ impl Render for ProjectSummaryPanel {
                             .text_sm()
                             .child(div().flex_none().px_3().pt_2().pb_1().child(header))
                             .child(div().flex_none().px_3().py_1().child(build_section))
-                            .child(
-                                div()
-                                    .id("summary-problem-count")
-                                    .test_support()
-                                    .flex_none()
-                                    .px_3()
-                                    .pb_1()
-                                    .font_semibold()
-                                    .aria_label(format!(
-                                        "Problems: {}, {}",
-                                        plural(errors, "error"),
-                                        plural(warnings, "warning")
-                                    ))
-                                    .child(format!(
-                                        "Problems · {} · {}",
-                                        plural(errors, "error"),
-                                        plural(warnings, "warning")
-                                    )),
-                            )
+                            .child(problems_header)
                             .child(
                                 div()
                                     .id("summary-problems")
@@ -549,6 +804,7 @@ impl Render for ProjectSummaryPanel {
                                     .flex_none()
                                     .px_1()
                                     .pb_2()
+                                    .children(empty_filtered)
                                     .children(rows),
                             )
                             .smooth_scroll(&self.scroll),
@@ -753,5 +1009,63 @@ mod tests {
         assert_eq!(with_missing[0].severity, Severity::Error);
         assert_eq!(with_missing[0].message, "File was deleted on disk.");
         assert_eq!(with_missing[0].location, "source/a.luc");
+    }
+
+    #[test]
+    fn filter_problems_filters_by_severity_and_case_insensitive_query() {
+        use super::{ProblemSeverityFilter, SummaryProblem, filter_problems};
+
+        let sample = vec![
+            SummaryProblem {
+                file: FileId(1),
+                offset: 0,
+                severity: Severity::Error,
+                message: "Signal `err_sig` is driven multiple times".to_owned(),
+                location: "source/alchitry_top.luc:9:9".to_owned(),
+                regenerate_ip_core: None,
+            },
+            SummaryProblem {
+                file: FileId(1),
+                offset: 10,
+                severity: Severity::Warning,
+                message: "Signal `warn_sig` is never read".to_owned(),
+                location: "source/alchitry_top.luc:3:9".to_owned(),
+                regenerate_ip_core: None,
+            },
+            SummaryProblem {
+                file: FileId(2),
+                offset: 0,
+                severity: Severity::Warning,
+                message: "Unused clock input".to_owned(),
+                location: "source/blinker.luc:1:15".to_owned(),
+                regenerate_ip_core: None,
+            },
+        ];
+
+        assert_eq!(
+            filter_problems(&sample, ProblemSeverityFilter::All, "").len(),
+            3
+        );
+        let only_errors = filter_problems(&sample, ProblemSeverityFilter::Errors, "");
+        assert_eq!(only_errors.len(), 1);
+        assert_eq!(only_errors[0].severity, Severity::Error);
+
+        let only_warnings = filter_problems(&sample, ProblemSeverityFilter::Warnings, "");
+        assert_eq!(only_warnings.len(), 2);
+        assert!(
+            only_warnings
+                .iter()
+                .all(|p| p.severity == Severity::Warning)
+        );
+
+        let by_location = filter_problems(&sample, ProblemSeverityFilter::All, "BLINKER.LUC");
+        assert_eq!(by_location.len(), 1);
+        assert_eq!(by_location[0].location, "source/blinker.luc:1:15");
+
+        let combined = filter_problems(&sample, ProblemSeverityFilter::Warnings, "warn_sig");
+        assert_eq!(combined.len(), 1);
+        assert!(combined[0].message.contains("warn_sig"));
+
+        assert!(filter_problems(&sample, ProblemSeverityFilter::Errors, "warn_sig").is_empty());
     }
 }

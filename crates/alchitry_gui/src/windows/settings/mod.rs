@@ -53,9 +53,10 @@ use crate::{
 pub(crate) enum SettingsSection {
     Theme,
     UiScale,
+    Scrollbars,
+    UiOptions,
     EditorTextSize,
     LineWrap,
-    Scrollbars,
     Shortcuts,
     OpenSource,
     Vivado,
@@ -140,6 +141,7 @@ pub(crate) struct SettingsWindow {
     _shortcut_search_subscription: Subscription,
     _shortcut_keystroke_interceptor: Subscription,
     stale_build_behavior: StaleBuildBehavior,
+    pub(super) show_fps: bool,
     pub(super) send_analytics: Option<bool>,
     pub(super) send_crash_reports: Option<bool>,
     pub(super) project_bitstream: Option<ProjectBitstreamState>,
@@ -489,6 +491,7 @@ impl SettingsWindow {
             _shortcut_search_subscription: shortcut_search_subscription,
             _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
             stale_build_behavior: settings.stale_build_behavior,
+            show_fps: settings.show_fps,
             send_analytics: settings.send_analytics,
             send_crash_reports: settings.send_crash_reports,
             project_bitstream,
@@ -1050,6 +1053,7 @@ impl SettingsWindow {
             editor_font_size,
             keymap: self.keymap,
             shortcuts: self.shortcuts.clone(),
+            show_fps: self.show_fps,
             send_analytics: self.send_analytics,
             send_crash_reports: self.send_crash_reports,
             ..self.base_settings.clone()
@@ -1094,6 +1098,7 @@ impl SettingsWindow {
             SettingsSection::EditorTextSize => "settings-section-editor-text-size",
             SettingsSection::Theme => "settings-section-theme",
             SettingsSection::UiScale => "settings-section-ui-scale",
+            SettingsSection::UiOptions => "settings-section-ui-options",
             SettingsSection::Shortcuts => "settings-section-shortcuts",
             SettingsSection::Telemetry => "settings-section-telemetry",
         };
@@ -1136,6 +1141,8 @@ impl SettingsWindow {
                     vec![
                         self.section_tree_item(SettingsSection::Theme, "Theme"),
                         self.section_tree_item(SettingsSection::UiScale, "UI Scale"),
+                        self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
+                        self.section_tree_item(SettingsSection::UiOptions, "UI Options"),
                     ],
                 ),
                 self.render_tree_group(
@@ -1144,7 +1151,6 @@ impl SettingsWindow {
                     vec![
                         self.section_tree_item(SettingsSection::EditorTextSize, "Text Size"),
                         self.section_tree_item(SettingsSection::LineWrap, "Line Wrapping"),
-                        self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
                         self.section_tree_item(SettingsSection::Shortcuts, "Shortcuts"),
                     ],
                 ),
@@ -1187,9 +1193,10 @@ impl SettingsWindow {
         match self.selected_section {
             SettingsSection::Theme => "Theme",
             SettingsSection::UiScale => "UI Scale",
+            SettingsSection::Scrollbars => "Scroll Bars",
+            SettingsSection::UiOptions => "UI Options",
             SettingsSection::EditorTextSize => "Text Size",
             SettingsSection::LineWrap => "Line Wrapping",
-            SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::OpenSource => "External Tools",
             SettingsSection::Vivado => "Vivado",

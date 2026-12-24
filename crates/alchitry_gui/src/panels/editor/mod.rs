@@ -119,6 +119,7 @@ pub(crate) struct EditorTabPanel {
     last_symbol_highlight_state: Option<SymbolHighlightStateKey>,
     _symbol_highlight_task: Option<Task<()>>,
     analysis_epoch: u64,
+    last_cursor_state: Option<(usize, usize, usize)>,
     pub(crate) symbol_hover: Option<SymbolHover>,
     pub(crate) code_actions_menu: Option<CodeActionsMenu>,
     pub(crate) code_actions_focus: FocusHandle,
@@ -177,12 +178,16 @@ impl BasePanel for EditorTabPanel {
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if active {
+            let changed = *self.shared.active_file.borrow() != Some(self.file);
             *self.shared.active_file.borrow_mut() = Some(self.file);
             let shell = self.shell.clone();
             let file = self.file;
             window.defer(cx, move |window, cx| {
                 let _ = shell.update(cx, |shell, cx| {
                     shell.on_active_file_changed(file, window, cx);
+                    if changed {
+                        cx.notify();
+                    }
                 });
             });
         }
@@ -386,6 +391,7 @@ impl EditorTabPanel {
         let cursor_observer = cx.observe(&editor, move |this, _, cx| {
             this.update_bracket_highlights(cx);
             this.refresh_symbol_highlights(cx);
+            this.notify_cursor_position_if_changed(cx);
         });
         let editor_focus_handle = editor.focus_handle(cx);
         let focus_in_subscription =
@@ -399,6 +405,9 @@ impl EditorTabPanel {
                 window.defer(cx, move |window, cx| {
                     let _ = shell.update(cx, |shell, cx| {
                         shell.on_active_file_changed(file, window, cx);
+                        if changed {
+                            cx.notify();
+                        }
                     });
                 });
             });
@@ -439,6 +448,7 @@ impl EditorTabPanel {
             last_symbol_highlight_state: None,
             _symbol_highlight_task: None,
             analysis_epoch: 0,
+            last_cursor_state: None,
             symbol_hover: None,
             code_actions_menu: None,
             code_actions_focus: cx.focus_handle(),
@@ -463,7 +473,36 @@ impl EditorTabPanel {
         panel.update_git_gutter(cx);
         panel.update_bracket_highlights(cx);
         panel.refresh_symbol_highlights(cx);
+        panel.last_cursor_state = Some(panel.cursor_status(cx));
         Some(panel)
+    }
+
+    /// Returns `(line_1_based, col_1_based, selected_chars)`.
+    pub(crate) fn cursor_status(&self, cx: &App) -> (usize, usize, usize) {
+        let state = self.editor.read(cx);
+        let pos = state.cursor_position();
+        let selected_chars = if state.selected_range().is_empty() {
+            0
+        } else {
+            state.selected_value().chars().count()
+        };
+        (
+            pos.line as usize + 1,
+            pos.character as usize + 1,
+            selected_chars,
+        )
+    }
+
+    fn notify_cursor_position_if_changed(&mut self, cx: &mut Context<Self>) {
+        let status = self.cursor_status(cx);
+        if self.last_cursor_state == Some(status) {
+            return;
+        }
+        self.last_cursor_state = Some(status);
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |_, cx| cx.notify());
+        });
     }
 
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {
