@@ -31,9 +31,9 @@ pub use alchitry_waveform::{
 pub use error::SimError;
 pub use harness::{BuiltHarness, build_harness, format_vcd_header, generate_harness_sv, vcd_id};
 pub use interactive::{
-    BitRef, BoardBinding, BoardSnapshot, DEFAULT_UART_CYCLES_PER_BIT, InteractiveSim, IoBinding,
-    IoSnapshot, MAX_UART_LOG_BYTES, PortDecl, SimCommand, UartBinding, UartRxEncoder,
-    UartTxDecoder, WaveformCapture,
+    BitRef, BoardBinding, BoardSnapshot, CaptureLimit, CaptureProgress,
+    DEFAULT_UART_CYCLES_PER_BIT, InteractiveSim, IoBinding, IoSnapshot, MAX_UART_LOG_BYTES,
+    PortDecl, SimCommand, UartBinding, UartRxEncoder, UartTxDecoder, WaveformCapture,
 };
 pub use lucid_sv::NameMap;
 pub use manifest::{

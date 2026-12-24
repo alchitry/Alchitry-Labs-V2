@@ -572,6 +572,14 @@ fn resolve_pin_bit(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureLimit {
+    /// Capture for a wall-clock running duration (pauses while the simulation is paused).
+    Duration(Duration),
+    /// Capture for an exact number of simulated clock cycles.
+    Cycles(u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimCommand {
     Pause,
@@ -587,17 +595,28 @@ pub enum SimCommand {
     SendUart(Vec<u8>),
     /// Configures the virtual UART bit period in simulated clock cycles (minimum 1).
     SetUartCyclesPerBit(u32),
-    /// Records a VCD trace of top-level signals for `cycles` clock cycles from the current state.
+    /// Starts live VCD waveform capture of top-level signals until `limit` is reached or `StopCapture` is sent.
     CaptureWaveform {
-        cycles: u64,
+        limit: CaptureLimit,
         output_path: PathBuf,
     },
+    /// Finalizes an in-progress waveform capture early and writes the captured VCD.
+    StopCapture,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IoSnapshot {
     pub leds: [[f32; 8]; 3],
     pub segments: [[f32; 8]; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureProgress {
+    pub id: u64,
+    pub captured_cycles: u64,
+    pub elapsed: Duration,
+    pub target_duration: Option<Duration>,
+    pub target_cycles: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -617,6 +636,8 @@ pub struct BoardSnapshot {
     pub io: Option<IoSnapshot>,
     /// Bytes decoded from the FPGA's `usb_tx` output pin (received by the host console).
     pub uart_rx_bytes: Vec<u8>,
+    /// Live progress of an in-progress waveform capture, if any.
+    pub active_capture: Option<CaptureProgress>,
     /// Most recently completed waveform capture request, if any.
     pub last_capture: Option<WaveformCapture>,
     pub crashed: Option<String>,
@@ -650,6 +671,7 @@ impl InteractiveSim {
             leds: [0.0; 8],
             io: binding.io.as_ref().map(|_| IoSnapshot::default()),
             uart_rx_bytes: Vec::new(),
+            active_capture: None,
             last_capture: None,
             crashed: None,
         };
@@ -899,17 +921,21 @@ fn read_snapshot_and_uart<H: HarnessChannel>(
     }
 }
 
-fn read_capture_ack_and_uart<H: HarnessChannel>(
+fn read_ack_and_uart<H: HarnessChannel>(
     harness: &mut H,
+    ok_token: &str,
+    err_token: Option<&str>,
     uart_out: &mut Vec<u8>,
 ) -> Result<bool, String> {
     loop {
         let line = harness.read_stdout_line()?;
         let trimmed = line.trim();
-        if trimmed == "W OK" {
+        if trimmed == ok_token {
             return Ok(true);
         }
-        if trimmed == "W ERR" {
+        if let Some(err_tok) = err_token
+            && trimmed == err_tok
+        {
             return Ok(false);
         }
         if let Some(byte) = parse_uart_line(trimmed) {
@@ -946,6 +972,76 @@ fn move_captured_vcd(src: &Path, dst: &Path) -> Result<(), String> {
                 .map_err(|error| format!("failed copying captured waveform: {error}"))?;
             let _ = fs::remove_file(src);
             Ok(())
+        }
+    }
+}
+
+struct ActiveCapture {
+    id: u64,
+    limit: CaptureLimit,
+    output_path: PathBuf,
+    temp_path: PathBuf,
+    captured_cycles: u64,
+    elapsed_running: Duration,
+    run_segment_start: Option<Instant>,
+}
+
+impl ActiveCapture {
+    fn elapsed(&self, now: Instant) -> Duration {
+        match self.run_segment_start {
+            Some(start) => self.elapsed_running + now.saturating_duration_since(start),
+            None => self.elapsed_running,
+        }
+    }
+
+    fn pause_timer(&mut self, now: Instant) {
+        if let Some(start) = self.run_segment_start.take() {
+            self.elapsed_running += now.saturating_duration_since(start);
+        }
+    }
+
+    fn resume_timer(&mut self, now: Instant) {
+        if self.run_segment_start.is_none() {
+            self.run_segment_start = Some(now);
+        }
+    }
+
+    fn remaining_duration(&self, now: Instant) -> Option<Duration> {
+        match self.limit {
+            CaptureLimit::Duration(target) => Some(target.saturating_sub(self.elapsed(now))),
+            CaptureLimit::Cycles(_) => None,
+        }
+    }
+
+    fn remaining_cycles(&self) -> Option<u64> {
+        match self.limit {
+            CaptureLimit::Cycles(target) => {
+                Some(target.max(1).saturating_sub(self.captured_cycles))
+            }
+            CaptureLimit::Duration(_) => None,
+        }
+    }
+
+    fn is_complete(&self, now: Instant) -> bool {
+        match self.limit {
+            CaptureLimit::Duration(target) => {
+                self.captured_cycles > 0 && self.elapsed(now) >= target
+            }
+            CaptureLimit::Cycles(target) => self.captured_cycles >= target.max(1),
+        }
+    }
+
+    fn progress(&self, now: Instant) -> CaptureProgress {
+        let (target_duration, target_cycles) = match self.limit {
+            CaptureLimit::Duration(d) => (Some(d), None),
+            CaptureLimit::Cycles(c) => (None, Some(c.max(1))),
+        };
+        CaptureProgress {
+            id: self.id,
+            captured_cycles: self.captured_cycles,
+            elapsed: self.elapsed(now),
+            target_duration,
+            target_cycles,
         }
     }
 }
@@ -1028,6 +1124,7 @@ fn worker_loop_with_spawner<H, F>(
     let mut rate_window_cycles = 0u64;
     let mut smoothed_rate_hz = 0.0f64;
     let mut capture_seq = 0u64;
+    let mut active_capture: Option<ActiveCapture> = None;
 
     loop {
         // Drain all queued commands without blocking when running, or block briefly when paused/crashed.
@@ -1055,67 +1152,80 @@ fn worker_loop_with_spawner<H, F>(
                 }
                 WorkerMsg::Command(command) => match command {
                     SimCommand::Pause => {
+                        let now = Instant::now();
                         running = false;
-                        rate_window_start = Instant::now();
+                        rate_window_start = now;
                         rate_window_cycles = 0;
                         smoothed_rate_hz = 0.0;
+                        if let Some(active) = active_capture.as_mut() {
+                            active.pause_timer(now);
+                        }
                         if let Ok(mut guard) = snapshot.lock() {
                             guard.running = false;
                             guard.rate_hz = 0.0;
+                            guard.active_capture = active_capture.as_ref().map(|a| a.progress(now));
                         }
                     }
                     SimCommand::Resume => {
                         if live.is_some() {
+                            let now = Instant::now();
                             running = true;
-                            rate_window_start = Instant::now();
+                            rate_window_start = now;
                             rate_window_cycles = 0;
+                            if let Some(active) = active_capture.as_mut() {
+                                active.resume_timer(now);
+                            }
                             if let Ok(mut guard) = snapshot.lock() {
                                 guard.running = true;
+                                guard.active_capture =
+                                    active_capture.as_ref().map(|a| a.progress(now));
                             }
                         }
                     }
                     SimCommand::Step(cycles) => {
+                        let now = Instant::now();
                         running = false;
-                        rate_window_start = Instant::now();
+                        rate_window_start = now;
                         rate_window_cycles = 0;
                         smoothed_rate_hz = 0.0;
+                        if let Some(active) = active_capture.as_mut() {
+                            active.pause_timer(now);
+                        }
                         if cycles == 0 {
                             if let Ok(mut guard) = snapshot.lock() {
                                 guard.running = false;
                                 guard.rate_hz = 0.0;
+                                guard.active_capture =
+                                    active_capture.as_ref().map(|a| a.progress(now));
                             }
                             continue;
                         }
-                        if let Some(h) = live.as_mut() {
-                            let step_cmd = format!("R {cycles}\nS\n");
-                            let mut uart_bytes = Vec::new();
-                            let result = h
-                                .write_cmd(&step_cmd)
-                                .and_then(|()| read_snapshot_and_uart(h, &mut uart_bytes));
-                            match result {
-                                Ok(reply) => {
-                                    if let Some(parsed) = parse_snapshot_line(&reply, built.has_io)
-                                        && let Ok(mut guard) = snapshot.lock()
-                                    {
-                                        guard.running = false;
-                                        guard.total_cycles = parsed.total_cycles;
-                                        guard.rate_hz = 0.0;
-                                        guard.leds = parsed.leds;
-                                        guard.io = parsed.io;
-                                        append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
-                                        guard.crashed = None;
-                                    }
-                                }
-                                Err(error) => {
-                                    handle_crash(
-                                        &mut live,
-                                        &mut running,
-                                        &snapshot,
-                                        &pid_slot,
-                                        error,
-                                    );
-                                }
-                            }
+                        let (first_step, remainder_step) = match active_capture
+                            .as_ref()
+                            .and_then(ActiveCapture::remaining_cycles)
+                        {
+                            Some(rem) if rem > 0 && cycles > rem => (rem, cycles - rem),
+                            _ => (cycles, 0),
+                        };
+                        if execute_step_batch(
+                            &mut live,
+                            &mut running,
+                            &mut active_capture,
+                            &snapshot,
+                            &pid_slot,
+                            built.has_io,
+                            first_step,
+                        ) && remainder_step > 0
+                        {
+                            execute_step_batch(
+                                &mut live,
+                                &mut running,
+                                &mut active_capture,
+                                &snapshot,
+                                &pid_slot,
+                                built.has_io,
+                                remainder_step,
+                            );
                         }
                     }
                     SimCommand::SetRate(hz) => {
@@ -1126,6 +1236,9 @@ fn worker_loop_with_spawner<H, F>(
                     SimCommand::Restart => {
                         if let Some(old) = live.take() {
                             old.shutdown(&pid_slot);
+                        }
+                        if let Some(old_cap) = active_capture.take() {
+                            let _ = fs::remove_file(&old_cap.temp_path);
                         }
                         match spawn_harness(&built, &pid_slot) {
                             Ok(mut restarted) => {
@@ -1144,6 +1257,7 @@ fn worker_loop_with_spawner<H, F>(
                                         *io = IoSnapshot::default();
                                     }
                                     guard.uart_rx_bytes.clear();
+                                    guard.active_capture = None;
                                     guard.last_capture = None;
                                     guard.crashed = None;
                                 }
@@ -1153,6 +1267,7 @@ fn worker_loop_with_spawner<H, F>(
                                 if let Ok(mut guard) = snapshot.lock() {
                                     guard.running = false;
                                     guard.rate_hz = 0.0;
+                                    guard.active_capture = None;
                                     guard.crashed = Some(error);
                                 }
                             }
@@ -1163,7 +1278,14 @@ fn worker_loop_with_spawner<H, F>(
                         if let Some(h) = live.as_mut()
                             && let Err(error) = send_reset(h, &built, &binding, pressed)
                         {
-                            handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                            handle_crash(
+                                &mut live,
+                                &mut running,
+                                &mut active_capture,
+                                &snapshot,
+                                &pid_slot,
+                                error,
+                            );
                         }
                     }
                     SimCommand::Button(index, pressed) => {
@@ -1174,7 +1296,14 @@ fn worker_loop_with_spawner<H, F>(
                                 && let Some(bit_ref) = &io.buttons[index]
                                 && let Err(error) = send_bit(h, &built, bit_ref, pressed)
                             {
-                                handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                                handle_crash(
+                                    &mut live,
+                                    &mut running,
+                                    &mut active_capture,
+                                    &snapshot,
+                                    &pid_slot,
+                                    error,
+                                );
                             }
                         }
                     }
@@ -1186,7 +1315,14 @@ fn worker_loop_with_spawner<H, F>(
                                 && let Some(bit_ref) = &io.dips[bank][bit]
                                 && let Err(error) = send_bit(h, &built, bit_ref, on)
                             {
-                                handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                                handle_crash(
+                                    &mut live,
+                                    &mut running,
+                                    &mut active_capture,
+                                    &snapshot,
+                                    &pid_slot,
+                                    error,
+                                );
                             }
                         }
                     }
@@ -1202,7 +1338,14 @@ fn worker_loop_with_spawner<H, F>(
                             if !payload.is_empty()
                                 && let Err(error) = h.write_cmd(&payload)
                             {
-                                handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                                handle_crash(
+                                    &mut live,
+                                    &mut running,
+                                    &mut active_capture,
+                                    &snapshot,
+                                    &pid_slot,
+                                    error,
+                                );
                             }
                         }
                     }
@@ -1213,20 +1356,26 @@ fn worker_loop_with_spawner<H, F>(
                             && let Some(h) = live.as_mut()
                             && let Err(error) = h.write_cmd(&format!("U {cpb}\n"))
                         {
-                            handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                            handle_crash(
+                                &mut live,
+                                &mut running,
+                                &mut active_capture,
+                                &snapshot,
+                                &pid_slot,
+                                error,
+                            );
                         }
                     }
-                    SimCommand::CaptureWaveform {
-                        cycles,
-                        output_path,
-                    } => {
+                    SimCommand::CaptureWaveform { limit, output_path } => {
+                        if active_capture.is_some() {
+                            continue;
+                        }
                         capture_seq += 1;
-                        let cycles = cycles.max(1);
                         let Some(h) = live.as_mut() else {
                             if let Ok(mut guard) = snapshot.lock() {
                                 guard.last_capture = Some(WaveformCapture {
                                     id: capture_seq,
-                                    cycles,
+                                    cycles: 0,
                                     output_path,
                                     error: Some("simulation harness is not running".to_owned()),
                                 });
@@ -1237,45 +1386,26 @@ fn worker_loop_with_spawner<H, F>(
                             format!("capture_{}_{}.vcd", std::process::id(), capture_seq);
                         let temp_path = h.work_dir().join(&temp_name);
                         let mut uart_bytes = Vec::new();
-                        let capture_res = h
-                            .write_cmd(&format!("W {cycles} {temp_name}\n"))
-                            .and_then(|()| read_capture_ack_and_uart(h, &mut uart_bytes));
-                        match capture_res {
+                        let start_res = h.write_cmd(&format!("W {temp_name}\n")).and_then(|()| {
+                            read_ack_and_uart(h, "W OK", Some("W ERR"), &mut uart_bytes)
+                        });
+                        match start_res {
                             Ok(true) => {
-                                let move_err = move_captured_vcd(&temp_path, &output_path).err();
-                                let snap_res = h
-                                    .write_cmd("S\n")
-                                    .and_then(|()| read_snapshot_and_uart(h, &mut uart_bytes));
-                                match snap_res {
-                                    Ok(reply) => {
-                                        let parsed = parse_snapshot_line(&reply, built.has_io);
-                                        if let Ok(mut guard) = snapshot.lock() {
-                                            if let Some(parsed) = parsed {
-                                                guard.total_cycles = parsed.total_cycles;
-                                                guard.leds = parsed.leds;
-                                                guard.io = parsed.io;
-                                            }
-                                            append_uart_bytes(
-                                                &mut guard.uart_rx_bytes,
-                                                &uart_bytes,
-                                            );
-                                            guard.last_capture = Some(WaveformCapture {
-                                                id: capture_seq,
-                                                cycles,
-                                                output_path,
-                                                error: move_err,
-                                            });
-                                        }
-                                    }
-                                    Err(error) => {
-                                        handle_crash(
-                                            &mut live,
-                                            &mut running,
-                                            &snapshot,
-                                            &pid_slot,
-                                            error,
-                                        );
-                                    }
+                                let now = Instant::now();
+                                let active = ActiveCapture {
+                                    id: capture_seq,
+                                    limit,
+                                    output_path,
+                                    temp_path,
+                                    captured_cycles: 0,
+                                    elapsed_running: Duration::ZERO,
+                                    run_segment_start: running.then_some(now),
+                                };
+                                let progress = active.progress(now);
+                                active_capture = Some(active);
+                                if let Ok(mut guard) = snapshot.lock() {
+                                    append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
+                                    guard.active_capture = Some(progress);
                                 }
                             }
                             Ok(false) => {
@@ -1283,7 +1413,7 @@ fn worker_loop_with_spawner<H, F>(
                                     append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
                                     guard.last_capture = Some(WaveformCapture {
                                         id: capture_seq,
-                                        cycles,
+                                        cycles: 0,
                                         output_path,
                                         error: Some(
                                             "harness failed to open VCD output file".to_owned(),
@@ -1292,8 +1422,26 @@ fn worker_loop_with_spawner<H, F>(
                                 }
                             }
                             Err(error) => {
-                                handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                                handle_crash(
+                                    &mut live,
+                                    &mut running,
+                                    &mut active_capture,
+                                    &snapshot,
+                                    &pid_slot,
+                                    error,
+                                );
                             }
+                        }
+                    }
+                    SimCommand::StopCapture => {
+                        if let Some(active) = active_capture.take() {
+                            finalize_active_capture(
+                                active,
+                                &mut live,
+                                &mut running,
+                                &snapshot,
+                                &pid_slot,
+                            );
                         }
                     }
                 },
@@ -1304,12 +1452,24 @@ fn worker_loop_with_spawner<H, F>(
             if let Some(h) = live.take() {
                 h.shutdown(&pid_slot);
             }
+            if let Some(old_cap) = active_capture.take() {
+                let _ = fs::remove_file(&old_cap.temp_path);
+            }
             return;
         }
 
         if !running {
             continue;
         }
+
+        if active_capture
+            .as_ref()
+            .is_some_and(|active| active.is_complete(Instant::now()))
+            && let Some(active) = active_capture.take()
+        {
+            finalize_active_capture(active, &mut live, &mut running, &snapshot, &pid_slot);
+        }
+
         let Some(h) = live.as_mut() else {
             continue;
         };
@@ -1317,34 +1477,76 @@ fn worker_loop_with_spawner<H, F>(
         let cycles = ((target_rate_hz as f64) * frame_period.as_secs_f64())
             .round()
             .max(1.0) as u64;
-        // Cap per-batch cycles so pause/input commands remain responsive even at high target rates.
-        let batch_cycles = cycles.clamp(1, 200_000);
+        // Cap per-batch cycles so pause/input/stop-capture commands remain responsive even at high target rates.
+        let max_batch = if active_capture.is_some() {
+            20_000
+        } else {
+            200_000
+        };
+        let mut batch_cycles = cycles.clamp(1, max_batch);
+        if let Some(active) = active_capture.as_ref() {
+            match active.limit {
+                CaptureLimit::Cycles(_) => {
+                    if let Some(rem) = active.remaining_cycles() {
+                        batch_cycles = batch_cycles.min(rem.max(1));
+                    }
+                }
+                CaptureLimit::Duration(_) => {
+                    if let Some(rem) = active.remaining_duration(Instant::now()) {
+                        let rem_cycles = ((target_rate_hz as f64) * rem.as_secs_f64())
+                            .round()
+                            .max(1.0) as u64;
+                        batch_cycles = batch_cycles.min(rem_cycles);
+                    }
+                }
+            }
+        }
+
         let batch_start = Instant::now();
         let batch_cmd = format!("R {batch_cycles}\nS\n");
         if let Err(error) = h.write_cmd(&batch_cmd) {
-            handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+            handle_crash(
+                &mut live,
+                &mut running,
+                &mut active_capture,
+                &snapshot,
+                &pid_slot,
+                error,
+            );
             continue;
         }
         let mut uart_bytes = Vec::new();
         let reply = match read_snapshot_and_uart(h, &mut uart_bytes) {
             Ok(line) => line,
             Err(error) => {
-                handle_crash(&mut live, &mut running, &snapshot, &pid_slot, error);
+                handle_crash(
+                    &mut live,
+                    &mut running,
+                    &mut active_capture,
+                    &snapshot,
+                    &pid_slot,
+                    error,
+                );
                 continue;
             }
         };
 
         if let Some(parsed) = parse_snapshot_line(&reply, built.has_io) {
+            let now = Instant::now();
             rate_window_cycles += parsed.batch_cycles;
             let window_secs = rate_window_start.elapsed().as_secs_f64();
             if window_secs >= 0.5 {
                 smoothed_rate_hz = rate_window_cycles as f64 / window_secs;
-                rate_window_start = Instant::now();
+                rate_window_start = now;
                 rate_window_cycles = 0;
             } else if smoothed_rate_hz == 0.0 && window_secs > 1e-4 {
                 smoothed_rate_hz =
                     (rate_window_cycles as f64 / window_secs).min(target_rate_hz as f64);
             }
+            if let Some(active) = active_capture.as_mut() {
+                active.captured_cycles = active.captured_cycles.saturating_add(parsed.batch_cycles);
+            }
+            let progress = active_capture.as_ref().map(|a| a.progress(now));
             if let Ok(mut guard) = snapshot.lock() {
                 guard.running = true;
                 guard.total_cycles = parsed.total_cycles;
@@ -1352,13 +1554,34 @@ fn worker_loop_with_spawner<H, F>(
                 guard.leds = parsed.leds;
                 guard.io = parsed.io;
                 append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
+                guard.active_capture = progress;
                 guard.crashed = None;
+            }
+        }
+
+        if active_capture
+            .as_ref()
+            .is_some_and(|active| active.is_complete(Instant::now()))
+            && let Some(active) = active_capture.take()
+        {
+            finalize_active_capture(active, &mut live, &mut running, &snapshot, &pid_slot);
+            if live.is_none() {
+                continue;
             }
         }
 
         // Pace low and high target rates accurately while waking immediately on commands.
         let desired = Duration::from_secs_f64(batch_cycles as f64 / target_rate_hz as f64);
-        let deadline = batch_start + desired;
+        let mut deadline = batch_start + desired;
+        if let Some(active) = active_capture.as_ref() {
+            let now = Instant::now();
+            if let Some(rem) = active.remaining_duration(now) {
+                let capture_deadline = now + rem;
+                if capture_deadline < deadline {
+                    deadline = capture_deadline;
+                }
+            }
+        }
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -1377,12 +1600,119 @@ fn worker_loop_with_spawner<H, F>(
                 }
             }
         }
+
+        if active_capture
+            .as_ref()
+            .is_some_and(|active| active.is_complete(Instant::now()))
+            && let Some(active) = active_capture.take()
+        {
+            finalize_active_capture(active, &mut live, &mut running, &snapshot, &pid_slot);
+        }
+    }
+}
+
+fn execute_step_batch<H: HarnessChannel>(
+    live: &mut Option<H>,
+    running: &mut bool,
+    active_capture: &mut Option<ActiveCapture>,
+    snapshot: &Arc<Mutex<BoardSnapshot>>,
+    pid_slot: &AtomicU32,
+    has_io: bool,
+    cycles: u64,
+) -> bool {
+    let Some(h) = live.as_mut() else {
+        return false;
+    };
+    let step_cmd = format!("R {cycles}\nS\n");
+    let mut uart_bytes = Vec::new();
+    let result = h
+        .write_cmd(&step_cmd)
+        .and_then(|()| read_snapshot_and_uart(h, &mut uart_bytes));
+    match result {
+        Ok(reply) => {
+            if let Some(parsed) = parse_snapshot_line(&reply, has_io) {
+                let now = Instant::now();
+                if let Some(active) = active_capture.as_mut() {
+                    active.captured_cycles =
+                        active.captured_cycles.saturating_add(parsed.batch_cycles);
+                }
+                let progress = active_capture.as_ref().map(|a| a.progress(now));
+                if let Ok(mut guard) = snapshot.lock() {
+                    guard.running = false;
+                    guard.total_cycles = parsed.total_cycles;
+                    guard.rate_hz = 0.0;
+                    guard.leds = parsed.leds;
+                    guard.io = parsed.io;
+                    append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
+                    guard.active_capture = progress;
+                    guard.crashed = None;
+                }
+            }
+            if active_capture
+                .as_ref()
+                .is_some_and(|active| active.is_complete(Instant::now()))
+                && let Some(active) = active_capture.take()
+            {
+                finalize_active_capture(active, live, running, snapshot, pid_slot);
+            }
+            live.is_some()
+        }
+        Err(error) => {
+            handle_crash(live, running, active_capture, snapshot, pid_slot, error);
+            false
+        }
+    }
+}
+
+fn finalize_active_capture<H: HarnessChannel>(
+    active: ActiveCapture,
+    live: &mut Option<H>,
+    running: &mut bool,
+    snapshot: &Arc<Mutex<BoardSnapshot>>,
+    pid_slot: &AtomicU32,
+) {
+    let Some(h) = live.as_mut() else {
+        let _ = fs::remove_file(&active.temp_path);
+        if let Ok(mut guard) = snapshot.lock() {
+            guard.active_capture = None;
+        }
+        return;
+    };
+    let mut uart_bytes = Vec::new();
+    let end_res = h
+        .write_cmd("E\n")
+        .and_then(|()| read_ack_and_uart(h, "E OK", None, &mut uart_bytes));
+    match end_res {
+        Ok(_) => {
+            let error = if active.captured_cycles == 0 {
+                let _ = fs::remove_file(&active.temp_path);
+                Some("capture stopped before any clock cycles ran".to_owned())
+            } else {
+                move_captured_vcd(&active.temp_path, &active.output_path).err()
+            };
+            if let Ok(mut guard) = snapshot.lock() {
+                append_uart_bytes(&mut guard.uart_rx_bytes, &uart_bytes);
+                guard.active_capture = None;
+                guard.last_capture = Some(WaveformCapture {
+                    id: active.id,
+                    cycles: active.captured_cycles,
+                    output_path: active.output_path,
+                    error,
+                });
+            }
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&active.temp_path);
+            let mut empty_cap = None;
+            handle_crash(live, running, &mut empty_cap, snapshot, pid_slot, error);
+        }
     }
 }
 
 fn handle_crash<H: HarnessChannel>(
     live: &mut Option<H>,
     running: &mut bool,
+    active_capture: &mut Option<ActiveCapture>,
     snapshot: &Arc<Mutex<BoardSnapshot>>,
     pid_slot: &AtomicU32,
     error: String,
@@ -1392,10 +1722,14 @@ fn handle_crash<H: HarnessChannel>(
     } else {
         pid_slot.store(0, Ordering::Relaxed);
     }
+    if let Some(old_cap) = active_capture.take() {
+        let _ = fs::remove_file(&old_cap.temp_path);
+    }
     *running = false;
     if let Ok(mut guard) = snapshot.lock() {
         guard.running = false;
         guard.rate_hz = 0.0;
+        guard.active_capture = None;
         guard.crashed = Some(error);
     }
 }
@@ -2112,15 +2446,11 @@ mod tests {
             enc: UartRxEncoder,
             dec: UartTxDecoder,
             out_lines: VecDeque<String>,
+            vcd_recording: Option<(PathBuf, String, u64)>,
         }
 
         impl FakeHarness {
-            fn advance(&mut self, cycles: u64, mut vcd: Option<&mut String>) {
-                let mut vcd_t = 0u64;
-                if let Some(buf) = vcd.as_deref_mut() {
-                    buf.push_str(&crate::harness::format_vcd_header(&self.binding));
-                    buf.push_str("#0\n0a\nb00000000 b\n1c\n1d\n");
-                }
+            fn advance(&mut self, cycles: u64) {
                 for _ in 0..cycles {
                     let line = self.enc.tick();
                     if let Some(byte) = self.dec.sample(line) {
@@ -2131,14 +2461,14 @@ mod tests {
                     if self.total_cycles % 2 == 1 {
                         self.led0_on += 1;
                     }
-                    if let Some(buf) = vcd.as_deref_mut() {
-                        vcd_t += 5;
+                    if let Some((_, buf, vcd_t)) = self.vcd_recording.as_mut() {
+                        *vcd_t += 5;
                         let led_bit = (self.total_cycles & 1) as u8;
                         let line_bit = u8::from(line);
                         buf.push_str(&format!(
                             "#{vcd_t}\n1a\nb0000000{led_bit} b\n{line_bit}c\n{line_bit}d\n"
                         ));
-                        vcd_t += 5;
+                        *vcd_t += 5;
                         buf.push_str(&format!("#{vcd_t}\n0a\n"));
                     }
                 }
@@ -2151,7 +2481,7 @@ mod tests {
                     let line = raw.trim();
                     if let Some(rest) = line.strip_prefix("R ") {
                         let n: u64 = rest.parse().unwrap();
-                        self.advance(n, None);
+                        self.advance(n);
                     } else if let Some(rest) = line.strip_prefix("U ") {
                         let cpb: u32 = rest.parse().unwrap();
                         self.enc.set_cycles_per_bit(cpb);
@@ -2160,13 +2490,16 @@ mod tests {
                         let byte = u8::from_str_radix(rest.trim(), 16).unwrap();
                         self.enc.enqueue(&[byte]);
                     } else if let Some(rest) = line.strip_prefix("W ") {
-                        let mut parts = rest.split_whitespace();
-                        let n: u64 = parts.next().unwrap().parse().unwrap();
-                        let filename = parts.next().unwrap();
-                        let mut vcd = String::new();
-                        self.advance(n, Some(&mut vcd));
-                        fs::write(self.work_dir.join(filename), vcd).unwrap();
+                        let filename = rest.trim();
+                        let mut vcd = crate::harness::format_vcd_header(&self.binding);
+                        vcd.push_str("#0\n0a\nb00000000 b\n1c\n1d\n");
+                        self.vcd_recording = Some((self.work_dir.join(filename), vcd, 0));
                         self.out_lines.push_back("W OK\n".to_owned());
+                    } else if line == "E" {
+                        if let Some((path, vcd, _)) = self.vcd_recording.take() {
+                            fs::write(path, vcd).unwrap();
+                        }
+                        self.out_lines.push_back("E OK\n".to_owned());
                     } else if line == "S" {
                         self.out_lines.push_back(format!(
                             "S {} {} {:x} 0 0 0 0 0 0 0 0\n",
@@ -2293,6 +2626,7 @@ mod tests {
                         enc: UartRxEncoder::new(DEFAULT_UART_CYCLES_PER_BIT),
                         dec: UartTxDecoder::new(DEFAULT_UART_CYCLES_PER_BIT),
                         out_lines: VecDeque::new(),
+                        vcd_recording: None,
                     })
                 },
             );
@@ -2336,20 +2670,32 @@ mod tests {
         let after_uart = wait_until(&|s| s.uart_rx_bytes == b"Hi!");
         assert_eq!(after_uart.total_cycles, 261);
 
-        // 3. Waveform capture writes valid VCD and moves it to requested output_path.
+        // 3. Cycle-limited streaming capture while paused records stepped cycles and completes at exact limit.
         let vcd_out = work_dir.join("out").join("captured.vcd");
         tx.send(WorkerMsg::Command(SimCommand::CaptureWaveform {
-            cycles: 20,
+            limit: CaptureLimit::Cycles(20),
             output_path: vcd_out.clone(),
         }))
         .unwrap();
+        let capturing_paused = wait_until(&|s| s.active_capture.is_some());
+        assert_eq!(
+            capturing_paused
+                .active_capture
+                .as_ref()
+                .unwrap()
+                .target_cycles,
+            Some(20)
+        );
+        assert!(capturing_paused.last_capture.is_none());
 
-        let after_capture = wait_until(&|s| s.last_capture.is_some());
+        tx.send(WorkerMsg::Command(SimCommand::Step(25))).unwrap();
+        let after_capture = wait_until(&|s| s.last_capture.as_ref().is_some_and(|c| c.id == 1));
         let cap = after_capture.last_capture.expect("capture metadata");
+        assert!(after_capture.active_capture.is_none());
         assert_eq!(cap.cycles, 20);
         assert_eq!(cap.output_path, vcd_out);
         assert_eq!(cap.error, None);
-        assert_eq!(after_capture.total_cycles, 281);
+        assert_eq!(after_capture.total_cycles, 286);
         assert!(vcd_out.is_file(), "captured VCD must exist at destination");
 
         let loaded = crate::load_waveform(
@@ -2364,6 +2710,85 @@ mod tests {
         )
         .expect("captured VCD should parse cleanly");
         assert_eq!(loaded.duration_ps, 200_000);
+
+        // 4. Live duration capture runs paced in real time (not an instant burst) and stays interactive.
+        let timed_vcd = work_dir.join("out").join("timed_capture.vcd");
+        let timed_start = Instant::now();
+        tx.send(WorkerMsg::Command(SimCommand::CaptureWaveform {
+            limit: CaptureLimit::Duration(Duration::from_millis(160)),
+            output_path: timed_vcd.clone(),
+        }))
+        .unwrap();
+        tx.send(WorkerMsg::Command(SimCommand::Resume)).unwrap();
+
+        let in_progress = wait_until(&|s| {
+            s.active_capture
+                .as_ref()
+                .is_some_and(|p| p.id == 2 && p.captured_cycles > 0)
+        });
+        assert!(
+            in_progress.last_capture.as_ref().is_none_or(|c| c.id < 2),
+            "timed capture must not complete instantaneously"
+        );
+        // Send a UART byte mid-capture to prove interactive commands work while recording.
+        tx.send(WorkerMsg::Command(SimCommand::SendUart(b"Z".to_vec())))
+            .unwrap();
+
+        let after_timed = wait_until(&|s| s.last_capture.as_ref().is_some_and(|c| c.id == 2));
+        let elapsed_wall = timed_start.elapsed();
+        assert!(
+            elapsed_wall >= Duration::from_millis(120),
+            "expected 160ms live capture to pace in real time, finished in {elapsed_wall:?}"
+        );
+        let timed_cap = after_timed.last_capture.expect("timed capture metadata");
+        assert!(after_timed.active_capture.is_none());
+        assert_eq!(timed_cap.error, None);
+        assert!(timed_cap.cycles > 0);
+        assert!(
+            after_timed.uart_rx_bytes.ends_with(b"Z"),
+            "UART interaction during live capture should be processed, got {:?}",
+            after_timed.uart_rx_bytes
+        );
+        let loaded_timed = crate::load_waveform(
+            &timed_vcd,
+            &crate::WaveformLoadOptions {
+                style: crate::ScopeStyle::Dut,
+                target_module: Some("top"),
+                ports: &[],
+                name_map: None,
+                sim_time_ps_hint: timed_cap.cycles.saturating_mul(10_000),
+            },
+        )
+        .expect("timed captured VCD should parse cleanly");
+        assert_eq!(
+            loaded_timed.duration_ps,
+            timed_cap.cycles.saturating_mul(10_000)
+        );
+
+        // 5. Early StopCapture terminates a long (10 s) capture promptly and writes captured cycles.
+        let stopped_vcd = work_dir.join("out").join("stopped_capture.vcd");
+        let stop_start = Instant::now();
+        tx.send(WorkerMsg::Command(SimCommand::CaptureWaveform {
+            limit: CaptureLimit::Duration(Duration::from_secs(10)),
+            output_path: stopped_vcd.clone(),
+        }))
+        .unwrap();
+        let _ = wait_until(&|s| {
+            s.active_capture
+                .as_ref()
+                .is_some_and(|p| p.id == 3 && p.captured_cycles > 0)
+        });
+        tx.send(WorkerMsg::Command(SimCommand::StopCapture))
+            .unwrap();
+        let after_stop = wait_until(&|s| s.last_capture.as_ref().is_some_and(|c| c.id == 3));
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(2),
+            "StopCapture must finish promptly instead of waiting 10 s"
+        );
+        let stop_cap = after_stop.last_capture.expect("stopped capture metadata");
+        assert_eq!(stop_cap.error, None);
+        assert!(stop_cap.cycles > 0);
+        assert!(stopped_vcd.is_file());
 
         tx.send(WorkerMsg::Stop).unwrap();
         handle.join().unwrap();

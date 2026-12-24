@@ -17,8 +17,9 @@ use std::{
 use alchitry_boards::{Board, ConverterVersion};
 use alchitry_library::ComponentLibrary;
 use alchitry_sim::{
-    BoardBinding, BoardSnapshot, DEFAULT_UART_CYCLES_PER_BIT, InteractiveSim, MAX_UART_LOG_BYTES,
-    SimCommand, Simulator, TestKind, TestReport, TestStatus, stage,
+    BoardBinding, BoardSnapshot, CaptureLimit, CaptureProgress, DEFAULT_UART_CYCLES_PER_BIT,
+    InteractiveSim, MAX_UART_LOG_BYTES, SimCommand, Simulator, TestKind, TestReport, TestStatus,
+    stage,
 };
 use alchitry_toolchain::Toolchain;
 use gpui_kit::{
@@ -56,8 +57,16 @@ use geometry::BoardVisualSpec;
 
 const DEFAULT_TARGET_RATE_HZ: u64 = 10_000;
 const DEFAULT_CAPTURE_SECONDS: f64 = 1.0;
+const MAX_CAPTURE_SECONDS: f64 = 3_600.0;
 const CAPTURE_SECOND_PRESETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureStatusTone {
+    InProgress,
+    Success,
+    Error,
+}
 
 actions!(alchitry_board_simulation, [ClearBoardSimUart]);
 
@@ -122,7 +131,7 @@ pub(crate) struct BoardSimulationPanel {
     capture_counter: u64,
     capturing_wave: bool,
     last_handled_capture_id: u64,
-    capture_status: Option<(String, bool)>,
+    capture_status: Option<(String, CaptureStatusTone)>,
     keyboard_buttons_held: [bool; 5],
     keyboard_reset_held: bool,
     _blur_subscription: Subscription,
@@ -864,25 +873,25 @@ impl BoardSimulationPanel {
         cx.notify();
     }
 
-    fn capture_cycles(&self) -> Option<u64> {
+    fn capture_duration(&self) -> Option<Duration> {
         if !self.capture_seconds_valid || !self.rate_valid {
             return None;
         }
-        capture_seconds_to_cycles(self.capture_seconds, self.target_rate_hz)
+        capture_seconds_to_duration(self.capture_seconds)
     }
 
     fn trigger_capture_waveform(&mut self, cx: &mut Context<Self>) {
-        let (is_live, can_capture) = match &self.phase {
-            BoardSimPhase::Running { sim, snapshot, .. } => (
-                sim.is_some(),
+        let (can_capture, was_paused) = match &self.phase {
+            BoardSimPhase::Running { snapshot, .. } => (
                 snapshot.crashed.is_none() && !self.capturing_wave,
+                !snapshot.running,
             ),
             _ => (false, false),
         };
         if !can_capture {
             return;
         }
-        let Some(cycles) = self.capture_cycles() else {
+        let Some(duration) = self.capture_duration() else {
             return;
         };
         self.capture_counter = self.capture_counter.wrapping_add(1);
@@ -905,17 +914,35 @@ impl BoardSimulationPanel {
                     self.capture_counter
                 ))
         };
-        if is_live {
-            self.capturing_wave = true;
-            self.capture_status = Some((
-                format!("Capturing {seconds_label} s ({cycles} cycles)…"),
-                false,
-            ));
-        }
+        self.capturing_wave = true;
+        self.capture_status = Some((
+            format!("Capturing 0.0 / {seconds_label} s…"),
+            CaptureStatusTone::InProgress,
+        ));
         self.send_sim_command(SimCommand::CaptureWaveform {
-            cycles,
+            limit: CaptureLimit::Duration(duration),
             output_path,
         });
+        if was_paused {
+            self.send_sim_command(SimCommand::Resume);
+            self.notify_tab_group(cx);
+        }
+        cx.notify();
+    }
+
+    fn stop_capture_waveform(&mut self, cx: &mut Context<Self>) {
+        let can_stop = matches!(
+            &self.phase,
+            BoardSimPhase::Running { snapshot, .. } if snapshot.crashed.is_none()
+        ) && self.capturing_wave;
+        if !can_stop {
+            return;
+        }
+        self.capture_status = Some((
+            "Finalizing waveform capture…".to_owned(),
+            CaptureStatusTone::InProgress,
+        ));
+        self.send_sim_command(SimCommand::StopCapture);
         cx.notify();
     }
 
@@ -925,7 +952,15 @@ impl BoardSimulationPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (changed, status_changed, completed_capture, uart_update) = match &mut self.phase {
+        let (
+            changed,
+            status_changed,
+            completed_capture,
+            active_capture,
+            is_running,
+            is_crashed,
+            uart_update,
+        ) = match &mut self.phase {
             BoardSimPhase::Running {
                 binding, snapshot, ..
             } => {
@@ -939,13 +974,24 @@ impl BoardSimulationPanel {
                     .as_ref()
                     .filter(|cap| cap.id > self.last_handled_capture_id)
                     .map(|cap| (cap.clone(), binding.clone()));
+                let active_capture = latest.active_capture.clone();
+                let is_running = latest.running;
+                let is_crashed = latest.crashed.is_some();
                 let uart_update = (latest.uart_rx_bytes != snapshot.uart_rx_bytes)
                     .then(|| (snapshot.uart_rx_bytes.clone(), latest.uart_rx_bytes.clone()));
                 *snapshot = latest;
                 if self.uart_open {
                     self.uart_seen_bytes = snapshot.uart_rx_bytes.len();
                 }
-                (true, status_changed, completed_capture, uart_update)
+                (
+                    true,
+                    status_changed,
+                    completed_capture,
+                    active_capture,
+                    is_running,
+                    is_crashed,
+                    uart_update,
+                )
             }
             _ => return false,
         };
@@ -958,11 +1004,12 @@ impl BoardSimulationPanel {
             self.last_handled_capture_id = cap.id;
             self.capturing_wave = false;
             if let Some(error) = cap.error {
-                self.capture_status = Some((format!("Capture failed: {error}"), true));
+                self.capture_status =
+                    Some((format!("Capture failed: {error}"), CaptureStatusTone::Error));
             } else {
                 self.capture_status = Some((
                     format!("Captured {} cycles → Simulation", cap.cycles),
-                    false,
+                    CaptureStatusTone::Success,
                 ));
                 let report = build_capture_report(&binding, cap.id, cap.cycles, cap.output_path);
                 let shell = self.shell.clone();
@@ -972,6 +1019,14 @@ impl BoardSimulationPanel {
                     });
                 });
             }
+        } else if is_crashed {
+            self.capturing_wave = false;
+        } else if let Some(progress) = active_capture {
+            self.capturing_wave = true;
+            self.capture_status = Some((
+                format_capture_progress(&progress, is_running),
+                CaptureStatusTone::InProgress,
+            ));
         }
 
         if status_changed {
@@ -1149,6 +1204,7 @@ impl BoardSimulationPanel {
                         *io = Default::default();
                     }
                     snapshot.uart_rx_bytes.clear();
+                    snapshot.active_capture = None;
                     snapshot.last_capture = None;
                     snapshot.crashed = None;
                     self.reset_uart_buffer();
@@ -1214,6 +1270,11 @@ impl BoardSimulationPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn capture_status_text(&self) -> Option<&str> {
+        self.capture_status.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_test_snapshot(
         &mut self,
         next: BoardSnapshot,
@@ -1257,9 +1318,9 @@ impl BoardSimulationPanel {
         let simulator = self.simulator;
         let capture_seconds = self.capture_seconds;
         let capture_seconds_valid = self.capture_seconds_valid;
-        let capture_input_valid = capture_seconds_valid
-            && capture_seconds_to_cycles(capture_seconds, target_rate).is_some();
-        let computed_capture_cycles = self.capture_cycles();
+        let capture_input_valid =
+            capture_seconds_valid && capture_seconds_to_duration(capture_seconds).is_some();
+        let can_start_capture = self.capture_duration().is_some();
         let capturing_wave = self.capturing_wave;
         let uart_open = self.uart_open;
         let view = cx.entity();
@@ -1378,28 +1439,41 @@ impl BoardSimulationPanel {
                 cx.notify();
             }));
 
-        let capture_label = if capturing_wave {
-            "Capturing…".to_owned()
+        let capture_btn = if capturing_wave {
+            Button::new("board-sim-capture-wave")
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(theme.danger.alpha(0.22))
+                        .foreground(theme.foreground)
+                        .hover(theme.danger.alpha(0.32))
+                        .hover_foreground(theme.foreground)
+                        .active(theme.danger.alpha(0.4)),
+                )
+                .small()
+                .label("Stop Capture")
+                .icon(Icon::default().path("alchitry/icons/cancel.svg"))
+                .tooltip("Stop waveform capture early and open captured cycles in Simulation panel")
+                .disabled(!is_live_phase || is_crashed)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.stop_capture_waveform(cx);
+                }))
         } else {
-            "Capture Wave".to_owned()
+            let capture_tooltip = if can_start_capture {
+                format!(
+                    "Start capturing VCD waveform for {} s and open in Simulation panel",
+                    format_capture_seconds(capture_seconds)
+                )
+            } else {
+                "Capture VCD waveform from current state and open in Simulation panel".to_owned()
+            };
+            small_btn("board-sim-capture-wave", "Capture Wave".to_owned())
+                .icon(Icon::default().path("alchitry/icons/simulate.svg"))
+                .tooltip(capture_tooltip)
+                .disabled(!is_live_phase || is_crashed || !can_start_capture)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_capture_waveform(cx);
+                }))
         };
-        let capture_tooltip = if let Some(cycles) = computed_capture_cycles {
-            format!(
-                "Capture {} s ({cycles} cycles) as VCD and open in Simulation panel",
-                format_capture_seconds(capture_seconds)
-            )
-        } else {
-            "Capture VCD waveform from current state and open in Simulation panel".to_owned()
-        };
-        let capture_btn = small_btn("board-sim-capture-wave", capture_label)
-            .icon(Icon::default().path("alchitry/icons/simulate.svg"))
-            .tooltip(capture_tooltip)
-            .disabled(
-                !is_live_phase || is_crashed || capturing_wave || computed_capture_cycles.is_none(),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.trigger_capture_waveform(cx);
-            }));
 
         let capture_view = view.clone();
         let capture_presets_btn = Button::new("board-sim-capture-presets")
@@ -1846,12 +1920,17 @@ impl BoardSimulationPanel {
             .text_xs()
             .text_color(theme.muted_foreground)
             .child(div().child(hint))
-            .when_some(self.capture_status.as_ref(), |this, (msg, is_err)| {
+            .when_some(self.capture_status.as_ref(), |this, (msg, tone)| {
+                let color = match tone {
+                    CaptureStatusTone::InProgress => theme.primary,
+                    CaptureStatusTone::Success => theme.success,
+                    CaptureStatusTone::Error => theme.danger,
+                };
                 this.child(
                     div()
                         .id("board-sim-capture-status")
                         .test_support()
-                        .text_color(if *is_err { theme.danger } else { theme.success })
+                        .text_color(color)
                         .child(msg.clone()),
                 )
             })
@@ -2170,22 +2249,16 @@ fn uart_bytes_for_keystroke(keystroke: &Keystroke) -> Option<Vec<u8>> {
 
 fn parse_capture_seconds(raw: &str) -> Option<f64> {
     let secs = raw.trim().parse::<f64>().ok()?;
-    if secs.is_finite() && secs > 0.0 {
-        Some(secs)
-    } else {
-        None
-    }
+    capture_seconds_to_duration(secs).map(|_| secs)
 }
 
-fn capture_seconds_to_cycles(seconds: f64, rate_hz: u64) -> Option<u64> {
-    if !seconds.is_finite() || seconds <= 0.0 || rate_hz == 0 {
+fn capture_seconds_to_duration(seconds: f64) -> Option<Duration> {
+    if !seconds.is_finite() || seconds <= 0.0 || seconds > MAX_CAPTURE_SECONDS {
         return None;
     }
-    let raw = seconds * rate_hz as f64;
-    if !raw.is_finite() || raw > i32::MAX as f64 {
-        return None;
-    }
-    Some(raw.round().max(1.0) as u64)
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|duration| !duration.is_zero())
 }
 
 fn format_capture_seconds(seconds: f64) -> String {
@@ -2193,6 +2266,28 @@ fn format_capture_seconds(seconds: f64) -> String {
         format!("{}", seconds as i64)
     } else {
         format!("{seconds}")
+    }
+}
+
+fn format_capture_progress(progress: &CaptureProgress, running: bool) -> String {
+    let elapsed_s = progress.elapsed.as_secs_f64();
+    let paused_suffix = if running { "" } else { ", paused" };
+    if let Some(target) = progress.target_duration {
+        let target_label = format_capture_seconds(target.as_secs_f64());
+        format!(
+            "Capturing {elapsed_s:.1} / {target_label} s ({} cycles{paused_suffix})…",
+            progress.captured_cycles
+        )
+    } else if let Some(target_cycles) = progress.target_cycles {
+        format!(
+            "Capturing {} / {target_cycles} cycles{paused_suffix}…",
+            progress.captured_cycles
+        )
+    } else {
+        format!(
+            "Capturing {elapsed_s:.1} s ({} cycles{paused_suffix})…",
+            progress.captured_cycles
+        )
     }
 }
 
@@ -2289,30 +2384,48 @@ fn build_and_start_interactive(
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_seconds_to_cycles, format_capture_seconds, parse_capture_seconds};
+    use std::time::Duration;
+
+    use alchitry_sim::CaptureProgress;
+
+    use super::{
+        capture_seconds_to_duration, format_capture_progress, format_capture_seconds,
+        parse_capture_seconds,
+    };
 
     #[test]
     fn parse_capture_seconds_accepts_positive_numbers_and_rejects_invalid() {
         assert_eq!(parse_capture_seconds("1"), Some(1.0));
         assert_eq!(parse_capture_seconds(" 0.25 "), Some(0.25));
         assert_eq!(parse_capture_seconds("2.5"), Some(2.5));
+        assert_eq!(parse_capture_seconds("10"), Some(10.0));
         assert_eq!(parse_capture_seconds("0"), None);
         assert_eq!(parse_capture_seconds("-1"), None);
         assert_eq!(parse_capture_seconds(""), None);
         assert_eq!(parse_capture_seconds("abc"), None);
         assert_eq!(parse_capture_seconds("NaN"), None);
         assert_eq!(parse_capture_seconds("inf"), None);
+        assert_eq!(parse_capture_seconds("99999"), None);
     }
 
     #[test]
-    fn capture_seconds_to_cycles_scales_by_rate_and_guards_bounds() {
-        assert_eq!(capture_seconds_to_cycles(1.0, 10_000), Some(10_000));
-        assert_eq!(capture_seconds_to_cycles(0.25, 10_000), Some(2_500));
-        assert_eq!(capture_seconds_to_cycles(1.5, 25_000), Some(37_500));
-        assert_eq!(capture_seconds_to_cycles(0.00001, 10_000), Some(1));
-        assert_eq!(capture_seconds_to_cycles(0.0, 10_000), None);
-        assert_eq!(capture_seconds_to_cycles(1.0, 0), None);
-        assert_eq!(capture_seconds_to_cycles(1_000_000.0, 10_000), None);
+    fn capture_seconds_to_duration_converts_and_guards_bounds() {
+        assert_eq!(
+            capture_seconds_to_duration(1.0),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            capture_seconds_to_duration(0.25),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            capture_seconds_to_duration(10.0),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(capture_seconds_to_duration(0.0), None);
+        assert_eq!(capture_seconds_to_duration(-0.5), None);
+        assert_eq!(capture_seconds_to_duration(1e-12), None);
+        assert_eq!(capture_seconds_to_duration(1_000_000.0), None);
     }
 
     #[test]
@@ -2322,5 +2435,24 @@ mod tests {
         assert_eq!(format_capture_seconds(0.05), "0.05");
         assert_eq!(format_capture_seconds(0.25), "0.25");
         assert_eq!(format_capture_seconds(1.5), "1.5");
+    }
+
+    #[test]
+    fn format_capture_progress_renders_running_and_paused_states() {
+        let progress = CaptureProgress {
+            id: 1,
+            captured_cycles: 32_500,
+            elapsed: Duration::from_millis(3250),
+            target_duration: Some(Duration::from_secs(10)),
+            target_cycles: None,
+        };
+        assert_eq!(
+            format_capture_progress(&progress, true),
+            "Capturing 3.2 / 10 s (32500 cycles)…"
+        );
+        assert_eq!(
+            format_capture_progress(&progress, false),
+            "Capturing 3.2 / 10 s (32500 cycles, paused)…"
+        );
     }
 }

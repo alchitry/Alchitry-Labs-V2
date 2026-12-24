@@ -1,10 +1,10 @@
-use std::{cell::RefCell, fs, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, fs, path::PathBuf, rc::Rc, time::Duration};
 
 use alchitry_boards::{Board, ConverterVersion};
 use alchitry_project::{NewFileKind, create_project_file};
 use alchitry_sim::{
-    BitRef, BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, Layout, PortShape, SimCommand,
-    TestKind, TestReport, TestStatus, UartBinding, WaveformCapture,
+    BitRef, BoardBinding, BoardSnapshot, CaptureLimit, CaptureProgress, IoBinding, IoSnapshot,
+    Layout, PortShape, SimCommand, TestKind, TestReport, TestStatus, UartBinding, WaveformCapture,
 };
 use gpui_kit::{
     AppContext, Entity, Focusable, TestAppContext, WindowHandle,
@@ -218,6 +218,7 @@ fn running_io_snapshot() -> BoardSnapshot {
             segments: [[0.25; 8]; 4],
         }),
         uart_rx_bytes: Vec::new(),
+        active_capture: None,
         last_capture: None,
         crashed: None,
     }
@@ -886,6 +887,7 @@ fn interactive_simulator_renders_non_io_board_without_io_overlay(cx: &mut TestAp
         leds: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         io: None,
         uart_rx_bytes: Vec::new(),
+        active_capture: None,
         last_capture: None,
         crashed: None,
     };
@@ -934,6 +936,7 @@ fn interactive_simulator_displays_crashed_overlay_and_recovers_on_restart(cx: &m
         leds: [0.0; 8],
         io: None,
         uart_rx_bytes: Vec::new(),
+        active_capture: None,
         last_capture: None,
         crashed: Some("Simulation worker exited unexpectedly".to_owned()),
     };
@@ -1422,7 +1425,7 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
             "1"
         );
 
-        // Default 1 s at 10,000 Hz target rate -> 10,000 cycles.
+        // Default 1 s starts live duration capture, switches button to Stop Capture, and does not open SimulationPanel yet.
         window.click("board-sim-capture-wave", cx);
         window.render_frame(cx);
 
@@ -1430,10 +1433,69 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         assert_eq!(commands.len(), 1);
         assert!(matches!(
             &commands[0],
-            SimCommand::CaptureWaveform { cycles: 10_000, .. }
+            SimCommand::CaptureWaveform {
+                limit: CaptureLimit::Duration(d),
+                ..
+            } if *d == Duration::from_secs(1)
         ));
+        assert!(window.try_find_by_label("Stop Capture").is_some());
+        assert_eq!(
+            window.find("board-sim-capture-presets").disabled(),
+            Some(true)
+        );
+        assert!(window.try_find("board-sim-capture-status").is_some());
+        assert_eq!(shell.read(cx).simulation_panels.len(), 0);
 
-        // Enter a custom fractional duration (0.25 s) -> 2,500 cycles at 10,000 Hz.
+        // Live progress snapshot updates footer status without opening SimulationPanel prematurely.
+        let mut in_progress = running_io_snapshot();
+        in_progress.total_cycles = 5_500;
+        in_progress.active_capture = Some(CaptureProgress {
+            id: 1,
+            captured_cycles: 5_000,
+            elapsed: Duration::from_millis(500),
+            target_duration: Some(Duration::from_secs(1)),
+            target_cycles: None,
+        });
+        panel.update(cx, |panel, cx| {
+            panel.apply_test_snapshot(in_progress, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("board-sim-capture-status").is_some());
+        assert_eq!(
+            panel.read(cx).capture_status_text(),
+            Some("Capturing 0.5 / 1 s (5000 cycles)…")
+        );
+        assert_eq!(shell.read(cx).simulation_panels.len(), 0);
+
+        // Clicking Stop Capture while active dispatches StopCapture.
+        window.click("board-sim-capture-wave", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            panel.read(cx).sent_commands.borrow().last(),
+            Some(&SimCommand::StopCapture)
+        );
+
+        // A failed/empty capture resets controls back to Capture Wave without switching tabs.
+        let mut failed_capture = running_io_snapshot();
+        failed_capture.total_cycles = 5_500;
+        failed_capture.last_capture = Some(WaveformCapture {
+            id: 1,
+            cycles: 0,
+            output_path: sample_vcd.clone(),
+            error: Some("capture stopped before any clock cycles ran".to_owned()),
+        });
+        panel.update(cx, |panel, cx| {
+            panel.apply_test_snapshot(failed_capture, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Capture Wave").is_some());
+        assert_ne!(
+            window.find("board-sim-capture-presets").disabled(),
+            Some(true)
+        );
+        assert_eq!(shell.read(cx).simulation_panels.len(), 0);
+
+        // Enter a custom fractional duration (0.25 s) -> dispatches 250 ms live capture.
         window.click("board-sim-capture-seconds-input", cx);
         window.press(&mod_key("a"), cx);
         window.input("0.25", cx);
@@ -1448,11 +1510,19 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         window.render_frame(cx);
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 3);
         assert!(matches!(
-            &commands[1],
-            SimCommand::CaptureWaveform { cycles: 2_500, .. }
+            &commands[2],
+            SimCommand::CaptureWaveform {
+                limit: CaptureLimit::Duration(d),
+                ..
+            } if *d == Duration::from_millis(250)
         ));
+
+        // Reset capture #2 via Restart so controls re-enable on the same tab.
+        window.click("board-sim-restart", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Capture Wave").is_some());
 
         // Invalid duration ("0") disables Capture Wave.
         window.click("board-sim-capture-seconds-input", cx);
@@ -1490,17 +1560,29 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         );
         assert_ne!(window.find("board-sim-capture-wave").disabled(), Some(true));
 
+        // Clicking Capture Wave while paused starts capture and automatically resumes simulation.
+        window.click("board-sim-pause", cx);
+        window.render_frame(cx);
+        assert!(!panel.read(cx).is_running());
+
         window.click("board-sim-capture-wave", cx);
         window.render_frame(cx);
+        assert!(panel.read(cx).is_running());
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
-        assert_eq!(commands.len(), 3);
+        assert_eq!(commands.len(), 7);
+        assert_eq!(commands[3], SimCommand::Restart);
+        assert_eq!(commands[4], SimCommand::Pause);
         assert!(matches!(
-            &commands[2],
-            SimCommand::CaptureWaveform { cycles: 20_000, .. }
+            &commands[5],
+            SimCommand::CaptureWaveform {
+                limit: CaptureLimit::Duration(d),
+                ..
+            } if *d == Duration::from_secs(2)
         ));
+        assert_eq!(commands[6], SimCommand::Resume);
 
-        // Deliver a completed capture snapshot and verify SimulationPanel opens with the waveform.
+        // Delivering a completed capture snapshot opens SimulationPanel with the captured waveform.
         let mut completed = running_io_snapshot();
         completed.total_cycles = 20_500;
         completed.last_capture = Some(WaveformCapture {

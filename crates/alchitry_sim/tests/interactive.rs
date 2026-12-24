@@ -9,7 +9,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, Workspace};
-use alchitry_sim::{BoardBinding, InteractiveSim, SimCommand, Simulator, stage};
+use alchitry_sim::{BoardBinding, CaptureLimit, InteractiveSim, SimCommand, Simulator, stage};
 use alchitry_toolchain::{CxxStatus, Toolchain};
 
 fn toolchain() -> Option<Toolchain> {
@@ -390,12 +390,13 @@ fn interactive_sim_step_uart_loopback_and_vcd_capture() {
             interactive.snapshot().uart_rx_bytes
         );
 
-        // Capture a 64-cycle VCD waveform and verify alchitry_waveform loads it cleanly.
+        // Capture a 64-cycle VCD waveform via stepping and verify alchitry_waveform loads it cleanly.
         let vcd_path = out.join(format!("capture_{sim:?}.vcd"));
         interactive.send(SimCommand::CaptureWaveform {
-            cycles: 64,
+            limit: CaptureLimit::Cycles(64),
             output_path: vcd_path.clone(),
         });
+        interactive.send(SimCommand::Step(64));
         assert!(
             wait_until(Duration::from_secs(5), || {
                 interactive
@@ -419,6 +420,46 @@ fn interactive_sim_step_uart_loopback_and_vcd_capture() {
         .expect("captured VCD should load cleanly");
         assert_eq!(loaded.duration_ps, 640_000);
         assert!(!loaded.groups.is_empty());
+
+        // Capture a live real-time duration (200 ms) while running and verify pacing + valid VCD.
+        let timed_vcd = out.join(format!("capture_timed_{sim:?}.vcd"));
+        let start = Instant::now();
+        interactive.send(SimCommand::CaptureWaveform {
+            limit: CaptureLimit::Duration(Duration::from_millis(200)),
+            output_path: timed_vcd.clone(),
+        });
+        interactive.send(SimCommand::Resume);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                interactive
+                    .snapshot()
+                    .last_capture
+                    .is_some_and(|c| c.error.is_none() && c.output_path == timed_vcd)
+            }),
+            "{sim:?}: expected timed VCD capture completion, got {:?}",
+            interactive.snapshot().last_capture
+        );
+        assert!(
+            start.elapsed() >= Duration::from_millis(150),
+            "{sim:?}: expected 200ms timed capture to pace in real time, got {:?}",
+            start.elapsed()
+        );
+        let timed_cap = interactive.snapshot().last_capture.unwrap();
+        let loaded_timed = alchitry_sim::load_waveform(
+            &timed_vcd,
+            &alchitry_sim::WaveformLoadOptions {
+                style: alchitry_sim::ScopeStyle::Dut,
+                target_module: Some(&binding.top_module),
+                ports: &binding.port_shapes(),
+                name_map: None,
+                sim_time_ps_hint: timed_cap.cycles.saturating_mul(10_000),
+            },
+        )
+        .expect("timed captured VCD should load cleanly");
+        assert_eq!(
+            loaded_timed.duration_ps,
+            timed_cap.cycles.saturating_mul(10_000)
+        );
     }
 
     let _ = fs::remove_dir_all(out);

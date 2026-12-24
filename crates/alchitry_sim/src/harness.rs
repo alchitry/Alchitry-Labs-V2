@@ -175,8 +175,9 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
     }
     writeln!(sv, "    string line;").unwrap();
     writeln!(sv, "    string vcd_path;").unwrap();
-    writeln!(sv, "    integer vcd_fd;").unwrap();
-    writeln!(sv, "    longint unsigned vcd_t;").unwrap();
+    writeln!(sv, "    integer vcd_fd = 0;").unwrap();
+    writeln!(sv, "    longint unsigned vcd_t = 0;").unwrap();
+    writeln!(sv, "    reg vcd_recording = 1'b0;").unwrap();
     writeln!(sv, "    reg [7:0] cmd;").unwrap();
     writeln!(sv, "    integer rc, arg1, arg2, i, k;").unwrap();
     writeln!(sv, "    reg [63:0] hval;").unwrap();
@@ -286,24 +287,43 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
         writeln!(sv, "                end").unwrap();
     }
 
-    // Command `R <cycles>`: advance N clock cycles and accumulate output high counts.
+    // Command `R <cycles>`: advance N clock cycles, accumulating outputs and recording VCD deltas if active.
     writeln!(sv, "            end else if (cmd == \"R\") begin").unwrap();
     writeln!(
         sv,
         "                rc = $sscanf(line, \"%c %d\", cmd, arg1);"
     )
     .unwrap();
-    writeln!(sv, "                for (i = 0; i < arg1; i = i + 1) begin").unwrap();
+    writeln!(sv, "                if (vcd_recording) begin").unwrap();
+    writeln!(
+        sv,
+        "                    for (i = 0; i < arg1; i = i + 1) begin"
+    )
+    .unwrap();
+    emit_cycle_body(&mut sv, binding, uart_rx, uart_tx, true);
+    writeln!(sv, "                    end").unwrap();
+    writeln!(sv, "                end else begin").unwrap();
+    writeln!(
+        sv,
+        "                    for (i = 0; i < arg1; i = i + 1) begin"
+    )
+    .unwrap();
     emit_cycle_body(&mut sv, binding, uart_rx, uart_tx, false);
+    writeln!(sv, "                    end").unwrap();
     writeln!(sv, "                end").unwrap();
 
-    // Command `W <cycles> <vcd_filename>`: record a VCD trace for N cycles from current state.
+    // Command `W <vcd_filename>`: start streaming VCD capture from current state; subsequent `R` batches append deltas.
     writeln!(sv, "            end else if (cmd == \"W\") begin").unwrap();
     writeln!(
         sv,
-        "                rc = $sscanf(line, \"%c %d %s\", cmd, arg1, vcd_path);"
+        "                rc = $sscanf(line, \"%c %s\", cmd, vcd_path);"
     )
     .unwrap();
+    writeln!(sv, "                if (vcd_recording) begin").unwrap();
+    writeln!(sv, "                    $fclose(vcd_fd);").unwrap();
+    writeln!(sv, "                    vcd_fd = 0;").unwrap();
+    writeln!(sv, "                    vcd_recording = 1'b0;").unwrap();
+    writeln!(sv, "                end").unwrap();
     writeln!(sv, "                vcd_fd = $fopen(vcd_path, \"w\");").unwrap();
     writeln!(sv, "                if (vcd_fd == 0) begin").unwrap();
     writeln!(sv, "                    $display(\"W ERR\");").unwrap();
@@ -370,17 +390,20 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
         }
         writeln!(sv, "                    prev_p_{name} = p_{name};").unwrap();
     }
-    writeln!(
-        sv,
-        "                    for (i = 0; i < arg1; i = i + 1) begin"
-    )
-    .unwrap();
-    emit_cycle_body(&mut sv, binding, uart_rx, uart_tx, true);
-    writeln!(sv, "                    end").unwrap();
-    writeln!(sv, "                    $fclose(vcd_fd);").unwrap();
+    writeln!(sv, "                    vcd_recording = 1'b1;").unwrap();
     writeln!(sv, "                    $display(\"W OK\");").unwrap();
     writeln!(sv, "                    $fflush(32'h8000_0001);").unwrap();
     writeln!(sv, "                end").unwrap();
+
+    // Command `E`: end streaming VCD capture and flush/close the file.
+    writeln!(sv, "            end else if (cmd == \"E\") begin").unwrap();
+    writeln!(sv, "                if (vcd_recording) begin").unwrap();
+    writeln!(sv, "                    $fclose(vcd_fd);").unwrap();
+    writeln!(sv, "                    vcd_fd = 0;").unwrap();
+    writeln!(sv, "                    vcd_recording = 1'b0;").unwrap();
+    writeln!(sv, "                end").unwrap();
+    writeln!(sv, "                $display(\"E OK\");").unwrap();
+    writeln!(sv, "                $fflush(32'h8000_0001);").unwrap();
 
     // Command `S`: print snapshot counts and reset batch counters.
     writeln!(sv, "            end else if (cmd == \"S\") begin").unwrap();
@@ -425,6 +448,11 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
 
     // Command `X`: clean shutdown.
     writeln!(sv, "            end else if (cmd == \"X\") begin").unwrap();
+    writeln!(sv, "                if (vcd_recording) begin").unwrap();
+    writeln!(sv, "                    $fclose(vcd_fd);").unwrap();
+    writeln!(sv, "                    vcd_fd = 0;").unwrap();
+    writeln!(sv, "                    vcd_recording = 1'b0;").unwrap();
+    writeln!(sv, "                end").unwrap();
     writeln!(sv, "                $display(\"BYE\");").unwrap();
     writeln!(sv, "                $fflush(32'h8000_0001);").unwrap();
     writeln!(sv, "                break;").unwrap();
@@ -444,11 +472,7 @@ fn emit_cycle_body(
     uart_tx: Option<&BitRef>,
     record_vcd: bool,
 ) {
-    let ind = if record_vcd {
-        "                        "
-    } else {
-        "                    "
-    };
+    let ind = "                        ";
 
     // Drive virtual UART RX line (host -> FPGA) prior to rising clock edge.
     if let Some(rx_ref) = uart_rx {
@@ -963,8 +987,14 @@ mod tests {
         assert!(!sv.contains("cnt_io_seg"));
         assert!(!sv.contains("uart_rx_fifo"));
         assert!(!sv.contains("uart_tx_state"));
+        assert!(sv.contains("reg vcd_recording = 1'b0;"));
+        assert!(sv.contains("if (vcd_recording) begin"));
         assert!(sv.contains("else if (cmd == \"W\") begin"));
+        assert!(sv.contains("rc = $sscanf(line, \"%c %s\", cmd, vcd_path);"));
+        assert!(sv.contains("vcd_recording = 1'b1;"));
         assert!(sv.contains("$display(\"W OK\");"));
+        assert!(sv.contains("else if (cmd == \"E\") begin"));
+        assert!(sv.contains("$display(\"E OK\");"));
         assert!(!inputs.contains_key("clk"));
         assert!(!inputs.contains_key("led"));
 
