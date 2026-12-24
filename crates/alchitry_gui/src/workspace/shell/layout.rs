@@ -332,7 +332,7 @@ impl WorkspaceShell {
         self.reconcile_dock_layout(window, cx);
     }
 
-    pub(super) fn finish_close_editor_panels_for_files(
+    pub(in crate::workspace) fn finish_close_editor_panels_for_files(
         &mut self,
         files: &[FileId],
         window: &mut Window,
@@ -369,14 +369,8 @@ impl WorkspaceShell {
         else {
             return;
         };
-        self.finish_close_editor_panel(panel_id, window, cx);
-        let still_open = self
-            .editor_panels
-            .iter()
-            .any(|entry| entry.panel.read(cx).file == file);
-        if !still_open {
-            self.remove_deleted_files_from_project(&[file], window, cx);
-        }
+        self.finish_close_editor_panels_for_files(&[file], window, cx);
+        self.remove_deleted_files_from_project(&[file], window, cx);
     }
 
     pub(crate) fn close_serial_terminal(

@@ -543,7 +543,9 @@ fn deferred_external_change_prompts_once_dialog_is_unblocked(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn deleted_open_file_shows_banner_with_keep_in_editor_and_close_tab(cx: &mut TestAppContext) {
+fn deleted_open_file_shows_banner_with_restore_from_editor_and_remove_from_project(
+    cx: &mut TestAppContext,
+) {
     cx.executor().allow_parking();
     let (directory, project_path) = blinker_project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
@@ -585,13 +587,30 @@ fn deleted_open_file_shows_banner_with_keep_in_editor_and_close_tab(cx: &mut Tes
                 .try_find(format!("editor-external-banner-{}", top_file.0))
                 .is_some()
         );
-        window.click(format!("editor-banner-keep-deleted-{}", top_file.0), cx);
+        assert!(
+            window
+                .try_find(format!("editor-tab-dirty-{}", top_file.0))
+                .is_none(),
+            "tabs must not render a dirty dot"
+        );
+        assert_eq!(
+            window.find(format!("project-file-{}", top_file.0)).label(),
+            Some("Active missing project file")
+        );
+        let summary_problems = shell.read(cx).summary_panel.read(cx).problems();
+        assert!(
+            summary_problems
+                .iter()
+                .any(|p| p.file == top_file && p.message.contains("deleted on disk")),
+            "missing file should appear as a problem in Project Summary"
+        );
+        window.click(format!("editor-banner-restore-deleted-{}", top_file.0), cx);
     })
     .unwrap();
     cx.run_until_parked();
 
-    // "Keep in Editor" dismisses banner, marks dirty (with tab indicator), does NOT autosave back to disk,
-    // survives subsequent poll, and recreates on explicit save.
+    // "Restore from Editor" immediately writes the buffer back to disk, dismisses the banner,
+    // and clears the missing-file marker in the project tree and summary.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.check_external_file_changes(window, cx);
@@ -605,48 +624,12 @@ fn deleted_open_file_shows_banner_with_keep_in_editor_and_close_tab(cx: &mut Tes
         assert!(
             window
                 .try_find(format!("editor-tab-dirty-{}", top_file.0))
-                .is_some(),
-            "Keep in Editor should mark the tab visually dirty"
+                .is_none()
         );
-        let doc = shell
-            .read(cx)
-            .shared
-            .documents
-            .borrow()
-            .get(top_file)
-            .unwrap()
-            .clone();
-        assert!(doc.dirty);
-        assert_eq!(doc.external_state, ExternalFileState::KeptDeleted);
-        assert!(
-            !top_path.exists(),
-            "Keep in Editor must not silently recreate the file before an explicit save"
-        );
-
-        // Background autosave must still keep the file dirty and absent on disk.
-        assert_eq!(
-            shell
-                .read(cx)
-                .shared
-                .documents
-                .borrow_mut()
-                .autosave_all()
-                .unwrap(),
-            0
-        );
-        assert!(!top_path.exists());
-
-        // Explicit Save restores the file on disk and clears the dirty indicator.
-        shell.update(cx, |shell, cx| {
-            shell.save_all(window, cx);
-        });
-        window.render_frame(cx);
         assert_eq!(fs::read_to_string(&top_path).unwrap(), top_original);
-        assert!(
-            window
-                .try_find(format!("editor-tab-dirty-{}", top_file.0))
-                .is_none(),
-            "explicit save should clear the dirty indicator"
+        assert_eq!(
+            window.find(format!("project-file-{}", top_file.0)).label(),
+            Some("Active project file")
         );
         let restored = shell
             .read(cx)
@@ -658,6 +641,13 @@ fn deleted_open_file_shows_banner_with_keep_in_editor_and_close_tab(cx: &mut Tes
             .clone();
         assert!(!restored.dirty);
         assert_eq!(restored.external_state, ExternalFileState::InSync);
+        let summary_problems = shell.read(cx).summary_panel.read(cx).problems();
+        assert!(
+            summary_problems
+                .iter()
+                .all(|p| !(p.file == top_file && p.message.contains("deleted on disk"))),
+            "restored file should no longer appear as missing in Project Summary"
+        );
     })
     .unwrap();
 
@@ -1031,13 +1021,15 @@ fn opening_a_closed_file_reloads_pending_external_changes_without_prompting(
 }
 
 #[gpui_kit::test]
-fn closed_deleted_files_are_removed_from_project_on_poll_and_on_open(cx: &mut TestAppContext) {
+fn closed_deleted_files_are_marked_missing_and_can_be_opened_to_restore_or_prompt_on_close(
+    cx: &mut TestAppContext,
+) {
     cx.executor().allow_parking();
     let (directory, project_path) = blinker_project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let blinker_path = directory.0.join("project/source/blinker.luc");
     let (window_handle, shell) = workspace(cx);
-    let (top_file, blinker_file) = cx
+    let (top_file, blinker_file, blinker_original) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, project_path.clone(), window, cx);
@@ -1047,17 +1039,17 @@ fn closed_deleted_files_are_removed_from_project_on_poll_and_on_open(cx: &mut Te
                     .find(|document| document.path == top_path)
                     .unwrap()
                     .id;
-                let blinker_file = documents
+                let blinker = documents
                     .iter()
                     .find(|document| document.path == blinker_path)
-                    .unwrap()
-                    .id;
-                (top_file, blinker_file)
+                    .unwrap();
+                (top_file, blinker.id, blinker.text.clone())
             })
         })
         .unwrap();
 
-    // 1. Delete an unopened file externally and poll -> removed from DocumentStore, ProjectInfo, and .alp.
+    // 1. Delete an unopened file externally and poll -> kept in project, marked DeletedOnDisk,
+    // flagged as missing in ProjectPanel and ProjectSummaryPanel.
     fs::remove_file(&blinker_path).unwrap();
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.activate_window();
@@ -1065,6 +1057,12 @@ fn closed_deleted_files_are_removed_from_project_on_poll_and_on_open(cx: &mut Te
             shell.check_external_file_changes(window, cx);
         });
         window.render_frame(cx);
+        assert_eq!(
+            window
+                .find(format!("project-file-{}", blinker_file.0))
+                .label(),
+            Some("Missing project file")
+        );
     })
     .unwrap();
     cx.run_until_parked();
@@ -1072,15 +1070,15 @@ fn closed_deleted_files_are_removed_from_project_on_poll_and_on_open(cx: &mut Te
     cx.update(|cx| {
         let shell_ref = shell.read(cx);
         assert_eq!(shell_ref.dialog_window, None);
-        assert!(
-            shell_ref
-                .shared
-                .documents
-                .borrow()
-                .get(blinker_file)
-                .is_none(),
-            "closed deleted file should be removed from DocumentStore"
-        );
+        let doc = shell_ref
+            .shared
+            .documents
+            .borrow()
+            .get(blinker_file)
+            .expect("closed deleted file should stay in DocumentStore so user can inspect/restore")
+            .clone();
+        assert_eq!(doc.external_state, ExternalFileState::DeletedOnDisk);
+        assert_eq!(doc.text, blinker_original);
         assert!(
             shell_ref
                 .shared
@@ -1091,48 +1089,66 @@ fn closed_deleted_files_are_removed_from_project_on_poll_and_on_open(cx: &mut Te
                 .info
                 .files
                 .iter()
-                .all(|file| file.id != blinker_file),
-            "closed deleted file should be removed from ProjectInfo"
+                .any(|file| file.id == blinker_file),
+            "closed deleted file should remain in ProjectInfo until user removes it"
         );
         assert!(
             shell_ref.shared.documents.borrow().get(top_file).is_some(),
             "open file must remain unaffected"
         );
+        let summary_problems = shell_ref.summary_panel.read(cx).problems();
+        assert!(
+            summary_problems
+                .iter()
+                .any(|p| p.file == blinker_file && p.message.contains("deleted on disk")),
+            "closed missing file should appear in Project Summary problems"
+        );
     });
     let alp_text = fs::read_to_string(&project_path).unwrap();
     assert!(
-        !alp_text.contains("blinker.luc"),
-        "closed deleted file should be removed from .alp: {alp_text}"
+        alp_text.contains("blinker.luc"),
+        "closed deleted file should remain in .alp until user chooses to remove it: {alp_text}"
     );
 
-    // Subsequent poll must not see our own .alp update as an external project edit.
+    // 2. Opening the closed missing file opens it in the editor with the deleted-file banner.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
-            *shell.shared.status.borrow_mut() = "Idle".to_owned();
-            shell.check_external_file_changes(window, cx);
+            assert!(
+                shell.open_file(blinker_file, window, cx).is_some(),
+                "user should be able to open a closed missing file to see what happened"
+            );
         });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("editor-external-banner-{}", blinker_file.0))
+                .is_some(),
+            "opening a missing file should display the deleted-on-disk banner"
+        );
+        // Restore it from the editor banner.
+        window.click(
+            format!("editor-banner-restore-deleted-{}", blinker_file.0),
+            cx,
+        );
     })
     .unwrap();
-    cx.update(|cx| {
-        assert_eq!(shell.read(cx).shared.status.borrow().as_str(), "Idle");
-    });
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&blinker_path).unwrap(), blinker_original);
 
-    // 2. Create another closed file, delete it before polling, and attempt to open it -> removed instead of opened.
-    let extra_file = cx
+    // 3. Create another closed file, delete it externally (keep it CLOSED!), and try closing the window ->
+    // triggers the missing-file dialog even though the file is not open in any tab.
+    let (extra_file, extra_path, extra_original) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 shell
                     .create_named_project_file(NewFileKind::Lucid, "extra.luc", window, cx)
                     .unwrap();
                 let extra_path = directory.0.join("project/source/extra.luc");
-                let extra_file = shell
-                    .shared
-                    .documents
-                    .borrow()
-                    .iter()
-                    .find(|doc| doc.path == extra_path)
-                    .unwrap()
-                    .id;
+                let (extra_file, extra_original) = {
+                    let docs = shell.shared.documents.borrow();
+                    let doc = docs.iter().find(|doc| doc.path == extra_path).unwrap();
+                    (doc.id, doc.text.clone())
+                };
                 let panel_id = shell
                     .editor_panels
                     .iter()
@@ -1141,35 +1157,75 @@ fn closed_deleted_files_are_removed_from_project_on_poll_and_on_open(cx: &mut Te
                     .panel
                     .entity_id();
                 shell.close_editor_panel(panel_id, window, cx);
-                extra_file
+                (extra_file, extra_path, extra_original)
             })
         })
         .unwrap();
-    let extra_path = directory.0.join("project/source/extra.luc");
     fs::remove_file(&extra_path).unwrap();
 
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        shell.update(cx, |shell, cx| {
-            assert!(
-                shell.open_file(extra_file, window, cx).is_none(),
-                "opening a closed file that was deleted on disk should remove it instead of opening a tab"
-            );
-        });
+    // Request window close without opening extra.luc -> prompts about the missing file!
+    let closed_immediately = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.request_close(window, cx))
+        })
+        .unwrap();
+    assert!(
+        !closed_immediately,
+        "closing window with a closed missing file must not close without prompting"
+    );
+    cx.run_until_parked();
+
+    // Cancel aborts window close and keeps extra.luc marked missing.
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("window close should open missing-file dialog for closed deleted file");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-cancel", cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update_window(window_handle.into(), |_, _, _| ()).is_ok());
+    assert!(!extra_path.exists());
     cx.update(|cx| {
-        let shell_ref = shell.read(cx);
-        assert!(
-            shell_ref
+        assert_eq!(
+            shell
+                .read(cx)
                 .shared
                 .documents
                 .borrow()
                 .get(extra_file)
-                .is_none()
+                .unwrap()
+                .external_state,
+            ExternalFileState::DeletedOnDisk
         );
     });
-    let alp_text = fs::read_to_string(&project_path).unwrap();
-    assert!(!alp_text.contains("extra.luc"));
+
+    // Request window close again and choose "Restore from Editor" -> restores extra.luc and closes window.
+    let closed_immediately = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.request_close(window, cx))
+        })
+        .unwrap();
+    assert!(!closed_immediately);
+    cx.run_until_parked();
+
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("window close should prompt again for closed deleted file");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-primary", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(fs::read_to_string(&extra_path).unwrap(), extra_original);
+    assert!(
+        cx.update_window(window_handle.into(), |_, _, _| ())
+            .is_err(),
+        "window should close once the missing closed file is restored"
+    );
 }
 
 #[gpui_kit::test]
@@ -1208,16 +1264,14 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
     fs::remove_file(&top_path).unwrap();
     fs::remove_file(&blinker_path).unwrap();
 
-    // Detect deletions and click "Keep in Editor" on top_file (leaving blinker_file in DeletedOnDisk).
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.check_external_file_changes(window, cx);
-            shell.keep_deleted_file_in_editor(top_file, cx);
         });
     })
     .unwrap();
 
-    // 1. Try to close KeptDeleted tab -> Cancel keeps it open and still dirty/deleted.
+    // 1. Try to close DeletedOnDisk tab -> Cancel keeps it open and still deleted.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.close_editor_panel(top_panel_id, window, cx);
@@ -1228,9 +1282,23 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
 
     let dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
-        .expect("closing KeptDeleted tab should prompt Restore / Remove / Cancel");
+        .expect("closing DeletedOnDisk tab should prompt Restore from Editor / Remove / Cancel");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport = window.viewport_size();
+        assert!(
+            window.find("choice-cancel").bounds().origin.x >= gpui_kit::px(0.),
+            "Cancel button must not be clipped off the left edge"
+        );
+        assert!(
+            window.find("choice-primary").bounds().right() <= viewport.width,
+            "Primary button must not be clipped off the right edge"
+        );
         window.click("choice-cancel", cx);
     })
     .unwrap();
@@ -1253,12 +1321,11 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
             .get(top_file)
             .unwrap()
             .clone();
-        assert!(doc.dirty);
-        assert_eq!(doc.external_state, ExternalFileState::KeptDeleted);
+        assert_eq!(doc.external_state, ExternalFileState::DeletedOnDisk);
     });
     assert!(!top_path.exists());
 
-    // 2. Try to close KeptDeleted tab again -> Restore recreates file on disk and closes tab.
+    // 2. Try to close DeletedOnDisk tab again -> Restore from Editor recreates file on disk and closes tab.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.close_editor_panel(top_panel_id, window, cx);
@@ -1269,7 +1336,12 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
 
     let dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
-        .expect("closing KeptDeleted tab should reopen prompt");
+        .expect("closing DeletedOnDisk tab should reopen prompt");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
         window.click("choice-primary", cx);
@@ -1309,7 +1381,12 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
 
     let dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
-        .expect("closing DeletedOnDisk tab should prompt Restore / Remove / Cancel");
+        .expect("closing DeletedOnDisk tab should prompt Restore from Editor / Remove / Cancel");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
         window.click("choice-secondary", cx);
@@ -1405,9 +1482,8 @@ fn closing_open_tab_with_unresolved_external_modification_prompts_keep_reload_or
         window.render_frame(cx);
         assert!(
             window
-                .try_find(format!("editor-tab-external-change-{}", top_file.0))
-                .is_some(),
-            "unresolved external modification should show a tab indicator"
+                .try_find(format!("editor-tab-dirty-{}", top_file.0))
+                .is_none()
         );
     })
     .unwrap();
@@ -1539,13 +1615,13 @@ fn closing_open_tab_with_unresolved_external_modification_prompts_keep_reload_or
 }
 
 #[gpui_kit::test]
-fn closing_window_prompts_for_open_deleted_and_modified_files_in_sequence(cx: &mut TestAppContext) {
+fn closing_window_prompts_for_deleted_and_modified_files_in_sequence(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (directory, project_path) = blinker_project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let blinker_path = directory.0.join("project/source/blinker.luc");
     let (window_handle, shell) = workspace(cx);
-    let (top_file, blinker_original) = cx
+    let blinker_original = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, project_path.clone(), window, cx);
@@ -1560,19 +1636,18 @@ fn closing_window_prompts_for_open_deleted_and_modified_files_in_sequence(cx: &m
                 };
                 shell.open_file(blinker_file, window, cx);
                 shell.open_file(top_file, window, cx);
-                (top_file, blinker_original)
+                blinker_original
             })
         })
         .unwrap();
 
-    // Delete top_path (and keep in editor) while modifying blinker_path on disk.
+    // Delete top_path while modifying blinker_path on disk.
     fs::remove_file(&top_path).unwrap();
     fs::write(&blinker_path, "module modified_blinker_on_disk () {}\n").unwrap();
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.activate_window();
         shell.update(cx, |shell, cx| {
             shell.check_external_file_changes(window, cx);
-            shell.keep_deleted_file_in_editor(top_file, cx);
         });
     })
     .unwrap();
@@ -1587,7 +1662,7 @@ fn closing_window_prompts_for_open_deleted_and_modified_files_in_sequence(cx: &m
         cx.run_until_parked();
     }
 
-    // 1. Request window close -> returns false and prompts for deleted open file; Cancel aborts close.
+    // 1. Request window close -> returns false and prompts for deleted file; Cancel aborts close.
     let closed_immediately = cx
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| shell.request_close(window, cx))
@@ -1598,7 +1673,7 @@ fn closing_window_prompts_for_open_deleted_and_modified_files_in_sequence(cx: &m
 
     let dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
-        .expect("window close should prompt for open deleted file");
+        .expect("window close should prompt for deleted file");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
         window.click("choice-cancel", cx);
@@ -1620,7 +1695,7 @@ fn closing_window_prompts_for_open_deleted_and_modified_files_in_sequence(cx: &m
 
     let deleted_dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
-        .expect("window close should prompt for open deleted file");
+        .expect("window close should prompt for deleted file");
     cx.update_window(deleted_dialog, |_, window, cx| {
         window.render_frame(cx);
         window.click("choice-secondary", cx);
@@ -1642,12 +1717,12 @@ fn closing_window_prompts_for_open_deleted_and_modified_files_in_sequence(cx: &m
     let alp_text = fs::read_to_string(&project_path).unwrap();
     assert!(
         !alp_text.contains("alchitry_top.luc"),
-        "removed deleted open file should be removed from .alp on window close: {alp_text}"
+        "removed deleted file should be removed from .alp on window close: {alp_text}"
     );
     assert_eq!(fs::read_to_string(&blinker_path).unwrap(), blinker_original);
     assert!(
         cx.update_window(window_handle.into(), |_, _, _| ())
             .is_err(),
-        "main window should close once all open conflicts are resolved"
+        "main window should close once all conflicts are resolved"
     );
 }

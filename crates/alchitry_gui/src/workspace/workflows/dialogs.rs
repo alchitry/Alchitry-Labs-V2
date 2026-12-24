@@ -127,7 +127,7 @@ impl WorkspaceShell {
         let shell = cx.entity().downgrade();
         let main_window = window.window_handle();
         self.open_dialog(
-            AlchitryDialogOptions::new(title),
+            AlchitryDialogOptions::new(title).min_size(size(px(560.), px(200.))),
             window,
             cx,
             move |_window, cx| {

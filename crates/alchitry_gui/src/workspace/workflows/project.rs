@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    services::document::DocumentModel,
+    services::document::{DocumentModel, ExternalFileState},
     services::project::{DocumentOverlay, ProjectSession},
     ui::{AlchitryDialogOptions, ConfirmationPrompt},
 };
@@ -641,6 +641,12 @@ impl WorkspaceShell {
             cx.notify();
             return;
         }
+        if doc.external_state == ExternalFileState::DeletedOnDisk {
+            *self.shared.status.borrow_mut() =
+                "Missing files cannot be renamed until restored.".to_owned();
+            cx.notify();
+            return;
+        }
         let current_name = doc
             .path
             .file_name()
@@ -735,8 +741,10 @@ impl WorkspaceShell {
             .map(str::to_owned)
             .unwrap_or_else(|| doc.path.display().to_string());
         let project_root = project_path.parent();
-        let deletes_from_disk =
-            !doc.read_only && project_root.is_some_and(|root| doc.path.starts_with(root));
+        let is_deleted_on_disk = doc.external_state == ExternalFileState::DeletedOnDisk;
+        let deletes_from_disk = !doc.read_only
+            && !is_deleted_on_disk
+            && project_root.is_some_and(|root| doc.path.starts_with(root));
         let (title, message, confirm_label) = if deletes_from_disk {
             (
                 "Delete project file",
@@ -759,7 +767,12 @@ impl WorkspaceShell {
             cx,
             move |shell, confirmed, window, cx| {
                 if shell.project_revision == project_revision && confirmed {
-                    shell.delete_project_file_path(project_path, target_path, window, cx);
+                    if is_deleted_on_disk {
+                        shell.finish_close_editor_panels_for_files(&[file], window, cx);
+                        shell.remove_deleted_files_from_project(&[file], window, cx);
+                    } else {
+                        shell.delete_project_file_path(project_path, target_path, window, cx);
+                    }
                 }
             },
         );

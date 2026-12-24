@@ -15,16 +15,14 @@ pub enum ExternalFileState {
     InSync,
     /// Open file was modified externally on disk and has not yet been reloaded or overwritten.
     ModifiedOnDisk,
-    /// Open file was deleted from disk externally; inline banner is shown.
+    /// File was deleted from disk externally (whether open or closed) and has not yet been
+    /// restored from the editor or removed from the project.
     DeletedOnDisk,
-    /// User chose "Keep in Editor" after external deletion; buffer is dirty and requires
-    /// an explicit save (or restore on close) to recreate the file on disk.
-    KeptDeleted,
 }
 
 impl ExternalFileState {
     pub fn is_deleted(self) -> bool {
-        matches!(self, Self::DeletedOnDisk | Self::KeptDeleted)
+        self == Self::DeletedOnDisk
     }
 }
 
@@ -36,12 +34,10 @@ pub struct ExternalChangeScan {
     /// confirmation to reload from disk or keep the editor state, paired with the
     /// observed on-disk content hash.
     pub open_modified: Vec<(FileId, u64)>,
-    /// Open documents that newly entered `ExternalFileState::DeletedOnDisk`.
-    pub open_deleted: Vec<FileId>,
-    /// Closed documents that were deleted on disk and should be removed from the project.
-    pub closed_deleted: Vec<FileId>,
+    /// Documents (open or closed) that newly entered `ExternalFileState::DeletedOnDisk`.
+    pub deleted: Vec<FileId>,
     /// Documents whose external state resolved back to `ExternalFileState::InSync`
-    /// without replacing the buffer text.
+    /// (or transitioned out of `DeletedOnDisk`) without replacing the buffer text.
     pub resolved: Vec<FileId>,
 }
 
@@ -49,8 +45,7 @@ impl ExternalChangeScan {
     pub fn is_empty(&self) -> bool {
         self.reloaded.is_empty()
             && self.open_modified.is_empty()
-            && self.open_deleted.is_empty()
-            && self.closed_deleted.is_empty()
+            && self.deleted.is_empty()
             && self.resolved.is_empty()
     }
 }
@@ -101,6 +96,7 @@ impl DocumentModel {
 #[derive(Default)]
 pub struct DocumentStore {
     documents: BTreeMap<FileId, DocumentModel>,
+    external_state_revision: u64,
 }
 
 impl DocumentStore {
@@ -144,12 +140,20 @@ impl DocumentStore {
         store
     }
 
+    pub fn external_state_revision(&self) -> u64 {
+        self.external_state_revision
+    }
+
     pub fn get(&self, id: FileId) -> Option<&DocumentModel> {
         self.documents.get(&id)
     }
 
     pub fn remove(&mut self, id: FileId) -> Option<DocumentModel> {
-        self.documents.remove(&id)
+        let removed = self.documents.remove(&id);
+        if removed.is_some() {
+            self.bump_external_state_revision();
+        }
+        removed
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &DocumentModel> {
@@ -174,21 +178,20 @@ impl DocumentStore {
         self.documents.values().any(|document| document.dirty)
     }
 
-    /// Explicitly saves a document (e.g. Ctrl+S / Save Files), including dirty files that
-    /// were kept in the editor after external deletion (`ExternalFileState::KeptDeleted`).
+    /// Saves a dirty document that is in sync with disk.
     #[cfg(test)]
     pub fn save(&mut self, id: FileId) -> io::Result<bool> {
-        self.save_with_mode(id, true)
+        self.save_in_sync(id)
     }
 
     /// Automatically saves a document (timer, focus-lost, window blur) only when it is
-    /// in sync with disk. Does not silently recreate `KeptDeleted` files or overwrite
+    /// in sync with disk. Does not silently recreate deleted files or overwrite
     /// unresolved external changes.
     pub fn autosave(&mut self, id: FileId) -> io::Result<bool> {
-        self.save_with_mode(id, false)
+        self.save_in_sync(id)
     }
 
-    fn save_with_mode(&mut self, id: FileId, allow_recreate_deleted: bool) -> io::Result<bool> {
+    fn save_in_sync(&mut self, id: FileId) -> io::Result<bool> {
         let Some(document) = self.documents.get_mut(&id) else {
             return Ok(false);
         };
@@ -201,12 +204,14 @@ impl DocumentStore {
                 format!("{} is read-only.", document.path.display()),
             ));
         }
-        if !can_save_state(document.external_state, allow_recreate_deleted)
-            || has_external_change(document)
-        {
+        if !can_save_state(document.external_state) || has_external_change(document) {
             return Ok(false);
         }
+        let previous = document.external_state;
         write_document(document)?;
+        if previous != document.external_state {
+            self.bump_external_state_revision();
+        }
         Ok(true)
     }
 
@@ -221,20 +226,25 @@ impl DocumentStore {
 
     /// Scans all writable project documents against disk:
     /// - Closed modified documents are automatically reloaded in-place.
-    /// - Closed deleted documents are reported in `closed_deleted` so they can be removed
-    ///   from the project.
     /// - Open modified documents (clean or dirty) are marked `ExternalFileState::ModifiedOnDisk`
     ///   and reported in `open_modified` without reloading or updating their tracked disk
     ///   fingerprint so the user can choose whether to reload or keep the editor state.
-    /// - Open externally deleted documents are marked `ExternalFileState::DeletedOnDisk`
-    ///   unless the user already chose "Keep in Editor" (`ExternalFileState::KeptDeleted`).
+    /// - Externally deleted documents (open or closed) are kept in the store and marked
+    ///   `ExternalFileState::DeletedOnDisk` so the project tree can flag them as missing,
+    ///   the user can open them to restore or remove them, and closing prompts about them.
     pub fn scan_external_changes(&mut self, open_files: &BTreeSet<FileId>) -> ExternalChangeScan {
         let ids = self.documents.keys().copied().collect::<Vec<_>>();
         let mut scan = ExternalChangeScan::default();
+        let mut state_changed = false;
         for id in ids {
-            if let Some(document) = self.documents.get_mut(&id) {
-                scan_document(document, open_files.contains(&id), &mut scan);
+            if let Some(document) = self.documents.get_mut(&id)
+                && scan_document(document, open_files.contains(&id), &mut scan)
+            {
+                state_changed = true;
             }
+        }
+        if state_changed {
+            self.bump_external_state_revision();
         }
         scan
     }
@@ -242,8 +252,12 @@ impl DocumentStore {
     /// Scans a single document against disk using the same rules as [`Self::scan_external_changes`].
     pub fn scan_external_change_for(&mut self, id: FileId, is_open: bool) -> ExternalChangeScan {
         let mut scan = ExternalChangeScan::default();
-        if let Some(document) = self.documents.get_mut(&id) {
-            scan_document(document, is_open, &mut scan);
+        let changed = self
+            .documents
+            .get_mut(&id)
+            .is_some_and(|document| scan_document(document, is_open, &mut scan));
+        if changed {
+            self.bump_external_state_revision();
         }
         scan
     }
@@ -256,6 +270,7 @@ impl DocumentStore {
             return Ok(false);
         }
         let (text, fingerprint) = DiskFingerprint::from_path(&document.path)?;
+        let previous = document.external_state;
         document.text = text.clone();
         document.saved_text = text.clone();
         document.disk_text = text;
@@ -263,32 +278,24 @@ impl DocumentStore {
         document.external_state = ExternalFileState::InSync;
         document.revision = document.revision.saturating_add(1);
         document.dirty = false;
+        if previous != document.external_state {
+            self.bump_external_state_revision();
+        }
         Ok(true)
     }
 
-    /// Dismisses a `DeletedOnDisk` banner while keeping the buffer open and marked dirty so
-    /// an explicit save (or restore on close) recreates the file on disk without autosave
-    /// silently restoring it or re-triggering the deletion banner.
-    pub fn keep_deleted_in_editor(&mut self, id: FileId) -> bool {
-        let Some(document) = self.documents.get_mut(&id) else {
-            return false;
-        };
-        if document.read_only {
-            return false;
-        }
-        document.disk_fingerprint = None;
-        document.disk_text.clear();
-        document.saved_text.clear();
-        document.external_state = ExternalFileState::KeptDeleted;
-        document.dirty = true;
-        true
-    }
-
     pub fn mark_external_state(&mut self, id: FileId, state: ExternalFileState) {
-        if let Some(document) = self.documents.get_mut(&id)
+        let changed = if let Some(document) = self.documents.get_mut(&id)
             && !document.read_only
+            && document.external_state != state
         {
             document.external_state = state;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.bump_external_state_revision();
         }
     }
 
@@ -297,49 +304,64 @@ impl DocumentStore {
         id: FileId,
         snapshot: DocumentDiskSnapshot,
     ) -> bool {
-        let Some(document) = self.documents.get_mut(&id) else {
-            return false;
+        let (restored, state_changed) = {
+            let Some(document) = self.documents.get_mut(&id) else {
+                return false;
+            };
+            if document.read_only {
+                return false;
+            }
+            let previous = document.external_state;
+            document.text = snapshot.text;
+            document.saved_text = snapshot.saved_text;
+            document.disk_text = snapshot.disk_text;
+            document.disk_fingerprint = snapshot.disk_fingerprint;
+            document.dirty = snapshot.dirty;
+            document.external_state = snapshot.external_state;
+            document.revision = document.revision.saturating_add(1);
+            (true, previous != document.external_state)
         };
-        if document.read_only {
-            return false;
+        if state_changed {
+            self.bump_external_state_revision();
         }
-        document.text = snapshot.text;
-        document.saved_text = snapshot.saved_text;
-        document.disk_text = snapshot.disk_text;
-        document.disk_fingerprint = snapshot.disk_fingerprint;
-        document.dirty = snapshot.dirty;
-        document.external_state = snapshot.external_state;
-        document.revision = document.revision.saturating_add(1);
-        true
+        restored
     }
 
     pub fn overwrite_disk(&mut self, id: FileId) -> io::Result<()> {
-        let Some(document) = self.documents.get_mut(&id) else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "document is no longer open",
-            ));
+        let previous = {
+            let Some(document) = self.documents.get_mut(&id) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "document is no longer open",
+                ));
+            };
+            if document.read_only {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is read-only.", document.path.display()),
+                ));
+            }
+            let previous = document.external_state;
+            write_document(document)?;
+            previous
         };
-        if document.read_only {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} is read-only.", document.path.display()),
-            ));
+        if previous != ExternalFileState::InSync {
+            self.bump_external_state_revision();
         }
-        write_document(document)
+        Ok(())
     }
 
-    /// Explicitly saves all dirty documents, including `KeptDeleted` files.
+    /// Saves all dirty documents that are in sync with disk.
     pub fn save_all(&mut self) -> io::Result<usize> {
-        self.save_all_with_mode(true)
+        self.save_all_in_sync()
     }
 
     /// Automatically saves dirty documents that are in sync with disk.
     pub fn autosave_all(&mut self) -> io::Result<usize> {
-        self.save_all_with_mode(false)
+        self.save_all_in_sync()
     }
 
-    fn save_all_with_mode(&mut self, allow_recreate_deleted: bool) -> io::Result<usize> {
+    fn save_all_in_sync(&mut self) -> io::Result<usize> {
         let dirty = self
             .documents
             .values()
@@ -347,36 +369,49 @@ impl DocumentStore {
             .map(|document| document.id)
             .collect::<Vec<_>>();
         let mut saved = 0;
+        let mut state_changed = false;
         for id in dirty {
             let document = self
                 .documents
                 .get_mut(&id)
                 .expect("dirty document remains open");
             if document.read_only
-                || !can_save_state(document.external_state, allow_recreate_deleted)
+                || !can_save_state(document.external_state)
                 || has_external_change(document)
             {
                 continue;
             }
+            let previous = document.external_state;
             write_document(document)?;
+            if previous != document.external_state {
+                state_changed = true;
+            }
             saved += 1;
+        }
+        if state_changed {
+            self.bump_external_state_revision();
         }
         Ok(saved)
     }
-}
 
-fn can_save_state(state: ExternalFileState, allow_recreate_deleted: bool) -> bool {
-    match state {
-        ExternalFileState::InSync => true,
-        ExternalFileState::KeptDeleted => allow_recreate_deleted,
-        ExternalFileState::ModifiedOnDisk | ExternalFileState::DeletedOnDisk => false,
+    fn bump_external_state_revision(&mut self) {
+        self.external_state_revision = self.external_state_revision.saturating_add(1);
     }
 }
 
-fn scan_document(document: &mut DocumentModel, is_open: bool, scan: &mut ExternalChangeScan) {
+fn can_save_state(state: ExternalFileState) -> bool {
+    matches!(state, ExternalFileState::InSync)
+}
+
+fn scan_document(
+    document: &mut DocumentModel,
+    is_open: bool,
+    scan: &mut ExternalChangeScan,
+) -> bool {
     if document.read_only {
-        return;
+        return false;
     }
+    let previous_state = document.external_state;
     match probe_file(&document.path, document.disk_fingerprint.as_ref()) {
         DiskProbe::Unchanged => {
             if document.external_state != ExternalFileState::InSync {
@@ -398,7 +433,7 @@ fn scan_document(document: &mut DocumentModel, is_open: bool, scan: &mut Externa
                     document.external_state = ExternalFileState::InSync;
                     scan.resolved.push(document.id);
                 }
-                return;
+                return document.external_state != previous_state;
             }
             if text == document.text {
                 document.saved_text = text.clone();
@@ -407,7 +442,7 @@ fn scan_document(document: &mut DocumentModel, is_open: bool, scan: &mut Externa
                 document.external_state = ExternalFileState::InSync;
                 document.dirty = false;
                 scan.resolved.push(document.id);
-                return;
+                return document.external_state != previous_state;
             }
             if !is_open {
                 document.text = text.clone();
@@ -419,9 +454,8 @@ fn scan_document(document: &mut DocumentModel, is_open: bool, scan: &mut Externa
                 document.dirty = false;
                 scan.reloaded.push(document.id);
             } else {
-                let previous = document.external_state;
                 document.external_state = ExternalFileState::ModifiedOnDisk;
-                if previous.is_deleted() {
+                if previous_state.is_deleted() {
                     scan.resolved.push(document.id);
                 }
                 scan.open_modified
@@ -429,15 +463,14 @@ fn scan_document(document: &mut DocumentModel, is_open: bool, scan: &mut Externa
             }
         }
         DiskProbe::Deleted => {
-            if !is_open {
-                scan.closed_deleted.push(document.id);
-            } else if !document.external_state.is_deleted() {
+            if !document.external_state.is_deleted() {
                 document.external_state = ExternalFileState::DeletedOnDisk;
-                scan.open_deleted.push(document.id);
+                scan.deleted.push(document.id);
             }
         }
         DiskProbe::Unreadable => {}
     }
+    document.external_state != previous_state
 }
 
 fn has_external_change(document: &DocumentModel) -> bool {
@@ -629,8 +662,7 @@ mod tests {
         let scan = documents.scan_external_changes(&closed);
         assert_eq!(scan.reloaded, vec![source.id]);
         assert!(scan.open_modified.is_empty());
-        assert!(scan.open_deleted.is_empty());
-        assert!(scan.closed_deleted.is_empty());
+        assert!(scan.deleted.is_empty());
 
         let doc = documents.get(source.id).unwrap();
         assert_eq!(doc.text, updated);
@@ -693,61 +725,71 @@ mod tests {
     }
 
     #[test]
-    fn scan_detects_external_deletion_and_keep_in_editor_requires_explicit_save_to_restore() {
+    fn scan_detects_external_deletion_and_restore_from_editor_writes_file_back_to_disk() {
         let (_temp, mut documents, source) = test_documents();
         let original = source.text.clone();
         let open_files = std::collections::BTreeSet::from([source.id]);
+        let initial_rev = documents.external_state_revision();
         fs::remove_file(&source.path).unwrap();
 
         let scan = documents.scan_external_changes(&open_files);
-        assert_eq!(scan.open_deleted, vec![source.id]);
-        assert!(scan.closed_deleted.is_empty());
+        assert_eq!(scan.deleted, vec![source.id]);
+        assert!(documents.external_state_revision() > initial_rev);
         let doc = documents.get(source.id).unwrap();
         assert_eq!(doc.external_state, super::ExternalFileState::DeletedOnDisk);
         assert_eq!(doc.text, original);
 
-        // Autosave and explicit save_all must not silently recreate the deleted file while banner is active.
+        // Subsequent scans do not repeatedly report the same deletion.
+        assert!(documents.scan_external_changes(&open_files).is_empty());
+
+        // Autosave and save_all must not silently recreate the deleted file.
+        assert!(documents.update_text(source.id, format!("{original}// edited while deleted\n")));
+        assert!(!documents.autosave(source.id).unwrap());
         assert_eq!(documents.autosave_all().unwrap(), 0);
         assert_eq!(documents.save_all().unwrap(), 0);
         assert!(!source.path.exists());
 
-        // Choosing "Keep in Editor" dismisses banner, marks dirty + KeptDeleted, and does not re-trigger.
-        assert!(documents.keep_deleted_in_editor(source.id));
-        let doc = documents.get(source.id).unwrap();
-        assert_eq!(doc.external_state, super::ExternalFileState::KeptDeleted);
-        assert!(doc.dirty);
-        assert!(documents.scan_external_changes(&open_files).is_empty());
-
-        // Background autosave must NOT silently recreate a KeptDeleted file on disk.
-        assert!(!documents.autosave(source.id).unwrap());
-        assert_eq!(documents.autosave_all().unwrap(), 0);
-        assert!(!source.path.exists());
-        assert!(documents.get(source.id).unwrap().dirty);
-
-        // Explicit save recreates the file on disk and restores tracking.
-        assert!(documents.save(source.id).unwrap());
-        assert_eq!(fs::read_to_string(&source.path).unwrap(), original);
+        // Restoring from editor writes the buffer back to disk and clears DeletedOnDisk.
+        let rev_before_restore = documents.external_state_revision();
+        documents.overwrite_disk(source.id).unwrap();
+        assert!(documents.external_state_revision() > rev_before_restore);
+        assert_eq!(
+            fs::read_to_string(&source.path).unwrap(),
+            format!("{original}// edited while deleted\n")
+        );
         let restored = documents.get(source.id).unwrap();
         assert!(!restored.dirty);
         assert_eq!(restored.external_state, super::ExternalFileState::InSync);
         assert!(documents.scan_external_changes(&open_files).is_empty());
 
-        // Deleting it again after saving triggers the deletion warning anew.
+        // Deleting it again after restoring triggers the deletion state anew.
         fs::remove_file(&source.path).unwrap();
         let rescan = documents.scan_external_changes(&open_files);
-        assert_eq!(rescan.open_deleted, vec![source.id]);
+        assert_eq!(rescan.deleted, vec![source.id]);
     }
 
     #[test]
-    fn scan_reports_closed_deleted_documents_separately_for_project_removal() {
+    fn scan_marks_closed_deleted_documents_as_deleted_without_removing_them() {
         let (_temp, mut documents, source) = test_documents();
+        let original = source.text.clone();
         fs::remove_file(&source.path).unwrap();
 
         let closed = std::collections::BTreeSet::new();
         let scan = documents.scan_external_changes(&closed);
-        assert_eq!(scan.closed_deleted, vec![source.id]);
-        assert!(scan.open_deleted.is_empty());
-        assert!(documents.remove(source.id).is_some());
-        assert!(documents.get(source.id).is_none());
+        assert_eq!(scan.deleted, vec![source.id]);
+        let doc = documents
+            .get(source.id)
+            .expect("closed deleted document remains in store");
+        assert_eq!(doc.external_state, super::ExternalFileState::DeletedOnDisk);
+        assert_eq!(doc.text, original);
+
+        // Recreating the file externally with the same contents clears DeletedOnDisk.
+        fs::write(&source.path, &original).unwrap();
+        let rescan = documents.scan_external_changes(&closed);
+        assert_eq!(rescan.resolved, vec![source.id]);
+        assert_eq!(
+            documents.get(source.id).unwrap().external_state,
+            super::ExternalFileState::InSync
+        );
     }
 }

@@ -78,43 +78,59 @@ fn collect_summary_problems(
             diagnostic.range.start(),
         )
     });
-    diagnostics
-        .into_iter()
-        .map(|diagnostic| {
-            let offset = u32::from(diagnostic.range.start()) as usize;
-            let ip_core = session
-                .info
-                .ip_cores
-                .iter()
-                .find(|core| core.xci_file == Some(diagnostic.file));
-            let location = match documents.get(diagnostic.file) {
-                Some(document) => {
-                    let path = format_summary_path(&document.path, root.as_deref());
-                    let (line, column) = line_column(&document.text, offset);
-                    format!("{path}:{line}:{column}")
-                }
-                None => match ip_core {
-                    Some(core) => core
-                        .xci
-                        .as_deref()
-                        .map(|xci| format_summary_path(xci, root.as_deref()))
-                        .unwrap_or_else(|| core.name.clone()),
-                    None => "Unknown file".to_owned(),
-                },
-            };
-            let regenerate_ip_core = (diagnostic.code == alchitry_project::IP_PART_MISMATCH)
-                .then(|| ip_core.map(|core| core.name.clone()))
-                .flatten();
-            SummaryProblem {
-                file: diagnostic.file,
-                offset,
-                severity: diagnostic.severity,
-                message: diagnostic.message,
-                location,
-                regenerate_ip_core,
-            }
+    let mut missing_problems: Vec<SummaryProblem> = documents
+        .iter()
+        .filter(|document| {
+            !document.read_only
+                && document.external_state
+                    == crate::services::document::ExternalFileState::DeletedOnDisk
         })
-        .collect()
+        .map(|document| SummaryProblem {
+            file: document.id,
+            offset: 0,
+            severity: Severity::Error,
+            message: "File was deleted on disk.".to_owned(),
+            location: format_summary_path(&document.path, root.as_deref()),
+            regenerate_ip_core: None,
+        })
+        .collect();
+    missing_problems.sort_by(|left, right| left.location.cmp(&right.location));
+
+    missing_problems.extend(diagnostics.into_iter().map(|diagnostic| {
+        let offset = u32::from(diagnostic.range.start()) as usize;
+        let ip_core = session
+            .info
+            .ip_cores
+            .iter()
+            .find(|core| core.xci_file == Some(diagnostic.file));
+        let location = match documents.get(diagnostic.file) {
+            Some(document) => {
+                let path = format_summary_path(&document.path, root.as_deref());
+                let (line, column) = line_column(&document.text, offset);
+                format!("{path}:{line}:{column}")
+            }
+            None => match ip_core {
+                Some(core) => core
+                    .xci
+                    .as_deref()
+                    .map(|xci| format_summary_path(xci, root.as_deref()))
+                    .unwrap_or_else(|| core.name.clone()),
+                None => "Unknown file".to_owned(),
+            },
+        };
+        let regenerate_ip_core = (diagnostic.code == alchitry_project::IP_PART_MISMATCH)
+            .then(|| ip_core.map(|core| core.name.clone()))
+            .flatten();
+        SummaryProblem {
+            file: diagnostic.file,
+            offset,
+            severity: diagnostic.severity,
+            message: diagnostic.message,
+            location,
+            regenerate_ip_core,
+        }
+    }));
+    missing_problems
 }
 
 fn format_summary_path(path: &Path, root: Option<&Path>) -> String {
@@ -726,5 +742,16 @@ mod tests {
                 ("info b", "source/b.luc:1:1", None),
             ]
         );
+
+        let mut documents = documents;
+        documents.mark_external_state(
+            a_id,
+            crate::services::document::ExternalFileState::DeletedOnDisk,
+        );
+        let with_missing = collect_summary_problems(&session, &documents);
+        assert_eq!(with_missing[0].file, a_id);
+        assert_eq!(with_missing[0].severity, Severity::Error);
+        assert_eq!(with_missing[0].message, "File was deleted on disk.");
+        assert_eq!(with_missing[0].location, "source/a.luc");
     }
 }

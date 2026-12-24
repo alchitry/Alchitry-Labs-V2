@@ -22,7 +22,7 @@ use super::WorkspaceShell;
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 const RELOAD_FROM_DISK: &str = "Reload from Disk";
 const KEEP_EDITOR_CHANGES: &str = "Keep Editor Changes";
-const RESTORE_FILE: &str = "Restore";
+const RESTORE_FROM_EDITOR: &str = "Restore from Editor";
 const RESTORE_FILES: &str = "Restore Files";
 const REMOVE_FROM_PROJECT: &str = "Remove from Project";
 
@@ -124,9 +124,8 @@ impl WorkspaceShell {
         if scan.is_empty() {
             return true;
         }
-        if !scan.closed_deleted.is_empty() {
-            self.remove_deleted_files_from_project(&scan.closed_deleted, window, cx);
-            return false;
+        for id in scan.resolved.iter().chain(scan.deleted.iter()) {
+            self.dismissed_external_hashes.remove(id);
         }
         for id in &scan.reloaded {
             self.push_document_to_analysis(*id);
@@ -135,6 +134,9 @@ impl WorkspaceShell {
         if !scan.reloaded.is_empty() {
             let name = self.document_file_name(file);
             *self.shared.status.borrow_mut() = format!("Reloaded {name} from disk.");
+        } else if !scan.deleted.is_empty() {
+            let name = self.document_file_name(file);
+            *self.shared.status.borrow_mut() = format!("{name} was deleted on disk.");
         }
         self.notify_panels(cx);
         cx.notify();
@@ -199,12 +201,7 @@ impl WorkspaceShell {
             return;
         }
 
-        for id in scan
-            .resolved
-            .iter()
-            .chain(scan.open_deleted.iter())
-            .chain(scan.closed_deleted.iter())
-        {
+        for id in scan.resolved.iter().chain(scan.deleted.iter()) {
             self.dismissed_external_hashes.remove(id);
         }
 
@@ -215,28 +212,23 @@ impl WorkspaceShell {
             reloaded_names.push(self.document_file_name(*id));
         }
 
-        if !scan.closed_deleted.is_empty() {
-            self.remove_deleted_files_from_project(&scan.closed_deleted, window, cx);
-        }
-
         if !reloaded_names.is_empty() {
             *self.shared.status.borrow_mut() = if reloaded_names.len() == 1 {
                 format!("Reloaded {} from disk.", reloaded_names[0])
             } else {
                 format!("Reloaded {} files from disk.", reloaded_names.len())
             };
-        } else if !scan.open_deleted.is_empty() && scan.closed_deleted.is_empty() {
-            *self.shared.status.borrow_mut() = if scan.open_deleted.len() == 1 {
-                let name = self.document_file_name(scan.open_deleted[0]);
+        } else if !scan.deleted.is_empty() {
+            *self.shared.status.borrow_mut() = if scan.deleted.len() == 1 {
+                let name = self.document_file_name(scan.deleted[0]);
                 format!("{name} was deleted on disk.")
             } else {
-                format!("{} files were deleted on disk.", scan.open_deleted.len())
+                format!("{} files were deleted on disk.", scan.deleted.len())
             };
         }
 
         if !reloaded_names.is_empty()
-            || !scan.open_deleted.is_empty()
-            || !scan.closed_deleted.is_empty()
+            || !scan.deleted.is_empty()
             || !scan.resolved.is_empty()
             || !scan.open_modified.is_empty()
         {
@@ -379,20 +371,8 @@ impl WorkspaceShell {
         all_ok
     }
 
-    pub(crate) fn keep_deleted_file_in_editor(&mut self, file: FileId, cx: &mut Context<Self>) {
-        if self
-            .shared
-            .documents
-            .borrow_mut()
-            .keep_deleted_in_editor(file)
-        {
-            self.dismissed_external_hashes.remove(&file);
-            let name = self.document_file_name(file);
-            *self.shared.status.borrow_mut() =
-                format!("Keeping {name} in editor. Save to recreate on disk.");
-            self.notify_panels(cx);
-            cx.notify();
-        }
+    pub(crate) fn restore_deleted_file(&mut self, file: FileId, cx: &mut Context<Self>) {
+        self.restore_deleted_files(&[file], cx);
     }
 
     pub(super) fn restore_deleted_files(&mut self, ids: &[FileId], cx: &mut Context<Self>) -> bool {
@@ -428,7 +408,7 @@ impl WorkspaceShell {
         all_ok
     }
 
-    pub(super) fn remove_deleted_files_from_project(
+    pub(in crate::workspace) fn remove_deleted_files_from_project(
         &mut self,
         ids: &[FileId],
         _window: &mut Window,
@@ -548,7 +528,7 @@ impl WorkspaceShell {
             .documents
             .borrow_mut()
             .scan_external_change_for(file, true);
-        if !scan.resolved.is_empty() || !scan.open_deleted.is_empty() {
+        if !scan.resolved.is_empty() || !scan.deleted.is_empty() {
             self.dismissed_external_hashes.remove(&file);
         }
 
@@ -595,7 +575,7 @@ impl WorkspaceShell {
             );
             self.open_choice_dialog(
                 "File deleted on disk",
-                ChoicePrompt::new(message, RESTORE_FILE, REMOVE_FROM_PROJECT, "Cancel")
+                ChoicePrompt::new(message, RESTORE_FROM_EDITOR, REMOVE_FROM_PROJECT, "Cancel")
                     .secondary_destructive(),
                 window,
                 cx,
@@ -610,14 +590,8 @@ impl WorkspaceShell {
                             }
                         }
                         DialogChoice::Secondary => {
-                            shell.finish_close_editor_panel(panel_id, window, cx);
-                            let still_open = shell
-                                .editor_panels
-                                .iter()
-                                .any(|entry| entry.panel.read(cx).file == file);
-                            if !still_open {
-                                shell.remove_deleted_files_from_project(&[file], window, cx);
-                            }
+                            shell.finish_close_editor_panels_for_files(&[file], window, cx);
+                            shell.remove_deleted_files_from_project(&[file], window, cx);
                         }
                         DialogChoice::Cancel => {}
                     }
@@ -696,16 +670,13 @@ impl WorkspaceShell {
             self.push_document_to_analysis(*id);
             self.sync_document_views(*id, window, cx);
         }
-        if !scan.closed_deleted.is_empty() {
-            self.remove_deleted_files_from_project(&scan.closed_deleted, window, cx);
-        }
         self.notify_panels(cx);
         cx.notify();
     }
 
     pub(in crate::workspace) fn has_unresolved_close_documents(&mut self, cx: &App) -> bool {
-        let (deleted_open, modified_open) = self.unresolved_open_external_files(cx);
-        !deleted_open.is_empty()
+        let (deleted_files, modified_open) = self.unresolved_close_external_files(cx);
+        !deleted_files.is_empty()
             || !modified_open.is_empty()
             || self.shared.documents.borrow().has_unsaved_changes()
     }
@@ -718,26 +689,30 @@ impl WorkspaceShell {
         continuation: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         self.prepare_close_documents(window, cx);
-        let (deleted_open, modified_open) = self.unresolved_open_external_files(cx);
+        let (deleted_files, modified_open) = self.unresolved_close_external_files(cx);
         let project_revision = self.project_revision;
 
-        if !deleted_open.is_empty() {
-            let paths = self.document_paths(&deleted_open);
-            let single = deleted_open.len() == 1;
+        if !deleted_files.is_empty() {
+            let paths = self.document_paths(&deleted_files);
+            let single = deleted_files.len() == 1;
             let title = if single {
                 "File deleted on disk"
             } else {
                 "Files deleted on disk"
             };
-            let restore_label = if single { RESTORE_FILE } else { RESTORE_FILES };
+            let restore_label = if single {
+                RESTORE_FROM_EDITOR
+            } else {
+                RESTORE_FILES
+            };
             let message = if single {
                 format!(
-                    "The following open file was deleted on disk:\n\n{}\n\nRestore it from the editor or remove it from the project before you {operation}?",
+                    "The following file was deleted on disk:\n\n{}\n\nRestore it from the editor or remove it from the project before you {operation}?",
                     paths.join("\n")
                 )
             } else {
                 format!(
-                    "The following open files were deleted on disk:\n\n{}\n\nRestore them from the editor or remove them from the project before you {operation}?",
+                    "The following files were deleted on disk:\n\n{}\n\nRestore them from the editor or remove them from the project before you {operation}?",
                     paths.join("\n")
                 )
             };
@@ -753,7 +728,7 @@ impl WorkspaceShell {
                     }
                     match choice {
                         DialogChoice::Primary => {
-                            if shell.restore_deleted_files(&deleted_open, cx) {
+                            if shell.restore_deleted_files(&deleted_files, cx) {
                                 shell.with_close_changes_resolved(
                                     operation,
                                     window,
@@ -763,8 +738,8 @@ impl WorkspaceShell {
                             }
                         }
                         DialogChoice::Secondary => {
-                            shell.finish_close_editor_panels_for_files(&deleted_open, window, cx);
-                            shell.remove_deleted_files_from_project(&deleted_open, window, cx);
+                            shell.finish_close_editor_panels_for_files(&deleted_files, window, cx);
+                            shell.remove_deleted_files_from_project(&deleted_files, window, cx);
                             shell.with_close_changes_resolved(operation, window, cx, continuation);
                         }
                         DialogChoice::Cancel => {}
@@ -833,22 +808,21 @@ impl WorkspaceShell {
             .collect()
     }
 
-    fn unresolved_open_external_files(&mut self, cx: &App) -> (Vec<FileId>, Vec<FileId>) {
+    fn unresolved_close_external_files(&mut self, cx: &App) -> (Vec<FileId>, Vec<FileId>) {
         let open_files = self.open_editor_files(cx);
         let documents = self.shared.documents.borrow();
         let mut deleted = Vec::new();
         let mut modified = Vec::new();
-        for id in open_files {
-            let Some(doc) = documents.get(id) else {
-                continue;
-            };
+        for doc in documents.iter() {
             if doc.read_only {
                 continue;
             }
             if doc.external_state.is_deleted() {
-                deleted.push(id);
-            } else if doc.external_state == ExternalFileState::ModifiedOnDisk {
-                modified.push(id);
+                deleted.push(doc.id);
+            } else if open_files.contains(&doc.id)
+                && doc.external_state == ExternalFileState::ModifiedOnDisk
+            {
+                modified.push(doc.id);
             }
         }
         (deleted, modified)
@@ -867,12 +841,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) -> bool {
         let open_files = self.open_editor_files(cx);
-        let prior_open: HashMap<PathBuf, DocumentDiskSnapshot> = self
+        let prior_snapshots: HashMap<PathBuf, DocumentDiskSnapshot> = self
             .shared
             .documents
             .borrow()
             .iter()
-            .filter(|document| !document.read_only && open_files.contains(&document.id))
+            .filter(|document| {
+                !document.read_only
+                    && (open_files.contains(&document.id) || document.external_state.is_deleted())
+            })
             .map(|document| (document.path.clone(), document.disk_snapshot()))
             .collect();
 
@@ -882,12 +859,12 @@ impl WorkspaceShell {
         }
 
         let mut restored_ids = Vec::new();
-        if !prior_open.is_empty() {
+        if !prior_snapshots.is_empty() {
             let mut documents = self.shared.documents.borrow_mut();
             let mut deleted_states = Vec::new();
             let mut snapshots_to_restore = Vec::new();
             for document in documents.iter() {
-                let Some(snapshot) = prior_open.get(&document.path) else {
+                let Some(snapshot) = prior_snapshots.get(&document.path) else {
                     continue;
                 };
                 if snapshot.external_state.is_deleted() && !document.path.exists() {

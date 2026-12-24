@@ -226,7 +226,7 @@ impl Render for ChoiceDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
-            .min_w(px(440.))
+            .min_w(px(560.))
             .flex()
             .flex_col()
             .child(

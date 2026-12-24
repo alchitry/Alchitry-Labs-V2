@@ -159,25 +159,20 @@ impl BasePanel for EditorTabPanel {
 
 impl Panel for EditorTabPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (label, dirty, external_modified) = self
+        let label = self
             .shared
             .documents
             .borrow()
             .get(self.file)
             .map(|document| {
-                let name = document
+                document
                     .path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
-                    .into_owned();
-                (
-                    name,
-                    document.dirty,
-                    document.external_state == ExternalFileState::ModifiedOnDisk,
-                )
+                    .into_owned()
             })
-            .unwrap_or_else(|| ("Untitled".to_owned(), false, false));
+            .unwrap_or_else(|| "Untitled".to_owned());
         let entity_id = cx.entity_id();
         let hovered = self.title_hovered.clone();
         // The close button stays faded out unless its tab is active or hovered.
@@ -187,45 +182,18 @@ impl Panel for EditorTabPanel {
             .borrow()
             .is_some_and(|active| active == self.file);
         let close_visible = active || hovered.get();
-        let theme = cx.theme();
-        let label_el = div()
-            .id(format!("editor-tab-label-{}", self.file.0))
-            .test_support()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(label)
-            .when(dirty, |this| {
-                this.child(
-                    div()
-                        .id(format!("editor-tab-dirty-{}", self.file.0))
-                        .test_support()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .flex_none()
-                        .bg(theme.primary),
-                )
-            })
-            .when(!dirty && external_modified, |this| {
-                this.child(
-                    div()
-                        .id(format!("editor-tab-external-change-{}", self.file.0))
-                        .test_support()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .flex_none()
-                        .bg(theme.warning),
-                )
-            });
         div()
             .id(format!("editor-tab-{}", self.file.0))
             .flex()
             .items_center()
             .gap(rems(0.5))
             .test_support()
-            .child(label_el)
+            .child(
+                div()
+                    .id(format!("editor-tab-label-{}", self.file.0))
+                    .test_support()
+                    .child(label),
+            )
             .child(fading_tab_close_button(
                 ("tab-close-fade", entity_id.as_u64()),
                 close_visible,
@@ -1073,20 +1041,20 @@ impl EditorTabPanel {
             .hover_foreground(theme.foreground)
             .active(theme.border);
 
-        let shell_keep = self.shell.clone();
+        let shell_restore = self.shell.clone();
         let shell_close = self.shell.clone();
-        let keep_btn = Button::new(SharedString::from(format!(
-            "editor-banner-keep-deleted-{}",
+        let restore_btn = Button::new(SharedString::from(format!(
+            "editor-banner-restore-deleted-{}",
             file.0
         )))
         .primary()
         .small()
-        .label("Keep in Editor")
+        .label("Restore from Editor")
         .on_click(move |_, window, cx| {
-            let shell = shell_keep.clone();
+            let shell = shell_restore.clone();
             window.defer(cx, move |_, cx| {
                 let _ = shell.update(cx, |shell, cx| {
-                    shell.keep_deleted_file_in_editor(file, cx);
+                    shell.restore_deleted_file(file, cx);
                 });
             });
         });
@@ -1134,7 +1102,7 @@ impl EditorTabPanel {
                         .bg(accent),
                 )
                 .child(div().flex_1().min_w_0().child(message))
-                .child(keep_btn)
+                .child(restore_btn)
                 .child(close_btn)
                 .into_any_element(),
         )

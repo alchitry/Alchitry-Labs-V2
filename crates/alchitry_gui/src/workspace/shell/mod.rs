@@ -69,6 +69,17 @@ pub(crate) type TestRegenerateIpHook = Rc<
     >,
 >;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ProjectPanelCacheKey {
+    active_file: Option<FileId>,
+    generation: u64,
+    project_revision: u64,
+    diagnostic_count: usize,
+    sim_run_id: u64,
+    sim_test_count: usize,
+    external_state_revision: u64,
+}
+
 pub(crate) struct WorkspaceShell {
     pub(crate) dock_area: Entity<DockArea>,
     pub(crate) _dock_skin: Rc<DockSkin>,
@@ -127,7 +138,7 @@ pub(crate) struct WorkspaceShell {
     frame_rate: FrameRateMonitor,
     pub(crate) displayed_fps: FrameRateSample,
     pub(crate) labs_opened_tracked: bool,
-    pub(super) project_panel_cache_key: Option<(Option<FileId>, u64, u64, usize, u64, usize)>,
+    pub(super) project_panel_cache_key: Option<ProjectPanelCacheKey>,
     #[cfg(test)]
     pub(crate) toolchain_stores_override: Option<crate::services::toolchain::Stores>,
     #[cfg(test)]
@@ -521,14 +532,15 @@ impl Render for WorkspaceShell {
             let sim = self.shared.simulation.borrow();
             (sim.run_id, sim.tests.len())
         };
-        let cache_key = (
-            *self.shared.active_file.borrow(),
-            self.shared.generation.get(),
-            self.project_revision,
-            self.shared.diagnostics.borrow().len(),
+        let cache_key = ProjectPanelCacheKey {
+            active_file: *self.shared.active_file.borrow(),
+            generation: self.shared.generation.get(),
+            project_revision: self.project_revision,
+            diagnostic_count: self.shared.diagnostics.borrow().len(),
             sim_run_id,
             sim_test_count,
-        );
+            external_state_revision: self.shared.documents.borrow().external_state_revision(),
+        };
         let project_panel_changed = self.project_panel_cache_key != Some(cache_key);
         self.project_panel_cache_key = Some(cache_key);
         let project_panel = if project_panel_changed {
