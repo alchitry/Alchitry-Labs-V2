@@ -33,6 +33,8 @@ actions!(
         OpenSerialTerminal,
         OpenRegisterInterface,
         FormatDocument,
+        ShowCodeActions,
+        RenameSymbol,
         SplitEditorRight,
         NextTab,
         PreviousTab,
@@ -40,6 +42,14 @@ actions!(
         ToggleBuildLogLineWrap
     ]
 );
+
+#[derive(
+    Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
+)]
+#[action(namespace = alchitry_gui)]
+pub struct RenameSymbolAt {
+    pub offset: usize,
+}
 
 #[derive(
     Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
@@ -87,6 +97,8 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_serial_terminal))
             .on_action(cx.listener(Self::on_open_register_interface))
             .on_action(cx.listener(Self::on_format_document))
+            .on_action(cx.listener(Self::on_show_code_actions))
+            .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(cx.listener(Self::on_split_editor_right))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
@@ -274,6 +286,19 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.format_active_editor(window, cx);
+    }
+
+    fn on_show_code_actions(
+        &mut self,
+        _: &ShowCodeActions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_code_actions_in_active_editor(window, cx);
+    }
+
+    fn on_rename_symbol(&mut self, _: &RenameSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename_symbol_in_active_editor(window, cx);
     }
 
     pub(crate) fn on_split_editor_right(

@@ -10,19 +10,29 @@ use gpui_kit::{
     Anchor, AnyElement, App, Bounds, ElementId, Empty, InteractiveElement, IntoElement,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, Point, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored,
-    base::TestSupportExt,
+    base::{StyledExt, TestSupportExt},
     canvas,
     component::{
         ActiveTheme,
         text::{TextView, TextViewStyle},
     },
-    deferred, div, rems,
+    deferred, div,
+    prelude::FluentBuilder as _,
+    rems,
 };
 
 use crate::ui::smooth_scroll::{SmoothScrollExt, SmoothScrollHandle};
 
 const DEFAULT_MAX_WIDTH_REMS: f32 = 32.;
 const DEFAULT_MAX_HEIGHT_REMS: f32 = 20.;
+
+pub(crate) type ApplyQuickFixCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+pub(crate) struct HoverQuickFix {
+    pub(crate) title: SharedString,
+    pub(crate) is_preferred: bool,
+    pub(crate) on_apply: ApplyQuickFixCallback,
+}
 
 pub(crate) struct MarkdownHoverPopover {
     popover_id: ElementId,
@@ -32,6 +42,7 @@ pub(crate) struct MarkdownHoverPopover {
     markdown: SharedString,
     max_width_rems: f32,
     max_height_rems: f32,
+    quick_fixes: Vec<HoverQuickFix>,
     on_dismiss: Rc<dyn Fn(&mut App)>,
 }
 
@@ -52,8 +63,14 @@ impl MarkdownHoverPopover {
             markdown: markdown.into(),
             max_width_rems: DEFAULT_MAX_WIDTH_REMS,
             max_height_rems: DEFAULT_MAX_HEIGHT_REMS,
+            quick_fixes: Vec::new(),
             on_dismiss: Rc::new(on_dismiss),
         }
+    }
+
+    pub(crate) fn quick_fixes(mut self, quick_fixes: Vec<HoverQuickFix>) -> Self {
+        self.quick_fixes = quick_fixes;
+        self
     }
 
     pub(crate) fn render(
@@ -91,6 +108,58 @@ impl MarkdownHoverPopover {
             }
         };
 
+        let quick_fix_bar = (!self.quick_fixes.is_empty()).then(|| {
+            let buttons: Vec<AnyElement> = self
+                .quick_fixes
+                .into_iter()
+                .enumerate()
+                .map(|(idx, fix)| {
+                    let on_apply = fix.on_apply;
+                    div()
+                        .id(("hover-quick-fix", idx))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_semibold()
+                        .when(fix.is_preferred, |this| {
+                            this.bg(theme.primary.alpha(0.16))
+                                .text_color(theme.primary)
+                                .hover(|style| style.bg(theme.primary.alpha(0.26)))
+                        })
+                        .when(!fix.is_preferred, |this| {
+                            this.bg(theme.muted.alpha(0.55))
+                                .text_color(theme.popover_foreground)
+                                .hover(|style| style.bg(theme.muted))
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_apply(window, cx);
+                        })
+                        .child(format!("Quick Fix: {}", fix.title))
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .id("hover-quick-fix-bar")
+                .test_support()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1p5()
+                .border_t_1()
+                .border_color(theme.border)
+                .children(buttons)
+        });
+
         let content = div()
             .id(self.popover_id)
             .test_support()
@@ -121,6 +190,7 @@ impl MarkdownHoverPopover {
                     .child(div().p_2().child(markdown))
                     .smooth_scroll(scroll),
             )
+            .children(quick_fix_bar)
             .child(
                 canvas(
                     |_, _, _| {},

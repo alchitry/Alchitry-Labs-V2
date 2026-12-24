@@ -13,11 +13,11 @@ use crate::value::{Constness, ExprInfo, Value, Width};
 use super::{CheckContext, DUPLICATE_BODY_NAME, INVALID_DIMENSIONS, SignalKind};
 
 const UNKNOWN_MODULE: &str = "L0401";
-const MISSING_PARAMETER: &str = "L0402";
+const MISSING_PARAMETER: &str = codes::MISSING_PARAMETER;
 const UNKNOWN_PARAMETER: &str = "L0403";
 const DUPLICATE_CONNECTION: &str = "L0404";
 const UNKNOWN_PORT: &str = "L0405";
-const MISSING_PORT: &str = "L0406";
+const MISSING_PORT: &str = codes::MISSING_PORT;
 const DIRECT_OUTPUT: &str = "L0407";
 const INOUT_MISMATCH: &str = "L0408";
 const INSTANCE_ARRAY_INOUT: &str = "L0409";

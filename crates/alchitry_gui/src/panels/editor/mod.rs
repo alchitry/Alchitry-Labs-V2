@@ -1,7 +1,10 @@
+mod code_actions;
 mod diagnostics;
 mod formatting;
 mod hover;
+mod rename;
 mod style;
+mod symbol_highlights;
 
 use std::{
     cell::{Cell, RefCell},
@@ -29,7 +32,7 @@ use gpui_kit::{
         ActiveTheme, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, TabGroup},
-        input::{Editor, EditorState, InputEvent, TabSize, default_context_menu},
+        input::{Editor, EditorState, InputEvent, InputState, TabSize, default_context_menu},
     },
     prelude::FluentBuilder as _,
     *,
@@ -50,18 +53,23 @@ use crate::{
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument, SplitEditorRight,
-            ToggleEditorLineWrap,
+            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument, RenameSymbol,
+            RenameSymbolAt, ShowCodeActions, SplitEditorRight, ToggleEditorLineWrap,
         },
         workflows::project::find_module_declaration,
     },
 };
 
+use code_actions::{CodeActionsMenu, PanelCodeActionProvider};
 use diagnostics::severity_rank;
 pub(crate) use formatting::minimal_text_edit;
 use formatting::{editor_language, map_offset_across_format, word_at_offset};
 use hover::{PanelHoverProvider, SymbolHover};
+use rename::RenameSymbolSession;
 pub(crate) use style::{code_editor_style, code_gutter_style};
+use symbol_highlights::{
+    SymbolHighlightStateKey, cursor_touches_candidate_symbol, supports_symbol_highlights,
+};
 
 struct CachedMinimapMarkers {
     palette: (Hsla, Hsla, Hsla),
@@ -88,7 +96,18 @@ pub(crate) struct EditorTabPanel {
     pub(crate) diagnostic_text_decorations: TextDecorationCollection,
     bracket_decorations: RangeDecorationCollection,
     last_bracket_state: Option<(usize, u64, bool)>,
+    symbol_highlight_decorations: RangeDecorationCollection,
+    symbol_highlight_ranges: Vec<std::ops::Range<usize>>,
+    symbol_highlight_cache_key: Option<(u64, u64)>,
+    symbol_highlight_is_dark: bool,
+    last_symbol_highlight_state: Option<SymbolHighlightStateKey>,
+    _symbol_highlight_task: Option<Task<()>>,
+    analysis_epoch: u64,
     pub(crate) symbol_hover: Option<SymbolHover>,
+    pub(crate) code_actions_menu: Option<CodeActionsMenu>,
+    pub(crate) code_actions_focus: FocusHandle,
+    pub(crate) rename_symbol: Option<RenameSymbolSession>,
+    pub(crate) rename_input: Entity<InputState>,
     synced_revision: u64,
     shell: WeakEntity<WorkspaceShell>,
     tab_group: Option<WeakEntity<TabGroup>>,
@@ -97,6 +116,7 @@ pub(crate) struct EditorTabPanel {
     /// highlight rather than only with the title text.
     pub(crate) title_hovered: Rc<Cell<bool>>,
     _subscription: Subscription,
+    _rename_input_subscription: Subscription,
     _cursor_observer: Subscription,
     _focus_out_subscription: Subscription,
     #[cfg(test)]
@@ -268,37 +288,68 @@ impl EditorTabPanel {
             state
         });
         let search_bar = EditorSearchBar::new(&editor, window, cx);
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("New symbol name"));
         let provider = Rc::new(WorkspaceLanguageProvider::new(shared.clone(), file));
         let show_document = show_document_handler(shared.clone(), shell.clone());
         let hover_provider = Rc::new(PanelHoverProvider {
             inner: provider.clone(),
             panel: cx.weak_entity(),
         });
+        let code_action_provider = Rc::new(PanelCodeActionProvider {
+            panel: cx.weak_entity(),
+        });
         let can_scroll = Rc::new(Cell::new(false));
-        let (overview_decorations, diagnostic_text_decorations, bracket_decorations) = editor
-            .update(cx, |state, cx| {
-                state.set_highlighter_factory(highlighter_factory(), cx);
-                state.set_highlighter(language, cx);
-                state
-                    .lsp_mut()
-                    .set_completion_highlighter(Rc::new(fuzzy_completion_highlights));
-                state.lsp_mut().completion_provider = Some(provider.clone());
-                state.lsp_mut().hover_provider = Some(hover_provider);
-                state.lsp_mut().definition_provider = Some(provider);
-                state.lsp_mut().show_document = Some(show_document);
-                (
-                    state.create_overview_ruler_decorations_collection(Vec::new(), cx),
-                    state.create_decorations_collection(Vec::new(), cx),
-                    state.create_range_decorations_collection(Vec::new(), cx),
-                )
-            });
+        let (
+            overview_decorations,
+            diagnostic_text_decorations,
+            symbol_highlight_decorations,
+            bracket_decorations,
+        ) = editor.update(cx, |state, cx| {
+            state.set_highlighter_factory(highlighter_factory(), cx);
+            state.set_highlighter(language, cx);
+            state
+                .lsp_mut()
+                .set_completion_highlighter(Rc::new(fuzzy_completion_highlights));
+            state.lsp_mut().completion_provider = Some(provider.clone());
+            state.lsp_mut().hover_provider = Some(hover_provider);
+            state.lsp_mut().definition_provider = Some(provider);
+            state.lsp_mut().show_document = Some(show_document);
+            state
+                .lsp_mut()
+                .code_action_providers
+                .push(code_action_provider);
+            (
+                state.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                state.create_decorations_collection(Vec::new(), cx),
+                state.create_range_decorations_collection(Vec::new(), cx),
+                state.create_range_decorations_collection(Vec::new(), cx),
+            )
+        });
         let subscription = cx.subscribe(&editor, move |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.update_document(state.read(cx).value().to_string(), cx);
             }
         });
+        let rename_input_subscription = cx.subscribe_in(
+            &rename_input,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.submit_rename_symbol(window, cx);
+                }
+                InputEvent::Change => {
+                    if let Some(active) = this.rename_symbol.as_mut()
+                        && active.error.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        );
         let cursor_observer = cx.observe(&editor, move |this, _, cx| {
             this.update_bracket_highlights(cx);
+            this.refresh_symbol_highlights(cx);
         });
         let editor_focus_handle = editor.focus_handle(cx);
         let focus_out_subscription =
@@ -327,12 +378,24 @@ impl EditorTabPanel {
             diagnostic_text_decorations,
             bracket_decorations,
             last_bracket_state: None,
+            symbol_highlight_decorations,
+            symbol_highlight_ranges: Vec::new(),
+            symbol_highlight_cache_key: None,
+            symbol_highlight_is_dark: cx.theme().is_dark(),
+            last_symbol_highlight_state: None,
+            _symbol_highlight_task: None,
+            analysis_epoch: 0,
             symbol_hover: None,
+            code_actions_menu: None,
+            code_actions_focus: cx.focus_handle(),
+            rename_symbol: None,
+            rename_input,
             synced_revision: initial_revision,
             shell,
             tab_group: None,
             title_hovered: Rc::new(Cell::new(false)),
             _subscription: subscription,
+            _rename_input_subscription: rename_input_subscription,
             _cursor_observer: cursor_observer,
             _focus_out_subscription: focus_out_subscription,
             #[cfg(test)]
@@ -341,6 +404,7 @@ impl EditorTabPanel {
         let initial_diagnostics = panel.shared.diagnostics.borrow().clone();
         panel.apply_diagnostics(&initial_diagnostics, cx);
         panel.update_bracket_highlights(cx);
+        panel.refresh_symbol_highlights(cx);
         Some(panel)
     }
 
@@ -364,6 +428,10 @@ impl EditorTabPanel {
         };
         self.synced_revision = document.revision;
         self.dismiss_symbol_hover(cx);
+        self.dismiss_code_actions(None, cx);
+        self.dismiss_rename_symbol(None, cx);
+        self.last_symbol_highlight_state = None;
+        self.clear_symbol_highlights(cx);
         if let Some(session) = self.shared.session.borrow().as_ref() {
             match session.analysis.update_document(
                 document.id,
@@ -384,6 +452,7 @@ impl EditorTabPanel {
                 }
             }
         }
+        self.refresh_symbol_highlights(cx);
         self.notify_tab_group(cx);
         cx.emit(DocumentChanged { file: self.file });
         cx.notify();
@@ -494,6 +563,8 @@ impl EditorTabPanel {
         self.sync_overview_ruler(cx);
         self.line_severities = line_severities;
         self.cached_markers = None;
+        self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
+        self.last_symbol_highlight_state = None;
     }
 
     pub(crate) fn sync_overview_ruler(&mut self, cx: &mut App) {
@@ -704,6 +775,7 @@ impl Render for EditorTabPanel {
         self.render_count.set(self.render_count.get() + 1);
         self.synchronize_view(window, cx);
         self.update_bracket_highlights(cx);
+        self.refresh_symbol_highlights(cx);
         let scrollbar_style = self.shared.editor_scrollbar.get();
         if self.last_scrollbar_style != Some(scrollbar_style) {
             self.last_scrollbar_style = Some(scrollbar_style);
@@ -721,6 +793,8 @@ impl Render for EditorTabPanel {
             .is_some_and(|document| document.read_only);
         let entity_id = cx.entity_id().as_u64();
         let symbol_hover = self.render_symbol_hover(window, cx);
+        let code_actions_popover = self.render_code_actions_popover(window, cx);
+        let rename_popover = self.render_rename_popover(window, cx);
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.editor_line_wrap.clone();
         let mono_font_family = cx.theme().mono_font_family.clone();
@@ -833,32 +907,45 @@ impl Render for EditorTabPanel {
                 .appearance(false)
                 .readonly(read_only)
                 .context_menu(move |menu, _, cx| {
-                    let is_testbench = shared_for_context_menu
+                    let (is_testbench, doc_language) = shared_for_context_menu
                         .documents
                         .borrow()
                         .get(file)
-                        .is_some_and(|doc| doc.role == FileRole::Test);
-                    let module = (!is_testbench)
-                        .then(|| {
-                            menu_editor.upgrade().and_then(|editor| {
-                                let editor = editor.read(cx);
-                                let text = editor.value().to_string();
-                                let offset = editor
-                                    .context_menu_offset()
-                                    .unwrap_or_else(|| editor.cursor());
-                                word_at_offset(&text, offset).map(str::to_owned)
-                            })
-                        })
-                        .flatten()
-                        .filter(|name| {
-                            find_module_declaration(&shared_for_context_menu, name).is_some()
+                        .map_or((false, Language::Lucid), |doc| {
+                            (doc.role == FileRole::Test, doc.language)
                         });
+                    let (context_offset, module, can_rename) = match menu_editor.upgrade() {
+                        Some(editor) => {
+                            let editor = editor.read(cx);
+                            let text = editor.value().to_string();
+                            let offset = editor
+                                .context_menu_offset()
+                                .unwrap_or_else(|| editor.cursor());
+                            let module = (!is_testbench)
+                                .then(|| word_at_offset(&text, offset).map(str::to_owned))
+                                .flatten()
+                                .filter(|name| {
+                                    find_module_declaration(&shared_for_context_menu, name)
+                                        .is_some()
+                                });
+                            let can_rename = !read_only
+                                && supports_symbol_highlights(doc_language)
+                                && cursor_touches_candidate_symbol(doc_language, &text, offset);
+                            (Some(offset), module, can_rename)
+                        }
+                        None => (None, None, false),
+                    };
                     let menu = match menu_editor.upgrade() {
                         Some(editor) => {
                             default_context_menu(menu, editor.read(cx).context_menu_capabilities())
                                 .separator()
                         }
                         None => menu,
+                    };
+                    let menu = if let Some(offset) = context_offset.filter(|_| can_rename) {
+                        menu.menu("Rename Symbol…", Box::new(RenameSymbolAt { offset }))
+                    } else {
+                        menu
                     };
                     let menu = if read_only {
                         menu
@@ -1008,10 +1095,21 @@ impl Render for EditorTabPanel {
                 this.search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
             }))
+            .on_action(cx.listener(|this, _: &ShowCodeActions, window, cx| {
+                this.open_code_actions(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| {
+                this.open_rename_symbol(window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &RenameSymbolAt, window, cx| {
+                this.open_rename_symbol_at(action.offset, window, cx);
+            }))
             .children(testbench_bar)
             .child(self.search_bar.clone())
             .child(editor_row)
             .children(symbol_hover)
+            .children(code_actions_popover)
+            .children(rename_popover)
     }
 }
 

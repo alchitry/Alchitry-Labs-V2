@@ -942,3 +942,47 @@ fn multi_label_diagnostics_populate_related_information() {
     assert_eq!(related[0]["location"]["uri"], uri.as_str());
     server.shutdown();
 }
+
+#[test]
+fn code_action_returns_quick_fix_workspace_edit() {
+    let dir = TempDir::new("code-action");
+    let uri = path_uri(&dir.path().join("top.luc"));
+    let text = "module top (input clk, output out) {\n    dff counter\n    always {\n        counter.d = !counter.q\n        out = counter.q\n    }\n}\n";
+    let (mut server, init_result) = TestServer::start(dir.path(), json!({ "lint": false }));
+    assert_eq!(
+        init_result["capabilities"]["codeActionProvider"],
+        json!(true)
+    );
+
+    server.open_doc(&uri, "lucid", 1, text);
+    let _ = server.next_diagnostics_for(&uri);
+
+    let resp = server.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": 1, "character": 8 },
+                "end": { "line": 1, "character": 15 }
+            },
+            "context": { "diagnostics": [] }
+        }),
+    );
+    let actions = resp
+        .response_result
+        .expect("codeAction succeeded")
+        .as_array()
+        .cloned()
+        .expect("array of code actions");
+    let fix = actions
+        .iter()
+        .find(|action| action["title"] == "Connect missing .clk(clk)")
+        .unwrap_or_else(|| panic!("expected missing .clk quick fix, got: {actions:#?}"));
+    assert_eq!(fix["kind"], json!("quickfix"));
+    assert_eq!(fix["isPreferred"], json!(true));
+    let edits = fix["edit"]["changes"][uri.as_str()]
+        .as_array()
+        .expect("workspace edit for top.luc");
+    assert_eq!(edits[0]["newText"], json!(" (.clk(clk))"));
+    server.shutdown();
+}

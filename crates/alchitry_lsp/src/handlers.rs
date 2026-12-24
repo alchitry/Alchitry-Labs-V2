@@ -10,8 +10,10 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_build::{prepare as prepare_build, run_prepared};
+use alchitry_project::CodeActionKind;
 use lsp_server::{Connection, Message, Notification, Request};
 use lsp_types::{
+    CodeAction, CodeActionKind as LspCodeActionKind, CodeActionOrCommand, CodeActionParams,
     CompletionParams, CompletionResponse, DocumentFormattingParams, DocumentHighlight,
     DocumentHighlightKind, GotoDefinitionResponse, Location, Range, ReferenceParams, RenameParams,
     TextDocumentPositionParams, TextEdit, WorkspaceEdit,
@@ -20,7 +22,9 @@ use serde_json::{Value, json};
 use text_size::{TextRange, TextSize};
 
 use crate::{
-    lsp_convert::{LineIndex, from_lsp_position, to_lsp_completion, to_lsp_hover, to_lsp_range},
+    lsp_convert::{
+        LineIndex, from_lsp_position, from_lsp_range, to_lsp_completion, to_lsp_hover, to_lsp_range,
+    },
     server::{ServerError, decode_params},
     state::{ActiveBuild, ServerState, has_extension, path_to_uri, uri_to_path},
 };
@@ -62,13 +66,10 @@ pub(crate) fn prepare_rename(
     let Some(offset) = from_lsp_position(&index, params.position) else {
         return Ok(Value::Null);
     };
-    let Some(occurrence) = state.workspace.occurrence_at(file_id, offset) else {
+    let Ok(target) = state.workspace.prepare_rename(file_id, offset) else {
         return Ok(Value::Null);
     };
-    if state.workspace.definition(file_id, offset).is_none() {
-        return Ok(Value::Null);
-    }
-    serde_json::to_value(to_lsp_range(&index, occurrence.range)).map_err(ServerError::internal)
+    serde_json::to_value(to_lsp_range(&index, target.range)).map_err(ServerError::internal)
 }
 
 #[allow(clippy::mutable_key_type)]
@@ -237,9 +238,8 @@ pub(crate) fn document_highlight(
     };
     let highlights: Vec<_> = state
         .workspace
-        .references(file_id, offset)
+        .document_highlights(file_id, offset)
         .into_iter()
-        .filter(|occurrence| occurrence.file == file_id)
         .filter_map(|occurrence| {
             let file = state.workspace.file(file_id)?;
             let highlight_index = LineIndex::new(&file.text);
@@ -250,6 +250,57 @@ pub(crate) fn document_highlight(
         })
         .collect();
     serde_json::to_value(highlights).map_err(ServerError::internal)
+}
+
+#[allow(clippy::mutable_key_type)]
+pub(crate) fn code_action(state: &mut ServerState, params: &Value) -> Result<Value, ServerError> {
+    let params: CodeActionParams = decode_params(params)?;
+    let (_, file_id) = state
+        .ensure_uri(&params.text_document.uri)
+        .map_err(ServerError::invalid_params)?;
+    let file = state
+        .workspace
+        .file(file_id)
+        .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+    let index = LineIndex::new(&file.text);
+    let Some(range) = from_lsp_range(&index, params.range) else {
+        return Ok(json!([]));
+    };
+    let actions = state.workspace.code_actions(file_id, range);
+    let mut response = Vec::with_capacity(actions.len());
+    for action in actions {
+        let mut changes = HashMap::new();
+        for (edit_file, edit_range, new_text) in action.edits {
+            let Some(file) = state.workspace.file(edit_file) else {
+                continue;
+            };
+            let uri = path_to_uri(&file.path).map_err(ServerError::internal)?;
+            let edit_index = LineIndex::new(&file.text);
+            changes
+                .entry(uri)
+                .or_insert_with(Vec::new)
+                .push(TextEdit::new(
+                    to_lsp_range(&edit_index, edit_range),
+                    new_text,
+                ));
+        }
+        let kind = match action.kind {
+            CodeActionKind::QuickFix => LspCodeActionKind::QUICKFIX,
+            CodeActionKind::Refactor => LspCodeActionKind::REFACTOR,
+        };
+        response.push(CodeActionOrCommand::CodeAction(CodeAction {
+            title: action.title,
+            kind: Some(kind),
+            is_preferred: Some(action.is_preferred),
+            edit: Some(WorkspaceEdit {
+                changes: Some(changes),
+                document_changes: None,
+                change_annotations: None,
+            }),
+            ..CodeAction::default()
+        }));
+    }
+    serde_json::to_value(response).map_err(ServerError::internal)
 }
 
 pub(crate) fn component_source(

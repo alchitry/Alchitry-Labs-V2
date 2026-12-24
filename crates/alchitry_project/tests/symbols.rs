@@ -983,3 +983,122 @@ fn clean_lucid_declaration_formats_modules_enums_structs_repeats_signed_and_arra
         .expect("repeat var hover");
     assert_eq!(repeat_hover.declaration.unwrap().line, "repeat (idx, 4)");
 }
+
+#[test]
+fn document_highlights_matches_signals_modules_and_end_boundaries_in_same_file_only() {
+    let helper = "module helper (input a, output b) {\n    sig temp\n    always {\n        temp = a\n        b = temp\n    }\n}\n";
+    let top = "module top (input clk, output led) {\n    sig temp\n    dff counter[4](.clk(clk))\n    helper inst1 (.a(temp))\n    helper inst2 (.a(counter.q[0]))\n    always {\n        temp = inst1.b\n        counter.d = counter.q + 1\n        led = inst2.b\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let helper_file = add_lucid(&mut workspace, "helper.luc", helper);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+
+    // Local signal `temp` in top.luc highlights only the 3 occurrences in top.luc,
+    // including when the caret sits right at the end boundary of `temp`.
+    let temp_decl_start = at(top, "sig temp") + TextSize::from(4);
+    let temp_decl_end = temp_decl_start + TextSize::from("temp".len() as u32);
+    let highlights_start = workspace.document_highlights(top_file, temp_decl_start);
+    let highlights_end = workspace.document_highlights(top_file, temp_decl_end);
+    assert_eq!(highlights_start.len(), 3);
+    assert_eq!(highlights_start, highlights_end);
+    assert!(highlights_start.iter().all(|occ| occ.file == top_file));
+
+    // Local signal `temp` in helper.luc is distinct from top.luc's `temp`.
+    let helper_temp = workspace.document_highlights(helper_file, at(helper, "temp ="));
+    assert_eq!(helper_temp.len(), 3);
+    assert!(helper_temp.iter().all(|occ| occ.file == helper_file));
+
+    // DFF `counter` highlights its declaration, `.d`, and `.q` uses.
+    let counter_highlights = workspace.document_highlights(top_file, at(top, "counter.d"));
+    assert_eq!(counter_highlights.len(), 4);
+
+    // Module name `helper` in top.luc highlights both instantiations in top.luc (not helper.luc).
+    let helper_mod_end = at(top, "helper inst1") + TextSize::from("helper".len() as u32);
+    let module_highlights = workspace.document_highlights(top_file, helper_mod_end);
+    assert_eq!(module_highlights.len(), 2);
+    assert!(module_highlights.iter().all(|occ| occ.file == top_file));
+
+    // Instance name `inst1` highlights declaration and member usage.
+    let inst_highlights = workspace.document_highlights(top_file, at(top, "inst1.b"));
+    assert_eq!(inst_highlights.len(), 2);
+
+    // Keywords, operators, and whitespace return no highlights.
+    assert!(
+        workspace
+            .document_highlights(top_file, at(top, "always"))
+            .is_empty()
+    );
+    assert!(
+        workspace
+            .document_highlights(top_file, at(top, "= inst1.b"))
+            .is_empty()
+    );
+    assert!(
+        workspace
+            .document_highlights(top_file, at(top, "    sig temp") + TextSize::from(1))
+            .is_empty()
+    );
+
+    // SystemVerilog signals and modules also support document highlights.
+    let sv = "module sub (input logic a, output logic b);\n    assign b = a;\nendmodule\nmodule sv_top (input logic clk, output logic out);\n    logic mid;\n    sub u1 (.a(clk), .b(mid));\n    sub u2 (.a(mid), .b(out));\nendmodule\n";
+    let sv_file = workspace
+        .upsert_file("sv_top.sv", sv, FileRole::Source)
+        .unwrap();
+    let mid_highlights = workspace.document_highlights(
+        sv_file,
+        at(sv, "logic mid") + TextSize::from("logic mid".len() as u32),
+    );
+    assert_eq!(mid_highlights.len(), 3);
+    let sub_highlights = workspace.document_highlights(sv_file, at(sv, "sub u1"));
+    assert_eq!(sub_highlights.len(), 3);
+}
+
+#[test]
+fn prepare_rename_and_rename_work_at_usage_sites_for_signals_instances_and_ports() {
+    let child =
+        "module child (input din, output dout) {\n    always {\n        dout = din\n    }\n}\n";
+    let top = "module top (input clk, output led) {\n    sig ready\n    child my_inst (.din(ready))\n    always {\n        ready = clk\n        led = my_inst.dout\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    let child_file = add_lucid(&mut workspace, "child.luc", child);
+    let top_file = add_lucid(&mut workspace, "top.luc", top);
+
+    // Signal at usage site (and end boundary)
+    let ready_use_end = at(top, "ready = clk") + TextSize::from("ready".len() as u32);
+    let target = workspace.prepare_rename(top_file, ready_use_end).unwrap();
+    assert_eq!(target.current_name, "ready");
+    assert_eq!(target.kind_label, "signal");
+    assert_eq!(target.occurrence_count, 3);
+    assert_eq!(target.file_count, 1);
+    let sig_edits = workspace.rename(top_file, ready_use_end, "valid").unwrap();
+    assert_eq!(sig_edits.len(), 3);
+
+    // Module instance at member usage site (`my_inst.dout`)
+    let inst_use = at(top, "my_inst.dout") + TextSize::from(2);
+    let inst_target = workspace.prepare_rename(top_file, inst_use).unwrap();
+    assert_eq!(inst_target.current_name, "my_inst");
+    assert_eq!(inst_target.kind_label, "module instance");
+    assert_eq!(inst_target.occurrence_count, 2);
+    let inst_edits = workspace.rename(top_file, inst_use, "u_child").unwrap();
+    assert_eq!(inst_edits.len(), 2);
+
+    // Port from `.din(ready)` connection site across both files
+    let port_conn = at(top, ".din(ready)") + TextSize::from(2);
+    let port_target = workspace.prepare_rename(top_file, port_conn).unwrap();
+    assert_eq!(port_target.current_name, "din");
+    assert_eq!(port_target.kind_label, "port");
+    assert_eq!(port_target.occurrence_count, 3);
+    assert_eq!(port_target.file_count, 2);
+    let port_edits = workspace.rename(top_file, port_conn, "data_in").unwrap();
+    assert_eq!(port_edits.len(), 3);
+    assert!(port_edits.iter().any(|(f, _, _)| *f == child_file));
+    assert!(port_edits.iter().any(|(f, _, _)| *f == top_file));
+
+    // Port from `my_inst.dout` member access site across both files
+    let dout_use = at(top, "my_inst.dout") + TextSize::from("my_inst.".len() as u32);
+    let dout_target = workspace.prepare_rename(top_file, dout_use).unwrap();
+    assert_eq!(dout_target.current_name, "dout");
+    assert_eq!(dout_target.kind_label, "port");
+    assert_eq!(dout_target.occurrence_count, 3);
+    assert_eq!(dout_target.file_count, 2);
+    let dout_edits = workspace.rename(top_file, dout_use, "data_out").unwrap();
+    assert_eq!(dout_edits.len(), 3);
+}

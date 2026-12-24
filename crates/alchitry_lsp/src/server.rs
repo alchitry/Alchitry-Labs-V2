@@ -2,9 +2,9 @@ use std::{fs, io};
 
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::{
-    CompletionOptions, FileChangeType, HoverProviderCapability, InitializeParams, OneOf,
-    RenameOptions, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions,
+    CodeActionProviderCapability, CompletionOptions, FileChangeType, HoverProviderCapability,
+    InitializeParams, OneOf, RenameOptions, ServerCapabilities, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions,
 };
 use serde_json::{Value, json};
 
@@ -114,6 +114,7 @@ fn server_capabilities() -> ServerCapabilities {
             ..CompletionOptions::default()
         }),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         ..ServerCapabilities::default()
     }
 }
@@ -255,6 +256,7 @@ fn handle_request(
         "textDocument/hover" => handlers::hover(state, &request.params),
         "textDocument/references" => handlers::references(state, &request.params),
         "textDocument/documentHighlight" => handlers::document_highlight(state, &request.params),
+        "textDocument/codeAction" => handlers::code_action(state, &request.params),
         "alchitry/projectInfo" => Ok(handlers::project_info_value(state)),
         "alchitry/componentSource" => handlers::component_source(state, request),
         _ => Err(ServerError {

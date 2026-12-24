@@ -37,7 +37,8 @@ pub(crate) use drag_reorder::{
     ActiveReorderDrag, BoundsObserver, DragSessionListener, ReorderBoundsRegistry,
 };
 pub(crate) use editor::{
-    EditorChrome, EditorSearchBar, MarkdownHoverPopover, Minimap, MinimapState,
+    CodeActionRow, CodeActionsPopover, EditorChrome, EditorSearchBar, HoverQuickFix,
+    MarkdownHoverPopover, Minimap, MinimapState, RenameSymbolPopover,
     horizontal_only_scrollbar_renderer,
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};

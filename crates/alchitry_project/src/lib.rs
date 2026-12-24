@@ -1,4 +1,5 @@
 mod alp;
+mod code_actions;
 mod completion;
 mod diagnostics;
 mod hierarchy;
@@ -16,6 +17,7 @@ pub use alchitry_constraints::{
     ConstraintFormat, default_bitstream_xdc, default_board_bitstream_xdc,
 };
 pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo, UNSUPPORTED_VERSION};
+pub use code_actions::{CodeActionKind, WorkspaceCodeAction};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hierarchy::{DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode};
 pub use hover::{HoverDeclaration, WorkspaceHover};
@@ -35,6 +37,6 @@ pub use testbench::{
 };
 pub use version::{ProjectVersion, ProjectVersionError, check_project_version};
 pub use workspace::{
-    BuildInputs, FileRole, Language, SimInterface, Workspace, WorkspaceFile,
+    BuildInputs, FileRole, Language, RenameTarget, SimInterface, Workspace, WorkspaceFile,
     warm_primitive_sv_cache,
 };

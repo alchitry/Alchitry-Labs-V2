@@ -8,7 +8,7 @@ use crate::value::Width;
 
 use super::{CheckContext, INVALID_CONSTANT, INVALID_DIMENSIONS, WRITE_READ_ONLY};
 
-const MISSING_CLOCK: &str = "L0411";
+const MISSING_CLOCK: &str = crate::codes::MISSING_CLOCK;
 const DFF_RESET_CONFLICT: &str = "L0412";
 const UNKNOWN_DFF_CONNECTION: &str = "L0413";
 const UNKNOWN_DFF_PARAMETER: &str = "L0414";
