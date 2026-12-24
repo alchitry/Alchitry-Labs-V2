@@ -1,12 +1,38 @@
-use std::{ops::Range, path::Path};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use alchitry_diagnostics::FileId;
 use regex::{Regex, RegexBuilder};
 
-use super::document::{DocumentModel, DocumentStore};
+use super::document::DocumentStore;
 
 const MAX_SNIPPET_CHARS: usize = 120;
 const SNIPPET_CONTEXT_BEFORE: usize = 28;
+pub(crate) const MAX_PROJECT_SEARCH_MATCHES: usize = 2_000;
+const CANCEL_CHECK_INTERVAL: usize = 64;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SearchDocumentSnapshot {
+    pub(crate) id: FileId,
+    pub(crate) path: PathBuf,
+    pub(crate) read_only: bool,
+    pub(crate) text: String,
+}
+
+pub(crate) fn snapshot_documents(documents: &DocumentStore) -> Vec<SearchDocumentSnapshot> {
+    documents
+        .iter()
+        .map(|doc| SearchDocumentSnapshot {
+            id: doc.id,
+            path: doc.path.clone(),
+            read_only: doc.read_only,
+            text: doc.text.clone(),
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct ProjectSearchOptions {
@@ -39,6 +65,7 @@ pub(crate) struct ProjectSearchResults {
     pub(crate) files: Vec<ProjectFileMatches>,
     pub(crate) total_matches: usize,
     pub(crate) writable_matches: usize,
+    pub(crate) truncated: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -80,6 +107,8 @@ pub(crate) fn compile_search_regex(
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)
         .multi_line(options.regex)
+        .size_limit(1 << 22)
+        .dfa_size_limit(1 << 22)
         .build()
         .map(Some)
         .map_err(|error| error.to_string())
@@ -156,45 +185,49 @@ fn build_snippet(
     match_end_in_line: usize,
 ) -> (String, Range<usize>) {
     let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
-    let trimmed_start = line_text
+    let trimmed_start = line_text[..match_start_in_line.min(line_text.len())]
         .char_indices()
         .find(|(_, ch)| !ch.is_whitespace())
-        .map_or(line_text.len(), |(idx, _)| idx);
-    let trim_offset = trimmed_start.min(match_start_in_line);
-    let trimmed = &line_text[trim_offset..];
+        .map_or(match_start_in_line.min(line_text.len()), |(idx, _)| idx);
+    let trimmed = &line_text[trimmed_start..];
     let rel_start = match_start_in_line
-        .saturating_sub(trim_offset)
+        .saturating_sub(trimmed_start)
         .min(trimmed.len());
     let rel_end = match_end_in_line
-        .saturating_sub(trim_offset)
+        .saturating_sub(trimmed_start)
         .min(trimmed.len());
 
-    let total_chars = trimmed.chars().count();
-    if total_chars <= MAX_SNIPPET_CHARS {
+    // Stop after MAX_SNIPPET_CHARS + 1 characters so megabyte minified lines stay O(1).
+    if trimmed.chars().nth(MAX_SNIPPET_CHARS).is_none() {
         return (trimmed.to_owned(), rel_start..rel_end);
     }
 
-    let match_start_char = trimmed[..rel_start].chars().count();
-    let window_start_char = match_start_char.saturating_sub(SNIPPET_CONTEXT_BEFORE);
-    let window_end_char = (window_start_char + MAX_SNIPPET_CHARS).min(total_chars);
-
-    let byte_for_char = |target_char: usize| -> usize {
-        trimmed
+    let slice_start = if SNIPPET_CONTEXT_BEFORE == 0 {
+        rel_start
+    } else {
+        trimmed[..rel_start]
             .char_indices()
-            .nth(target_char)
-            .map_or(trimmed.len(), |(idx, _)| idx)
+            .rev()
+            .nth(SNIPPET_CONTEXT_BEFORE - 1)
+            .map_or(0, |(idx, _)| idx)
     };
-    let slice_start = byte_for_char(window_start_char);
-    let slice_end = byte_for_char(window_end_char);
+    let (slice_end, has_suffix) = match trimmed[slice_start..].char_indices().nth(MAX_SNIPPET_CHARS)
+    {
+        Some((offset, _)) => (slice_start + offset, true),
+        None => (trimmed.len(), false),
+    };
+    let has_prefix = slice_start > 0;
 
-    let mut snippet = String::new();
+    let mut snippet = String::with_capacity(
+        slice_end.saturating_sub(slice_start) + usize::from(has_prefix || has_suffix) * 4,
+    );
     let mut prefix_len = 0usize;
-    if window_start_char > 0 {
+    if has_prefix {
         snippet.push('…');
         prefix_len = '…'.len_utf8();
     }
     snippet.push_str(&trimmed[slice_start..slice_end]);
-    if window_end_char < total_chars {
+    if has_suffix {
         snippet.push('…');
     }
 
@@ -203,75 +236,122 @@ fn build_snippet(
     (snippet, hl_start..hl_end.max(hl_start))
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
 fn collect_document_matches(
-    document: &DocumentModel,
+    file: FileId,
+    text: &str,
     regex: &Regex,
     whole_word: bool,
-) -> Vec<ProjectSearchMatch> {
-    let text = &document.text;
-    let ranges = find_matching_ranges(text, regex, whole_word);
-    if ranges.is_empty() {
-        return Vec::new();
-    }
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> Option<(Vec<ProjectSearchMatch>, bool)> {
+    let bytes = text.as_bytes();
+    let mut matches = Vec::new();
+    let mut scan_pos = 0usize;
+    let mut line_idx = 0usize;
+    let mut line_start = 0usize;
+    let mut cached_line_end: Option<(usize, usize)> = None;
+    let mut prev_col: Option<(usize, usize, usize)> = None; // (line_idx, byte_pos, char_col_0based)
+    let mut iter_count = 0usize;
 
-    let mut line_starts = vec![0usize];
-    for (idx, ch) in text.char_indices() {
-        if ch == '\n' {
-            line_starts.push(idx + 1);
+    for matched in regex.find_iter(text) {
+        iter_count += 1;
+        if iter_count.is_multiple_of(CANCEL_CHECK_INTERVAL) && is_cancelled(cancel) {
+            return None;
         }
-    }
+        let byte_range = matched.range();
+        if whole_word && !is_whole_word_match(text, &byte_range) {
+            continue;
+        }
+        if matches.len() >= max_matches {
+            return Some((matches, true));
+        }
 
-    let mut matches = Vec::with_capacity(ranges.len());
-    for byte_range in ranges {
-        let line_idx = match line_starts.binary_search(&byte_range.start) {
-            Ok(idx) => idx,
-            Err(idx) => idx.saturating_sub(1),
+        // Advance line index incrementally because regex matches arrive in ascending byte order.
+        if byte_range.start > scan_pos {
+            let segment = &bytes[scan_pos..byte_range.start];
+            for (rel, &byte) in segment.iter().enumerate() {
+                if byte == b'\n' {
+                    line_idx += 1;
+                    line_start = scan_pos + rel + 1;
+                }
+            }
+            scan_pos = byte_range.start;
+        }
+
+        let line_end = match cached_line_end {
+            Some((cached_start, cached_end)) if cached_start == line_start => cached_end,
+            _ => {
+                let end = bytes[byte_range.start..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(text.len(), |rel| byte_range.start + rel);
+                cached_line_end = Some((line_start, end));
+                end
+            }
         };
-        let line_start = line_starts[line_idx];
-        let line_end = line_starts
-            .get(line_idx + 1)
-            .map_or(text.len(), |next| next.saturating_sub(1));
+
         let line_slice = &text[line_start..line_end];
         let match_start_in_line = byte_range.start - line_start;
         let match_end_in_line = byte_range.end.min(line_end).saturating_sub(line_start);
-        let column = line_slice[..match_start_in_line].chars().count() + 1;
+        let column_0 = match prev_col {
+            Some((prev_line, prev_byte, prev_chars))
+                if prev_line == line_idx && prev_byte <= match_start_in_line =>
+            {
+                prev_chars + line_slice[prev_byte..match_start_in_line].chars().count()
+            }
+            _ => line_slice[..match_start_in_line].chars().count(),
+        };
+        prev_col = Some((line_idx, match_start_in_line, column_0));
         let (snippet, highlight_range) =
             build_snippet(line_slice, match_start_in_line, match_end_in_line);
         matches.push(ProjectSearchMatch {
-            file: document.id,
+            file,
             byte_range,
             line: line_idx + 1,
-            column,
+            column: column_0 + 1,
             snippet,
             highlight_range,
         });
     }
-    matches
+
+    Some((matches, false))
 }
 
-pub(crate) fn search_documents(
-    documents: &DocumentStore,
-    project_root: Option<&Path>,
+struct SearchDocRef<'a> {
+    id: FileId,
+    path: &'a Path,
+    read_only: bool,
+    text: &'a str,
+}
+
+fn search_doc_refs(
+    mut docs: Vec<(SearchDocRef<'_>, String)>,
     query: &str,
     options: ProjectSearchOptions,
-) -> ProjectSearchResults {
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> Option<ProjectSearchResults> {
+    if is_cancelled(cancel) {
+        return None;
+    }
     let regex = match compile_search_regex(query, options) {
         Ok(Some(regex)) => regex,
-        Ok(None) => return ProjectSearchResults::default(),
+        Ok(None) => return Some(ProjectSearchResults::default()),
         Err(error) => {
-            return ProjectSearchResults {
+            return Some(ProjectSearchResults {
                 files: Vec::new(),
                 total_matches: 0,
                 writable_matches: 0,
+                truncated: false,
                 error: Some(error),
-            };
+            });
         }
     };
 
-    let mut docs: Vec<(&DocumentModel, String)> = documents
-        .iter()
-        .map(|doc| (doc, format_project_relative_path(&doc.path, project_root)))
-        .collect();
     // Sort editable project files ahead of read-only components/libraries, then alphabetically.
     docs.sort_by(|(left_doc, left_path), (right_doc, right_path)| {
         left_doc
@@ -283,31 +363,98 @@ pub(crate) fn search_documents(
     let mut files = Vec::new();
     let mut total_matches = 0usize;
     let mut writable_matches = 0usize;
+    let mut truncated = false;
 
     for (document, display_path) in docs {
-        let matches = collect_document_matches(document, &regex, options.whole_word);
-        if matches.is_empty() {
-            continue;
+        if is_cancelled(cancel) {
+            return None;
         }
-        total_matches += matches.len();
-        if !document.read_only {
-            writable_matches += matches.len();
+        let remaining = max_matches.saturating_sub(total_matches);
+        let (matches, file_truncated) = collect_document_matches(
+            document.id,
+            document.text,
+            &regex,
+            options.whole_word,
+            remaining,
+            cancel,
+        )?;
+        if file_truncated {
+            truncated = true;
         }
-        files.push(ProjectFileMatches {
-            file: document.id,
-            file_name: file_display_name(&document.path),
-            display_path,
-            read_only: document.read_only,
-            matches,
-        });
+        if !matches.is_empty() {
+            total_matches += matches.len();
+            if !document.read_only {
+                writable_matches += matches.len();
+            }
+            files.push(ProjectFileMatches {
+                file: document.id,
+                file_name: file_display_name(document.path),
+                display_path,
+                read_only: document.read_only,
+                matches,
+            });
+        }
+        if truncated {
+            break;
+        }
     }
 
-    ProjectSearchResults {
+    Some(ProjectSearchResults {
         files,
         total_matches,
         writable_matches,
+        truncated,
         error: None,
-    }
+    })
+}
+
+pub(crate) fn search_documents_snapshot(
+    documents: &[SearchDocumentSnapshot],
+    project_root: Option<&Path>,
+    query: &str,
+    options: ProjectSearchOptions,
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> Option<ProjectSearchResults> {
+    let docs = documents
+        .iter()
+        .map(|doc| {
+            (
+                SearchDocRef {
+                    id: doc.id,
+                    path: doc.path.as_path(),
+                    read_only: doc.read_only,
+                    text: doc.text.as_str(),
+                },
+                format_project_relative_path(&doc.path, project_root),
+            )
+        })
+        .collect();
+    search_doc_refs(docs, query, options, max_matches, cancel)
+}
+
+#[cfg(test)]
+pub(crate) fn search_documents(
+    documents: &DocumentStore,
+    project_root: Option<&Path>,
+    query: &str,
+    options: ProjectSearchOptions,
+) -> ProjectSearchResults {
+    let docs = documents
+        .iter()
+        .map(|doc| {
+            (
+                SearchDocRef {
+                    id: doc.id,
+                    path: doc.path.as_path(),
+                    read_only: doc.read_only,
+                    text: doc.text.as_str(),
+                },
+                format_project_relative_path(&doc.path, project_root),
+            )
+        })
+        .collect();
+    search_doc_refs(docs, query, options, MAX_PROJECT_SEARCH_MATCHES, None).unwrap_or_default()
 }
 
 pub(crate) fn replace_all_in_documents(
@@ -620,5 +767,63 @@ mod tests {
             ),
             "Components/Math/divider.luc"
         );
+    }
+
+    #[test]
+    fn snapshot_search_caps_results_prioritizes_writable_files_and_supports_cancel() {
+        use std::sync::atomic::AtomicBool;
+
+        use super::{build_snippet, search_documents_snapshot, snapshot_documents};
+
+        let (root, store, ids) = sample_store();
+        let snapshot = snapshot_documents(&store);
+
+        let capped = search_documents_snapshot(
+            &snapshot,
+            Some(&root),
+            "led_sig",
+            ProjectSearchOptions::default(),
+            3,
+            None,
+        )
+        .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.total_matches, 3);
+        assert_eq!(capped.writable_matches, 3);
+        assert!(capped.files.iter().all(|group| !group.read_only));
+        assert_eq!(capped.files[0].file, ids[0]);
+
+        let exact = search_documents_snapshot(
+            &snapshot,
+            Some(&root),
+            "led_sig",
+            ProjectSearchOptions::default(),
+            7,
+            None,
+        )
+        .unwrap();
+        assert!(!exact.truncated);
+        assert_eq!(exact.total_matches, 7);
+
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            search_documents_snapshot(
+                &snapshot,
+                Some(&root),
+                "led_sig",
+                ProjectSearchOptions::default(),
+                100,
+                Some(&cancelled),
+            )
+            .is_none()
+        );
+
+        let long_line = format!("    {}😀needle{}", "a".repeat(200), "b".repeat(200));
+        let start = long_line.find("needle").unwrap();
+        let end = start + "needle".len();
+        let (snippet, highlight) = build_snippet(&long_line, start, end);
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+        assert_eq!(&snippet[highlight], "needle");
     }
 }

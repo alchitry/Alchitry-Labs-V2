@@ -256,13 +256,24 @@ impl EditorSearchBar {
                 }
             })
             .unwrap_or_default();
+        let mut has_query = !selected_text.is_empty();
         self.search_input.update(cx, |input, cx| {
-            input.focus(window, cx);
             if !selected_text.is_empty() {
                 input.set_value(selected_text, window, cx);
             }
-            input.select_all(window, cx);
+            has_query = has_query || !input.value().is_empty();
         });
+        if self.replace_mode && (was_open || has_query) {
+            self.replace_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        } else {
+            self.search_input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
         self.recompute_matches(true, cx);
     }
 
@@ -271,9 +282,9 @@ impl EditorSearchBar {
         focus_editor: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.open {
-            return;
+            return false;
         }
         self.open = false;
         self.matches.clear();
@@ -286,6 +297,7 @@ impl EditorSearchBar {
             });
         }
         cx.notify();
+        true
     }
 
     pub(crate) fn toggle_case_sensitive(&mut self, cx: &mut Context<Self>) {
@@ -500,7 +512,17 @@ impl EditorSearchBar {
     }
 
     fn on_action_replace(&mut self, _: &Replace, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_replace_mode(window, cx);
+        if !self.replaceable(cx) {
+            self.replace_mode = false;
+            cx.notify();
+            return;
+        }
+        self.replace_mode = true;
+        self.replace_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
     }
 
     fn on_action_enter(&mut self, action: &Enter, _: &mut Window, cx: &mut Context<Self>) {
@@ -624,7 +646,7 @@ impl Render for EditorSearchBar {
                     .child(
                         toggle_icon_button(
                             "search-regex",
-                            Icon::default().path("icons/regex.svg"),
+                            Icon::default().path("alchitry/icons/regex.svg"),
                             "Use Regular Expression",
                             self.regex,
                             cx,

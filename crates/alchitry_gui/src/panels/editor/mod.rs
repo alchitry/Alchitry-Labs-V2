@@ -17,7 +17,7 @@ use gpui_kit::{
         StyledExt, TestSupportExt,
         dock::PanelInfo,
         input::{
-            GutterDecoration, GutterDecorationCollection, LineDecorationCollection,
+            Escape, GutterDecoration, GutterDecorationCollection, LineDecorationCollection,
             OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
             RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Replace,
             RopeExt as _, Search, TextDecoration, TextDecorationCollection,
@@ -974,6 +974,14 @@ impl Render for EditorTabPanel {
             .on_action(cx.listener(|this, _: &Replace, window, cx| {
                 this.search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                let closed = this
+                    .search_bar
+                    .update(cx, |bar, cx| bar.close(true, window, cx));
+                if !closed {
+                    cx.propagate();
+                }
             }))
             .children(testbench_bar)
             .child(self.search_bar.clone())

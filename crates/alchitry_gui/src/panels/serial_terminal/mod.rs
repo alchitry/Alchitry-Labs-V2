@@ -17,7 +17,7 @@ use alchitry_interface::UsbUtil;
 use gpui_kit::{
     base::{
         Disableable,
-        input::{Replace, Search},
+        input::{Escape, Replace, Search},
     },
     component::{
         ActiveTheme, Icon,
@@ -470,6 +470,14 @@ impl Render for SerialTerminalPanel {
                 panel
                     .search_bar
                     .update(cx, |bar, cx| bar.open(true, window, cx));
+            }))
+            .on_action(cx.listener(|panel, _: &Escape, window, cx| {
+                let closed = panel
+                    .search_bar
+                    .update(cx, |bar, cx| bar.close(true, window, cx));
+                if !closed {
+                    cx.propagate();
+                }
             }))
             .size_full()
             .min_h_0()

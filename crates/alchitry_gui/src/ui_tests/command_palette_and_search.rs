@@ -235,6 +235,29 @@ fn command_palette_executes_actions_and_supports_gt_switch_from_quick_open(
     .unwrap();
 }
 
+fn wait_for_project_search(
+    cx: &mut TestAppContext,
+    window_handle: gpui_kit::WindowHandle<gpui_kit::base::Root>,
+    search_panel: &gpui_kit::Entity<crate::panels::ProjectSearchPanel>,
+) {
+    for _ in 0..40 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(25));
+        cx.run_until_parked();
+        let done = cx
+            .update_window(window_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                !search_panel.read(cx).is_searching()
+            })
+            .unwrap();
+        if done {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("project search did not finish in time");
+}
+
 #[gpui_kit::test]
 fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_files(
     cx: &mut TestAppContext,
@@ -304,31 +327,36 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
     .unwrap();
     cx.run_until_parked();
 
+    let search_panel = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            assert!(
+                shell
+                    .read(cx)
+                    .shared
+                    .documents
+                    .borrow()
+                    .get(top_file)
+                    .unwrap()
+                    .text
+                    .contains("shared_bus_sig"),
+                "unsaved edit in alchitry_top.luc should be reflected in DocumentStore"
+            );
+
+            // Open Find in Project via Cmd/Ctrl+Shift+F.
+            window.focus(&top_editor.focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.press(&mod_key("shift-f"), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("project-search-panel").is_some());
+
+            window.input("shared_bus_sig", cx);
+            window.render_frame(cx);
+            shell.read(cx).search_panel.clone()
+        })
+        .unwrap();
+    wait_for_project_search(cx, window_handle, &search_panel);
+
     cx.update_window(window_handle.into(), |_, window, cx| {
-        assert!(
-            shell
-                .read(cx)
-                .shared
-                .documents
-                .borrow()
-                .get(top_file)
-                .unwrap()
-                .text
-                .contains("shared_bus_sig"),
-            "unsaved edit in alchitry_top.luc should be reflected in DocumentStore"
-        );
-
-        // Open Find in Project via Cmd/Ctrl+Shift+F.
-        window.focus(&top_editor.focus_handle(cx), cx);
-        window.render_frame(cx);
-        window.press(&mod_key("shift-f"), cx);
-        window.render_frame(cx);
-        assert!(window.try_find("project-search-panel").is_some());
-
-        window.input("shared_bus_sig", cx);
-        window.render_frame(cx);
-
-        let search_panel = shell.read(cx).search_panel.clone();
         // Unsaved match in top_file (1) + 3 case-insensitive matches in bus_helper.luc = 4.
         assert_eq!(search_panel.read(cx).results().total_matches, 4);
         assert_eq!(search_panel.read(cx).results().files.len(), 2);
@@ -336,11 +364,21 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
         // Toggle Case Sensitive -> excludes SHARED_BUS_SIG (3 matches left).
         window.click("project-search-case-sensitive", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    wait_for_project_search(cx, window_handle, &search_panel);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         assert_eq!(search_panel.read(cx).results().total_matches, 3);
 
         // Toggle Whole Word -> excludes shared_bus_sig_ext (2 matches left: 1 in each file).
         window.click("project-search-whole-word", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    wait_for_project_search(cx, window_handle, &search_panel);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         assert_eq!(search_panel.read(cx).results().total_matches, 2);
 
         // Clicking the match in `bus_helper.luc` opens it and selects `shared_bus_sig`.
@@ -385,11 +423,10 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
         window.click("project-search-replace-all", cx);
     })
     .unwrap();
-    cx.run_until_parked();
+    wait_for_project_search(cx, window_handle, &search_panel);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        let search_panel = shell.read(cx).search_panel.clone();
         assert_eq!(search_panel.read(cx).results().total_matches, 0);
         assert!(
             search_panel
@@ -422,6 +459,12 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
         window.click("project-search-query-input", cx);
         window.press(&mod_key("a"), cx);
         window.input("[unclosed", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_for_project_search(cx, window_handle, &search_panel);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(search_panel.read(cx).results().error.is_some());
         assert!(window.try_find("project-search-error").is_some());

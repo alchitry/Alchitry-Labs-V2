@@ -1,7 +1,13 @@
 use std::{
     collections::{HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
+    ops::Range,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use alchitry_diagnostics::FileId;
@@ -24,12 +30,17 @@ use gpui_kit::{
 };
 
 use crate::{
-    services::search::{ProjectSearchOptions, ProjectSearchResults, search_documents},
-    ui::{SmoothScrollExt, SmoothScrollHandle, toggle_icon_button},
+    services::search::{
+        MAX_PROJECT_SEARCH_MATCHES, ProjectSearchOptions, ProjectSearchResults,
+        search_documents_snapshot, snapshot_documents,
+    },
+    ui::toggle_icon_button,
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
 const PROJECT_SEARCH_CONTEXT: &str = "AlchitryProjectSearch";
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const SEARCH_ROW_HEIGHT: f32 = 24.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SearchCacheKey {
@@ -38,20 +49,38 @@ struct SearchCacheKey {
     documents_fingerprint: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SearchResultRow {
+    FileHeader(usize),
+    Match {
+        file_ix: usize,
+        match_ix: usize,
+        flat_match_ix: usize,
+    },
+    TruncatedNotice,
+}
+
 pub(crate) struct ProjectSearchPanel {
     focus_handle: FocusHandle,
     shared: SharedWorkspace,
     shell: WeakEntity<WorkspaceShell>,
     pub(crate) query_input: Entity<InputState>,
     pub(crate) replace_input: Entity<InputState>,
-    scroll: SmoothScrollHandle,
+    list_scroll: UniformListScrollHandle,
     replace_expanded: bool,
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
     collapsed_files: HashSet<FileId>,
     results: ProjectSearchResults,
-    last_cache_key: Option<SearchCacheKey>,
+    visible_rows: Vec<SearchResultRow>,
+    last_requested_key: Option<SearchCacheKey>,
+    completed_key: Option<SearchCacheKey>,
+    search_generation: u64,
+    search_cancel: Arc<AtomicBool>,
+    is_searching: bool,
+    pending_open_first_match: Option<AnyWindowHandle>,
+    _search_task: Option<Task<()>>,
     replace_feedback: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -73,12 +102,12 @@ impl ProjectSearchPanel {
             |this: &mut Self, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.replace_feedback = None;
-                    this.recompute_if_needed(cx);
+                    this.pending_open_first_match = None;
+                    this.schedule_search_if_needed(SEARCH_DEBOUNCE, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    this.recompute_if_needed(cx);
-                    this.open_first_match(window, cx);
+                    this.open_or_schedule_first_match(window, cx);
                 }
                 _ => {}
             },
@@ -104,14 +133,21 @@ impl ProjectSearchPanel {
             shell,
             query_input,
             replace_input,
-            scroll: SmoothScrollHandle::default(),
+            list_scroll: UniformListScrollHandle::new(),
             replace_expanded: false,
             case_sensitive: false,
             whole_word: false,
             regex: false,
             collapsed_files: HashSet::new(),
             results: ProjectSearchResults::default(),
-            last_cache_key: None,
+            visible_rows: Vec::new(),
+            last_requested_key: None,
+            completed_key: None,
+            search_generation: 0,
+            search_cancel: Arc::new(AtomicBool::new(false)),
+            is_searching: false,
+            pending_open_first_match: None,
+            _search_task: None,
             replace_feedback: None,
             _subscriptions: vec![query_sub, replace_sub],
         }
@@ -124,6 +160,7 @@ impl ProjectSearchPanel {
         cx: &mut Context<Self>,
     ) {
         self.replace_feedback = None;
+        self.pending_open_first_match = None;
         self.query_input.update(cx, |input, cx| {
             input.focus(window, cx);
             if let Some(query) = initial_query.filter(|text| !text.is_empty()) {
@@ -132,16 +169,19 @@ impl ProjectSearchPanel {
             input.select_all(window, cx);
         });
         self.invalidate_cache();
-        self.recompute_if_needed(cx);
+        self.schedule_search_if_needed(Duration::ZERO, cx);
         cx.notify();
     }
 
     pub(crate) fn on_project_changed(&mut self, cx: &mut Context<Self>) {
         self.collapsed_files.clear();
         self.replace_feedback = None;
-        self.scroll.reset_to_origin();
+        self.pending_open_first_match = None;
+        self.results = ProjectSearchResults::default();
+        self.visible_rows.clear();
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.invalidate_cache();
-        self.recompute_if_needed(cx);
+        self.schedule_search_if_needed(Duration::ZERO, cx);
         cx.notify();
     }
 
@@ -168,8 +208,21 @@ impl ProjectSearchPanel {
         self.replace_feedback.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_searching(&self) -> bool {
+        self.is_searching
+    }
+
     fn invalidate_cache(&mut self) {
-        self.last_cache_key = None;
+        self.last_requested_key = None;
+    }
+
+    fn current_cache_key(&self, cx: &App) -> SearchCacheKey {
+        SearchCacheKey {
+            query: self.query_input.read(cx).value().to_string(),
+            options: self.options(),
+            documents_fingerprint: self.documents_fingerprint(),
+        }
     }
 
     fn documents_fingerprint(&self) -> u64 {
@@ -194,28 +247,152 @@ impl ProjectSearchPanel {
             .and_then(|session| session.info.path.parent().map(PathBuf::from))
     }
 
-    fn recompute_if_needed(&mut self, cx: &App) {
-        let query = self.query_input.read(cx).value().to_string();
-        let options = self.options();
-        let key = SearchCacheKey {
-            query: query.clone(),
-            options,
-            documents_fingerprint: self.documents_fingerprint(),
-        };
-        if self.last_cache_key.as_ref() == Some(&key) {
+    fn cancel_in_flight_search(&mut self) {
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self._search_task = None;
+        self.is_searching = false;
+    }
+
+    fn schedule_search_if_needed(&mut self, debounce: Duration, cx: &mut Context<Self>) {
+        let key = self.current_cache_key(cx);
+        if self.last_requested_key.as_ref() == Some(&key)
+            && (self.is_searching || self.completed_key.as_ref() == Some(&key))
+        {
             return;
         }
-        let root = self.project_root();
-        let documents = self.shared.documents.borrow();
-        self.results = search_documents(&documents, root.as_deref(), &query, options);
-        self.last_cache_key = Some(key);
+
+        self.cancel_in_flight_search();
+
+        if key.query.is_empty() {
+            self.results = ProjectSearchResults::default();
+            self.visible_rows.clear();
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.last_requested_key = Some(key.clone());
+            self.completed_key = Some(key);
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = cancel.clone();
+        let generation = self.search_generation;
+        self.is_searching = true;
+        self.last_requested_key = Some(key.clone());
+
+        let query = key.query.clone();
+        let options = key.options;
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            if !debounce.is_zero() {
+                cx.background_executor().timer(debounce).await;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let Ok(Some((documents, root))) = this.update(cx, |panel, _| {
+                if panel.search_generation != generation || cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let root = panel.project_root();
+                let documents = snapshot_documents(&panel.shared.documents.borrow());
+                Some((documents, root))
+            }) else {
+                return;
+            };
+
+            let bg_cancel = cancel.clone();
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    search_documents_snapshot(
+                        &documents,
+                        root.as_deref(),
+                        &query,
+                        options,
+                        MAX_PROJECT_SEARCH_MATCHES,
+                        Some(&bg_cancel),
+                    )
+                })
+                .await;
+
+            let Some(results) = results else {
+                return;
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let mut pending_open = None;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.search_generation != generation {
+                    return;
+                }
+                let reset_scroll = panel
+                    .completed_key
+                    .as_ref()
+                    .is_none_or(|prev| prev.query != key.query || prev.options != key.options);
+                panel.results = results;
+                panel.completed_key = Some(key);
+                panel.is_searching = false;
+                panel._search_task = None;
+                panel.rebuild_visible_rows();
+                if reset_scroll {
+                    panel.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                if let Some(window_handle) = panel.pending_open_first_match.take()
+                    && let Some(first_match) = panel
+                        .results
+                        .files
+                        .first()
+                        .and_then(|group| group.matches.first())
+                        .cloned()
+                {
+                    pending_open = Some((window_handle, panel.shell.clone(), first_match));
+                }
+                cx.notify();
+            });
+
+            if let Some((window_handle, shell, first_match)) = pending_open {
+                let _ = cx.update_window(window_handle, |_, window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.open_file_at_range(
+                            first_match.file,
+                            first_match.byte_range,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+        }));
+    }
+
+    fn rebuild_visible_rows(&mut self) {
+        self.visible_rows.clear();
+        let mut flat_match_ix = 0usize;
+        for (file_ix, group) in self.results.files.iter().enumerate() {
+            self.visible_rows.push(SearchResultRow::FileHeader(file_ix));
+            if !self.collapsed_files.contains(&group.file) {
+                for match_ix in 0..group.matches.len() {
+                    self.visible_rows.push(SearchResultRow::Match {
+                        file_ix,
+                        match_ix,
+                        flat_match_ix,
+                    });
+                    flat_match_ix += 1;
+                }
+            }
+        }
+        if self.results.truncated {
+            self.visible_rows.push(SearchResultRow::TruncatedNotice);
+        }
     }
 
     fn toggle_case_sensitive(&mut self, cx: &mut Context<Self>) {
         self.case_sensitive = !self.case_sensitive;
         self.replace_feedback = None;
         self.invalidate_cache();
-        self.recompute_if_needed(cx);
+        self.schedule_search_if_needed(Duration::ZERO, cx);
         cx.notify();
     }
 
@@ -223,7 +400,7 @@ impl ProjectSearchPanel {
         self.whole_word = !self.whole_word;
         self.replace_feedback = None;
         self.invalidate_cache();
-        self.recompute_if_needed(cx);
+        self.schedule_search_if_needed(Duration::ZERO, cx);
         cx.notify();
     }
 
@@ -231,7 +408,7 @@ impl ProjectSearchPanel {
         self.regex = !self.regex;
         self.replace_feedback = None;
         self.invalidate_cache();
-        self.recompute_if_needed(cx);
+        self.schedule_search_if_needed(Duration::ZERO, cx);
         cx.notify();
     }
 
@@ -250,6 +427,22 @@ impl ProjectSearchPanel {
         if !self.collapsed_files.remove(&file) {
             self.collapsed_files.insert(file);
         }
+        self.rebuild_visible_rows();
+        cx.notify();
+    }
+
+    fn open_or_schedule_first_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.current_cache_key(cx);
+        if key.query.is_empty() {
+            return;
+        }
+        if self.completed_key.as_ref() == Some(&key) {
+            self.pending_open_first_match = None;
+            self.open_first_match(window, cx);
+            return;
+        }
+        self.pending_open_first_match = Some(window.window_handle());
+        self.schedule_search_if_needed(Duration::ZERO, cx);
         cx.notify();
     }
 
@@ -272,11 +465,13 @@ impl ProjectSearchPanel {
     }
 
     fn trigger_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recompute_if_needed(cx);
-        if self.results.error.is_some() || self.results.writable_matches == 0 {
+        let query = self.query_input.read(cx).value().to_string();
+        if query.is_empty()
+            || self.results.error.is_some()
+            || (!self.results.truncated && self.results.writable_matches == 0)
+        {
             return;
         }
-        let query = self.query_input.read(cx).value().to_string();
         let replacement = self.replace_input.read(cx).value().to_string();
         let options = self.options();
         let shell = self.shell.clone();
@@ -290,7 +485,7 @@ impl ProjectSearchPanel {
             if let Some(result) = outcome {
                 let _ = this.update(cx, |panel, cx| {
                     panel.invalidate_cache();
-                    panel.recompute_if_needed(cx);
+                    panel.schedule_search_if_needed(Duration::ZERO, cx);
                     match result {
                         Ok(summary) => {
                             panel.replace_feedback = Some(summary);
@@ -341,14 +536,29 @@ impl ProjectSearchPanel {
     }
 
     fn status_label(&self, query: &str) -> String {
-        if self.results.error.is_some() {
-            return "Invalid regex".to_owned();
-        }
         if query.is_empty() {
             return String::new();
         }
+        let query_changed = self.is_searching
+            && self
+                .completed_key
+                .as_ref()
+                .is_none_or(|done| done.query != query || done.options != self.options());
+        if query_changed {
+            return "Searching…".to_owned();
+        }
+        if self.results.error.is_some() {
+            return "Invalid regex".to_owned();
+        }
         if self.results.total_matches == 0 {
             "No results".to_owned()
+        } else if self.results.truncated {
+            let matches = self.results.total_matches;
+            let files = self.results.files.len();
+            format!(
+                "{matches}+ results in {files} {} (capped)",
+                if files == 1 { "file" } else { "files" },
+            )
         } else {
             let matches = self.results.total_matches;
             let files = self.results.files.len();
@@ -357,6 +567,213 @@ impl ProjectSearchPanel {
                 if matches == 1 { "result" } else { "results" },
                 if files == 1 { "file" } else { "files" },
             )
+        }
+    }
+
+    fn render_result_row(
+        &self,
+        row: SearchResultRow,
+        cx: &mut Context<Self>,
+        highlight_style: HighlightStyle,
+        mono_font: &SharedString,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted_fg = theme.muted_foreground;
+        let hover_bg = theme.muted;
+        let fg = theme.foreground;
+
+        match row {
+            SearchResultRow::FileHeader(file_ix) => {
+                let Some(group) = self.results.files.get(file_ix) else {
+                    return div().h(px(SEARCH_ROW_HEIGHT)).into_any_element();
+                };
+                let collapsed = self.collapsed_files.contains(&group.file);
+                let file_id = group.file;
+                let dir_prefix = group
+                    .display_path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir.to_owned())
+                    .unwrap_or_default();
+                let has_dir = !dir_prefix.is_empty();
+                let count_text = group.matches.len().to_string();
+
+                div()
+                    .id(("project-search-file", file_ix))
+                    .test_support()
+                    .aria_label(format!(
+                        "{} ({} {})",
+                        group.display_path,
+                        group.matches.len(),
+                        if group.matches.len() == 1 {
+                            "match"
+                        } else {
+                            "matches"
+                        }
+                    ))
+                    .h(px(SEARCH_ROW_HEIGHT))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_file_collapsed(file_id, cx);
+                    }))
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall()
+                        .text_color(muted_fg),
+                    )
+                    .child(Icon::new(IconName::File).xsmall().text_color(muted_fg))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child(group.file_name.clone()),
+                    )
+                    .when(has_dir, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(dir_prefix),
+                        )
+                    })
+                    .when(!has_dir, |row| row.child(div().flex_1()))
+                    .when(group.read_only, |row| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.muted)
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("Read-only"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme.muted)
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(count_text),
+                    )
+                    .into_any_element()
+            }
+            SearchResultRow::Match {
+                file_ix,
+                match_ix,
+                flat_match_ix,
+            } => {
+                let Some(group) = self.results.files.get(file_ix) else {
+                    return div().h(px(SEARCH_ROW_HEIGHT)).into_any_element();
+                };
+                let Some(matched) = group.matches.get(match_ix) else {
+                    return div().h(px(SEARCH_ROW_HEIGHT)).into_any_element();
+                };
+                let file = matched.file;
+                let byte_range = matched.byte_range.clone();
+                let shell = self.shell.clone();
+                let line_label = format!("{}", matched.line);
+                let aria = format!(
+                    "{}:{}: {}",
+                    group.display_path, matched.line, matched.snippet
+                );
+
+                let snippet_el: AnyElement = if !matched.highlight_range.is_empty()
+                    && matched.highlight_range.end <= matched.snippet.len()
+                    && matched
+                        .snippet
+                        .is_char_boundary(matched.highlight_range.start)
+                    && matched
+                        .snippet
+                        .is_char_boundary(matched.highlight_range.end)
+                {
+                    StyledText::new(matched.snippet.clone())
+                        .with_highlights([(matched.highlight_range.clone(), highlight_style)])
+                        .into_any_element()
+                } else {
+                    matched.snippet.clone().into_any_element()
+                };
+
+                div()
+                    .id(("project-search-match", flat_match_ix))
+                    .test_support()
+                    .aria_label(aria)
+                    .h(px(SEARCH_ROW_HEIGHT))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_7()
+                    .pr_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(hover_bg))
+                    .on_click(move |_, window, cx| {
+                        let shell = shell.clone();
+                        let byte_range = byte_range.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.open_file_at_range(file, byte_range, window, cx);
+                            });
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(36.))
+                            .text_right()
+                            .font_family(mono_font.clone())
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(line_label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(mono_font.clone())
+                            .text_xs()
+                            .text_color(fg)
+                            .child(snippet_el),
+                    )
+                    .into_any_element()
+            }
+            SearchResultRow::TruncatedNotice => div()
+                .id("project-search-truncated")
+                .test_support()
+                .h(px(SEARCH_ROW_HEIGHT))
+                .w_full()
+                .flex()
+                .items_center()
+                .px_2()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(format!(
+                    "Showing first {MAX_PROJECT_SEARCH_MATCHES} matches. Refine your query to see more."
+                ))
+                .into_any_element(),
         }
     }
 }
@@ -399,18 +816,28 @@ impl Panel for ProjectSearchPanel {
 
 impl Render for ProjectSearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.recompute_if_needed(cx);
+        // Re-search in the background (debounced) if open editor buffers or project changed.
+        self.schedule_search_if_needed(SEARCH_DEBOUNCE, cx);
 
         let project_open = self.shared.session.borrow().is_some();
         let query = self.query_input.read(cx).value().to_string();
-        let has_error = self.results.error.is_some();
-        let has_writable_matches = self.results.writable_matches > 0;
-        let regex_error = self.results.error.clone();
+        let awaiting_new_query = self.is_searching
+            && self
+                .completed_key
+                .as_ref()
+                .is_none_or(|done| done.query != query || done.options != self.options());
+        let has_error = !awaiting_new_query && self.results.error.is_some();
+        let can_replace_all = !awaiting_new_query
+            && !query.is_empty()
+            && !has_error
+            && (self.results.writable_matches > 0 || self.results.truncated);
+        let regex_error = (!awaiting_new_query)
+            .then(|| self.results.error.clone())
+            .flatten();
         let status_label = self.status_label(&query);
 
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
-        let hover_bg = theme.muted;
         let border_color = theme.border;
         let primary = theme.primary;
         let danger = theme.danger;
@@ -484,7 +911,7 @@ impl Render for ProjectSearchPanel {
                     .child(
                         toggle_icon_button(
                             "project-search-regex",
-                            Icon::default().path("icons/regex.svg"),
+                            Icon::default().path("alchitry/icons/regex.svg"),
                             "Use Regular Expression",
                             self.regex,
                             cx,
@@ -506,7 +933,7 @@ impl Render for ProjectSearchPanel {
                             })
                             .child(Label::new(status_label).text_color(if has_error {
                                 danger
-                            } else if self.results.total_matches == 0 {
+                            } else if awaiting_new_query || self.results.total_matches == 0 {
                                 muted_fg
                             } else {
                                 fg
@@ -535,7 +962,7 @@ impl Render for ProjectSearchPanel {
                                 .outline()
                                 .small()
                                 .label("Replace All")
-                                .disabled(!has_writable_matches || has_error)
+                                .disabled(!can_replace_all)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.trigger_replace_all(window, cx);
                                 })),
@@ -585,7 +1012,19 @@ impl Render for ProjectSearchPanel {
                 .text_color(muted_fg)
                 .child("Type to search across all project files.")
                 .into_any_element()
-        } else if self.results.files.is_empty() {
+        } else if awaiting_new_query && self.visible_rows.is_empty() {
+            div()
+                .id("project-search-loading")
+                .test_support()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(muted_fg)
+                .child("Searching…")
+                .into_any_element()
+        } else if !awaiting_new_query && self.results.files.is_empty() {
             div()
                 .id("project-search-empty")
                 .test_support()
@@ -598,182 +1037,23 @@ impl Render for ProjectSearchPanel {
                 .child(format!("No matches found for “{query}”."))
                 .into_any_element()
         } else {
-            let mut rows: Vec<AnyElement> = Vec::new();
-            let mut flat_match_ix = 0usize;
-            for (file_ix, group) in self.results.files.iter().enumerate() {
-                let collapsed = self.collapsed_files.contains(&group.file);
-                let file_id = group.file;
-                let dir_prefix = group
-                    .display_path
-                    .rsplit_once('/')
-                    .map(|(dir, _)| dir.to_owned())
-                    .unwrap_or_default();
-                let has_dir = !dir_prefix.is_empty();
-                let count_text = group.matches.len().to_string();
-
-                rows.push(
-                    div()
-                        .id(("project-search-file", file_ix))
-                        .test_support()
-                        .aria_label(format!(
-                            "{} ({} {})",
-                            group.display_path,
-                            group.matches.len(),
-                            if group.matches.len() == 1 {
-                                "match"
-                            } else {
-                                "matches"
-                            }
-                        ))
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(move |row| row.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_file_collapsed(file_id, cx);
-                        }))
-                        .child(
-                            Icon::new(if collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .xsmall()
-                            .text_color(muted_fg),
-                        )
-                        .child(Icon::new(IconName::File).xsmall().text_color(muted_fg))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(fg)
-                                .child(group.file_name.clone()),
-                        )
-                        .when(has_dir, |row| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(dir_prefix),
-                            )
-                        })
-                        .when(!has_dir, |row| row.child(div().flex_1()))
-                        .when(group.read_only, |row| {
-                            row.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(theme.muted)
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child("Read-only"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(theme.muted)
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child(count_text),
-                        )
-                        .into_any_element(),
-                );
-
-                if !collapsed {
-                    for matched in &group.matches {
-                        let match_ix = flat_match_ix;
-                        flat_match_ix += 1;
-                        let file = matched.file;
-                        let byte_range = matched.byte_range.clone();
-                        let shell = self.shell.clone();
-                        let line_label = format!("{}", matched.line);
-                        let aria = format!(
-                            "{}:{}: {}",
-                            group.display_path, matched.line, matched.snippet
-                        );
-
-                        let snippet_el: AnyElement = if !matched.highlight_range.is_empty()
-                            && matched.highlight_range.end <= matched.snippet.len()
-                            && matched
-                                .snippet
-                                .is_char_boundary(matched.highlight_range.start)
-                            && matched
-                                .snippet
-                                .is_char_boundary(matched.highlight_range.end)
-                        {
-                            StyledText::new(matched.snippet.clone())
-                                .with_highlights([(
-                                    matched.highlight_range.clone(),
-                                    highlight_style,
-                                )])
-                                .into_any_element()
-                        } else {
-                            matched.snippet.clone().into_any_element()
+            let row_count = self.visible_rows.len();
+            let list = uniform_list(
+                "project-search-results-scroll",
+                row_count,
+                cx.processor(move |this, range: Range<usize>, _window, cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for row_ix in range {
+                        let Some(&row) = this.visible_rows.get(row_ix) else {
+                            continue;
                         };
-
-                        rows.push(
-                            div()
-                                .id(("project-search-match", match_ix))
-                                .test_support()
-                                .aria_label(aria)
-                                .flex()
-                                .items_baseline()
-                                .gap_2()
-                                .pl_7()
-                                .pr_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(move |row| row.bg(hover_bg))
-                                .on_click(move |_, window, cx| {
-                                    let shell = shell.clone();
-                                    let byte_range = byte_range.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = shell.update(cx, |shell, cx| {
-                                            shell.open_file_at_range(file, byte_range, window, cx);
-                                        });
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(36.))
-                                        .text_right()
-                                        .font_family(mono_font.clone())
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child(line_label),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .font_family(mono_font.clone())
-                                        .text_xs()
-                                        .text_color(fg)
-                                        .child(snippet_el),
-                                )
-                                .into_any_element(),
-                        );
+                        items.push(this.render_result_row(row, cx, highlight_style, &mono_font));
                     }
-                }
-            }
+                    items
+                }),
+            )
+            .size_full()
+            .track_scroll(&self.list_scroll);
 
             div()
                 .id("project-search-results")
@@ -783,19 +1063,10 @@ impl Render for ProjectSearchPanel {
                 .w_full()
                 .relative()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .id("project-search-results-scroll")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .px_1()
-                        .py_1()
-                        .children(rows)
-                        .smooth_scroll(&self.scroll),
-                )
-                .vertical_scrollbar(self.scroll.scroll_handle())
+                .px_1()
+                .py_1()
+                .child(list)
+                .vertical_scrollbar(&self.list_scroll)
                 .into_any_element()
         };
 

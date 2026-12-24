@@ -555,3 +555,101 @@ fn editor_search_bar_reports_invalid_regex_and_escape_restores_editor_focus(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn editor_escape_closes_search_bar_when_editor_is_focused(cx: &mut TestAppContext) {
+    let (_directory, window_handle, editor, search_bar) =
+        open_search_bar_with_source(cx, SEARCH_FIXTURE);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).is_open());
+        assert!(editor.focus_handle(cx).is_focused(window));
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            !search_bar.read(cx).is_open(),
+            "Escape while editor is focused should close the search bar"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut TestAppContext) {
+    let (_directory, _top_path, window_handle, shell, editor) =
+        open_top_editor_with_source(cx, SEARCH_FIXTURE);
+    let search_bar = cx.update(|cx| {
+        shell.read(cx).editor_panels[0]
+            .panel
+            .read(cx)
+            .search_bar
+            .clone()
+    });
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        // Empty query + closed bar: JetBrains Ctrl/Cmd+R opens both Search and Replace rows.
+        window.focus(&editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.press(&mod_key("r"), cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).is_open());
+        assert!(
+            search_bar.read(cx).replace_mode(),
+            "Replace shortcut should open search bar in replace mode"
+        );
+        assert!(window.try_find("search-replace-input").is_some());
+
+        // Pressing Replace again while focused inside the search bar must keep replace mode open.
+        window.press(&mod_key("r"), cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).is_open());
+        assert!(search_bar.read(cx).replace_mode());
+        assert!(window.try_find("search-replace-input").is_some());
+
+        // Close and reopen Replace with text selected: query populates and replace input receives focus.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let foo_start = editor.read(cx).value().find("foo").unwrap();
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(foo_start..foo_start + 3, cx);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.press(&mod_key("r"), cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).replace_mode());
+        assert_eq!(search_bar.read(cx).query(cx), "foo");
+        window.input("baz", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            search_bar.read(cx).query(cx),
+            "foo",
+            "typing after Replace with selected text should go to replace input, not overwrite query"
+        );
+
+        // Switching to VS Code preset rebinds Replace (Ctrl+H / Cmd+Alt+F).
+        window.press("escape", cx);
+        window.render_frame(cx);
+        crate::workspace::shortcuts::apply_keybindings(
+            crate::services::settings::KeymapPreset::VsCode,
+            &std::collections::BTreeMap::new(),
+            cx,
+        );
+        let vscode_replace = if cfg!(target_os = "macos") {
+            "cmd-alt-f"
+        } else {
+            "ctrl-h"
+        };
+        window.focus(&editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.press(vscode_replace, cx);
+        window.render_frame(cx);
+        assert!(search_bar.read(cx).is_open());
+        assert!(search_bar.read(cx).replace_mode());
+        assert!(window.try_find("search-replace-input").is_some());
+    })
+    .unwrap();
+}
