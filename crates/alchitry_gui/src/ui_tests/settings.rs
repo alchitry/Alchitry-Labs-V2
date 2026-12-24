@@ -516,7 +516,6 @@ fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let dir = TestDirectory::new();
     let stores = empty_stores(&dir);
 
@@ -637,14 +636,6 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     })
     .unwrap();
     cx.run_until_parked();
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        cx.run_until_parked();
-    }
     assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
     assert_eq!(stores.oss_cad_user.active().unwrap().id, "oss-new");
 
@@ -683,13 +674,6 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     })
     .unwrap();
     cx.run_until_parked();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        cx.run_until_parked();
-    }
     assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
 
     assert_eq!(stores.ty_user.installed_versions(), ["1.1.0"]);
@@ -698,7 +682,6 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
 
 #[gpui_kit::test]
 fn last_user_oss_cad_install_can_be_removed(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (main_window, shell) = workspace(cx);
     let user_dir = TestDirectory::new();
     let user_stores = empty_stores(&user_dir);
@@ -754,14 +737,6 @@ fn last_user_oss_cad_install_can_be_removed(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while cx.update(|cx| settings_view.read(cx).is_toolchain_busy())
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        cx.run_until_parked();
-    }
     assert!(!cx.update(|cx| settings_view.read(cx).is_toolchain_busy()));
     assert!(user_stores.oss_cad_user.list().is_empty());
     assert!(user_stores.oss_cad_user.active().is_none());
@@ -769,7 +744,6 @@ fn last_user_oss_cad_install_can_be_removed(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn dev_oss_cad_install_shows_source_tag_and_hides_remove(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (main_window, shell) = workspace(cx);
     let dev_dir = TestDirectory::new();
     let dev_stores = empty_stores(&dev_dir);

@@ -1,5 +1,7 @@
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -20,8 +22,12 @@ pub enum CxxStatus {
 static PROBE_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn detect_cxx() -> CxxStatus {
-    let cxx_candidates = candidates("ALCHITRY_CXX", "CXX", compiler_names());
-    let make_candidates = candidates("ALCHITRY_MAKE", "MAKE", make_names());
+    detect_cxx_with_env(|key| env::var_os(key))
+}
+
+fn detect_cxx_with_env(lookup: impl Fn(&str) -> Option<OsString>) -> CxxStatus {
+    let cxx_candidates = candidates_with_env("ALCHITRY_CXX", "CXX", compiler_names(), &lookup);
+    let make_candidates = candidates_with_env("ALCHITRY_MAKE", "MAKE", make_names(), &lookup);
     let make = make_candidates.iter().find_map(resolve_command);
     let Some(make) = make else {
         return CxxStatus::Missing {
@@ -54,15 +60,16 @@ pub fn detect_cxx() -> CxxStatus {
     }
 }
 
-fn candidates<const N: usize>(
+fn candidates_with_env<const N: usize>(
     override_var: &str,
     standard_var: &str,
     names: [&str; N],
+    lookup: &impl Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
-    if let Some(value) = env::var_os(override_var).filter(|v| !v.is_empty()) {
+    if let Some(value) = lookup(override_var).filter(|v| !v.is_empty()) {
         return vec![PathBuf::from(value)];
     }
-    if let Some(value) = env::var_os(standard_var).filter(|v| !v.is_empty()) {
+    if let Some(value) = lookup(standard_var).filter(|v| !v.is_empty()) {
         return vec![PathBuf::from(value)];
     }
     names.into_iter().map(PathBuf::from).collect()
@@ -176,84 +183,49 @@ mod tests {
         ffi::OsString,
         fs,
         path::PathBuf,
-        sync::{
-            Mutex,
-            atomic::{AtomicU64, Ordering},
-        },
+        sync::atomic::{AtomicU64, Ordering},
     };
 
-    use super::{CxxStatus, candidates, detect_cxx, is_toolchain_shim};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct EnvVarGuard {
-        key: &'static str,
-        previous: Option<OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let previous = env::var_os(key);
-            unsafe { env::set_var(key, value) };
-            Self { key, previous }
-        }
-
-        fn remove(key: &'static str) -> Self {
-            let previous = env::var_os(key);
-            unsafe { env::remove_var(key) };
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(old) = &self.previous {
-                unsafe { env::set_var(self.key, old) };
-            } else {
-                unsafe { env::remove_var(self.key) };
-            }
-        }
-    }
+    use super::{CxxStatus, candidates_with_env, detect_cxx_with_env, is_toolchain_shim};
 
     #[test]
     fn missing_override_is_reported_without_panicking() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _cxx = EnvVarGuard::set("ALCHITRY_CXX", "/does/not/exist/alchitry-cxx");
-        let _make = EnvVarGuard::set("ALCHITRY_MAKE", "/does/not/exist/alchitry-make");
-        let result = detect_cxx();
+        let result = detect_cxx_with_env(|key| match key {
+            "ALCHITRY_CXX" => Some(OsString::from("/does/not/exist/alchitry-cxx")),
+            "ALCHITRY_MAKE" => Some(OsString::from("/does/not/exist/alchitry-make")),
+            _ => None,
+        });
         assert!(matches!(result, CxxStatus::Missing { .. }));
     }
 
     #[test]
     fn candidates_prefers_override_then_standard_then_defaults() {
-        let _lock = ENV_LOCK.lock().unwrap();
         let override_key = "ALCHITRY_TEST_CXX_OVERRIDE";
         let standard_key = "ALCHITRY_TEST_CXX_STD";
 
-        {
-            let _o = EnvVarGuard::set(override_key, "/opt/override");
-            let _s = EnvVarGuard::set(standard_key, "/opt/std");
-            assert_eq!(
-                candidates(override_key, standard_key, ["g++", "clang++"]),
-                vec![PathBuf::from("/opt/override")]
-            );
-        }
-        {
-            let _o = EnvVarGuard::remove(override_key);
-            let _s = EnvVarGuard::set(standard_key, "/opt/std");
-            assert_eq!(
-                candidates(override_key, standard_key, ["g++", "clang++"]),
-                vec![PathBuf::from("/opt/std")]
-            );
-        }
-        {
-            let _o = EnvVarGuard::remove(override_key);
-            let _s = EnvVarGuard::remove(standard_key);
-            assert_eq!(
-                candidates(override_key, standard_key, ["g++", "clang++"]),
-                vec![PathBuf::from("g++"), PathBuf::from("clang++")]
-            );
-        }
+        assert_eq!(
+            candidates_with_env(override_key, standard_key, ["g++", "clang++"], &|key| {
+                match key {
+                    "ALCHITRY_TEST_CXX_OVERRIDE" => Some(OsString::from("/opt/override")),
+                    "ALCHITRY_TEST_CXX_STD" => Some(OsString::from("/opt/std")),
+                    _ => None,
+                }
+            }),
+            vec![PathBuf::from("/opt/override")]
+        );
+        assert_eq!(
+            candidates_with_env(override_key, standard_key, ["g++", "clang++"], &|key| {
+                match key {
+                    "ALCHITRY_TEST_CXX_STD" => Some(OsString::from("/opt/std")),
+                    _ => None,
+                }
+            }),
+            vec![PathBuf::from("/opt/std")]
+        );
+        assert_eq!(
+            candidates_with_env(override_key, standard_key, ["g++", "clang++"], &|_| None),
+            vec![PathBuf::from("g++"), PathBuf::from("clang++")]
+        );
     }
 
     #[test]

@@ -176,10 +176,11 @@ impl SettingsWindow {
         shell: WeakEntity<WorkspaceShell>,
         main_window: AnyWindowHandle,
         settings: ToolSettings,
-        toolchain_manager: ToolchainManager,
+        mut toolchain_manager: ToolchainManager,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        toolchain_manager.attach_executor(cx.background_executor().clone());
         let vivado_path_input = path_input_state(
             settings.vivado_path.as_deref(),
             "Auto-detect or PATH (e.g. /opt/Xilinx/2025.2/Vivado)",

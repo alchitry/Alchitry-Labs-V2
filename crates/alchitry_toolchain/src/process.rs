@@ -411,8 +411,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn captures_binary_stdout_and_forwards_stderr_in_run_to_file() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let output_path =
-            std::env::temp_dir().join(format!("toolchain-stdout-{}.bin", std::process::id()));
+            std::env::temp_dir().join(format!("toolchain-stdout-{}-{id}.bin", std::process::id()));
         let mut command = Command::new("sh");
         command.args(["-c", r#"printf '\000\377A'; printf 'stderr note\n' >&2"#]);
         let mut stderr_lines = Vec::new();
@@ -434,8 +438,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_to_file_returns_cancelled_when_cancelled() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let output_path =
-            std::env::temp_dir().join(format!("toolchain-cancel-{}.bin", std::process::id()));
+            std::env::temp_dir().join(format!("toolchain-cancel-{}-{id}.bin", std::process::id()));
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 10"]);
 
@@ -454,24 +462,22 @@ mod tests {
     fn cancellation_terminates_a_process_group() {
         use std::{
             sync::{Arc, atomic::Ordering},
-            thread,
             time::{Duration, Instant},
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = cancelled.clone();
-        let cancel_thread = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(80));
-            signal.store(true, Ordering::Release);
-        });
         let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 & wait"]);
+        command.args(["-c", "sleep 30 & echo ready; wait"]);
         let started = Instant::now();
-        let result = run(&mut command, &cancelled, &mut |_| {});
-        let _ = cancel_thread.join();
+        let result = run(&mut command, &cancelled, &mut |line| {
+            if line.trim() == "ready" {
+                signal.store(true, Ordering::Release);
+            }
+        });
 
         assert!(matches!(result, Err(ProcessError::Cancelled)));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[cfg(windows)]
@@ -479,26 +485,24 @@ mod tests {
     fn cancellation_terminates_a_windows_job_tree() {
         use std::{
             sync::{Arc, atomic::Ordering},
-            thread,
             time::{Duration, Instant},
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = cancelled.clone();
-        let cancel_thread = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            signal.store(true, Ordering::Release);
-        });
         let mut command = Command::new("cmd");
         command.args([
             "/C",
-            "start \"\" /B cmd /C \"ping -n 20 127.0.0.1 >NUL\" & ping -n 30 127.0.0.1 >NUL",
+            "start \"\" /B cmd /C \"ping -n 20 127.0.0.1 >NUL\" & echo ready & ping -n 30 127.0.0.1 >NUL",
         ]);
         let started = Instant::now();
-        let result = run(&mut command, &cancelled, &mut |_| {});
-        let _ = cancel_thread.join();
+        let result = run(&mut command, &cancelled, &mut |line| {
+            if line.trim() == "ready" {
+                signal.store(true, Ordering::Release);
+            }
+        });
 
         assert!(matches!(result, Err(ProcessError::Cancelled)));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

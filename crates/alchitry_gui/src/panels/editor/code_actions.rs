@@ -158,41 +158,32 @@ impl EditorTabPanel {
         let anchor_range = start..end;
         let shared = self.shared.clone();
         let panel = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                let actions = match actions_receiver.recv().await {
-                    Ok(Ok(actions)) => actions,
-                    _ => return,
-                };
-                let rename_target = rename_receiver.recv().await.ok().and_then(Result::ok);
-                let mut items: Vec<CodeActionMenuItem> = actions
-                    .into_iter()
-                    .map(CodeActionMenuItem::Workspace)
-                    .collect();
-                if let Some(target) = rename_target {
-                    items.push(CodeActionMenuItem::RenameSymbol(target));
+        self._code_actions_task = Some(window.spawn(cx, async move |cx| {
+            let actions = match actions_receiver.recv().await {
+                Ok(Ok(actions)) => actions,
+                _ => return,
+            };
+            let rename_target = rename_receiver.recv().await.ok().and_then(Result::ok);
+            let mut items: Vec<CodeActionMenuItem> = actions
+                .into_iter()
+                .map(CodeActionMenuItem::Workspace)
+                .collect();
+            if let Some(target) = rename_target {
+                items.push(CodeActionMenuItem::RenameSymbol(target));
+            }
+            let _ = cx.update(|window, cx| {
+                if shared.generation.get() != expected_generation {
+                    return;
                 }
-                let _ = cx.update(|window, cx| {
-                    if shared.generation.get() != expected_generation {
-                        return;
-                    }
-                    let current_revision =
-                        shared.documents.borrow().get(file).map(|doc| doc.revision);
-                    if current_revision != Some(expected_revision) {
-                        return;
-                    }
-                    let _ = panel.update(cx, |panel, cx| {
-                        panel.present_code_actions(
-                            anchor_range,
-                            items,
-                            expected_revision,
-                            window,
-                            cx,
-                        );
-                    });
+                let current_revision = shared.documents.borrow().get(file).map(|doc| doc.revision);
+                if current_revision != Some(expected_revision) {
+                    return;
+                }
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.present_code_actions(anchor_range, items, expected_revision, window, cx);
                 });
-            })
-            .detach();
+            });
+        }));
     }
 
     fn present_code_actions(
@@ -227,6 +218,7 @@ impl EditorTabPanel {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self._code_actions_task = None;
         if self.code_actions_menu.take().is_some() {
             if let Some(window) = window {
                 let focus_handle = self.editor.focus_handle(cx);

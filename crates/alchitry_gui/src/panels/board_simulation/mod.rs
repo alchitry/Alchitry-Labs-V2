@@ -3,8 +3,13 @@ pub(crate) mod geometry;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -72,6 +77,7 @@ pub(crate) struct BoardSimulationPanel {
     main_svg: ScalableSvgLayer,
     io_svg: ScalableSvgLayer,
     launch_generation: u64,
+    latest_launch_generation: Arc<AtomicU64>,
     _poll_task: Option<Task<()>>,
     #[cfg(test)]
     pub(crate) sent_commands: Rc<RefCell<Vec<SimCommand>>>,
@@ -247,6 +253,7 @@ impl BoardSimulationPanel {
             main_svg,
             io_svg,
             launch_generation: 0,
+            latest_launch_generation: Arc::new(AtomicU64::new(0)),
             _poll_task: None,
             #[cfg(test)]
             sent_commands: Rc::new(RefCell::new(Vec::new())),
@@ -316,6 +323,7 @@ impl BoardSimulationPanel {
             main_svg,
             io_svg,
             launch_generation: 0,
+            latest_launch_generation: Arc::new(AtomicU64::new(0)),
             _poll_task: None,
             sent_commands: Rc::new(RefCell::new(Vec::new())),
         }
@@ -368,6 +376,8 @@ impl BoardSimulationPanel {
     ) {
         self.launch_generation = self.launch_generation.wrapping_add(1);
         let generation = self.launch_generation;
+        self.latest_launch_generation
+            .store(generation, Ordering::Release);
         self._poll_task = None;
         *self.interaction.borrow_mut() = BoardInteractionState::default();
         self.phase = BoardSimPhase::Compiling {
@@ -382,13 +392,22 @@ impl BoardSimulationPanel {
         let library = self.component_library.clone();
         let simulator = self.simulator;
         let rate_hz = self.target_rate_hz;
+        let latest_generation = self.latest_launch_generation.clone();
         let (tx, rx) = async_channel::bounded(1);
 
         thread::Builder::new()
             .name("alchitry-board-sim-build".to_owned())
             .spawn(move || {
-                let result =
-                    build_and_start_interactive(&project_path, &library, simulator, rate_hz);
+                let Some(result) = build_and_start_interactive(
+                    &project_path,
+                    &library,
+                    simulator,
+                    rate_hz,
+                    generation,
+                    &latest_generation,
+                ) else {
+                    return;
+                };
                 let _ = tx.send_blocking(result);
             })
             .expect("spawn interactive simulation builder");
@@ -980,26 +999,64 @@ impl Render for BoardSimulationPanel {
     }
 }
 
+fn stage_dir_lock(stage_dir: &std::path::Path) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut map = LOCKS.lock().unwrap_or_else(|error| error.into_inner());
+    map.entry(stage_dir.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+type InteractiveBuildOutcome = Result<(InteractiveSim, BoardBinding), (Option<Board>, String)>;
+
 fn build_and_start_interactive(
     project_path: &std::path::Path,
     component_library: &ComponentLibrary,
     simulator: Simulator,
     rate_hz: u64,
-) -> Result<(InteractiveSim, BoardBinding), (Option<Board>, String)> {
-    let (mut workspace, info) = load_saved_workspace_with_library(project_path, component_library)
-        .map_err(|error| (None, error))?;
+    generation: u64,
+    latest_generation: &AtomicU64,
+) -> Option<InteractiveBuildOutcome> {
+    if latest_generation.load(Ordering::Acquire) != generation {
+        return None;
+    }
+    let (mut workspace, info) =
+        match load_saved_workspace_with_library(project_path, component_library) {
+            Ok(loaded) => loaded,
+            Err(error) => return Some(Err((None, error))),
+        };
     let board = info.board.or_else(|| workspace.board());
-    let toolchain = Toolchain::locate().map_err(|missing| (board, missing.hint))?;
-    let binding =
-        BoardBinding::from_project(&mut workspace).map_err(|error| (board, error.to_string()))?;
+    let toolchain = match Toolchain::locate() {
+        Ok(toolchain) => toolchain,
+        Err(missing) => return Some(Err((board, missing.hint))),
+    };
+    let binding = match BoardBinding::from_project(&mut workspace) {
+        Ok(binding) => binding,
+        Err(error) => return Some(Err((board, error.to_string()))),
+    };
 
     let root = info
         .path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
     let stage_dir = root.join("sim_out").join("interactive");
-    let staged = stage(&mut workspace, stage_dir).map_err(|error| (board, error.to_string()))?;
-    let sim = InteractiveSim::start(&staged, binding.clone(), &toolchain, simulator, rate_hz)
-        .map_err(|error| (board, error.to_string()))?;
-    Ok((sim, binding))
+    let lock = stage_dir_lock(&stage_dir);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    if latest_generation.load(Ordering::Acquire) != generation {
+        return None;
+    }
+    let staged = match stage(&mut workspace, stage_dir) {
+        Ok(staged) => staged,
+        Err(error) => return Some(Err((board, error.to_string()))),
+    };
+    if latest_generation.load(Ordering::Acquire) != generation {
+        return None;
+    }
+    let sim = match InteractiveSim::start(&staged, binding.clone(), &toolchain, simulator, rate_hz)
+    {
+        Ok(sim) => sim,
+        Err(error) => return Some(Err((board, error.to_string()))),
+    };
+    Some(Ok((sim, binding)))
 }

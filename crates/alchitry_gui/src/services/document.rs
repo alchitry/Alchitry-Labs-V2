@@ -1,7 +1,17 @@
-use std::{collections::BTreeMap, fs, io, path::PathBuf, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
 
 use alchitry_diagnostics::FileId;
 use alchitry_project::{FileRole, Language, ProjectInfo, Workspace};
+
+/// Grace window during which matching `mtime` + file length still falls back to
+/// a content comparison, preventing missed external edits on coarse filesystem
+/// timestamp ticks (e.g. Linux coarse jiffies, NTFS, HFS+, FAT).
+const MTIME_QUANTUM: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct DocumentModel {
@@ -16,6 +26,19 @@ pub struct DocumentModel {
     saved_text: String,
     disk_text: String,
     disk_modified: Option<SystemTime>,
+    disk_len: Option<u64>,
+    disk_recorded_at: Option<Instant>,
+}
+
+fn read_disk_fingerprint(path: &Path) -> (Option<SystemTime>, Option<u64>, Option<Instant>) {
+    match fs::metadata(path) {
+        Ok(metadata) => (
+            metadata.modified().ok(),
+            Some(metadata.len()),
+            Some(Instant::now()),
+        ),
+        Err(_) => (None, None, None),
+    }
 }
 
 #[derive(Default)]
@@ -38,12 +61,10 @@ impl DocumentStore {
                 .to_string_lossy()
                 .starts_with("alchitry-component:");
             let text = source.text.clone();
-            let disk_modified = if read_only {
-                None
+            let (disk_modified, disk_len, disk_recorded_at) = if read_only {
+                (None, None, None)
             } else {
-                fs::metadata(&file.path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
+                read_disk_fingerprint(&file.path)
             };
             store.documents.insert(
                 file.id,
@@ -56,6 +77,8 @@ impl DocumentStore {
                     saved_text: text.clone(),
                     disk_text: text.clone(),
                     disk_modified,
+                    disk_len,
+                    disk_recorded_at,
                     text,
                     revision: 0,
                     dirty: false,
@@ -133,9 +156,10 @@ impl DocumentStore {
         document.text = text.clone();
         document.saved_text = text.clone();
         document.disk_text = text;
-        document.disk_modified = fs::metadata(&document.path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
+        let (disk_modified, disk_len, disk_recorded_at) = read_disk_fingerprint(&document.path);
+        document.disk_modified = disk_modified;
+        document.disk_len = disk_len;
+        document.disk_recorded_at = disk_recorded_at;
         document.revision = document.revision.saturating_add(1);
         document.dirty = false;
         Ok(true)
@@ -191,7 +215,15 @@ fn has_external_change(document: &DocumentModel) -> bool {
         return false;
     };
     let modified = metadata.modified().ok();
-    if document.disk_modified.is_some() && modified == document.disk_modified {
+    let len = metadata.len();
+    let past_mtime_quantum = document
+        .disk_recorded_at
+        .is_some_and(|recorded| recorded.elapsed() >= MTIME_QUANTUM);
+    if past_mtime_quantum
+        && document.disk_modified.is_some()
+        && modified == document.disk_modified
+        && document.disk_len == Some(len)
+    {
         return false;
     }
     fs::read_to_string(&document.path).is_ok_and(|text| text != document.disk_text)
@@ -201,9 +233,10 @@ fn write_document(document: &mut DocumentModel) -> io::Result<()> {
     fs::write(&document.path, &document.text)?;
     document.saved_text.clone_from(&document.text);
     document.disk_text.clone_from(&document.text);
-    document.disk_modified = fs::metadata(&document.path)
-        .and_then(|metadata| metadata.modified())
-        .ok();
+    let (disk_modified, disk_len, disk_recorded_at) = read_disk_fingerprint(&document.path);
+    document.disk_modified = disk_modified;
+    document.disk_len = disk_len;
+    document.disk_recorded_at = disk_recorded_at;
     document.dirty = false;
     Ok(())
 }
@@ -353,5 +386,38 @@ mod tests {
             .unwrap()
             .clone();
         assert!(!documents.external_changes().contains(&component.id));
+    }
+
+    #[test]
+    fn external_edits_with_identical_mtime_are_detected() {
+        let (_temp, documents, source) = test_documents();
+        let original_mtime = fs::metadata(&source.path).unwrap().modified().unwrap();
+
+        // Overwrite with different length and explicitly restore the original mtime.
+        let longer = format!("{}// extra\n", source.text);
+        fs::write(&source.path, &longer).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source.path)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        assert!(documents.has_external_change(source.id));
+
+        // Overwrite with identical length and identical mtime within the quantum.
+        let mut same_len = source.text.clone().into_bytes();
+        let idx = same_len
+            .iter()
+            .position(|b| b.is_ascii_alphabetic())
+            .unwrap();
+        same_len[idx] = if same_len[idx] == b'x' { b'y' } else { b'x' };
+        fs::write(&source.path, &same_len).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source.path)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        assert!(documents.has_external_change(source.id));
     }
 }

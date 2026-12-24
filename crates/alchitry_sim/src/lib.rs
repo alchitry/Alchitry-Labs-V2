@@ -88,35 +88,20 @@ pub(crate) fn hash_include_headers(hash: &mut sha2::Sha256, includes: &[std::pat
 
 #[cfg(test)]
 pub(crate) fn test_toolchain() -> alchitry_toolchain::Toolchain {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
 
     static CACHE: OnceLock<alchitry_toolchain::Toolchain> = OnceLock::new();
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     CACHE
         .get_or_init(|| {
             if let Ok(tc) = alchitry_toolchain::Toolchain::locate() {
                 return tc;
             }
-            let _guard = ENV_LOCK.lock().unwrap();
             let dir =
                 std::env::temp_dir().join(format!("alchitry-sim-fake-tc-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&dir);
-            let prev = std::env::var_os("ALCHITRY_TOOLCHAIN");
-            // SAFETY: serialized by ENV_LOCK inside OnceLock initialization.
-            unsafe {
-                std::env::set_var("ALCHITRY_TOOLCHAIN", &dir);
-            }
-            let tc = alchitry_toolchain::Toolchain::locate()
-                .expect("override directory should construct synthetic Toolchain");
-            // SAFETY: restoring previous value under ENV_LOCK.
-            unsafe {
-                match prev {
-                    Some(val) => std::env::set_var("ALCHITRY_TOOLCHAIN", val),
-                    None => std::env::remove_var("ALCHITRY_TOOLCHAIN"),
-                }
-            }
-            tc
+            alchitry_toolchain::Toolchain::from_override_dir(&dir)
+                .expect("override directory should construct synthetic Toolchain")
         })
         .clone()
 }

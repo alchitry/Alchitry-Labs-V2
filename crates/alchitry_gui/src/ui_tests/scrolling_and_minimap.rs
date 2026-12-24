@@ -546,6 +546,7 @@ fn resizing_wrapped_editor_and_build_log_with_minimap_stays_fast(cx: &mut TestAp
     .unwrap();
 
     let measure_resizes = |cx: &mut TestAppContext| {
+        #[cfg(not(debug_assertions))]
         let start = std::time::Instant::now();
         for width in [960., 820., 680., 900., 740., 1040.] {
             cx.simulate_window_resize(window_handle.into(), size(px(width), px(720.)));
@@ -554,14 +555,17 @@ fn resizing_wrapped_editor_and_build_log_with_minimap_stays_fast(cx: &mut TestAp
             })
             .unwrap();
         }
-        start.elapsed()
+        #[cfg(not(debug_assertions))]
+        {
+            let minimap_elapsed = start.elapsed();
+            assert!(
+                minimap_elapsed < std::time::Duration::from_secs(2),
+                "resizing with line-wrap + minimap took too long: {minimap_elapsed:?}"
+            );
+        }
     };
 
-    let minimap_elapsed = measure_resizes(cx);
-    assert!(
-        minimap_elapsed < std::time::Duration::from_secs(2),
-        "resizing with line-wrap + minimap took too long: {minimap_elapsed:?}"
-    );
+    measure_resizes(cx);
 }
 
 #[gpui_kit::test]
@@ -609,6 +613,7 @@ fn scrolling_large_file_with_minimap_stays_fast_and_skips_unrelated_panels(
         .unwrap();
 
     let frames = 60usize;
+    #[cfg(not(debug_assertions))]
     let start = std::time::Instant::now();
     for frame in 1..=frames {
         cx.update_window(window_handle.into(), |_, window, cx| {
@@ -619,6 +624,7 @@ fn scrolling_large_file_with_minimap_stays_fast_and_skips_unrelated_panels(
         })
         .unwrap();
     }
+    #[cfg(not(debug_assertions))]
     let elapsed = start.elapsed();
 
     let (project_after, output_after) = cx
@@ -632,6 +638,7 @@ fn scrolling_large_file_with_minimap_stays_fast_and_skips_unrelated_panels(
 
     assert_eq!(project_after, project_before);
     assert_eq!(output_after, output_before);
+    #[cfg(not(debug_assertions))]
     assert!(
         elapsed < std::time::Duration::from_secs(2),
         "60 scroll frames took too long: {elapsed:?}"

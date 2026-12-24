@@ -13,6 +13,7 @@ use std::{
 };
 
 use alchitry_boards::Board;
+#[cfg(not(test))]
 use alchitry_interface::UsbUtil;
 use gpui_kit::{
     base::{
@@ -63,6 +64,8 @@ pub(crate) struct SerialTerminalPanel {
     selected_device: Option<(Board, usize)>,
     connection: Option<SerialConnection>,
     next_connection_id: u64,
+    #[cfg(not(test))]
+    refresh_generation: u64,
     buffer: TerminalBuffer,
     pending_bytes: Vec<u8>,
     needs_sync: bool,
@@ -185,6 +188,8 @@ impl SerialTerminalPanel {
             selected_device: None,
             connection: None,
             next_connection_id: 0,
+            #[cfg(not(test))]
+            refresh_generation: 0,
             buffer: TerminalBuffer::default(),
             pending_bytes: Vec::new(),
             needs_sync: false,
@@ -197,45 +202,71 @@ impl SerialTerminalPanel {
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        let panel = cx.entity().downgrade();
-        let (sender, receiver) = async_channel::bounded(1);
-        thread::spawn(move || {
-            let _lock = UsbUtil::lock()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
-        });
-        cx.spawn(async move |_, cx| {
-            let Ok(result) = receiver.recv().await else {
-                return;
-            };
-            let _ = panel.update(cx, |panel, cx| {
-                match result {
-                    Ok(found) => {
-                        let mut devices = found
-                            .into_iter()
-                            .filter_map(|(board, count)| board.map(|board| (board, count)))
-                            .flat_map(|(board, count)| (0..count).map(move |index| (board, index)))
-                            .collect::<Vec<_>>();
-                        devices.sort_by_key(|(board, index)| (board.name(), *index));
-                        panel.selected_device = panel
-                            .selected_device
-                            .filter(|device| devices.contains(device))
-                            .or_else(|| devices.first().copied());
-                        panel.status = if devices.is_empty() {
-                            "No Alchitry boards found".to_owned()
-                        } else {
-                            format!("{} serial device(s) found", devices.len())
-                        };
-                        panel.devices = devices;
-                    }
-                    Err(error) => panel.status = format!("Device scan failed: {error}"),
-                }
-                cx.notify();
-                panel.notify_tab_group(cx);
+        #[cfg(test)]
+        {
+            self.devices.clear();
+            self.selected_device = None;
+            if self.connection.is_none() {
+                self.status = "No Alchitry boards found".to_owned();
+            }
+            cx.notify();
+            self.notify_tab_group(cx);
+        }
+        #[cfg(not(test))]
+        {
+            self.refresh_generation = self.refresh_generation.wrapping_add(1);
+            let generation = self.refresh_generation;
+            let panel = cx.entity().downgrade();
+            let (sender, receiver) = async_channel::bounded(1);
+            thread::spawn(move || {
+                let _lock = UsbUtil::lock()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
             });
-        })
-        .detach();
+            cx.spawn(async move |_, cx| {
+                let Ok(result) = receiver.recv().await else {
+                    return;
+                };
+                let _ = panel.update(cx, |panel, cx| {
+                    if panel.refresh_generation != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(found) => {
+                            let mut devices = found
+                                .into_iter()
+                                .filter_map(|(board, count)| board.map(|board| (board, count)))
+                                .flat_map(|(board, count)| {
+                                    (0..count).map(move |index| (board, index))
+                                })
+                                .collect::<Vec<_>>();
+                            devices.sort_by_key(|(board, index)| (board.name(), *index));
+                            panel.selected_device = panel
+                                .selected_device
+                                .filter(|device| devices.contains(device))
+                                .or_else(|| devices.first().copied());
+                            if panel.connection.is_none() {
+                                panel.status = if devices.is_empty() {
+                                    "No Alchitry boards found".to_owned()
+                                } else {
+                                    format!("{} serial device(s) found", devices.len())
+                                };
+                            }
+                            panel.devices = devices;
+                        }
+                        Err(error) => {
+                            if panel.connection.is_none() {
+                                panel.status = format!("Device scan failed: {error}");
+                            }
+                        }
+                    }
+                    cx.notify();
+                    panel.notify_tab_group(cx);
+                });
+            })
+            .detach();
+        }
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {

@@ -4,9 +4,12 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -576,11 +579,10 @@ struct TempDir {
 
 impl TempDir {
     fn new(prefix: &str) -> Result<Self, ToolchainError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_nanos());
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("alchitry-{prefix}-{}-{now}", std::process::id()));
+            std::env::temp_dir().join(format!("alchitry-{prefix}-{}-{id}", std::process::id()));
         fs::create_dir_all(&path)?;
         Ok(Self { path })
     }

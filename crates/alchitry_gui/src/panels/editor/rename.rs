@@ -1,6 +1,7 @@
 //! Inline Rename Symbol controller and popover rendering for `EditorTabPanel`.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use alchitry_diagnostics::FileId;
 use alchitry_project::RenameTarget;
 use gpui_kit::{base::input::RopeExt as _, *};
 use text_size::TextSize;
@@ -59,33 +60,30 @@ impl EditorTabPanel {
         let file = self.file;
         let shared = self.shared.clone();
         let panel = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                let result = match receiver.recv().await {
-                    Ok(result) => result,
-                    Err(_) => return,
-                };
-                let _ = cx.update(|window, cx| {
-                    if shared.generation.get() != expected_generation {
-                        return;
+        self._rename_task = Some(window.spawn(cx, async move |cx| {
+            let result = match receiver.recv().await {
+                Ok(result) => result,
+                Err(_) => return,
+            };
+            let _ = cx.update(|window, cx| {
+                if shared.generation.get() != expected_generation {
+                    return;
+                }
+                let current_revision = shared.documents.borrow().get(file).map(|doc| doc.revision);
+                if current_revision != Some(expected_revision) {
+                    return;
+                }
+                let _ = panel.update(cx, |panel, cx| match result {
+                    Ok(target) => {
+                        panel.present_rename_symbol(target, expected_revision, window, cx);
                     }
-                    let current_revision =
-                        shared.documents.borrow().get(file).map(|doc| doc.revision);
-                    if current_revision != Some(expected_revision) {
-                        return;
+                    Err(message) => {
+                        *panel.shared.status.borrow_mut() = format!("Cannot rename: {message}");
+                        cx.notify();
                     }
-                    let _ = panel.update(cx, |panel, cx| match result {
-                        Ok(target) => {
-                            panel.present_rename_symbol(target, expected_revision, window, cx);
-                        }
-                        Err(message) => {
-                            *panel.shared.status.borrow_mut() = format!("Cannot rename: {message}");
-                            cx.notify();
-                        }
-                    });
                 });
-            })
-            .detach();
+            });
+        }));
     }
 
     pub(crate) fn present_rename_symbol(
@@ -116,6 +114,7 @@ impl EditorTabPanel {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self._rename_task = None;
         if self.rename_symbol.take().is_some() {
             if let Some(window) = window {
                 let focus_handle = self.editor.focus_handle(cx);
@@ -141,13 +140,14 @@ impl EditorTabPanel {
             self.dismiss_rename_symbol(Some(window), cx);
             return;
         }
-        let current_revision = self
+        let expected_revisions: HashMap<FileId, u64> = self
             .shared
             .documents
             .borrow()
-            .get(self.file)
-            .map(|doc| doc.revision);
-        if current_revision != Some(session_state.revision) {
+            .iter()
+            .map(|doc| (doc.id, doc.revision))
+            .collect();
+        if expected_revisions.get(&self.file).copied() != Some(session_state.revision) {
             self.dismiss_rename_symbol(Some(window), cx);
             return;
         }
@@ -168,22 +168,35 @@ impl EditorTabPanel {
         let file = self.file;
         let shared = self.shared.clone();
         let panel = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                let result = match receiver.recv().await {
-                    Ok(result) => result,
-                    Err(_) => return,
-                };
-                let _ = cx.update(|window, cx| {
-                    if shared.generation.get() != expected_generation {
+        self._rename_task = Some(window.spawn(cx, async move |cx| {
+            let result = match receiver.recv().await {
+                Ok(result) => result,
+                Err(_) => return,
+            };
+            let _ = cx.update(|window, cx| {
+                if shared.generation.get() != expected_generation {
+                    return;
+                }
+                {
+                    let documents = shared.documents.borrow();
+                    if documents.get(file).map(|doc| doc.revision) != Some(expected_revision) {
                         return;
                     }
-                    let current_revision =
-                        shared.documents.borrow().get(file).map(|doc| doc.revision);
-                    if current_revision != Some(expected_revision) {
+                    if let Ok(edits) = &result {
+                        let all_fresh = edits.iter().all(|(edit_file, _, _)| {
+                            expected_revisions.get(edit_file).copied()
+                                == documents.get(*edit_file).map(|doc| doc.revision)
+                        });
+                        if !all_fresh {
+                            return;
+                        }
+                    }
+                }
+                let _ = panel.update(cx, |panel, cx| {
+                    if panel.rename_symbol.is_none() {
                         return;
                     }
-                    let _ = panel.update(cx, |panel, cx| match result {
+                    match result {
                         Ok(edits) => {
                             let edit_count = edits.len();
                             let file_count = edits
@@ -210,10 +223,10 @@ impl EditorTabPanel {
                                 cx.notify();
                             }
                         }
-                    });
+                    }
                 });
-            })
-            .detach();
+            });
+        }));
     }
 
     pub(crate) fn render_rename_popover(
