@@ -619,32 +619,59 @@ impl Render for EditorSearchBar {
             .border_color(cx.theme().border)
             .when(allow_replace, |this| {
                 this.child(
-                    toggle_icon_button(
-                        "search-replace-mode",
-                        IconName::Replace,
-                        "Toggle Replace",
-                        self.replace_mode,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_replace_mode(window, cx);
-                    })),
+                    div().h_8().flex().items_center().flex_shrink_0().child(
+                        toggle_icon_button(
+                            "search-replace-mode",
+                            IconName::Replace,
+                            "Toggle Replace",
+                            self.replace_mode,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_replace_mode(window, cx);
+                        })),
+                    ),
                 )
             })
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(140.))
                     .flex()
                     .flex_col()
                     .gap_1p5()
                     .child(
                         div()
+                            .h_8()
                             .flex()
                             .items_center()
                             .w_full()
+                            .child(search_field),
+                    )
+                    .when(self.replace_mode && allow_replace, |this| {
+                        this.child(
+                            div().h_8().flex().items_center().w_full().child(
+                                Input::new(&self.replace_input)
+                                    .id("search-replace-input")
+                                    .focus_bordered(false)
+                                    .w_full()
+                                    .shadow_none(),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .h_8()
+                            .flex()
+                            .items_center()
                             .gap_1p5()
-                            .child(div().flex_1().min_w(px(140.)).child(search_field))
                             .child(
                                 toggle_icon_button(
                                     "search-case-sensitive",
@@ -738,19 +765,10 @@ impl Render for EditorSearchBar {
                     .when(self.replace_mode && allow_replace, |this| {
                         this.child(
                             div()
+                                .h_8()
                                 .flex()
                                 .items_center()
-                                .w_full()
                                 .gap_1p5()
-                                .child(
-                                    div().flex_1().min_w(px(140.)).child(
-                                        Input::new(&self.replace_input)
-                                            .id("search-replace-input")
-                                            .focus_bordered(false)
-                                            .w_full()
-                                            .shadow_none(),
-                                    ),
-                                )
                                 .child(
                                     Button::new("search-replace-one")
                                         .outline()

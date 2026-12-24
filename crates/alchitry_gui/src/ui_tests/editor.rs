@@ -604,6 +604,7 @@ fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut 
         let toggle_replace_bounds = window.find("search-replace-mode").bounds();
         let search_input_bounds = window.find("search-query-input").bounds();
         let replace_input_bounds = window.find("search-replace-input").bounds();
+        let replace_one_bounds = window.find("search-replace-one").bounds();
         assert!(
             toggle_replace_bounds.right() <= search_input_bounds.left(),
             "toggle replace button ({toggle_replace_bounds:?}) should sit to the left of search input ({search_input_bounds:?})"
@@ -614,6 +615,31 @@ fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut 
             "replace input left ({:?}) should align with search input left ({:?})",
             replace_input_bounds.left(),
             search_input_bounds.left()
+        );
+        assert!(
+            (f32::from(replace_input_bounds.size.width) - f32::from(search_input_bounds.size.width))
+                .abs()
+                <= 1.0,
+            "replace input width ({:?}) should match search input width ({:?})",
+            replace_input_bounds.size.width,
+            search_input_bounds.size.width
+        );
+        assert!(
+            (f32::from(toggle_replace_bounds.center().y)
+                - f32::from(search_input_bounds.center().y))
+            .abs()
+                <= 1.0,
+            "toggle replace button vertical center ({:?}) should align with search input ({:?})",
+            toggle_replace_bounds.center().y,
+            search_input_bounds.center().y
+        );
+        assert!(
+            (f32::from(replace_one_bounds.center().y) - f32::from(replace_input_bounds.center().y))
+                .abs()
+                <= 1.0,
+            "replace button vertical center ({:?}) should align with replace input ({:?})",
+            replace_one_bounds.center().y,
+            replace_input_bounds.center().y
         );
 
         // Pressing Replace again while focused inside the search bar must keep replace mode open.

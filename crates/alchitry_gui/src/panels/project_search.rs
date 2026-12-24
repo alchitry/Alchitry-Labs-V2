@@ -885,16 +885,18 @@ impl Render for ProjectSearchPanel {
             .border_color(border_color)
             .bg(theme.popover)
             .child(
-                toggle_icon_button(
-                    "project-search-toggle-replace",
-                    IconName::Replace,
-                    "Toggle Replace",
-                    self.replace_expanded,
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_replace_expanded(window, cx);
-                })),
+                div().h_8().flex().items_center().flex_shrink_0().child(
+                    toggle_icon_button(
+                        "project-search-toggle-replace",
+                        IconName::Replace,
+                        "Toggle Replace",
+                        self.replace_expanded,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_replace_expanded(window, cx);
+                    })),
+                ),
             )
             .child(
                 div()
@@ -906,99 +908,131 @@ impl Render for ProjectSearchPanel {
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap_1p5()
+                            .flex_row()
+                            .items_start()
                             .w_full()
-                            .child(div().flex_1().min_w(px(160.)).child(search_field))
+                            .gap_1p5()
                             .child(
-                                toggle_icon_button(
-                                    "project-search-case-sensitive",
-                                    IconName::CaseSensitive,
-                                    "Match Case",
-                                    self.case_sensitive,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.toggle_case_sensitive(cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                toggle_icon_button(
-                                    "project-search-whole-word",
-                                    IconName::WholeWord,
-                                    "Match Whole Word",
-                                    self.whole_word,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.toggle_whole_word(cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                toggle_icon_button(
-                                    "project-search-regex",
-                                    Icon::default().path("alchitry/icons/regex.svg"),
-                                    "Use Regular Expression",
-                                    self.regex,
-                                    cx,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_regex(cx))),
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .h_8()
+                                            .flex()
+                                            .items_center()
+                                            .w_full()
+                                            .child(search_field),
+                                    )
+                                    .when(self.replace_expanded, |this| {
+                                        this.child(
+                                            div().h_8().flex().items_center().w_full().child(
+                                                Input::new(&self.replace_input)
+                                                    .id("project-search-replace-input")
+                                                    .focus_bordered(false)
+                                                    .w_full()
+                                                    .shadow_none(),
+                                            ),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
-                                    .id("project-search-status")
-                                    .test_support()
-                                    .aria_label(status_label.clone())
                                     .flex_none()
-                                    .px_1p5()
-                                    .text_sm()
-                                    .when_some(regex_error.clone(), |this, err| {
-                                        this.tooltip(move |window, cx| {
-                                            Tooltip::new(err.clone()).build(window, cx)
-                                        })
-                                    })
-                                    .child(Label::new(status_label).text_color(if has_error {
-                                        danger
-                                    } else if awaiting_new_query || self.results.total_matches == 0
-                                    {
-                                        muted_fg
-                                    } else {
-                                        fg
-                                    })),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .h_8()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                toggle_icon_button(
+                                                    "project-search-case-sensitive",
+                                                    IconName::CaseSensitive,
+                                                    "Match Case",
+                                                    self.case_sensitive,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_case_sensitive(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                toggle_icon_button(
+                                                    "project-search-whole-word",
+                                                    IconName::WholeWord,
+                                                    "Match Whole Word",
+                                                    self.whole_word,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_whole_word(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                toggle_icon_button(
+                                                    "project-search-regex",
+                                                    Icon::default()
+                                                        .path("alchitry/icons/regex.svg"),
+                                                    "Use Regular Expression",
+                                                    self.regex,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_regex(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("project-search-status")
+                                                    .test_support()
+                                                    .aria_label(status_label.clone())
+                                                    .flex_none()
+                                                    .px_1p5()
+                                                    .text_sm()
+                                                    .when_some(regex_error.clone(), |this, err| {
+                                                        this.tooltip(move |window, cx| {
+                                                            Tooltip::new(err.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                    })
+                                                    .child(Label::new(status_label).text_color(
+                                                        if has_error {
+                                                            danger
+                                                        } else if awaiting_new_query
+                                                            || self.results.total_matches == 0
+                                                        {
+                                                            muted_fg
+                                                        } else {
+                                                            fg
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .when(self.replace_expanded, |this| {
+                                        this.child(
+                                            div().h_8().flex().items_center().gap_1p5().child(
+                                                Button::new("project-search-replace-all")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Replace All")
+                                                    .disabled(!can_replace_all)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.trigger_replace_all(window, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                        )
+                                    }),
                             ),
                     )
-                    .when(self.replace_expanded, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .w_full()
-                                .child(
-                                    div().flex_1().min_w(px(160.)).child(
-                                        Input::new(&self.replace_input)
-                                            .id("project-search-replace-input")
-                                            .focus_bordered(false)
-                                            .w_full()
-                                            .shadow_none(),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("project-search-replace-all")
-                                        .outline()
-                                        .small()
-                                        .label("Replace All")
-                                        .disabled(!can_replace_all)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.trigger_replace_all(window, cx);
-                                        })),
-                                ),
-                        )
-                    })
                     .when_some(self.replace_feedback.clone(), |this, feedback| {
                         this.child(
                             div()

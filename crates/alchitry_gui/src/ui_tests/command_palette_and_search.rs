@@ -519,6 +519,46 @@ fn replace_in_project_shortcut_opens_replace_row_and_focuses_replace_with_select
         assert!(search_panel.read(cx).is_replace_expanded());
         assert!(window.try_find("project-search-replace-input").is_some());
 
+        let toggle_replace_bounds = window.find("project-search-toggle-replace").bounds();
+        let query_input_bounds = window.find("project-search-query-input").bounds();
+        let replace_input_bounds = window.find("project-search-replace-input").bounds();
+        let replace_all_bounds = window.find("project-search-replace-all").bounds();
+        assert!(
+            toggle_replace_bounds.right() <= query_input_bounds.left(),
+            "project toggle replace button ({toggle_replace_bounds:?}) should sit to the left of search input ({query_input_bounds:?})"
+        );
+        assert!(
+            (f32::from(replace_input_bounds.left()) - f32::from(query_input_bounds.left())).abs()
+                <= 1.0,
+            "project replace input left ({:?}) should align with search input left ({:?})",
+            replace_input_bounds.left(),
+            query_input_bounds.left()
+        );
+        assert!(
+            (f32::from(replace_input_bounds.size.width) - f32::from(query_input_bounds.size.width))
+                .abs()
+                <= 1.0,
+            "project replace input width ({:?}) should match search input width ({:?})",
+            replace_input_bounds.size.width,
+            query_input_bounds.size.width
+        );
+        assert!(
+            (f32::from(toggle_replace_bounds.center().y) - f32::from(query_input_bounds.center().y))
+                .abs()
+                <= 1.0,
+            "project toggle replace button vertical center ({:?}) should align with search input ({:?})",
+            toggle_replace_bounds.center().y,
+            query_input_bounds.center().y
+        );
+        assert!(
+            (f32::from(replace_all_bounds.center().y) - f32::from(replace_input_bounds.center().y))
+                .abs()
+                <= 1.0,
+            "project replace all button vertical center ({:?}) should align with replace input ({:?})",
+            replace_all_bounds.center().y,
+            replace_input_bounds.center().y
+        );
+
         window.input("clk", cx);
         window.render_frame(cx);
         assert_eq!(search_panel.read(cx).query_input.read(cx).value(), "clk");
