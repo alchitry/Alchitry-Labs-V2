@@ -1,7 +1,8 @@
 #[cfg(test)]
 use std::thread;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ops::Range,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -79,6 +80,24 @@ pub(crate) struct SvPreviewOutput {
     pub diagnostics: Vec<SvPreviewDiagnostic>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SymbolReference {
+    pub file: FileId,
+    pub path: PathBuf,
+    pub range: TextRange,
+    pub line: usize,
+    pub column: usize,
+    pub snippet: String,
+    pub snippet_highlight: Range<usize>,
+    pub decl: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReferencesResult {
+    pub symbol_name: String,
+    pub references: Vec<SymbolReference>,
+}
+
 enum AnalysisRequest {
     Refresh {
         sequence: u64,
@@ -134,6 +153,12 @@ enum AnalysisRequest {
         offset: TextSize,
         revision: u64,
         reply: async_channel::Sender<Result<Vec<TextRange>, String>>,
+    },
+    References {
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+        reply: async_channel::Sender<Result<Option<ReferencesResult>, String>>,
     },
     PrepareRename {
         file: FileId,
@@ -410,6 +435,22 @@ impl AnalysisController {
                 revision,
                 reply,
             });
+        receiver
+    }
+
+    pub fn references(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Option<ReferencesResult>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send_blocking(AnalysisRequest::References {
+            file,
+            offset,
+            revision,
+            reply,
+        });
         receiver
     }
 
@@ -696,6 +737,18 @@ impl WorkerState {
                     .collect();
                 let _ = reply.try_send(Ok(result));
             }
+            AnalysisRequest::References {
+                file,
+                offset,
+                revision,
+                reply,
+            } => {
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
+                }
+                let result = collect_references(&mut self.workspace, file, offset);
+                let _ = reply.try_send(Ok(result));
+            }
             AnalysisRequest::PrepareRename {
                 file,
                 offset,
@@ -865,6 +918,116 @@ fn translate_preview_for_file(
     Ok(SvPreviewOutput {
         modules,
         diagnostics: Vec::new(),
+    })
+}
+
+fn resolve_symbol_offset(
+    workspace: &mut Workspace,
+    file: FileId,
+    offset: TextSize,
+) -> Option<TextSize> {
+    if workspace.occurrence_at(file, offset).is_some() {
+        return Some(offset);
+    }
+    let previous = offset.checked_sub(TextSize::from(1))?;
+    if workspace
+        .occurrence_at(file, previous)
+        .is_some_and(|occurrence| occurrence.range.end() == offset)
+    {
+        return Some(previous);
+    }
+    None
+}
+
+fn slice_range(text: &str, range: TextRange) -> Option<&str> {
+    let start = usize::from(range.start());
+    let end = usize::from(range.end());
+    text.get(start..end)
+}
+
+fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn ceil_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset < text.len() && !text.is_char_boundary(offset) {
+        offset += 1;
+    }
+    offset
+}
+
+pub(crate) fn line_col_and_snippet(
+    text: &str,
+    range: TextRange,
+) -> (usize, usize, String, Range<usize>) {
+    let start = floor_char_boundary(text, usize::from(range.start()));
+    let end = ceil_char_boundary(text, usize::from(range.end()).max(start));
+    let before = &text[..start];
+    let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let column = text[line_start..start].chars().count() + 1;
+    let raw_line_end = text[start..]
+        .find('\n')
+        .map_or(text.len(), |offset| start + offset);
+    let line_text = text[line_start..raw_line_end].trim_end_matches('\r');
+    let trimmed_leading = line_text.len() - line_text.trim_start().len();
+    let snippet = line_text[trimmed_leading..].trim_end().to_owned();
+    let rel_start = start
+        .saturating_sub(line_start + trimmed_leading)
+        .min(snippet.len());
+    let rel_end = end
+        .min(raw_line_end)
+        .saturating_sub(line_start + trimmed_leading)
+        .min(snippet.len());
+    let hl_start = floor_char_boundary(&snippet, rel_start);
+    let hl_end = ceil_char_boundary(&snippet, rel_end.max(hl_start));
+    (line, column, snippet, hl_start..hl_end)
+}
+
+fn collect_references(
+    workspace: &mut Workspace,
+    file: FileId,
+    offset: TextSize,
+) -> Option<ReferencesResult> {
+    let resolved = resolve_symbol_offset(workspace, file, offset)?;
+    let target = workspace.occurrence_at(file, resolved)?;
+    let symbol_name = workspace
+        .file(file)
+        .and_then(|source| slice_range(&source.text, target.range))
+        .unwrap_or_default()
+        .to_owned();
+    let mut seen = HashSet::new();
+    let references = workspace
+        .references(file, resolved)
+        .into_iter()
+        .filter(|occurrence| seen.insert((occurrence.file, occurrence.range)))
+        .filter_map(|occurrence| {
+            let source = workspace.file(occurrence.file)?;
+            let (line, column, snippet, snippet_highlight) =
+                line_col_and_snippet(&source.text, occurrence.range);
+            Some(SymbolReference {
+                file: occurrence.file,
+                path: source.path.clone(),
+                range: occurrence.range,
+                line,
+                column,
+                snippet,
+                snippet_highlight,
+                decl: occurrence.decl,
+            })
+        })
+        .collect::<Vec<_>>();
+    if references.is_empty() {
+        return None;
+    }
+    Some(ReferencesResult {
+        symbol_name,
+        references,
     })
 }
 
@@ -1208,5 +1371,50 @@ module first_mod (input x, output y) {
             .recv_blocking()
             .unwrap();
         assert!(non_lucid.is_err());
+    }
+
+    #[test]
+    fn worker_answers_cross_file_references_with_snippets() {
+        let child_text = "module child (\n    input din,\n    output dout\n) {\n    always {\n        dout = din\n    }\n}\n";
+        let top_text = "module top (input clk, output led) {\n    child inst (.din(clk))\n    always {\n        led = inst.dout\n    }\n}\n";
+
+        let mut workspace = Workspace::new_empty();
+        let child_file = workspace
+            .upsert_file("source/child.luc", child_text, FileRole::Source)
+            .unwrap();
+        let top_file = workspace
+            .upsert_file("source/top.luc", top_text, FileRole::Source)
+            .unwrap();
+        let controller = AnalysisController::new(workspace, [child_file, top_file], Vec::new());
+
+        // Cross-file references on port `dout`, including cursor right at the end of `dout`.
+        let dout_end = top_text.find("inst.dout").unwrap() + "inst.dout".len();
+        let refs = controller
+            .references(top_file, TextSize::from(dout_end as u32), 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap()
+            .expect("should find references for dout");
+        assert_eq!(refs.symbol_name, "dout");
+        assert_eq!(refs.references.len(), 3);
+        assert!(
+            refs.references
+                .iter()
+                .any(|r| r.file == child_file && r.decl && r.line == 3)
+        );
+        assert!(refs.references.iter().any(|r| {
+            r.file == top_file
+                && !r.decl
+                && r.line == 4
+                && &r.snippet[r.snippet_highlight.clone()] == "dout"
+        }));
+
+        // Cursor on whitespace returns None.
+        let empty = controller
+            .references(child_file, TextSize::from(0), 0)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(empty.is_none());
     }
 }

@@ -38,6 +38,7 @@ actions!(
         FormatDocument,
         ShowCodeActions,
         RenameSymbol,
+        FindReferences,
         ToggleLineComment,
         PreviewGeneratedSystemVerilog,
         SplitEditorRight,
@@ -58,6 +59,14 @@ actions!(
 )]
 #[action(namespace = alchitry_gui)]
 pub struct RenameSymbolAt {
+    pub offset: usize,
+}
+
+#[derive(
+    Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
+)]
+#[action(namespace = alchitry_gui)]
+pub struct FindReferencesAt {
     pub offset: usize,
 }
 
@@ -155,6 +164,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_show_code_actions))
             .on_action(cx.listener(Self::on_rename_symbol))
             .on_action(cx.listener(Self::on_preview_generated_system_verilog))
+            .on_action(cx.listener(Self::on_find_references))
             .on_action(cx.listener(Self::on_split_editor_right))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
@@ -490,6 +500,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.open_sv_preview(window, cx);
+    }
+
+    fn on_find_references(
+        &mut self,
+        _: &FindReferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_references_at_cursor(window, cx);
     }
 
     pub(crate) fn on_split_editor_right(

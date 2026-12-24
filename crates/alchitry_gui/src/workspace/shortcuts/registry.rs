@@ -6,9 +6,9 @@ use crate::{
     panels::serial_terminal::{ClearSerialTerminal, SERIAL_TERMINAL_CONTEXT},
     services::settings::KeymapPreset,
     workspace::actions::{
-        BuildProject, CancelJob, EraseFlash, FindInProject, FormatDocument, ImportFiles,
-        LaunchInteractiveSimulation, LoadToFlash, LoadToRam, NewAcfFile, NewLucidFile, NewPcfFile,
-        NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
+        BuildProject, CancelJob, EraseFlash, FindInProject, FindReferences, FormatDocument,
+        ImportFiles, LaunchInteractiveSimulation, LoadToFlash, LoadToRam, NewAcfFile, NewLucidFile,
+        NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, NextTab, OpenCommandPalette, OpenComponentLibrary,
         OpenProject, OpenRegisterInterface, OpenSerialTerminal, OpenSettings,
         PreviewGeneratedSystemVerilog, PreviousTab, QuickOpen, RenameSymbol, ReplaceInProject,
@@ -540,6 +540,15 @@ pub(crate) const SHORTCUTS: &[ShortcutSpec] = &[
         baseline: false,
     },
     shortcut_spec! {
+        id: "editor.find_references",
+        label: "Find All References",
+        category: ShortcutCategory::CodeAndSearch,
+        action: FindReferences,
+        contexts: &[WORKSPACE_CONTEXT],
+        defaults: PlatformDefaults::same(&["alt-f7"]),
+        baseline: false,
+    },
+    shortcut_spec! {
         id: "editor.show_hover",
         label: "Show Hover",
         category: ShortcutCategory::CodeAndSearch,
@@ -888,6 +897,10 @@ const VSCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         PlatformDefaults::mac_and_other(&["cmd-."], &["ctrl-."]),
     ),
     ("editor.rename_symbol", PlatformDefaults::same(&["f2"])),
+    (
+        "editor.find_references",
+        PlatformDefaults::same(&["shift-f12"]),
+    ),
     ("editor.show_hover", PlatformDefaults::NONE),
     ("editor.go_to_definition", PlatformDefaults::same(&["f12"])),
     (
@@ -961,6 +974,10 @@ const ECLIPSE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         "editor.rename_symbol",
         PlatformDefaults::mac_and_other(&["alt-cmd-r"], &["alt-shift-r"]),
     ),
+    (
+        "editor.find_references",
+        PlatformDefaults::mac_and_other(&["cmd-shift-g"], &["ctrl-shift-g"]),
+    ),
     ("editor.show_hover", PlatformDefaults::same(&["f2"])),
     ("editor.go_to_definition", PlatformDefaults::same(&["f3"])),
     (
@@ -1022,6 +1039,10 @@ const XCODE_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         "editor.rename_symbol",
         PlatformDefaults::mac_and_other(&["ctrl-cmd-e"], &["ctrl-alt-e"]),
     ),
+    (
+        "editor.find_references",
+        PlatformDefaults::mac_and_other(&["cmd-shift-f"], &["ctrl-shift-f"]),
+    ),
     ("editor.show_hover", PlatformDefaults::NONE),
     (
         "editor.go_to_definition",
@@ -1066,6 +1087,10 @@ const EMACS_OVERRIDES: &[(&str, PlatformDefaults)] = &[
         PlatformDefaults::same(&["alt-/"]),
     ),
     ("editor.rename_symbol", PlatformDefaults::same(&["f2"])),
+    (
+        "editor.find_references",
+        PlatformDefaults::same(&["shift-f12"]),
+    ),
     ("editor.show_hover", PlatformDefaults::same(&["f1"])),
     (
         "editor.go_to_definition",

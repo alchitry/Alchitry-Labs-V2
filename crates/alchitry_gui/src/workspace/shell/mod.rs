@@ -40,7 +40,7 @@ use crate::{
     },
     workspace::{
         SharedWorkspace, command_palette::CommandPalette, load_status::LoadUiState,
-        shortcuts::apply_keybindings,
+        shortcuts::apply_keybindings, workflows::refactoring::ReferencesOverlayState,
     },
 };
 
@@ -112,6 +112,9 @@ pub(crate) struct WorkspaceShell {
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) rename_scroll: SmoothScrollHandle,
     pub(crate) rename_error: Option<String>,
+    pub(crate) references_overlay: Option<ReferencesOverlayState>,
+    pub(crate) references_focus: FocusHandle,
+    pub(crate) references_scroll: SmoothScrollHandle,
     pub(crate) settings_store: SettingsStore,
     pub(crate) dialog_window: Option<AnyWindowHandle>,
     pub(crate) dialog_window_pending: bool,
@@ -368,6 +371,7 @@ impl WorkspaceShell {
 
         let frame_rate = FrameRateMonitor::new(window, cx);
         let displayed_fps = frame_rate.current();
+        let references_focus = cx.focus_handle();
 
         #[cfg_attr(test, allow(unused_mut))]
         let mut shell = Self {
@@ -396,6 +400,9 @@ impl WorkspaceShell {
             rename_input: cx.new(|cx| InputState::new(window, cx).placeholder("New file name")),
             rename_scroll: SmoothScrollHandle::default(),
             rename_error: None,
+            references_overlay: None,
+            references_focus,
+            references_scroll: SmoothScrollHandle::default(),
             settings_store,
             dialog_window: None,
             dialog_window_pending: false,
@@ -698,6 +705,7 @@ impl Render for WorkspaceShell {
         .child(body)
         .child(self.render_status_bar(window, cx))
         .child(self.command_palette.clone())
+        .children(self.render_references_overlay(window, cx))
         .when(dialog_modal_blocked, |this| {
             this.child(modal_backdrop(
                 radii,

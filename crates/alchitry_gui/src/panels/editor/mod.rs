@@ -60,7 +60,7 @@ use crate::{
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, CreateSystemVerilogTestbench, FormatDocument,
+            CreateModuleTestbench, CreateSystemVerilogTestbench, FindReferencesAt, FormatDocument,
             PreviewGeneratedSystemVerilog, RenameSymbol, RenameSymbolAt, ShowCodeActions,
             SplitEditorRight, ToggleEditorLineWrap, ToggleLineComment,
         },
@@ -1146,27 +1146,28 @@ impl Render for EditorTabPanel {
                                 doc.language,
                             )
                         });
-                    let (context_offset, module, can_rename) = match menu_editor.upgrade() {
-                        Some(editor) => {
-                            let editor = editor.read(cx);
-                            let text = editor.value().to_string();
-                            let offset = editor
-                                .context_menu_offset()
-                                .unwrap_or_else(|| editor.cursor());
-                            let module = (!is_testbench)
-                                .then(|| word_at_offset(&text, offset).map(str::to_owned))
-                                .flatten()
-                                .filter(|name| {
-                                    find_module_declaration(&shared_for_context_menu, name)
-                                        .is_some()
-                                });
-                            let can_rename = !read_only
-                                && supports_symbol_highlights(doc_language)
-                                && cursor_touches_candidate_symbol(doc_language, &text, offset);
-                            (Some(offset), module, can_rename)
-                        }
-                        None => (None, None, false),
-                    };
+                    let (context_offset, module, can_rename, can_find_references) =
+                        match menu_editor.upgrade() {
+                            Some(editor) => {
+                                let editor = editor.read(cx);
+                                let text = editor.value().to_string();
+                                let offset = editor
+                                    .context_menu_offset()
+                                    .unwrap_or_else(|| editor.cursor());
+                                let module = (!is_testbench)
+                                    .then(|| word_at_offset(&text, offset).map(str::to_owned))
+                                    .flatten()
+                                    .filter(|name| {
+                                        find_module_declaration(&shared_for_context_menu, name)
+                                            .is_some()
+                                    });
+                                let touches_symbol = supports_symbol_highlights(doc_language)
+                                    && cursor_touches_candidate_symbol(doc_language, &text, offset);
+                                let can_rename = !read_only && touches_symbol;
+                                (Some(offset), module, can_rename, touches_symbol)
+                            }
+                            None => (None, None, false, false),
+                        };
                     let menu = match menu_editor.upgrade() {
                         Some(editor) => {
                             default_context_menu(menu, editor.read(cx).context_menu_capabilities())
@@ -1176,6 +1177,12 @@ impl Render for EditorTabPanel {
                     };
                     let menu = if let Some(offset) = context_offset.filter(|_| can_rename) {
                         menu.menu("Rename Symbol…", Box::new(RenameSymbolAt { offset }))
+                    } else {
+                        menu
+                    };
+                    let menu = if let Some(offset) = context_offset.filter(|_| can_find_references)
+                    {
+                        menu.menu("Find All References", Box::new(FindReferencesAt { offset }))
                     } else {
                         menu
                     };
@@ -1355,6 +1362,16 @@ impl Render for EditorTabPanel {
                 if !closed {
                     cx.propagate();
                 }
+            }))
+            .on_action(cx.listener(|this, action: &FindReferencesAt, window, cx| {
+                let panel = cx.entity().clone();
+                let shell = this.shell.clone();
+                let offset = action.offset;
+                window.defer(cx, move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.find_references_at(panel, offset, window, cx);
+                    });
+                });
             }))
             .children(external_banner)
             .children(testbench_bar)
