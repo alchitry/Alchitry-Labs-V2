@@ -238,6 +238,12 @@ impl Workspace {
             self.cached_acf_parses.remove(&file.id);
             self.cached_symbols = None;
             self.constraint_cache = None;
+            if let Some(info) = self.project_info.as_mut() {
+                info.files.retain(|entry| entry.id != file.id);
+                if info.top_file == Some(file.id) {
+                    info.top_file = None;
+                }
+            }
             if is_sv_language(file.language) || file.role == FileRole::Test {
                 self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
             }

@@ -590,7 +590,8 @@ fn deleted_open_file_shows_banner_with_keep_in_editor_and_close_tab(cx: &mut Tes
     .unwrap();
     cx.run_until_parked();
 
-    // "Keep in Editor" dismisses warning, marks dirty, survives subsequent poll, and recreates on save.
+    // "Keep in Editor" dismisses banner, marks dirty (with tab indicator), does NOT autosave back to disk,
+    // survives subsequent poll, and recreates on explicit save.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.check_external_file_changes(window, cx);
@@ -601,15 +602,66 @@ fn deleted_open_file_shows_banner_with_keep_in_editor_and_close_tab(cx: &mut Tes
                 .try_find(format!("editor-external-banner-{}", top_file.0))
                 .is_none()
         );
+        assert!(
+            window
+                .try_find(format!("editor-tab-dirty-{}", top_file.0))
+                .is_some(),
+            "Keep in Editor should mark the tab visually dirty"
+        );
+        let doc = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .get(top_file)
+            .unwrap()
+            .clone();
+        assert!(doc.dirty);
+        assert_eq!(doc.external_state, ExternalFileState::KeptDeleted);
+        assert!(
+            !top_path.exists(),
+            "Keep in Editor must not silently recreate the file before an explicit save"
+        );
+
+        // Background autosave must still keep the file dirty and absent on disk.
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow_mut()
+                .autosave_all()
+                .unwrap(),
+            0
+        );
+        assert!(!top_path.exists());
+
+        // Explicit Save restores the file on disk and clears the dirty indicator.
         shell.update(cx, |shell, cx| {
             shell.save_all(window, cx);
         });
         window.render_frame(cx);
         assert_eq!(fs::read_to_string(&top_path).unwrap(), top_original);
+        assert!(
+            window
+                .try_find(format!("editor-tab-dirty-{}", top_file.0))
+                .is_none(),
+            "explicit save should clear the dirty indicator"
+        );
+        let restored = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .get(top_file)
+            .unwrap()
+            .clone();
+        assert!(!restored.dirty);
+        assert_eq!(restored.external_state, ExternalFileState::InSync);
     })
     .unwrap();
 
-    // Switch to the other deleted tab and click "Close Tab".
+    // Switch to the other deleted tab and click "Remove from Project" on the banner.
     cx.update_window(window_handle.into(), |_, window, cx| {
         shell.update(cx, |shell, cx| {
             shell.open_file(blinker_file, window, cx);
@@ -626,15 +678,42 @@ fn deleted_open_file_shows_banner_with_keep_in_editor_and_close_tab(cx: &mut Tes
     cx.run_until_parked();
 
     cx.update(|cx| {
+        let shell_ref = shell.read(cx);
         assert!(
-            shell
-                .read(cx)
+            shell_ref
                 .editor_panels
                 .iter()
                 .all(|entry| entry.panel.read(cx).file != blinker_file),
-            "Close Tab button on deleted banner should close the tab"
+            "Remove button on deleted banner should close the tab"
+        );
+        assert!(
+            shell_ref
+                .shared
+                .documents
+                .borrow()
+                .get(blinker_file)
+                .is_none(),
+            "removing deleted file should drop it from DocumentStore"
+        );
+        assert!(
+            shell_ref
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .info
+                .files
+                .iter()
+                .all(|file| file.id != blinker_file),
+            "removing deleted file should drop it from ProjectInfo"
         );
     });
+    let alp_text = fs::read_to_string(directory.0.join("project/Blinker Harness.alp")).unwrap();
+    assert!(
+        !alp_text.contains("blinker.luc"),
+        "removing deleted file should remove its reference from the .alp file: {alp_text}"
+    );
 }
 
 #[gpui_kit::test]
@@ -949,4 +1028,626 @@ fn opening_a_closed_file_reloads_pending_external_changes_without_prompting(
             external_text
         );
     });
+}
+
+#[gpui_kit::test]
+fn closed_deleted_files_are_removed_from_project_on_poll_and_on_open(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = blinker_project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let blinker_path = directory.0.join("project/source/blinker.luc");
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, blinker_file) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                let documents = shell.shared.documents.borrow();
+                let top_file = documents
+                    .iter()
+                    .find(|document| document.path == top_path)
+                    .unwrap()
+                    .id;
+                let blinker_file = documents
+                    .iter()
+                    .find(|document| document.path == blinker_path)
+                    .unwrap()
+                    .id;
+                (top_file, blinker_file)
+            })
+        })
+        .unwrap();
+
+    // 1. Delete an unopened file externally and poll -> removed from DocumentStore, ProjectInfo, and .alp.
+    fs::remove_file(&blinker_path).unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.activate_window();
+        shell.update(cx, |shell, cx| {
+            shell.check_external_file_changes(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert_eq!(shell_ref.dialog_window, None);
+        assert!(
+            shell_ref
+                .shared
+                .documents
+                .borrow()
+                .get(blinker_file)
+                .is_none(),
+            "closed deleted file should be removed from DocumentStore"
+        );
+        assert!(
+            shell_ref
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .info
+                .files
+                .iter()
+                .all(|file| file.id != blinker_file),
+            "closed deleted file should be removed from ProjectInfo"
+        );
+        assert!(
+            shell_ref.shared.documents.borrow().get(top_file).is_some(),
+            "open file must remain unaffected"
+        );
+    });
+    let alp_text = fs::read_to_string(&project_path).unwrap();
+    assert!(
+        !alp_text.contains("blinker.luc"),
+        "closed deleted file should be removed from .alp: {alp_text}"
+    );
+
+    // Subsequent poll must not see our own .alp update as an external project edit.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            *shell.shared.status.borrow_mut() = "Idle".to_owned();
+            shell.check_external_file_changes(window, cx);
+        });
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert_eq!(shell.read(cx).shared.status.borrow().as_str(), "Idle");
+    });
+
+    // 2. Create another closed file, delete it before polling, and attempt to open it -> removed instead of opened.
+    let extra_file = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell
+                    .create_named_project_file(NewFileKind::Lucid, "extra.luc", window, cx)
+                    .unwrap();
+                let extra_path = directory.0.join("project/source/extra.luc");
+                let extra_file = shell
+                    .shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|doc| doc.path == extra_path)
+                    .unwrap()
+                    .id;
+                let panel_id = shell
+                    .editor_panels
+                    .iter()
+                    .find(|entry| entry.panel.read(cx).file == extra_file)
+                    .unwrap()
+                    .panel
+                    .entity_id();
+                shell.close_editor_panel(panel_id, window, cx);
+                extra_file
+            })
+        })
+        .unwrap();
+    let extra_path = directory.0.join("project/source/extra.luc");
+    fs::remove_file(&extra_path).unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            assert!(
+                shell.open_file(extra_file, window, cx).is_none(),
+                "opening a closed file that was deleted on disk should remove it instead of opening a tab"
+            );
+        });
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert!(
+            shell_ref
+                .shared
+                .documents
+                .borrow()
+                .get(extra_file)
+                .is_none()
+        );
+    });
+    let alp_text = fs::read_to_string(&project_path).unwrap();
+    assert!(!alp_text.contains("extra.luc"));
+}
+
+#[gpui_kit::test]
+fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = blinker_project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let blinker_path = directory.0.join("project/source/blinker.luc");
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, top_panel_id, top_original, blinker_file, blinker_panel_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                let (top_file, top_original, blinker_file) = {
+                    let documents = shell.shared.documents.borrow();
+                    let top = documents.iter().find(|doc| doc.path == top_path).unwrap();
+                    let blinker = documents
+                        .iter()
+                        .find(|doc| doc.path == blinker_path)
+                        .unwrap();
+                    (top.id, top.text.clone(), blinker.id)
+                };
+                let blinker_panel = shell.open_file(blinker_file, window, cx).unwrap();
+                let top_panel = shell.open_file(top_file, window, cx).unwrap();
+                (
+                    top_file,
+                    top_panel.entity_id(),
+                    top_original,
+                    blinker_file,
+                    blinker_panel.entity_id(),
+                )
+            })
+        })
+        .unwrap();
+
+    fs::remove_file(&top_path).unwrap();
+    fs::remove_file(&blinker_path).unwrap();
+
+    // Detect deletions and click "Keep in Editor" on top_file (leaving blinker_file in DeletedOnDisk).
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.check_external_file_changes(window, cx);
+            shell.keep_deleted_file_in_editor(top_file, cx);
+        });
+    })
+    .unwrap();
+
+    // 1. Try to close KeptDeleted tab -> Cancel keeps it open and still dirty/deleted.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(top_panel_id, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("closing KeptDeleted tab should prompt Restore / Remove / Cancel");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert_eq!(shell_ref.dialog_window, None);
+        assert!(
+            shell_ref
+                .editor_panels
+                .iter()
+                .any(|entry| entry.panel.entity_id() == top_panel_id),
+            "Cancel should keep the deleted tab open"
+        );
+        let doc = shell_ref
+            .shared
+            .documents
+            .borrow()
+            .get(top_file)
+            .unwrap()
+            .clone();
+        assert!(doc.dirty);
+        assert_eq!(doc.external_state, ExternalFileState::KeptDeleted);
+    });
+    assert!(!top_path.exists());
+
+    // 2. Try to close KeptDeleted tab again -> Restore recreates file on disk and closes tab.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(top_panel_id, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("closing KeptDeleted tab should reopen prompt");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-primary", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(fs::read_to_string(&top_path).unwrap(), top_original);
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert!(
+            shell_ref
+                .editor_panels
+                .iter()
+                .all(|entry| entry.panel.entity_id() != top_panel_id),
+            "Restore should close the tab"
+        );
+        let doc = shell_ref
+            .shared
+            .documents
+            .borrow()
+            .get(top_file)
+            .unwrap()
+            .clone();
+        assert!(!doc.dirty);
+        assert_eq!(doc.external_state, ExternalFileState::InSync);
+    });
+
+    // 3. Try to close DeletedOnDisk tab -> Remove closes tab and removes file from project & .alp.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(blinker_panel_id, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("closing DeletedOnDisk tab should prompt Restore / Remove / Cancel");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-secondary", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!blinker_path.exists());
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert!(
+            shell_ref
+                .editor_panels
+                .iter()
+                .all(|entry| entry.panel.entity_id() != blinker_panel_id)
+        );
+        assert!(
+            shell_ref
+                .shared
+                .documents
+                .borrow()
+                .get(blinker_file)
+                .is_none()
+        );
+    });
+    let alp_text = fs::read_to_string(&project_path).unwrap();
+    assert!(!alp_text.contains("blinker.luc"));
+}
+
+#[gpui_kit::test]
+fn closing_open_tab_with_unresolved_external_modification_prompts_keep_reload_or_cancel(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = blinker_project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let blinker_path = directory.0.join("project/source/blinker.luc");
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, top_panel_id, top_original, blinker_file, blinker_panel_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                let (top_file, top_original, blinker_file) = {
+                    let documents = shell.shared.documents.borrow();
+                    let top = documents.iter().find(|doc| doc.path == top_path).unwrap();
+                    let blinker = documents
+                        .iter()
+                        .find(|doc| doc.path == blinker_path)
+                        .unwrap();
+                    (top.id, top.text.clone(), blinker.id)
+                };
+                let blinker_panel = shell.open_file(blinker_file, window, cx).unwrap();
+                let top_panel = shell.open_file(top_file, window, cx).unwrap();
+                (
+                    top_file,
+                    top_panel.entity_id(),
+                    top_original,
+                    blinker_file,
+                    blinker_panel.entity_id(),
+                )
+            })
+        })
+        .unwrap();
+
+    // 1. Modify top_path externally, open the background dialog, and DISMISS it without choosing.
+    let top_external = "module external_top_dismissed () {}\n";
+    fs::write(&top_path, top_external).unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.activate_window();
+        shell.update(cx, |shell, cx| {
+            shell.check_external_file_changes(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let bg_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("background external-change dialog should open");
+    cx.update_window(bg_dialog, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Dismissing must NOT overwrite disk or reload; file remains ModifiedOnDisk and does not spam polls.
+    assert_eq!(fs::read_to_string(&top_path).unwrap(), top_external);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.activate_window();
+        shell.update(cx, |shell, cx| {
+            shell.check_external_file_changes(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("editor-tab-external-change-{}", top_file.0))
+                .is_some(),
+            "unresolved external modification should show a tab indicator"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert_eq!(
+            shell_ref.dialog_window, None,
+            "dismissed external change should not immediately re-open background dialog"
+        );
+        let doc = shell_ref
+            .shared
+            .documents
+            .borrow()
+            .get(top_file)
+            .unwrap()
+            .clone();
+        assert_eq!(doc.text, top_original);
+        assert_eq!(doc.external_state, ExternalFileState::ModifiedOnDisk);
+    });
+
+    // Closing the dismissed ModifiedOnDisk tab must prompt -> Cancel keeps it open.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(top_panel_id, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let close_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("closing unresolved modified tab should prompt");
+    cx.update_window(close_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .any(|entry| entry.panel.entity_id() == top_panel_id)
+        );
+    });
+
+    // Closing again and choosing "Keep Editor Changes" overwrites disk and closes tab.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(top_panel_id, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let close_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("closing unresolved modified tab should prompt again");
+    cx.update_window(close_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-primary", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&top_path).unwrap(), top_original);
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert!(
+            shell_ref
+                .editor_panels
+                .iter()
+                .all(|entry| entry.panel.entity_id() != top_panel_id)
+        );
+        assert_eq!(
+            shell_ref
+                .shared
+                .documents
+                .borrow()
+                .get(top_file)
+                .unwrap()
+                .external_state,
+            ExternalFileState::InSync
+        );
+    });
+
+    // 2. Modify blinker_path externally WITHOUT polling first, then immediately close its tab -> prompts!
+    let blinker_external = "module external_blinker_before_poll () {}\n";
+    fs::write(&blinker_path, blinker_external).unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.close_editor_panel(blinker_panel_id, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let close_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("closing a tab modified on disk before poll should prompt");
+    cx.update_window(close_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-secondary", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let shell_ref = shell.read(cx);
+        assert!(
+            shell_ref
+                .editor_panels
+                .iter()
+                .all(|entry| entry.panel.entity_id() != blinker_panel_id)
+        );
+        let doc = shell_ref
+            .shared
+            .documents
+            .borrow()
+            .get(blinker_file)
+            .unwrap()
+            .clone();
+        assert_eq!(doc.text, blinker_external);
+        assert!(!doc.dirty);
+        assert_eq!(doc.external_state, ExternalFileState::InSync);
+    });
+}
+
+#[gpui_kit::test]
+fn closing_window_prompts_for_open_deleted_and_modified_files_in_sequence(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (directory, project_path) = blinker_project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let blinker_path = directory.0.join("project/source/blinker.luc");
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, blinker_original) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                let (top_file, blinker_file, blinker_original) = {
+                    let documents = shell.shared.documents.borrow();
+                    let top = documents.iter().find(|doc| doc.path == top_path).unwrap();
+                    let blinker = documents
+                        .iter()
+                        .find(|doc| doc.path == blinker_path)
+                        .unwrap();
+                    (top.id, blinker.id, blinker.text.clone())
+                };
+                shell.open_file(blinker_file, window, cx);
+                shell.open_file(top_file, window, cx);
+                (top_file, blinker_original)
+            })
+        })
+        .unwrap();
+
+    // Delete top_path (and keep in editor) while modifying blinker_path on disk.
+    fs::remove_file(&top_path).unwrap();
+    fs::write(&blinker_path, "module modified_blinker_on_disk () {}\n").unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.activate_window();
+        shell.update(cx, |shell, cx| {
+            shell.check_external_file_changes(window, cx);
+            shell.keep_deleted_file_in_editor(top_file, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Dismiss the background external-change dialog for blinker.luc without reloading or overwriting.
+    if let Some(bg_dialog) = cx.update(|cx| shell.read(cx).dialog_window) {
+        cx.update_window(bg_dialog, |_, window, _| {
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    // 1. Request window close -> returns false and prompts for deleted open file; Cancel aborts close.
+    let closed_immediately = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.request_close(window, cx))
+        })
+        .unwrap();
+    assert!(!closed_immediately);
+    cx.run_until_parked();
+
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("window close should prompt for open deleted file");
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Main window is still open after Cancel.
+    assert!(cx.update_window(window_handle.into(), |_, _, _| ()).is_ok());
+
+    // 2. Request window close again -> Remove deleted file, then Keep Editor Changes for modified file -> window closes!
+    let closed_immediately = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.request_close(window, cx))
+        })
+        .unwrap();
+    assert!(!closed_immediately);
+    cx.run_until_parked();
+
+    let deleted_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("window close should prompt for open deleted file");
+    cx.update_window(deleted_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-secondary", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let modified_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("window close should chain to modified open file prompt");
+    cx.update_window(modified_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("choice-primary", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Deleted file was removed from .alp, modified file was overwritten with editor text, and window closed!
+    let alp_text = fs::read_to_string(&project_path).unwrap();
+    assert!(
+        !alp_text.contains("alchitry_top.luc"),
+        "removed deleted open file should be removed from .alp on window close: {alp_text}"
+    );
+    assert_eq!(fs::read_to_string(&blinker_path).unwrap(), blinker_original);
+    assert!(
+        cx.update_window(window_handle.into(), |_, _, _| ())
+            .is_err(),
+        "main window should close once all open conflicts are resolved"
+    );
 }

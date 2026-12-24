@@ -159,20 +159,25 @@ impl BasePanel for EditorTabPanel {
 
 impl Panel for EditorTabPanel {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = self
+        let (label, dirty, external_modified) = self
             .shared
             .documents
             .borrow()
             .get(self.file)
             .map(|document| {
-                document
+                let name = document
                     .path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
-                    .into_owned()
+                    .into_owned();
+                (
+                    name,
+                    document.dirty,
+                    document.external_state == ExternalFileState::ModifiedOnDisk,
+                )
             })
-            .unwrap_or_else(|| "Untitled".to_owned());
+            .unwrap_or_else(|| ("Untitled".to_owned(), false, false));
         let entity_id = cx.entity_id();
         let hovered = self.title_hovered.clone();
         // The close button stays faded out unless its tab is active or hovered.
@@ -182,18 +187,45 @@ impl Panel for EditorTabPanel {
             .borrow()
             .is_some_and(|active| active == self.file);
         let close_visible = active || hovered.get();
+        let theme = cx.theme();
+        let label_el = div()
+            .id(format!("editor-tab-label-{}", self.file.0))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(label)
+            .when(dirty, |this| {
+                this.child(
+                    div()
+                        .id(format!("editor-tab-dirty-{}", self.file.0))
+                        .test_support()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .flex_none()
+                        .bg(theme.primary),
+                )
+            })
+            .when(!dirty && external_modified, |this| {
+                this.child(
+                    div()
+                        .id(format!("editor-tab-external-change-{}", self.file.0))
+                        .test_support()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .flex_none()
+                        .bg(theme.warning),
+                )
+            });
         div()
             .id(format!("editor-tab-{}", self.file.0))
             .flex()
             .items_center()
             .gap(rems(0.5))
             .test_support()
-            .child(
-                div()
-                    .id(format!("editor-tab-label-{}", self.file.0))
-                    .test_support()
-                    .child(label),
-            )
+            .child(label_el)
             .child(fading_tab_close_button(
                 ("tab-close-fade", entity_id.as_u64()),
                 close_visible,
@@ -1064,12 +1096,12 @@ impl EditorTabPanel {
         )))
         .custom(secondary_variant)
         .small()
-        .label("Close Tab")
+        .label("Remove from Project")
         .on_click(move |_, window, cx| {
             let shell = shell_close.clone();
             window.defer(cx, move |window, cx| {
                 let _ = shell.update(cx, |shell, cx| {
-                    shell.close_editor_panel(panel_entity_id, window, cx);
+                    shell.close_deleted_file_tab(panel_entity_id, window, cx);
                 });
             });
         });

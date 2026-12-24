@@ -46,9 +46,8 @@ impl WorkspaceShell {
                 let Some(path) = path else {
                     return;
                 };
-                shell.with_unsaved_confirmation(
+                shell.with_close_changes_resolved(
                     "open another project".to_owned(),
-                    true,
                     window,
                     cx,
                     move |shell, window, cx| shell.open_project_path(path, window, cx),
@@ -236,27 +235,29 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let destination = parent.join(&name);
-        if self.shared.documents.borrow().has_unsaved_changes() {
-            self.with_unsaved_confirmation(
-                "create a new project".to_owned(),
-                true,
-                window,
-                cx,
-                move |shell, window, cx| {
-                    if let Err(error) = shell.create_project_from_template_now(
-                        template,
-                        name,
-                        board,
-                        destination,
-                        window,
-                        cx,
-                    ) {
-                        *shell.shared.status.borrow_mut() = error;
-                        cx.notify();
-                    }
-                },
-            );
-            return Ok(());
+        if self.shared.session.borrow().is_some() {
+            self.prepare_close_documents(window, cx);
+            if self.has_unresolved_close_documents(cx) {
+                self.with_close_changes_resolved(
+                    "create a new project".to_owned(),
+                    window,
+                    cx,
+                    move |shell, window, cx| {
+                        if let Err(error) = shell.create_project_from_template_now(
+                            template,
+                            name,
+                            board,
+                            destination,
+                            window,
+                            cx,
+                        ) {
+                            *shell.shared.status.borrow_mut() = error;
+                            cx.notify();
+                        }
+                    },
+                );
+                return Ok(());
+            }
         }
         self.create_project_from_template_now(template, name, board, destination, window, cx)
     }

@@ -309,6 +309,15 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_close_editor_panel(panel_id, window, cx);
+    }
+
+    pub(super) fn finish_close_editor_panel(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(panel) = self
             .editor_panels
             .iter()
@@ -321,6 +330,53 @@ impl WorkspaceShell {
             area.remove_panel(panel, window, cx);
         });
         self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(super) fn finish_close_editor_panels_for_files(
+        &mut self,
+        files: &[FileId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panels = self
+            .editor_panels
+            .iter()
+            .filter(|entry| files.contains(&entry.panel.read(cx).file))
+            .map(|entry| entry.panel.clone())
+            .collect::<Vec<_>>();
+        if panels.is_empty() {
+            return;
+        }
+        self.dock_area.update(cx, |area, cx| {
+            for panel in panels {
+                area.remove_panel(panel, window, cx);
+            }
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_deleted_file_tab(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.entity_id() == panel_id)
+            .map(|entry| entry.panel.read(cx).file)
+        else {
+            return;
+        };
+        self.finish_close_editor_panel(panel_id, window, cx);
+        let still_open = self
+            .editor_panels
+            .iter()
+            .any(|entry| entry.panel.read(cx).file == file);
+        if !still_open {
+            self.remove_deleted_files_from_project(&[file], window, cx);
+        }
     }
 
     pub(crate) fn close_serial_terminal(
@@ -851,7 +907,6 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) -> Option<Entity<EditorTabPanel>> {
         self.prune_closed_editor_panels(cx);
-        *self.shared.active_file.borrow_mut() = Some(file);
         if let Some(existing) = self
             .editor_panels
             .iter()
@@ -871,6 +926,7 @@ impl WorkspaceShell {
             })
             .map(|entry| entry.panel.clone())
         {
+            *self.shared.active_file.borrow_mut() = Some(file);
             let panel_id = PanelId::from(existing.entity_id());
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(panel_id, window, cx);
@@ -880,10 +936,13 @@ impl WorkspaceShell {
             return Some(existing);
         }
 
-        self.sync_external_state_on_open(file, window, cx);
+        if !self.sync_external_state_on_open(file, window, cx) {
+            return None;
+        }
 
         let target_group = self.find_editor_target_group(window, cx);
         let panel = self.create_editor_panel(file, window, cx)?;
+        *self.shared.active_file.borrow_mut() = Some(file);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
         let panel_id = PanelId::from(panel.entity_id());

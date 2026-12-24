@@ -8,23 +8,21 @@ use crate::{
 use super::WorkspaceShell;
 
 impl WorkspaceShell {
-    pub(in crate::workspace) fn request_close(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_workspace_state(window, cx);
         self.pending_dialog = None;
-        self.save_all_documents(cx);
-        if !self.shared.documents.borrow().has_unsaved_changes() {
+        self.prepare_close_documents(window, cx);
+        if !self.has_unresolved_close_documents(cx) {
             return true;
         }
-        self.with_unsaved_confirmation(
+        self.with_close_changes_resolved(
             "close the window".to_owned(),
-            true,
             window,
             cx,
-            |_, window, _| window.remove_window(),
+            |shell, window, cx| {
+                shell.save_workspace_state(window, cx);
+                window.remove_window();
+            },
         );
         false
     }
@@ -169,6 +167,7 @@ impl WorkspaceShell {
                 .ok()
                 .map(|(_, fingerprint)| fingerprint);
         self.project_file_deleted_warned = false;
+        self.dismissed_external_hashes.clear();
         *self.shared.session.borrow_mut() = Some(session);
         self.close_all_board_simulations(window, cx);
         self.reset_editor_tabs(window, cx);
