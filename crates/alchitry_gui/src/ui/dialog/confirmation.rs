@@ -1,10 +1,12 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
+    base::TestSupportExt,
     component::{
         ActiveTheme,
         button::{Button, ButtonVariants},
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
@@ -15,7 +17,7 @@ type ConfirmationChoice = Box<dyn FnOnce(bool, &mut App) + 'static>;
 pub(crate) struct ConfirmationPrompt {
     message: String,
     confirm_label: String,
-    cancel_label: String,
+    cancel_label: Option<String>,
     destructive: bool,
     dismiss_result: bool,
 }
@@ -29,7 +31,17 @@ impl ConfirmationPrompt {
         Self {
             message: message.into(),
             confirm_label: confirm_label.into(),
-            cancel_label: cancel_label.into(),
+            cancel_label: Some(cancel_label.into()),
+            destructive: false,
+            dismiss_result: false,
+        }
+    }
+
+    pub(crate) fn info(message: impl Into<String>, ok_label: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            confirm_label: ok_label.into(),
+            cancel_label: None,
             destructive: false,
             dismiss_result: false,
         }
@@ -49,7 +61,7 @@ impl ConfirmationPrompt {
 pub(crate) struct ConfirmationDialog {
     message: String,
     confirm_label: String,
-    cancel_label: String,
+    cancel_label: Option<String>,
     destructive: bool,
     on_choice: Rc<RefCell<Option<ConfirmationChoice>>>,
 }
@@ -101,8 +113,11 @@ impl Render for ConfirmationDialog {
             .flex_col()
             .child(
                 div()
+                    .id("confirmation-message")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
+                    .max_w(px(440.))
                     .p_6()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
@@ -110,14 +125,16 @@ impl Render for ConfirmationDialog {
             )
             .child(
                 dialog_footer(cx)
-                    .child(
-                        Button::new("confirmation-cancel")
-                            .outline()
-                            .label(self.cancel_label.clone())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose(false, window, cx)),
-                            ),
-                    )
+                    .when_some(self.cancel_label.clone(), |footer, cancel_label| {
+                        footer.child(
+                            Button::new("confirmation-cancel")
+                                .outline()
+                                .label(cancel_label)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose(false, window, cx)
+                                })),
+                        )
+                    })
                     .child({
                         let button = Button::new("confirmation-confirm")
                             .label(self.confirm_label.clone())
