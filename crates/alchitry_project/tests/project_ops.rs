@@ -7,8 +7,10 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{
-    FileRole, NewFileKind, ProjectVersion, Workspace, add_project_components,
-    copy_component_to_project, create_project_file, delete_project_file, delete_project_ip_core,
+    FileRole, ImportConflictPolicy, ImportFileCategory, ImportFileKind, ImportFileOptions,
+    ImportPlanEntry, ImportedFileDisposition, NewFileKind, ProjectVersion, Workspace,
+    add_project_components, copy_component_to_project, create_project_file, delete_project_file,
+    delete_project_ip_core, import_project_file, import_project_files, plan_project_file_imports,
     register_project_file, rename_project_file, save_project_as, set_project_board,
     sync_project_ip_cores, upgrade_project,
 };
@@ -1138,4 +1140,332 @@ fn copy_component_to_project_handles_user_library_and_rejects_collisions_or_unre
             { "file": { "type": "Component", "path": "Custom/existing.luc" } }
         ])
     );
+}
+
+#[test]
+fn import_project_files_copies_external_sources_and_constraints_and_loads_in_workspace() {
+    let (_temp, project_root, alp) = setup_clean_copy();
+    let external = TestDirectory::new();
+
+    let luc_src = external.0.join("pwm.luc");
+    let sv_src = external.0.join("uart-tx.SV");
+    let v_src = external.0.join("fifo.v");
+    let svh_src = external.0.join("defs.svh");
+    let acf_src = external.0.join("board-pins.acf");
+    let xdc_src = external.0.join("Timing.XDC");
+
+    fs::write(&luc_src, "module pwm () {\n}\n").unwrap();
+    fs::write(&sv_src, "module uart_tx;\nendmodule\n").unwrap();
+    fs::write(&v_src, "module fifo;\nendmodule\n").unwrap();
+    fs::write(&svh_src, "`define DATA_WIDTH 8\n").unwrap();
+    fs::write(&acf_src, "// external constraints\n").unwrap();
+    fs::write(&xdc_src, "# timing xdc\n").unwrap();
+
+    let plan = plan_project_file_imports(
+        &alp,
+        &[
+            &luc_src, &sv_src, &v_src, &svh_src, &acf_src, &xdc_src, &luc_src,
+        ],
+        None,
+    )
+    .unwrap();
+    // Exact duplicate source path is deduplicated cleanly.
+    assert_eq!(plan.entries.len(), 6);
+    assert!(
+        plan.entries
+            .iter()
+            .all(|entry| matches!(entry, ImportPlanEntry::ReadyToCopy { .. }))
+    );
+
+    let imported = import_project_files(
+        &alp,
+        &[&luc_src, &sv_src, &v_src, &svh_src, &acf_src, &xdc_src],
+        ImportFileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(imported.len(), 6);
+    assert_eq!(imported[0].relative_path, Path::new("source/pwm.luc"));
+    assert_eq!(imported[0].disposition, ImportedFileDisposition::Copied);
+    // Uppercase extensions are normalized to lowercase when copied.
+    assert_eq!(imported[1].relative_path, Path::new("source/uart-tx.sv"));
+    assert_eq!(imported[2].relative_path, Path::new("source/fifo.v"));
+    assert_eq!(imported[3].relative_path, Path::new("source/defs.svh"));
+    assert_eq!(
+        imported[4].relative_path,
+        Path::new("constraint/board-pins.acf")
+    );
+    assert_eq!(
+        imported[5].relative_path,
+        Path::new("constraint/Timing.xdc")
+    );
+
+    for item in &imported {
+        assert!(item.path.is_file());
+    }
+    assert_eq!(
+        fs::read_to_string(project_root.join("source/pwm.luc")).unwrap(),
+        "module pwm () {\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project_root.join("constraint/Timing.xdc")).unwrap(),
+        "# timing xdc\n"
+    );
+
+    let mut workspace = Workspace::new();
+    let info = workspace.load_project(
+        alp.clone(),
+        fs::read_to_string(&alp).unwrap(),
+        &ComponentLibrary::default(),
+    );
+    for item in &imported {
+        assert!(
+            info.files.iter().any(|file| file.path == item.path),
+            "expected {} to load in workspace",
+            item.path.display()
+        );
+    }
+}
+
+#[test]
+fn import_project_file_registers_untracked_in_project_file_in_place_and_detects_already_registered()
+{
+    let (_temp, project_root, alp) = setup_clean_copy();
+    let sub_dir = project_root.join("source/sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let untracked = sub_dir.join("existing_helper.luc");
+    fs::write(&untracked, "module existing_helper () {\n}\n").unwrap();
+
+    let already = project_root.join("source/alchitry_top.luc");
+    let plan = plan_project_file_imports(&alp, &[&untracked, &already], None).unwrap();
+    assert_eq!(
+        plan.entries,
+        vec![
+            ImportPlanEntry::ReadyToRegisterInPlace {
+                source: untracked.clone(),
+                relative_path: PathBuf::from("source/sub/existing_helper.luc"),
+                kind: ImportFileKind::Lucid,
+            },
+            ImportPlanEntry::AlreadyRegistered {
+                source: already.clone(),
+                relative_path: PathBuf::from("source/alchitry_top.luc"),
+                kind: ImportFileKind::Lucid,
+            },
+        ]
+    );
+
+    let imported = import_project_file(&alp, &untracked, ImportFileOptions::default()).unwrap();
+    assert_eq!(
+        imported.disposition,
+        ImportedFileDisposition::RegisteredInPlace
+    );
+    assert_eq!(
+        imported.relative_path,
+        Path::new("source/sub/existing_helper.luc")
+    );
+    // Did not duplicate into source/existing_helper.luc.
+    assert!(!project_root.join("source/existing_helper.luc").exists());
+
+    // Attempting to import it a second time fails cleanly as AlreadyExists.
+    let err = import_project_file(&alp, &untracked, ImportFileOptions::default()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+}
+
+#[test]
+fn import_project_files_conflict_policies_error_overwrite_and_rename() {
+    let (_temp, project_root, alp) = setup_clean_copy();
+    let external = TestDirectory::new();
+
+    // Create an existing registered file and an existing untracked file.
+    let registered_existing = create_project_file(
+        &alp,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () { // old\n}\n",
+    )
+    .unwrap();
+    let untracked_existing = project_root.join("constraint/pins.acf");
+    fs::create_dir_all(untracked_existing.parent().unwrap()).unwrap();
+    fs::write(&untracked_existing, "// untracked old\n").unwrap();
+
+    let ext_helper = external.0.join("helper.luc");
+    let ext_pins = external.0.join("pins.acf");
+    fs::write(&ext_helper, "module helper () { // new\n}\n").unwrap();
+    fs::write(&ext_pins, "// imported pins\n").unwrap();
+
+    let plan = plan_project_file_imports(&alp, &[&ext_helper, &ext_pins], None).unwrap();
+    assert_eq!(
+        plan.entries,
+        vec![
+            ImportPlanEntry::Conflict {
+                source: ext_helper.clone(),
+                destination: registered_existing.clone(),
+                relative_path: PathBuf::from("source/helper.luc"),
+                kind: ImportFileKind::Lucid,
+                already_registered: true,
+            },
+            ImportPlanEntry::Conflict {
+                source: ext_pins.clone(),
+                destination: untracked_existing.clone(),
+                relative_path: PathBuf::from("constraint/pins.acf"),
+                kind: ImportFileKind::Acf,
+                already_registered: false,
+            },
+        ]
+    );
+
+    // Default Error policy fails atomically without changing disk or .alp.
+    let before_alp = fs::read_to_string(&alp).unwrap();
+    let err = import_project_files(
+        &alp,
+        &[&ext_helper, &ext_pins],
+        ImportFileOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&alp).unwrap(), before_alp);
+    assert_eq!(
+        fs::read_to_string(&registered_existing).unwrap(),
+        "module helper () { // old\n}\n"
+    );
+
+    // Rename policy creates helper_1.luc and pins_1.acf without touching originals.
+    let renamed = import_project_files(
+        &alp,
+        &[&ext_helper, &ext_pins],
+        ImportFileOptions {
+            category_filter: None,
+            conflict_policy: ImportConflictPolicy::Rename,
+        },
+    )
+    .unwrap();
+    assert_eq!(renamed[0].relative_path, Path::new("source/helper_1.luc"));
+    assert_eq!(renamed[0].disposition, ImportedFileDisposition::RenamedCopy);
+    assert_eq!(renamed[1].relative_path, Path::new("constraint/pins_1.acf"));
+    assert_eq!(
+        fs::read_to_string(&registered_existing).unwrap(),
+        "module helper () { // old\n}\n"
+    );
+
+    // Overwrite policy replaces both files on disk and registers only the previously unregistered one.
+    let source_count_before = project_json(&alp)["project"]["sourceFiles"]
+        .as_array()
+        .unwrap()
+        .len();
+    let constraint_count_before = project_json(&alp)["project"]["constraintFiles"]
+        .as_array()
+        .unwrap()
+        .len();
+    let overwritten = import_project_files(
+        &alp,
+        &[&ext_helper, &ext_pins],
+        ImportFileOptions {
+            category_filter: None,
+            conflict_policy: ImportConflictPolicy::Overwrite,
+        },
+    )
+    .unwrap();
+    assert_eq!(overwritten.len(), 2);
+    assert!(
+        overwritten
+            .iter()
+            .all(|item| item.disposition == ImportedFileDisposition::Overwritten)
+    );
+    assert_eq!(
+        fs::read_to_string(&registered_existing).unwrap(),
+        "module helper () { // new\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&untracked_existing).unwrap(),
+        "// imported pins\n"
+    );
+    let json = project_json(&alp);
+    // helper.luc was already registered -> no duplicate entry.
+    assert_eq!(
+        json["project"]["sourceFiles"].as_array().unwrap().len(),
+        source_count_before
+    );
+    // pins.acf was untracked on disk -> newly registered in constraintFiles.
+    assert_eq!(
+        json["project"]["constraintFiles"].as_array().unwrap().len(),
+        constraint_count_before + 1
+    );
+}
+
+#[test]
+fn import_project_files_enforces_category_board_utf8_and_batch_name_collisions() {
+    let (_temp, _project_root, alp) = setup_clean_copy();
+    // Fixture clean project uses Alchitry Au (Artix7).
+    let external = TestDirectory::new();
+    let dir_a = external.0.join("a");
+    let dir_b = external.0.join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let good_luc = dir_a.join("good.luc");
+    let dup_luc = dir_b.join("good.luc");
+    let acf = dir_a.join("pins.acf");
+    let pcf = dir_a.join("lattice.pcf");
+    let xdc = dir_a.join("xilinx.xdc");
+    let txt = dir_a.join("notes.txt");
+    let binary = dir_a.join("binary.luc");
+
+    fs::write(&good_luc, "module good () {}\n").unwrap();
+    fs::write(&dup_luc, "module good_b () {}\n").unwrap();
+    fs::write(&acf, "// acf\n").unwrap();
+    fs::write(&pcf, "# pcf\n").unwrap();
+    fs::write(&xdc, "# xdc\n").unwrap();
+    fs::write(&txt, "hello\n").unwrap();
+    fs::write(&binary, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+    // Category filter rejects constraint files when importing sources and vice versa.
+    assert!(
+        import_project_file(
+            &alp,
+            &acf,
+            ImportFileOptions {
+                category_filter: Some(ImportFileCategory::Source),
+                conflict_policy: ImportConflictPolicy::Error,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        import_project_file(
+            &alp,
+            &good_luc,
+            ImportFileOptions {
+                category_filter: Some(ImportFileCategory::Constraint),
+                conflict_policy: ImportConflictPolicy::Error,
+            },
+        )
+        .is_err()
+    );
+
+    // Unsupported extension and invalid UTF-8 are rejected.
+    assert!(import_project_file(&alp, &txt, ImportFileOptions::default()).is_err());
+    assert!(import_project_file(&alp, &binary, ImportFileOptions::default()).is_err());
+
+    // Artix7 board rejects PCF, accepts XDC.
+    assert!(import_project_file(&alp, &pcf, ImportFileOptions::default()).is_err());
+    assert!(import_project_file(&alp, &xdc, ImportFileOptions::default()).is_ok());
+
+    // Switching to Cu (iCE40) rejects XDC, accepts PCF.
+    set_project_board(&alp, Board::Cu).unwrap();
+    let xdc2 = dir_b.join("other.xdc");
+    fs::write(&xdc2, "# xdc2\n").unwrap();
+    assert!(import_project_file(&alp, &xdc2, ImportFileOptions::default()).is_err());
+    assert!(import_project_file(&alp, &pcf, ImportFileOptions::default()).is_ok());
+
+    // Two distinct external files with the same name in one batch: rejected by plan and Error/Overwrite.
+    let plan = plan_project_file_imports(&alp, &[&good_luc, &dup_luc], None).unwrap();
+    assert!(matches!(
+        plan.entries[0],
+        ImportPlanEntry::ReadyToCopy { .. }
+    ));
+    assert!(matches!(plan.entries[1], ImportPlanEntry::Invalid { .. }));
+    assert!(
+        import_project_files(&alp, &[&good_luc, &dup_luc], ImportFileOptions::default()).is_err()
+    );
+    // Atomicity: good.luc was NOT left behind on disk after batch failure.
+    assert!(!_project_root.join("source/good.luc").exists());
 }

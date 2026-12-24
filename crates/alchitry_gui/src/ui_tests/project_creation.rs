@@ -2,7 +2,9 @@ use std::{fs, path::Path};
 
 use alchitry_boards::{BOARD_DISPLAY_ORDER, Board};
 use alchitry_library::list_templates;
-use alchitry_project::{Language, NewFileKind, create_project_file, set_project_board};
+use alchitry_project::{
+    ImportFileCategory, Language, NewFileKind, create_project_file, set_project_board,
+};
 use gpui_kit::{
     AnyWindowHandle, AppContext, Entity, Pixels, Size, TestAppContext, WindowHandle,
     base::Root,
@@ -823,6 +825,383 @@ fn ice40_project_supports_pcf_and_sdc_constraints_and_blocks_artix7_boards(
         assert!(window.try_find_by_label("New PCF File").is_some());
         assert!(window.try_find_by_label("New SDC File").is_some());
         assert!(window.try_find_by_label("New XDC File").is_none());
+        assert!(window.try_find_by_label("Import Files").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn import_existing_source_and_constraint_files_copies_registers_and_preserves_dirty_buffers(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, path) = project();
+    let external = TestDirectory::new();
+    let ext_luc = external.0.join("imported_mod.luc");
+    let ext_sv = external.0.join("uart_rx.sv");
+    let ext_acf = external.0.join("extra_pins.acf");
+    fs::write(&ext_luc, "module imported_mod () {\n}\n").unwrap();
+    fs::write(&ext_sv, "module uart_rx;\nendmodule\n").unwrap();
+    fs::write(&ext_acf, "// imported constraints\n").unwrap();
+
+    // Also place an untracked file inside source/ to verify in-place registration.
+    let project_root = path.parent().unwrap();
+    let in_place = project_root.join("source/untracked_local.luc");
+    fs::write(&in_place, "module untracked_local () {\n}\n").unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, top_path, original_top) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path.clone(), window, cx);
+            });
+            let documents = shell.read(cx).shared.documents.borrow();
+            let top = documents
+                .iter()
+                .find(|doc| doc.language == Language::Lucid && !doc.read_only)
+                .unwrap();
+            (top.id, top.path.clone(), top.text.clone())
+        })
+        .unwrap();
+
+    let dirty_top = format!("{original_top}\n// unsaved edit preserved across import\n");
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_file(top_file, window, cx);
+            assert!(
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(top_file, dirty_top.clone())
+            );
+            shell.import_files_from_paths(
+                vec![
+                    ext_luc.clone(),
+                    ext_sv.clone(),
+                    ext_acf.clone(),
+                    in_place.clone(),
+                ],
+                None,
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(project_root.join("source/imported_mod.luc").is_file());
+        assert!(project_root.join("source/uart_rx.sv").is_file());
+        assert!(project_root.join("constraint/extra_pins.acf").is_file());
+        assert!(in_place.is_file());
+
+        let documents = shell.read(cx).shared.documents.borrow();
+        let top_after = documents.iter().find(|doc| doc.path == top_path).unwrap();
+        assert!(top_after.dirty);
+        assert_eq!(top_after.text, dirty_top);
+
+        let imported_doc = documents
+            .iter()
+            .find(|doc| doc.path.ends_with("imported_mod.luc"))
+            .unwrap();
+        assert_eq!(
+            *shell.read(cx).shared.active_file.borrow(),
+            Some(imported_doc.id)
+        );
+        assert!(documents.iter().any(|doc| doc.path.ends_with("uart_rx.sv")));
+        assert!(
+            documents
+                .iter()
+                .any(|doc| doc.path.ends_with("extra_pins.acf"))
+        );
+        assert!(
+            documents
+                .iter()
+                .any(|doc| doc.path.ends_with("untracked_local.luc"))
+        );
+        assert_eq!(
+            shell.read(cx).shared.status.borrow().as_str(),
+            "Imported 4 files"
+        );
+        assert!(
+            window
+                .find(format!("editor-tab-{}", imported_doc.id.0))
+                .visible()
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn import_conflict_prompts_and_replace_overwrites_file_and_clears_its_dirty_overlay(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, path) = project();
+    let existing_helper = create_project_file(
+        &path,
+        "source/helper.luc",
+        NewFileKind::Lucid,
+        "module helper () {\n    // original\n}\n",
+    )
+    .unwrap();
+    let external = TestDirectory::new();
+    let replacement = external.0.join("helper.luc");
+    let replacement_text = "module helper () {\n    // replaced from import\n}\n";
+    fs::write(&replacement, replacement_text).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, top_path, helper_file, original_top) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path.clone(), window, cx);
+            });
+            let documents = shell.read(cx).shared.documents.borrow();
+            let top = documents
+                .iter()
+                .find(|doc| doc.path.ends_with("alchitry_top.luc"))
+                .unwrap();
+            let helper = documents
+                .iter()
+                .find(|doc| doc.path == existing_helper)
+                .unwrap();
+            (top.id, top.path.clone(), helper.id, top.text.clone())
+        })
+        .unwrap();
+
+    let dirty_top = format!("{original_top}\n// keep top dirty\n");
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_file(top_file, window, cx);
+            shell.open_file(helper_file, window, cx);
+            assert!(
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(top_file, dirty_top.clone())
+            );
+            assert!(
+                shell
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .update_text(helper_file, "// unsaved edit to be replaced\n".to_owned())
+            );
+            shell.import_files_from_paths(
+                vec![replacement.clone()],
+                Some(ImportFileCategory::Source),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // First, cancel the conflict confirmation and verify nothing changed.
+    let cancel_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("conflict confirmation dialog should open");
+    cx.update_window(cancel_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-cancel", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+    assert_eq!(
+        fs::read_to_string(&existing_helper).unwrap(),
+        "module helper () {\n    // original\n}\n"
+    );
+
+    // Retry and click Replace; the disk file and open editor update while top stays dirty.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.import_files_from_paths(
+                vec![replacement.clone()],
+                Some(ImportFileCategory::Source),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let replace_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("replace confirmation dialog should open");
+    cx.update_window(replace_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, _, cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert_eq!(
+            fs::read_to_string(&existing_helper).unwrap(),
+            replacement_text
+        );
+        let documents = shell.read(cx).shared.documents.borrow();
+        let top_after = documents.iter().find(|doc| doc.path == top_path).unwrap();
+        assert!(top_after.dirty);
+        assert_eq!(top_after.text, dirty_top);
+
+        let helper_after = documents
+            .iter()
+            .find(|doc| doc.path == existing_helper)
+            .unwrap();
+        assert!(!helper_after.dirty);
+        assert_eq!(helper_after.text, replacement_text);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn import_rejects_unsupported_or_incompatible_files_and_reports_skipped_items(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, path) = project();
+    set_project_board(&path, Board::Cu).unwrap();
+    let external = TestDirectory::new();
+    let bad_xdc = external.0.join("xilinx.xdc");
+    let bad_txt = external.0.join("notes.txt");
+    let good_pcf = external.0.join("pins.pcf");
+    fs::write(&bad_xdc, "# xdc\n").unwrap();
+    fs::write(&bad_txt, "hello\n").unwrap();
+    fs::write(&good_pcf, "set_io clk P7\n").unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            // Without an open project, importing sets status cleanly.
+            shell.begin_import_files(None, window, cx);
+            assert_eq!(
+                shell.shared.status.borrow().as_str(),
+                "Open a project before importing files."
+            );
+
+            open_project_for_ui_test(shell, path.clone(), window, cx);
+            // Importing only invalid/incompatible files shows an info dialog.
+            shell.import_files_from_paths(
+                vec![bad_xdc.clone(), bad_txt.clone()],
+                Some(ImportFileCategory::Constraint),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let error_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("error info dialog should open");
+    cx.update_window(error_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("confirmation-message").is_some());
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+
+    // Mixed batch imports the valid PCF file and opens an info dialog for the skipped XDC file.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.import_files_from_paths(
+                vec![good_pcf.clone(), bad_xdc.clone()],
+                Some(ImportFileCategory::Constraint),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let skipped_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("skipped files info dialog should open");
+    cx.update_window(skipped_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, _, cx| {
+        assert_eq!(shell.read(cx).dialog_window, None);
+        assert!(path.parent().unwrap().join("constraint/pins.pcf").is_file());
+        assert!(
+            !path
+                .parent()
+                .unwrap()
+                .join("constraint/xilinx.xdc")
+                .exists()
+        );
+        assert_eq!(
+            shell.read(cx).shared.status.borrow().as_str(),
+            "Imported pins.pcf (1 skipped)"
+        );
+    })
+    .unwrap();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[gpui_kit::test]
+fn project_panel_context_menus_expose_import_actions(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        window.right_click("project-folder-group:Sources", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Import Source Files…").is_some());
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click("project-folder-group:Constraints", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find_by_label("Import Constraint Files…")
+                .is_some()
+        );
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click("project-folder-root", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Import Files…").is_some());
     })
     .unwrap();
 }
