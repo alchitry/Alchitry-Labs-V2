@@ -84,19 +84,7 @@ impl Toolchain {
         };
 
         if let Some(path) = std::env::var_os("ALCHITRY_TOOLCHAIN") {
-            let path = PathBuf::from(path);
-            if let Some(installed) = load_override(&path, &suggested)
-                && let Ok(toolchain) = Self::from_installed(installed)
-            {
-                return Ok(toolchain);
-            }
-            return Err(Missing {
-                suggested,
-                hint: format!(
-                    "ALCHITRY_TOOLCHAIN points to an invalid toolchain directory: {}",
-                    path.display()
-                ),
-            });
+            return Self::from_override_dir(PathBuf::from(path));
         }
 
         let user = Store::user();
@@ -112,6 +100,34 @@ impl Toolchain {
             return Ok(toolchain);
         }
         Err(missing())
+    }
+
+    /// Constructs a [`Toolchain`] from an explicit root directory (the same
+    /// layout accepted via `ALCHITRY_TOOLCHAIN`), without reading or mutating
+    /// process-wide environment variables.
+    #[allow(clippy::result_large_err)]
+    pub fn from_override_dir(path: impl AsRef<Path>) -> Result<Self, Missing> {
+        let suggested = Pinned.latest().unwrap_or_else(|_| Release {
+            id: "unsupported".to_owned(),
+            date: String::new(),
+            platform: String::new(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 0,
+        });
+        let path = path.as_ref();
+        if let Some(installed) = load_override(path, &suggested)
+            && let Ok(toolchain) = Self::from_installed(installed)
+        {
+            return Ok(toolchain);
+        }
+        Err(Missing {
+            suggested,
+            hint: format!(
+                "ALCHITRY_TOOLCHAIN points to an invalid toolchain directory: {}",
+                path.display()
+            ),
+        })
     }
 
     pub fn openxc7_root(&self) -> Option<&Path> {

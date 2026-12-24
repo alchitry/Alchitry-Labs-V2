@@ -66,11 +66,17 @@ impl HoverProvider for PanelHoverProvider {
         let word_range = text.word_range(offset).unwrap_or(offset..offset);
         let text = text.clone();
         let panel = self.panel.clone();
+        let expected_generation = self
+            .panel
+            .upgrade()
+            .map(|panel| panel.read(cx).shared.generation.get());
         cx.spawn(async move |cx| {
             let Some(hover) = request.await? else {
                 cx.update(|cx| {
                     let _ = panel.update(cx, |panel, cx| {
-                        panel.present_symbol_hover(None, &text, cx);
+                        if expected_generation == Some(panel.shared.generation.get()) {
+                            panel.present_symbol_hover(None, &text, cx);
+                        }
                     });
                 });
                 return Ok(None);
@@ -84,6 +90,9 @@ impl HoverProvider for PanelHoverProvider {
             let quick_fix_receiver = cx.update(|cx| {
                 panel.upgrade().and_then(|panel| {
                     let panel = panel.read(cx);
+                    if expected_generation != Some(panel.shared.generation.get()) {
+                        return None;
+                    }
                     let doc = panel.shared.documents.borrow().get(panel.file).cloned()?;
                     if doc.read_only || doc.language != Language::Lucid {
                         return None;
@@ -138,7 +147,9 @@ impl HoverProvider for PanelHoverProvider {
             });
             cx.update(|cx| {
                 let _ = panel.update(cx, |panel, cx| {
-                    panel.present_symbol_hover(result, &text, cx);
+                    if expected_generation == Some(panel.shared.generation.get()) {
+                        panel.present_symbol_hover(result, &text, cx);
+                    }
                 });
             });
             // The toolkit popover stays closed; the panel shows the answer.

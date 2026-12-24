@@ -280,8 +280,7 @@ fn editor_format_document_shortcut_formats_and_supports_undo(cx: &mut TestAppCon
     })
     .unwrap();
 
-    // Let background analysis update the unformatted text before running format via shortcut.
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    cx.run_until_parked();
     cx.update_window(window_handle.into(), |_, window, cx| {
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
@@ -289,25 +288,7 @@ fn editor_format_document_shortcut_formats_and_supports_undo(cx: &mut TestAppCon
         window.press(&mod_key("alt-l"), cx);
     })
     .unwrap();
-
-    for _ in 0..30 {
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(10));
-        cx.run_until_parked();
-        let done = cx
-            .update_window(window_handle.into(), |_, window, cx| {
-                window.render_frame(cx);
-                editor
-                    .read(cx)
-                    .value()
-                    .contains("    always {\n        sig x")
-            })
-            .unwrap();
-        if done {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -379,25 +360,12 @@ fn formatting_preserves_caret_and_scroll_position(cx: &mut TestAppContext) {
         .unwrap();
     assert!(scroll_before < -100.0);
 
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
     cx.update_window(window_handle.into(), |_, window, cx| {
         panel.update(cx, |panel, cx| panel.format_document(window, cx));
     })
     .unwrap();
-
-    for _ in 0..50 {
-        cx.run_until_parked();
-        let formatted = cx
-            .update_window(window_handle.into(), |_, window, cx| {
-                window.render_frame(cx);
-                editor.read(cx).value().contains("        target = clk")
-            })
-            .unwrap();
-        if formatted {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);

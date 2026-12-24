@@ -700,7 +700,6 @@ fn fresh_missing_and_erase_loads_do_not_trigger_stale_prompt(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn build_autosaves_dirty_documents_and_cancels_when_save_fails(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let build_senders: RecordedBuildSenders = Rc::new(RefCell::new(Vec::new()));
@@ -801,7 +800,6 @@ fn build_autosaves_dirty_documents_and_cancels_when_save_fails(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn unsaved_changes_confirmation_dialog_supports_cancel_and_discard(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let new_workspace_dir = TestDirectory::new();
     let top_path = directory.0.join("project/source/alchitry_top.luc");

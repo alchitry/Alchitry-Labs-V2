@@ -629,34 +629,50 @@ fn cancellation_terminates_running_simulator_tree() {
     workspace.set_top(Some("slow".to_owned()));
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
 
+    let ready_marker = out.join("sim_ready");
     let slow_file = out.join("test_slow.py");
     fs::write(
         &slow_file,
-        r#"import time
+        format!(
+            r#"from pathlib import Path
+import time
 import cocotb
 from cocotb.triggers import Timer
 
 @cocotb.test()
 async def sleeps_forever(dut):
+    Path({marker:?}).write_text("ready", encoding="utf-8")
     for _ in range(100):
         time.sleep(0.2)
         await Timer(10, unit="ns")
 "#,
+            marker = ready_marker.to_string_lossy()
+        ),
     )
     .unwrap();
 
     let cancelled = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     let signal = cancelled.clone();
+    let done_flag = done.clone();
+    let marker_for_thread = ready_marker.clone();
     let cancel_thread = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(800));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done_flag.load(Ordering::Acquire)
+            && !marker_for_thread.exists()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let cancelled_at = Instant::now();
         signal.store(true, Ordering::SeqCst);
+        cancelled_at
     });
     let options = SimOptions {
         out_dir: out.join("run"),
         trace: Trace::None,
         ..SimOptions::default()
     };
-    let started = Instant::now();
     let reports = run_python_tests_with_cancel(
         &staged,
         &[slow_file],
@@ -666,12 +682,13 @@ async def sleeps_forever(dut):
         &cancelled,
         &mut |_| {},
     );
-    let _ = cancel_thread.join();
+    done.store(true, Ordering::Release);
+    let cancelled_at = cancel_thread.join().unwrap();
 
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        cancelled_at.elapsed() < Duration::from_secs(10),
         "cancellation took {:?}",
-        started.elapsed()
+        cancelled_at.elapsed()
     );
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].status, TestStatus::Errored, "{reports:#?}");

@@ -6,6 +6,7 @@ use std::thread;
 use alchitry_toolchain::{
     CancelToken, GitStore, OpenXc7Store, Release, Store, Toolchain, TyStore, locate_openxc7,
 };
+use gpui_kit::BackgroundExecutor;
 
 use actions::run_action;
 use snapshot::snapshot_for_stores;
@@ -219,7 +220,9 @@ pub(crate) struct ToolchainManager {
     event_sender: async_channel::Sender<ToolchainEvent>,
     events: async_channel::Receiver<ToolchainEvent>,
     cancel: Option<CancelToken>,
-    worker: Option<thread::JoinHandle<()>>,
+    executor: Option<BackgroundExecutor>,
+    worker_started: bool,
+    worker_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ToolchainManager {
@@ -237,8 +240,17 @@ impl ToolchainManager {
             event_sender,
             events,
             cancel: None,
-            worker: None,
+            executor: None,
+            worker_started: false,
+            worker_thread: None,
         }
+    }
+
+    /// Attaches a GPUI [`BackgroundExecutor`] so toolchain operations run on
+    /// GPUI's `spawn_dedicated` scheduler session (a dedicated OS thread in
+    /// production, deterministic same-thread execution under `TestScheduler`).
+    pub fn attach_executor(&mut self, executor: BackgroundExecutor) {
+        self.executor = Some(executor);
     }
 
     pub fn snapshot(&self) -> ToolchainSnapshot {
@@ -276,39 +288,67 @@ impl ToolchainManager {
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
-        if self.worker.is_some() {
+        if self.worker_started {
             return Ok(());
         }
         let request_receiver = self.request_receiver.clone();
         let stores = self.stores.clone();
         let event_sender = self.event_sender.clone();
-        self.worker = Some(
-            thread::Builder::new()
-                .name("alchitry-toolchain-manager".to_owned())
-                .spawn(move || {
+        if let Some(executor) = &self.executor {
+            executor
+                .scheduler_executor()
+                .spawn_dedicated(move |_| async move {
                     let mut last_oss_cad_candidate: Option<Release> = None;
-                    while let Ok(request) = request_receiver.recv_blocking() {
-                        let result = run_action(
+                    while let Ok(request) = request_receiver.recv().await {
+                        handle_toolchain_request(
                             &stores,
                             &request,
                             &event_sender,
                             &mut last_oss_cad_candidate,
                         );
-                        let snapshot = build_snapshot(&stores, last_oss_cad_candidate.as_ref());
-                        let event = match result {
-                            Ok(message) => ToolchainEvent::Completed { message, snapshot },
-                            Err(error) => ToolchainEvent::Failed {
-                                message: error,
-                                snapshot,
-                            },
-                        };
-                        let _ = event_sender.send_blocking(event);
+                    }
+                })
+                .detach();
+            self.worker_started = true;
+            return Ok(());
+        }
+        self.worker_thread = Some(
+            thread::Builder::new()
+                .name("alchitry-toolchain-manager".to_owned())
+                .spawn(move || {
+                    let mut last_oss_cad_candidate: Option<Release> = None;
+                    while let Ok(request) = request_receiver.recv_blocking() {
+                        handle_toolchain_request(
+                            &stores,
+                            &request,
+                            &event_sender,
+                            &mut last_oss_cad_candidate,
+                        );
                     }
                 })
                 .map_err(|error| error.to_string())?,
         );
+        self.worker_started = true;
         Ok(())
     }
+}
+
+fn handle_toolchain_request(
+    stores: &Stores,
+    request: &Request,
+    event_sender: &async_channel::Sender<ToolchainEvent>,
+    last_oss_cad_candidate: &mut Option<Release>,
+) {
+    let result = run_action(stores, request, event_sender, last_oss_cad_candidate);
+    let snapshot = build_snapshot(stores, last_oss_cad_candidate.as_ref());
+    let event = match result {
+        Ok(message) => ToolchainEvent::Completed { message, snapshot },
+        Err(error) => ToolchainEvent::Failed {
+            message: error,
+            snapshot,
+        },
+    };
+    let _ = event_sender.try_send(event);
 }
 
 fn build_snapshot(stores: &Stores, oss_cad_candidate: Option<&Release>) -> ToolchainSnapshot {
@@ -331,7 +371,9 @@ impl Drop for ToolchainManager {
     fn drop(&mut self) {
         self.cancel();
         self.requests.close();
-        drop(self.worker.take());
+        if let Some(worker) = self.worker_thread.take() {
+            let _ = worker.join();
+        }
     }
 }
 

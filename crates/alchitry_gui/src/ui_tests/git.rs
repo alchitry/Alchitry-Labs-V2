@@ -56,7 +56,6 @@ fn empty_stores(dir: &TestDirectory, use_host_env: bool) -> Stores {
 
 #[gpui_kit::test]
 fn settings_toolchain_tab_shows_local_and_managed_git_installations(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let dir = TestDirectory::new();
 
     // 1. Managed isolated Git install with an older version shows Update button and card.
@@ -155,7 +154,6 @@ fn fit_dialog_window(cx: &mut TestAppContext, dialog: gpui_kit::AnyWindowHandle)
 fn new_project_dialog_git_checkbox_defaults_checked_and_disables_with_tooltip_when_missing(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
     if locate_git().is_none() {
         return;
     }
@@ -261,7 +259,6 @@ fn new_project_dialog_git_checkbox_defaults_checked_and_disables_with_tooltip_wh
 
 #[gpui_kit::test]
 fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let Some(git_bin) = locate_git() else {
         return;
     };
@@ -449,7 +446,6 @@ fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn git_panel_virtualizes_large_modified_file_list(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     if locate_git().is_none() {
         return;
     }
@@ -538,7 +534,6 @@ fn git_panel_virtualizes_large_modified_file_list(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn git_panel_branch_switch_error_opens_dialog_instead_of_toolbar_error(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     if locate_git().is_none() {
         return;
     }
@@ -659,7 +654,6 @@ fn git_panel_branch_switch_error_opens_dialog_instead_of_toolbar_error(cx: &mut 
 fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
     if locate_git().is_none() {
         return;
     }

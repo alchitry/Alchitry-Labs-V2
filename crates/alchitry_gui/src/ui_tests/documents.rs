@@ -31,7 +31,6 @@ fn blinker_project() -> (TestDirectory, PathBuf) {
 
 #[gpui_kit::test]
 fn editor_changes_autosave_after_the_debounce_delay(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let (window_handle, shell) = workspace(cx);
@@ -100,7 +99,6 @@ fn editor_changes_autosave_after_the_debounce_delay(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn reloading_external_changes_updates_open_editor_text(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let (window_handle, shell) = workspace(cx);
@@ -162,7 +160,6 @@ fn reloading_external_changes_updates_open_editor_text(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn keeping_editor_changes_overwrites_external_changes_from_confirmation(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let (window_handle, shell) = workspace(cx);
@@ -226,7 +223,6 @@ fn keeping_editor_changes_overwrites_external_changes_from_confirmation(cx: &mut
 
 #[gpui_kit::test]
 fn closed_files_reload_from_disk_without_showing_confirmation_dialog(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = blinker_project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let blinker_path = directory.0.join("project/source/blinker.luc");
@@ -321,7 +317,6 @@ fn closed_files_reload_from_disk_without_showing_confirmation_dialog(cx: &mut Te
 fn external_change_dialog_only_prompts_for_open_files_while_reloading_closed_files(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
     let (directory, project_path) = blinker_project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let blinker_path = directory.0.join("project/source/blinker.luc");
@@ -410,7 +405,6 @@ fn external_change_dialog_only_prompts_for_open_files_while_reloading_closed_fil
 fn opening_a_closed_file_reloads_pending_external_changes_without_prompting(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
     let (directory, project_path) = blinker_project();
     let blinker_path = directory.0.join("project/source/blinker.luc");
     let (window_handle, shell) = workspace(cx);
@@ -466,7 +460,6 @@ fn opening_a_closed_file_reloads_pending_external_changes_without_prompting(
 fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let (window_handle, shell) = workspace(cx);
     let (component_id, component_text, editor) = cx
@@ -645,7 +638,6 @@ fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
 
 #[gpui_kit::test]
 fn editing_read_only_constraint_component_creates_local_constraint_copy(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let (window_handle, shell) = workspace(cx);
     let (component_text, editor) = cx
@@ -711,7 +703,6 @@ fn editing_read_only_constraint_component_creates_local_constraint_copy(cx: &mut
 fn editing_non_component_read_only_file_shows_info_dialog_without_copy_offer(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
     let (_directory, project_path) = project();
     set_project_board(&project_path, Board::Au).unwrap();
     let project_dir = project_path.parent().unwrap().to_path_buf();
@@ -804,7 +795,6 @@ fn editing_non_component_read_only_file_shows_info_dialog_without_copy_offer(
 
 #[gpui_kit::test]
 fn read_only_component_copy_reports_error_when_target_file_already_exists(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let existing_local = directory.0.join("project/source/reset_conditioner.luc");
     fs::write(&existing_local, "// pre-existing untracked file\n").unwrap();

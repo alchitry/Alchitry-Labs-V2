@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use gpui_kit::{AppContext, EntityInputHandler, Focusable, TestAppContext, test::TestWindowExt};
 
 use crate::{
@@ -17,21 +15,10 @@ fn mod_key(key: &str) -> String {
     }
 }
 
-fn settle_serial_device_scan(cx: &mut TestAppContext) {
-    // `SerialTerminalPanel::new` probes USB devices on a background OS thread and
-    // delivers the result through `async_channel`. Wait briefly so the probe finishes
-    // cleanly before the test's `TestAppContext` drops.
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(10));
-        cx.run_until_parked();
-    }
-}
-
 #[gpui_kit::test]
 fn serial_terminal_opens_from_toolbar_focuses_singleton_and_persists_in_layout(
     cx: &mut TestAppContext,
 ) {
-    cx.executor().allow_parking();
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -76,12 +63,11 @@ fn serial_terminal_opens_from_toolbar_focuses_singleton_and_persists_in_layout(
         assert_eq!(shell.read(cx).serial_terminals.len(), 1);
     })
     .unwrap();
-    settle_serial_device_scan(cx);
+    cx.run_until_parked();
 }
 
 #[gpui_kit::test]
 fn serial_terminal_connect_without_board_stays_disconnected(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -105,12 +91,11 @@ fn serial_terminal_connect_without_board_stays_disconnected(cx: &mut TestAppCont
         assert_ne!(window.find("serial-device-selector").disabled(), Some(true));
     })
     .unwrap();
-    settle_serial_device_scan(cx);
+    cx.run_until_parked();
 }
 
 #[gpui_kit::test]
 fn serial_terminal_search_bar_is_find_only_and_clear_action_clears_output(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (window_handle, shell) = workspace(cx);
     let editor = cx
         .update_window(window_handle.into(), |_, window, cx| {
@@ -181,5 +166,4 @@ fn serial_terminal_search_bar_is_find_only_and_clear_action_clears_output(cx: &m
         assert_eq!(editor.read(cx).value().as_ref(), "");
     })
     .unwrap();
-    settle_serial_device_scan(cx);
 }
