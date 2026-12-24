@@ -25,6 +25,8 @@ pub(crate) struct AnalysisController {
     hierarchy: Arc<Mutex<DesignHierarchy>>,
     generation: u64,
     sequence: Arc<AtomicU64>,
+    #[cfg(test)]
+    document_highlights_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +150,8 @@ impl AnalysisController {
             hierarchy,
             generation,
             sequence,
+            #[cfg(test)]
+            document_highlights_enabled: true,
         }
     }
 
@@ -301,6 +305,11 @@ impl AnalysisController {
         receiver
     }
 
+    #[cfg(test)]
+    pub fn set_document_highlights_enabled(&mut self, enabled: bool) {
+        self.document_highlights_enabled = enabled;
+    }
+
     pub fn document_highlights(
         &self,
         file: FileId,
@@ -308,6 +317,11 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<Vec<TextRange>, String>> {
         let (reply, receiver) = async_channel::bounded(1);
+        #[cfg(test)]
+        if !self.document_highlights_enabled {
+            let _ = reply.send_blocking(Ok(Vec::new()));
+            return receiver;
+        }
         let _ = self.sender.send(AnalysisRequest::DocumentHighlights {
             file,
             offset,

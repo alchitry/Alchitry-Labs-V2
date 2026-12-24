@@ -93,8 +93,10 @@ pub(super) fn open_project_for_ui_test(
 ) {
     let mut session = ProjectSession::open(path).unwrap();
     // The deterministic GPUI scheduler cannot be woken from the real analysis
-    // thread. Other tests cover analysis events; these tests exercise the UI.
+    // thread. Other tests cover analysis events and symbol highlights; these
+    // tests exercise the UI.
     drop(session.analysis.take_events());
+    session.analysis.set_document_highlights_enabled(false);
     shell.set_session(session, window, cx);
 }
 

@@ -799,6 +799,9 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, project_path, window, cx);
+                if let Some(session) = shell.shared.session.borrow_mut().as_mut() {
+                    session.analysis.set_document_highlights_enabled(true);
+                }
             });
             window.render_frame(cx);
             let panel = shell.read(cx).editor_panels[0].panel.clone();
