@@ -16,6 +16,7 @@ use alchitry_project::{
 };
 use text_size::TextRange;
 
+use super::layout::{ConnectorRow, PinPillStyle, build_board_connector_layout};
 use crate::services::document::DocumentStore;
 
 /// One `.acf` source file loaded into the pin planner.
@@ -101,6 +102,9 @@ pub(crate) struct PhysicalPinEntry {
     pub fpga_bank: u16,
     pub vcco: Vec<&'static str>,
     pub status: PinStatus,
+    pub capability_label: Option<&'static str>,
+    pub capability_style: Option<PinPillStyle>,
+    pub capability_description: Option<&'static str>,
 }
 
 /// Logical grouping of board pins for the visual pinout map.
@@ -108,6 +112,7 @@ pub(crate) struct PhysicalPinEntry {
 pub(crate) enum PinBankKind {
     HeaderA,
     HeaderB,
+    Control,
     HeaderC,
     HeaderD,
     OnBoard,
@@ -119,11 +124,12 @@ pub(crate) enum PinBankKind {
 impl PinBankKind {
     pub(crate) const fn title(self) -> &'static str {
         match self {
-            Self::HeaderA => "Bank A Header",
-            Self::HeaderB => "Bank B Header",
-            Self::HeaderC => "Bank C Header",
-            Self::HeaderD => "Bank D Header",
-            Self::OnBoard => "On-Board (LEDs / Clock / Reset)",
+            Self::HeaderA => "Bank A",
+            Self::HeaderB => "Bank B",
+            Self::Control => "Control",
+            Self::HeaderC => "Bank C",
+            Self::HeaderD => "Bank D",
+            Self::OnBoard => "On-Board",
             Self::UsbSpi => "USB & SPI",
             Self::Ddr3 => "DDR3 Memory",
             Self::Other => "Other Pins",
@@ -134,6 +140,7 @@ impl PinBankKind {
         match self {
             Self::HeaderA => "Bank A",
             Self::HeaderB => "Bank B",
+            Self::Control => "Control",
             Self::HeaderC => "Bank C",
             Self::HeaderD => "Bank D",
             Self::OnBoard => "On-Board",
@@ -146,7 +153,7 @@ impl PinBankKind {
     pub(crate) const fn is_header(self) -> bool {
         matches!(
             self,
-            Self::HeaderA | Self::HeaderB | Self::HeaderC | Self::HeaderD
+            Self::HeaderA | Self::HeaderB | Self::Control | Self::HeaderC | Self::HeaderD
         )
     }
 }
@@ -157,9 +164,17 @@ pub(crate) struct BoardBankGroup {
     pub kind: PinBankKind,
     pub title: &'static str,
     pub short_title: &'static str,
+    pub pin_count: Option<u16>,
+    pub connector_rows: Option<Vec<ConnectorRow>>,
     pub pins: Vec<PhysicalPinEntry>,
     pub assigned_count: usize,
     pub conflict_count: usize,
+}
+
+impl BoardBankGroup {
+    pub(crate) fn find_pin(&self, pin_name: &str) -> Option<&PhysicalPinEntry> {
+        self.pins.iter().find(|pin| pin.name == pin_name)
+    }
 }
 
 /// Status of a row in the Port ↔ Pin assignment table.
@@ -197,6 +212,8 @@ pub(crate) struct PortRow {
 #[derive(Clone, Debug)]
 pub(crate) struct PinPlannerSnapshot {
     pub board: Option<Board>,
+    pub is_v2_layout: bool,
+    pub legend_styles: Vec<PinPillStyle>,
     pub converter_index: usize,
     pub converter_label: String,
     pub converter_side: BoardSide,
@@ -219,6 +236,8 @@ impl PinPlannerSnapshot {
     pub(crate) fn empty() -> Self {
         Self {
             board: None,
+            is_v2_layout: true,
+            legend_styles: Vec::new(),
             converter_index: 0,
             converter_label: String::new(),
             converter_side: BoardSide::Top,
@@ -448,11 +467,26 @@ pub(crate) fn build_pin_planner_snapshot(
         }
     }
 
-    // Build bank groups for the active converter.
-    let mut grouped: BTreeMap<PinBankKind, Vec<PhysicalPinEntry>> = BTreeMap::new();
-    if let Some(converter) = active_converter {
-        for pin in converter.pins {
-            let kind = classify_pin(pin.name);
+    // Build bank groups for the active converter, placing physical header connectors first
+    // in exact board pin order and grouping remaining on-board / USB / SPI / DDR3 pins below.
+    let mut banks = Vec::new();
+    let mut total_pins = 0usize;
+    let mut assigned_pin_count = 0usize;
+    let mut free_pin_count = 0usize;
+    let mut conflict_pin_count = 0usize;
+    let mut is_v2_layout = converter_version != ConverterVersion::V1;
+    let mut legend_styles = Vec::new();
+
+    if let (Some(board), Some(converter)) = (board, active_converter) {
+        let connector_layout = build_board_connector_layout(board, converter);
+        is_v2_layout = connector_layout.is_v2;
+        legend_styles = connector_layout.legend_styles;
+
+        let mut claimed_pins: HashSet<String> = HashSet::new();
+        let make_entry = |pin: &BoardPin,
+                          cap_label: Option<&'static str>,
+                          cap_style: Option<PinPillStyle>,
+                          cap_desc: Option<&'static str>| {
             let status = match by_fpga_pin.get(pin.fpga_pin) {
                 None => PinStatus::Free,
                 Some(list) if list.len() == 1 => PinStatus::Assigned(Box::new(list[0].clone())),
@@ -462,47 +496,111 @@ pub(crate) fn build_pin_planner_snapshot(
                 .bank_voltages(pin.bank)
                 .map(|voltages| voltages.to_vec())
                 .unwrap_or_default();
-            grouped.entry(kind).or_default().push(PhysicalPinEntry {
+            PhysicalPinEntry {
                 name: pin.name.to_owned(),
                 fpga_pin: pin.fpga_pin.to_owned(),
                 fpga_bank: pin.bank,
                 vcco,
                 status,
-            });
-        }
-    }
+                capability_label: cap_label,
+                capability_style: cap_style,
+                capability_description: cap_desc,
+            }
+        };
 
-    let mut banks = Vec::with_capacity(grouped.len());
-    let mut total_pins = 0usize;
-    let mut assigned_pin_count = 0usize;
-    let mut free_pin_count = 0usize;
-    let mut conflict_pin_count = 0usize;
-    for (kind, mut pins) in grouped {
-        sort_bank_pins(kind, &mut pins);
-        let mut bank_assigned = 0usize;
-        let mut bank_conflicts = 0usize;
-        for pin in &pins {
-            total_pins += 1;
-            match &pin.status {
-                PinStatus::Free => free_pin_count += 1,
-                PinStatus::Assigned(_) => {
-                    assigned_pin_count += 1;
-                    bank_assigned += 1;
-                }
-                PinStatus::Conflict(_) => {
-                    conflict_pin_count += 1;
-                    bank_conflicts += 1;
+        for connector in connector_layout.connectors {
+            let mut pins = Vec::new();
+            let mut bank_assigned = 0usize;
+            let mut bank_conflicts = 0usize;
+
+            for row in &connector.rows {
+                for slot in [&row.left, &row.right] {
+                    let Some(pin_name) = slot.board_pin.as_deref() else {
+                        continue;
+                    };
+                    let Some(board_pin) = converter.pin(pin_name) else {
+                        continue;
+                    };
+                    claimed_pins.insert(board_pin.name.to_owned());
+                    let entry = make_entry(
+                        board_pin,
+                        Some(slot.label),
+                        Some(slot.style),
+                        Some(slot.description),
+                    );
+                    total_pins += 1;
+                    match &entry.status {
+                        PinStatus::Free => free_pin_count += 1,
+                        PinStatus::Assigned(_) => {
+                            assigned_pin_count += 1;
+                            bank_assigned += 1;
+                        }
+                        PinStatus::Conflict(_) => {
+                            conflict_pin_count += 1;
+                            bank_conflicts += 1;
+                        }
+                    }
+                    pins.push(entry);
                 }
             }
+
+            banks.push(BoardBankGroup {
+                kind: connector.kind,
+                title: connector.title,
+                short_title: connector.short_title,
+                pin_count: Some(connector.pin_count),
+                connector_rows: Some(connector.rows),
+                pins,
+                assigned_count: bank_assigned,
+                conflict_count: bank_conflicts,
+            });
         }
-        banks.push(BoardBankGroup {
-            kind,
-            title: kind.title(),
-            short_title: kind.short_title(),
-            pins,
-            assigned_count: bank_assigned,
-            conflict_count: bank_conflicts,
-        });
+
+        // Remaining assignable pins not on a physical header connector (e.g. CLOCK, USB, SPI, DDR3).
+        let mut remaining: BTreeMap<PinBankKind, Vec<PhysicalPinEntry>> = BTreeMap::new();
+        for pin in converter.pins {
+            if claimed_pins.contains(pin.name) {
+                continue;
+            }
+            let kind = classify_pin(pin.name);
+            let (cap_label, cap_style, cap_desc) = non_header_pin_capability(pin.name);
+            remaining.entry(kind).or_default().push(make_entry(
+                pin,
+                Some(cap_label),
+                Some(cap_style),
+                Some(cap_desc),
+            ));
+        }
+
+        for (kind, mut pins) in remaining {
+            sort_bank_pins(kind, &mut pins);
+            let mut bank_assigned = 0usize;
+            let mut bank_conflicts = 0usize;
+            for pin in &pins {
+                total_pins += 1;
+                match &pin.status {
+                    PinStatus::Free => free_pin_count += 1,
+                    PinStatus::Assigned(_) => {
+                        assigned_pin_count += 1;
+                        bank_assigned += 1;
+                    }
+                    PinStatus::Conflict(_) => {
+                        conflict_pin_count += 1;
+                        bank_conflicts += 1;
+                    }
+                }
+            }
+            banks.push(BoardBankGroup {
+                kind,
+                title: kind.title(),
+                short_title: kind.short_title(),
+                pin_count: None,
+                connector_rows: None,
+                pins,
+                assigned_count: bank_assigned,
+                conflict_count: bank_conflicts,
+            });
+        }
     }
 
     // Map signal -> assignments for building port rows cleanly.
@@ -616,6 +714,8 @@ pub(crate) fn build_pin_planner_snapshot(
 
     PinPlannerSnapshot {
         board,
+        is_v2_layout,
+        legend_styles,
         converter_index,
         converter_label,
         converter_side,
@@ -632,6 +732,36 @@ pub(crate) fn build_pin_planner_snapshot(
         conflict_pin_count,
         unassigned_port_count,
         invalid_pin_count,
+    }
+}
+
+fn non_header_pin_capability(name: &str) -> (&'static str, PinPillStyle, &'static str) {
+    match name {
+        "CLOCK" => (
+            "CLOCK",
+            PinPillStyle::Clock,
+            "100 MHz on-board oscillator clock",
+        ),
+        "RESET" => (
+            "RESET",
+            PinPillStyle::Io,
+            "On-board Reset button (active low)",
+        ),
+        "VP" => (
+            "AV P",
+            PinPillStyle::Analog,
+            "Dedicated XADC analog input positive (VP)",
+        ),
+        "VN" => (
+            "AV N",
+            PinPillStyle::Analog,
+            "Dedicated XADC analog input negative (VN)",
+        ),
+        n if n.starts_with("LED") => ("LED", PinPillStyle::Io, "On-board user LED"),
+        n if n.starts_with("USB_") => ("USB", PinPillStyle::Config, "On-board USB FTDI interface"),
+        n if n.starts_with("SPI_") => ("SPI", PinPillStyle::Config, "On-board SPI flash interface"),
+        n if n.starts_with("DDR_") => ("DDR3", PinPillStyle::Io, "On-board DDR3 SDRAM interface"),
+        _ => ("IO", PinPillStyle::Io, "Board IO pin"),
     }
 }
 
@@ -1201,11 +1331,16 @@ mod tests {
                 0,
             );
             assert_eq!(snap.board, Some(board));
-            assert!(snap.banks.iter().any(|b| b.kind == PinBankKind::HeaderA));
-            assert!(snap.banks.iter().any(|b| b.kind == PinBankKind::HeaderB));
+            assert!(snap.is_v2_layout);
+            assert!(snap.banks.iter().any(|b| b.kind == PinBankKind::HeaderA
+                && b.connector_rows.as_ref().is_some_and(|r| r.len() == 40)));
+            assert!(snap.banks.iter().any(|b| b.kind == PinBankKind::HeaderB
+                && b.connector_rows.as_ref().is_some_and(|r| r.len() == 40)));
+            assert!(snap.banks.iter().any(|b| b.kind == PinBankKind::Control
+                && b.connector_rows.as_ref().is_some_and(|r| r.len() == 25)));
             assert!(snap.banks.iter().any(|b| b.kind == PinBankKind::OnBoard));
             if board == Board::PtV2T100 {
-                assert!(snap.banks.iter().any(|b| b.kind == PinBankKind::HeaderC));
+                assert!(snap.find_pin("C29").is_some());
                 assert!(snap.available_converters.len() >= 2);
             }
 
@@ -1322,5 +1457,39 @@ mod tests {
         assert_eq!(snap.port_rows.len(), 1);
         assert!(snap.port_rows[0].read_only);
         assert_eq!(snap.port_rows[0].status, PortRowStatus::Assigned);
+    }
+
+    #[test]
+    fn snapshot_accounts_for_every_converter_pin_exactly_once_across_all_boards() {
+        for board in alchitry_boards::BOARDS {
+            for (idx, converter) in board.converters().iter().enumerate() {
+                let snap = build_pin_planner_snapshot(Some(board), None, &[], false, idx);
+                assert_eq!(
+                    snap.total_pins,
+                    converter.pins.len(),
+                    "pin count mismatch for {board} {}",
+                    converter.name
+                );
+                let mut seen = HashSet::new();
+                for bank in &snap.banks {
+                    for pin in &bank.pins {
+                        assert!(
+                            seen.insert(pin.name.clone()),
+                            "duplicate pin {} in {board} {}",
+                            pin.name,
+                            converter.name
+                        );
+                    }
+                }
+                for pin in converter.pins {
+                    assert!(
+                        seen.contains(pin.name),
+                        "missing pin {} in {board} {}",
+                        pin.name,
+                        converter.name
+                    );
+                }
+            }
+        }
     }
 }

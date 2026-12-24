@@ -123,10 +123,38 @@ fn pin_planner_opens_shows_conflicts_assigns_on_map_and_clears_conflict(cx: &mut
             // Verify key visual regions exist in the rendered tree.
             let _ = window.find("pin-planner-region");
             let _ = window.find("pin-planner-board-preview");
-            let _ = window.find("pin-bank-Bank_A");
-            let _ = window.find("pin-bank-Bank_B");
+            let bank_a = window.find("pin-bank-Bank_A").bounds();
+            let bank_b = window.find("pin-bank-Bank_B").bounds();
+            let _ = window.find("pin-bank-Control");
             let _ = window.find("pin-bank-On-Board");
             let _ = window.find("pin-metric-conflicts");
+
+            // Verify physical dual-row layout: odd/even pins pair horizontally across center
+            // pin numbers, consecutive signal rows align vertically, and GND rows separate pairs.
+            assert!(
+                bank_a.origin.x < bank_b.origin.x,
+                "Bank A and Bank B should render side-by-side when space allows: bank_a={bank_a:?}, bank_b={bank_b:?}"
+            );
+            let a3 = window.find("pin-chip-A3").bounds();
+            let a4 = window.find("pin-chip-A4").bounds();
+            let a5 = window.find("pin-chip-A5").bounds();
+            let a9 = window.find("pin-chip-A9").bounds();
+            assert!(a3.origin.x < a4.origin.x, "odd pin A3 should sit left of even pin A4");
+            assert!(
+                (f32::from(a3.origin.y) - f32::from(a4.origin.y)).abs() < 2.0,
+                "A3 and A4 should share the same physical connector row: a3={a3:?}, a4={a4:?}"
+            );
+            assert!(
+                (f32::from(a3.origin.x) - f32::from(a5.origin.x)).abs() < 2.0
+                    && a5.origin.y > a3.origin.y,
+                "A5 should sit directly beneath A3 in the odd-pin column: a3={a3:?}, a5={a5:?}"
+            );
+            let step_a3_a5 = f32::from(a5.origin.y) - f32::from(a3.origin.y);
+            let step_a5_a9 = f32::from(a9.origin.y) - f32::from(a5.origin.y);
+            assert!(
+                step_a5_a9 > step_a3_a5 * 1.5,
+                "GND row (pins 7/8) should sit between A5 and A9: step_a3_a5={step_a3_a5}, step_a5_a9={step_a5_a9}"
+            );
 
             let snap = planner.read(cx).snapshot();
             assert_eq!(snap.board, Some(Board::AuV2T35));

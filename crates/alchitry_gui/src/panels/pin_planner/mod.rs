@@ -1,8 +1,9 @@
+pub(crate) mod layout;
 pub(crate) mod model;
 
 use std::{cell::Cell, rc::Rc};
 
-use alchitry_boards::Board;
+use alchitry_boards::{Board, BoardSide};
 use alchitry_diagnostics::FileId;
 use alchitry_project::constraints::PortDirection;
 use gpui_kit::{
@@ -33,6 +34,7 @@ use crate::{
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
+use layout::{ConnectorRow, PhysicalPinSlot, PinPillStyle};
 use model::{
     BoardBankGroup, PhysicalPinEntry, PinAssignment, PinBankKind, PinFilter, PinPlannerSnapshot,
     PinStatus, PortRow, PortRowStatus, assign_pin_in_acf, build_pin_planner_snapshot,
@@ -560,7 +562,7 @@ impl PinPlannerPanel {
         let theme = cx.theme();
         let pending_signal = self.pending_assign_signal.clone();
 
-        let board_preview = render_board_preview_card(snap.board, cx);
+        let board_preview = render_board_preview_card(snap, cx);
 
         let pending_banner = pending_signal.as_ref().map(|signal| {
             let signal_text = signal.clone();
@@ -583,7 +585,7 @@ impl PinPlannerPanel {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .child(format!(
-                            "Assigning {signal_text} — click any free pin chip below"
+                            "Assigning {signal_text} — click any free IO pin pill below"
                         )),
                 )
                 .child(
@@ -669,14 +671,36 @@ impl PinPlannerPanel {
                 }))
         });
 
-        let mut bank_cards = Vec::new();
-        for bank in &snap.banks {
+        let bottom_side_callout = (snap.converter_side == BoardSide::Bottom).then(|| {
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded(theme.radius)
+                .bg(theme.warning.alpha(0.12))
+                .border_l_2()
+                .border_color(theme.warning)
+                .text_xs()
+                .text_color(theme.foreground)
+                .child("Bottom side pin numbers are bank numbers; corresponding connector footprints may be mirrored.")
+        });
+
+        // Physical header connectors arranged matching the board & Alchitry reference layout:
+        // - V2 boards: Bank A & Bank B side-by-side (80-pin), Control centered below (50-pin).
+        // - V1 boards: Bank A & Bank B on top row, Bank C & Bank D on bottom row (2x2 physical layout).
+        let header_section = self.render_physical_connectors_section(snap, cx);
+
+        let mut peripheral_cards = Vec::new();
+        for bank in snap
+            .banks
+            .iter()
+            .filter(|bank| bank.connector_rows.is_none())
+        {
             if bank.kind == PinBankKind::Ddr3 {
                 let has_activity = bank.assigned_count > 0 || bank.conflict_count > 0;
                 let expanded = self.show_ddr_pins || has_activity;
-                bank_cards.push(self.render_ddr_bank_card(bank, expanded, cx));
+                peripheral_cards.push(self.render_ddr_bank_card(bank, expanded, cx));
             } else {
-                bank_cards.push(self.render_bank_card(bank, cx));
+                peripheral_cards.push(self.render_bank_card(bank, cx));
             }
         }
 
@@ -690,7 +714,9 @@ impl PinPlannerPanel {
             .children(pending_banner)
             .children(notice_banner)
             .children(invalid_banner)
-            .children(bank_cards);
+            .children(bottom_side_callout)
+            .children(header_section)
+            .children(peripheral_cards);
 
         div()
             .id("pin-planner-map-pane")
@@ -711,6 +737,417 @@ impl PinPlannerPanel {
             )
             .vertical_scrollbar(self.map_scroll.scroll_handle())
             .into_any_element()
+    }
+
+    fn render_physical_connectors_section(
+        &self,
+        snap: &PinPlannerSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let header_banks: Vec<&BoardBankGroup> = snap
+            .banks
+            .iter()
+            .filter(|bank| bank.connector_rows.is_some())
+            .collect();
+        if header_banks.is_empty() {
+            return None;
+        }
+
+        if snap.is_v2_layout {
+            let primary_pair: Vec<AnyElement> = header_banks
+                .iter()
+                .filter(|bank| matches!(bank.kind, PinBankKind::HeaderA | PinBankKind::HeaderB))
+                .map(|bank| self.render_physical_bank_card(bank, cx))
+                .collect();
+            let control_cards: Vec<AnyElement> = header_banks
+                .iter()
+                .filter(|bank| bank.kind == PinBankKind::Control)
+                .map(|bank| self.render_physical_bank_card(bank, cx))
+                .collect();
+
+            let container = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .when(!primary_pair.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .items_start()
+                            .gap_2()
+                            .w_full()
+                            .children(primary_pair),
+                    )
+                })
+                .when(!control_cards.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .items_start()
+                            .gap_2()
+                            .w_full()
+                            .children(control_cards),
+                    )
+                });
+            Some(container.into_any_element())
+        } else {
+            // V1 boards: Bank A (top-left) & Bank B (top-right) above Bank C (bottom-left) & Bank D (bottom-right).
+            let top_pair: Vec<AnyElement> = header_banks
+                .iter()
+                .filter(|bank| matches!(bank.kind, PinBankKind::HeaderA | PinBankKind::HeaderB))
+                .map(|bank| self.render_physical_bank_card(bank, cx))
+                .collect();
+            let bottom_pair: Vec<AnyElement> = header_banks
+                .iter()
+                .filter(|bank| matches!(bank.kind, PinBankKind::HeaderC | PinBankKind::HeaderD))
+                .map(|bank| self.render_physical_bank_card(bank, cx))
+                .collect();
+
+            let container = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .when(!top_pair.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .items_start()
+                            .gap_2()
+                            .w_full()
+                            .children(top_pair),
+                    )
+                })
+                .when(!bottom_pair.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .items_start()
+                            .gap_2()
+                            .w_full()
+                            .children(bottom_pair),
+                    )
+                });
+            Some(container.into_any_element())
+        }
+    }
+
+    fn render_physical_bank_card(
+        &self,
+        bank: &BoardBankGroup,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let bank_id = format!("pin-bank-{}", sanitize_id(bank.short_title));
+        let rows = bank.connector_rows.as_deref().unwrap_or(&[]);
+        let used = bank.assigned_count + bank.conflict_count;
+        let subtitle = match bank.pin_count {
+            Some(total_phys) => format!("{total_phys}-pin · {used}/{} IO used", bank.pins.len()),
+            None => format!("{used}/{} used", bank.pins.len()),
+        };
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_0p5()
+            .pb_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child(bank.title),
+                    )
+                    .when(bank.conflict_count > 0, |row| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme.danger.alpha(0.18))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.danger)
+                                .child(format!("{} conflict", bank.conflict_count)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted_foreground)
+                    .child(subtitle),
+            );
+
+        let table_rows = div().flex().flex_col().gap(px(4.0)).children(
+            rows.iter()
+                .map(|row| self.render_connector_row(bank, row, cx)),
+        );
+
+        card(cx)
+            .id(bank_id)
+            .test_support()
+            .p_2()
+            .gap_1p5()
+            .flex_shrink_0()
+            .items_center()
+            .child(header)
+            .child(table_rows)
+            .into_any_element()
+    }
+
+    fn render_connector_row(
+        &self,
+        bank: &BoardBankGroup,
+        row: &ConnectorRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let left_entry = row
+            .left
+            .board_pin
+            .as_deref()
+            .and_then(|name| bank.find_pin(name));
+        let right_entry = row
+            .right
+            .board_pin
+            .as_deref()
+            .and_then(|name| bank.find_pin(name));
+
+        let left_selected = row
+            .left
+            .board_pin
+            .as_deref()
+            .is_some_and(|name| self.selected_pin.as_deref() == Some(name));
+        let right_selected = row
+            .right
+            .board_pin
+            .as_deref()
+            .is_some_and(|name| self.selected_pin.as_deref() == Some(name));
+
+        let left_pill = self.render_connector_pill(bank.short_title, &row.left, left_entry, cx);
+        let right_pill = self.render_connector_pill(bank.short_title, &row.right, right_entry, cx);
+
+        let theme = cx.theme();
+        let center_numbers = div()
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .bg(theme.muted.alpha(0.32))
+            .border_1()
+            .border_color(theme.border.alpha(0.5))
+            .child(render_connector_pin_number(
+                row.left.connector_pin,
+                left_selected,
+                theme,
+            ))
+            .child(div().w(px(1.0)).h(px(14.0)).bg(theme.border.alpha(0.7)))
+            .child(render_connector_pin_number(
+                row.right.connector_pin,
+                right_selected,
+                theme,
+            ));
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(left_pill)
+            .child(center_numbers)
+            .child(right_pill)
+            .into_any_element()
+    }
+
+    fn render_connector_pill(
+        &self,
+        bank_short: &'static str,
+        slot: &PhysicalPinSlot,
+        entry: Option<&PhysicalPinEntry>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_assign_mode = self.pending_assign_signal.is_some();
+
+        // Non-assignable physical connector pins (GND, +3.3V, VDD, CONFIG, NC, etc.).
+        let Some(pin) = entry else {
+            let tooltip_text = format_fixed_slot_tooltip(bank_short, slot);
+            let slot_id = format!(
+                "pin-fixed-{}-{}",
+                sanitize_id(bank_short),
+                slot.connector_pin
+            );
+            let mut pill = div()
+                .id(slot_id)
+                .w(px(96.0))
+                .h(px(21.0))
+                .px_1p5()
+                .rounded_full()
+                .bg(slot.style.background())
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(slot.style.text_color())
+                        .child(slot.label),
+                );
+            if slot.style == PinPillStyle::Ground {
+                pill = pill.border_1().border_color(theme.border.alpha(0.45));
+            }
+            if is_assign_mode {
+                pill = pill.opacity(0.62);
+            }
+            return pill.into_any_element();
+        };
+
+        let is_selected = self.selected_pin.as_deref() == Some(pin.name.as_str());
+        let tooltip_text = format_pin_tooltip(pin);
+        let pin_name = pin.name.clone();
+        let chip_id = format!("pin-chip-{}", sanitize_id(&pin.name));
+
+        let mut pill = div()
+            .id(chip_id)
+            .test_support()
+            .w(px(96.0))
+            .h(px(21.0))
+            .px_1p5()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .overflow_hidden()
+            .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(pending) = this.pending_assign_signal.clone() {
+                    this.assign_signal_to_pin(&pending, &pin_name, window, cx);
+                } else {
+                    this.selected_pin = Some(pin_name.clone());
+                    this.status_notice = None;
+                    cx.notify();
+                }
+            }));
+
+        match &pin.status {
+            PinStatus::Free => {
+                let hover_border = if is_assign_mode {
+                    theme.primary
+                } else {
+                    theme.foreground.alpha(0.75)
+                };
+                pill = pill
+                    .bg(slot.style.background())
+                    .border_color(if is_selected {
+                        theme.foreground
+                    } else if is_assign_mode {
+                        theme.foreground.alpha(0.45)
+                    } else {
+                        theme.transparent
+                    })
+                    .hover(move |s| s.border_color(hover_border))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(slot.style.text_color())
+                            .child(slot.label),
+                    );
+                pill = if is_selected {
+                    pill.border_2()
+                } else {
+                    pill.border_1()
+                };
+            }
+            PinStatus::Assigned(assignment) => {
+                let tint = if assignment.read_only {
+                    theme.primary
+                } else {
+                    theme.success
+                };
+                let hover_bg = tint.alpha(0.28);
+                pill = pill
+                    .bg(tint.alpha(0.18))
+                    .border_2()
+                    .border_color(if is_selected { theme.foreground } else { tint })
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(slot.style.primary_color()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child(assignment.signal.clone()),
+                    );
+            }
+            PinStatus::Conflict(items) => {
+                let first = items
+                    .first()
+                    .map(|a| a.signal.as_str())
+                    .unwrap_or("conflict");
+                let label = format!("! {first} (+{})", items.len().saturating_sub(1));
+                let hover_bg = theme.danger.alpha(0.32);
+                pill = pill
+                    .bg(theme.danger.alpha(0.22))
+                    .border_2()
+                    .border_color(if is_selected {
+                        theme.foreground
+                    } else {
+                        theme.danger
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.danger)
+                            .child(label),
+                    );
+            }
+        }
+
+        pill.into_any_element()
     }
 
     fn render_ddr_bank_card(
@@ -883,7 +1320,7 @@ impl PinPlannerPanel {
         let mut chip = div()
             .id(chip_id)
             .test_support()
-            .w(px(86.0))
+            .w(px(92.0))
             .px_1p5()
             .py_1()
             .rounded(theme.radius)
@@ -909,11 +1346,24 @@ impl PinPlannerPanel {
                     .gap_1()
                     .child(
                         div()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.foreground)
-                            .child(pin.name.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(pin.capability_style.map(|style| {
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(style.primary_color())
+                            }))
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.foreground)
+                                    .child(pin.name.clone()),
+                            ),
                     )
                     .child(
                         div()
@@ -968,12 +1418,12 @@ impl PinPlannerPanel {
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child(div().w(px(140.0)).flex_shrink_0().child("Signal"))
-                .child(div().w(px(96.0)).flex_shrink_0().child("Pin"))
+                .child(div().w(px(118.0)).flex_shrink_0().child("Signal"))
+                .child(div().w(px(74.0)).flex_shrink_0().child("Pin"))
                 .child(div().flex_1().min_w_0().child("Status / ACF"))
                 .child(
                     div()
-                        .w(px(188.0))
+                        .w(px(164.0))
                         .flex_shrink_0()
                         .text_right()
                         .child("Actions"),
@@ -1130,11 +1580,25 @@ impl PinPlannerPanel {
                         badge(&format!("Conflict ({})", items.len()), theme.danger, theme)
                     }
                 };
+                let cap_pill = pin
+                    .capability_label
+                    .zip(pin.capability_style)
+                    .map(|(label, style)| {
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(style.background())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(style.text_color())
+                            .child(label)
+                    });
 
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex()
@@ -1145,6 +1609,7 @@ impl PinPlannerPanel {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
@@ -1155,6 +1620,7 @@ impl PinPlannerPanel {
                                             .text_color(theme.foreground)
                                             .child(pin.name.clone()),
                                     )
+                                    .children(cap_pill)
                                     .child(
                                         div()
                                             .text_xs()
@@ -1167,6 +1633,12 @@ impl PinPlannerPanel {
                             )
                             .child(status_badge),
                     )
+                    .children(pin.capability_description.map(|desc| {
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted_foreground)
+                            .child(desc)
+                    }))
                     .child(details)
                     .into_any_element()
             }
@@ -1436,12 +1908,16 @@ impl PinPlannerPanel {
                     PortRowStatus::Unassigned => theme.muted_foreground,
                 };
                 div()
-                    .w(px(96.0))
+                    .w(px(74.0))
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .font_family(theme.mono_font_family.clone())
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1457,7 +1933,7 @@ impl PinPlannerPanel {
                     }))
             }
             None => div()
-                .w(px(96.0))
+                .w(px(74.0))
                 .flex_shrink_0()
                 .text_xs()
                 .text_color(theme.warning)
@@ -1479,11 +1955,15 @@ impl PinPlannerPanel {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.danger)
@@ -1494,9 +1974,17 @@ impl PinPlannerPanel {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .overflow_hidden()
                             .text_size(px(11.0))
                             .text_color(theme.muted_foreground)
-                            .child(src)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(src),
+                            )
                             .when(row.read_only, |d| {
                                 d.child(badge("Read-only", theme.primary, theme))
                             }),
@@ -1511,11 +1999,15 @@ impl PinPlannerPanel {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.danger)
@@ -1523,6 +2015,9 @@ impl PinPlannerPanel {
                     )
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_size(px(11.0))
                             .text_color(theme.muted_foreground)
                             .child(src),
@@ -1539,12 +2034,16 @@ impl PinPlannerPanel {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1()
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(src),
@@ -1565,13 +2064,16 @@ impl PinPlannerPanel {
             PortRowStatus::Unassigned => div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child("Not constrained in ACF"),
         };
 
         let mut actions = div()
-            .w(px(188.0))
+            .w(px(164.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1591,7 +2093,7 @@ impl PinPlannerPanel {
                 })
                 .label(if is_picking { "Click Pin…" } else { "Pick" })
                 .tooltip(if is_picking {
-                    "Click any free pin chip on the board map"
+                    "Click any free pin pill on the board map"
                 } else {
                     "Pick a pin on the visual board map"
                 })
@@ -1686,7 +2188,7 @@ impl PinPlannerPanel {
             }))
             .child(
                 div()
-                    .w(px(140.0))
+                    .w(px(118.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1765,8 +2267,8 @@ impl Render for PinPlannerPanel {
                         .with_handle_appearance(sash_handle_appearance())
                         .child(
                             resizable_panel()
-                                .size(px(520.0))
-                                .size_range(px(300.0)..px(900.0))
+                                .size(px(578.0))
+                                .size_range(px(290.0)..px(1100.0))
                                 .child(left_pane),
                         )
                         .child(
@@ -1780,12 +2282,168 @@ impl Render for PinPlannerPanel {
     }
 }
 
-fn render_board_preview_card(board: Option<Board>, cx: &App) -> AnyElement {
+fn render_connector_pin_number(
+    pin_num: u16,
+    is_selected: bool,
+    theme: &gpui_kit::component::Theme,
+) -> Div {
+    div()
+        .w(px(20.0))
+        .h(px(19.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.0))
+        .when(is_selected, |cell| cell.bg(theme.primary.alpha(0.24)))
+        .font_family(theme.mono_font_family.clone())
+        .text_size(px(10.0))
+        .font_weight(if is_selected {
+            FontWeight::BOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if is_selected {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        })
+        .child(pin_num.to_string())
+}
+
+fn render_board_preview_card(snap: &PinPlannerSnapshot, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let spec = BoardVisualSpec::for_board(board, None);
+    let spec = BoardVisualSpec::for_board(snap.board, Some(snap.converter_version));
     let svg_source = embedded_asset_bytes(spec.asset_path)
         .map(SvgSource::from)
         .unwrap_or_else(|| SvgSource::from(spec.asset_path));
+
+    let bank_callout = |kind: PinBankKind| -> Div {
+        let bank = snap.banks.iter().find(|b| b.kind == kind);
+        let label = bank.map_or(kind.short_title(), |b| b.short_title);
+        let used = bank.map_or(0, |b| b.assigned_count + b.conflict_count);
+        let conflicts = bank.map_or(0, |b| b.conflict_count);
+        let accent = if conflicts > 0 {
+            theme.danger
+        } else {
+            rgb(0xfaac1f).into()
+        };
+        div()
+            .px_1p5()
+            .py(px(1.0))
+            .rounded(px(3.0))
+            .bg(accent.alpha(0.16))
+            .border_1()
+            .border_color(accent.alpha(0.65))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(10.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.foreground)
+            .child(label)
+            .when(used > 0, |row| {
+                row.child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(px(9.5))
+                        .text_color(accent)
+                        .child(used.to_string()),
+                )
+            })
+    };
+
+    // Position bank labels around the board SVG matching the physical connector edges:
+    // - V2 boards: Control (top-left), Bank A (top-right), Bank B (bottom-right).
+    // - V1 boards: Bank A (top-left), Bank B (top-right), Bank C (bottom-left), Bank D (bottom-right).
+    let top_edge_labels = if snap.is_v2_layout {
+        div()
+            .w(px(172.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl(px(18.0))
+            .pr(px(10.0))
+            .child(bank_callout(PinBankKind::Control))
+            .child(bank_callout(PinBankKind::HeaderA))
+    } else {
+        div()
+            .w(px(172.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(8.0))
+            .child(bank_callout(PinBankKind::HeaderA))
+            .child(bank_callout(PinBankKind::HeaderB))
+    };
+
+    let bottom_edge_labels = if snap.is_v2_layout {
+        div()
+            .w(px(172.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .pr(px(10.0))
+            .child(bank_callout(PinBankKind::HeaderB))
+    } else {
+        div()
+            .w(px(172.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(8.0))
+            .child(bank_callout(PinBankKind::HeaderC))
+            .child(bank_callout(PinBankKind::HeaderD))
+    };
+
+    let orientation_hint = if snap.is_v2_layout {
+        "Pin 1 of each connector is at the bottom left."
+    } else {
+        "50-pin V1 headers: pins 1–25 sit opposite pins 50–26."
+    };
+
+    let board_diagram = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .child(top_edge_labels)
+        .child(
+            div()
+                .w(px(172.0))
+                .h(px(116.0))
+                .rounded(theme.radius)
+                .bg(theme.muted.alpha(0.35))
+                .p_1p5()
+                .child(svg_image(svg_source).size_full()),
+        )
+        .child(bottom_edge_labels);
+
+    let type_legend = div().flex().flex_wrap().items_center().gap_1().children(
+        snap.legend_styles
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, style)| {
+                let mut swatch = div()
+                    .id(("pin-legend-type", i))
+                    .px_1p5()
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(style.background())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(style.text_color())
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(style.legend_tooltip()).build(window, cx)
+                    })
+                    .child(style.legend_label());
+                if style == PinPillStyle::Ground {
+                    swatch = swatch.border_1().border_color(theme.border.alpha(0.5));
+                }
+                swatch
+            }),
+    );
 
     card(cx)
         .id("pin-planner-board-preview")
@@ -1793,22 +2451,14 @@ fn render_board_preview_card(board: Option<Board>, cx: &App) -> AnyElement {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_3()
-                .child(
-                    div()
-                        .w(px(156.0))
-                        .h(px(116.0))
-                        .flex_shrink_0()
-                        .rounded(theme.radius)
-                        .bg(theme.muted.alpha(0.35))
-                        .p_1p5()
-                        .child(svg_image(svg_source).size_full()),
-                )
+                .child(board_diagram)
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(200.0))
                         .flex()
                         .flex_col()
                         .gap_1p5()
@@ -1817,40 +2467,50 @@ fn render_board_preview_card(board: Option<Board>, cx: &App) -> AnyElement {
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(board.map(Board::name).unwrap_or("Alchitry Board")),
+                                .child(snap.board.map(Board::name).unwrap_or("Alchitry Board")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Click any pin chip to inspect details, or click Pick on a port row and click a free pin to map it."),
+                                .child(format!(
+                                    "{orientation_hint} Click any IO pill to inspect, or click Pick on a port row and click a free pin."
+                                )),
                         )
+                        .child(type_legend)
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .pt_1()
-                                .child(legend_item("Assigned", theme.success, theme))
-                                .child(legend_item("Library", theme.primary, theme))
-                                .child(legend_item("Free", theme.muted_foreground, theme))
-                                .child(legend_item("Conflict", theme.danger, theme)),
+                                .pt_0p5()
+                                .child(status_legend_item("Assigned", theme.success, theme))
+                                .child(status_legend_item("Library", theme.primary, theme))
+                                .child(status_legend_item("Conflict", theme.danger, theme)),
                         ),
                 ),
         )
         .into_any_element()
 }
 
-fn legend_item(label: &'static str, color: Hsla, theme: &gpui_kit::component::Theme) -> Div {
+fn status_legend_item(label: &'static str, color: Hsla, theme: &gpui_kit::component::Theme) -> Div {
     div()
         .flex()
         .items_center()
         .gap_1()
-        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(color))
         .child(
             div()
-                .text_size(px(11.0))
+                .w(px(12.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(color.alpha(0.22))
+                .border_1()
+                .border_color(color),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
                 .text_color(theme.muted_foreground)
                 .child(label),
         )
@@ -1890,11 +2550,30 @@ fn badge(label: &str, color: Hsla, theme: &gpui_kit::component::Theme) -> Div {
         .child(label.to_owned())
 }
 
+fn format_fixed_slot_tooltip(bank_short: &str, slot: &PhysicalPinSlot) -> String {
+    format!(
+        "{bank_short} Pin {} · {}\n{}",
+        slot.connector_pin, slot.label, slot.description
+    )
+}
+
 fn format_pin_tooltip(pin: &PhysicalPinEntry) -> String {
+    let vcco = if pin.vcco.is_empty() {
+        String::new()
+    } else {
+        format!(" · VCCO {} V", pin.vcco.join("/"))
+    };
     let mut lines = vec![format!(
-        "{} · FPGA {} (Bank {})",
+        "{} · FPGA {} (Bank {}{vcco})",
         pin.name, pin.fpga_pin, pin.fpga_bank
     )];
+    if let Some(cap_label) = pin.capability_label {
+        if let Some(cap_desc) = pin.capability_description {
+            lines.push(format!("Type: {cap_label} — {cap_desc}"));
+        } else {
+            lines.push(format!("Type: {cap_label}"));
+        }
+    }
     match &pin.status {
         PinStatus::Free => lines.push("Status: Free".to_owned()),
         PinStatus::Assigned(a) => {
