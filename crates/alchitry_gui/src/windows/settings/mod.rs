@@ -53,9 +53,10 @@ use crate::{
 pub(super) enum SettingsSection {
     Theme,
     UiScale,
+    Scrollbars,
+    UiOptions,
     EditorTextSize,
     LineWrap,
-    Scrollbars,
     Shortcuts,
     OpenSource,
     Vivado,
@@ -1037,6 +1038,7 @@ impl SettingsWindow {
             SettingsSection::EditorTextSize => "settings-section-editor-text-size",
             SettingsSection::Theme => "settings-section-theme",
             SettingsSection::UiScale => "settings-section-ui-scale",
+            SettingsSection::UiOptions => "settings-section-ui-options",
             SettingsSection::Shortcuts => "settings-section-shortcuts",
             SettingsSection::Telemetry => "settings-section-telemetry",
         };
@@ -1079,6 +1081,8 @@ impl SettingsWindow {
                     vec![
                         self.section_tree_item(SettingsSection::Theme, "Theme"),
                         self.section_tree_item(SettingsSection::UiScale, "UI Scale"),
+                        self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
+                        self.section_tree_item(SettingsSection::UiOptions, "UI Options"),
                     ],
                 ),
                 self.render_tree_group(
@@ -1087,7 +1091,6 @@ impl SettingsWindow {
                     vec![
                         self.section_tree_item(SettingsSection::EditorTextSize, "Text Size"),
                         self.section_tree_item(SettingsSection::LineWrap, "Line Wrapping"),
-                        self.section_tree_item(SettingsSection::Scrollbars, "Scroll Bars"),
                         self.section_tree_item(SettingsSection::Shortcuts, "Shortcuts"),
                     ],
                 ),
@@ -1133,9 +1136,10 @@ impl SettingsWindow {
         match self.selected_section {
             SettingsSection::Theme => "Theme",
             SettingsSection::UiScale => "UI Scale",
+            SettingsSection::Scrollbars => "Scroll Bars",
+            SettingsSection::UiOptions => "UI Options",
             SettingsSection::EditorTextSize => "Text Size",
             SettingsSection::LineWrap => "Line Wrapping",
-            SettingsSection::Scrollbars => "Scroll Bars",
             SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::OpenSource => "Open Source Toolchain",
             SettingsSection::Vivado => "Vivado",

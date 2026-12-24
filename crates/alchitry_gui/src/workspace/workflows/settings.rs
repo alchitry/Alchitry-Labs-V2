@@ -26,7 +26,7 @@ impl WorkspaceShell {
         let toolchain_stores = self.toolchain_stores_override.clone();
         self.open_dialog(
             AlchitryDialogOptions::new("Settings")
-                .default_size(size(px(1000.), px(750.)))
+                .default_size(size(px(1000.), px(800.)))
                 .min_size(size(px(480.), px(360.))),
             window,
             cx,

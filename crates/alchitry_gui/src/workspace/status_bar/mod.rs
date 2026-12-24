@@ -3,7 +3,6 @@ mod board_picker;
 mod load_popover;
 
 use alchitry_diagnostics::Severity;
-use alchitry_project::{ConstraintFormat, Language};
 use gpui_kit::{
     base::TestSupportExt,
     component::{ActiveTheme, Icon, IconName, tooltip::Tooltip},
@@ -26,27 +25,8 @@ pub(super) fn fallback_anchor_bounds(window: &Window, right_offset: Pixels) -> B
     )
 }
 
-pub(crate) fn language_display_name(language: Language) -> &'static str {
-    match language {
-        Language::Lucid => "Lucid",
-        Language::SystemVerilog => "SystemVerilog",
-        Language::SystemVerilogHeader => "SV Header",
-        Language::Python => "Python",
-        Language::Acf | Language::NativeConstraint(ConstraintFormat::Acf) => "ACF",
-        Language::NativeConstraint(ConstraintFormat::Xdc) => "XDC",
-        Language::NativeConstraint(ConstraintFormat::Pcf) => "PCF",
-        Language::NativeConstraint(ConstraintFormat::Sdc) => "SDC",
-        Language::Xci => "XCI",
-        Language::Alp => "ALP",
-    }
-}
-
 impl WorkspaceShell {
-    fn active_editor_status(
-        &self,
-        window: &Window,
-        cx: &App,
-    ) -> Option<((usize, usize, usize), Option<Language>)> {
+    fn active_editor_cursor(&self, window: &Window, cx: &App) -> Option<(usize, usize, usize)> {
         let area = self.dock_area.read(cx);
         let panel = self
             .editor_panels
@@ -76,15 +56,7 @@ impl WorkspaceShell {
                 })
             })
             .map(|entry| entry.panel.clone())?;
-        let cursor = panel.read(cx).cursor_status(cx);
-        let file = panel.read(cx).file;
-        let language = self
-            .shared
-            .documents
-            .borrow()
-            .get(file)
-            .map(|doc| doc.language);
-        Some((cursor, language))
+        Some(panel.read(cx).cursor_status(cx))
     }
 
     fn render_diagnostics_pill(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -200,9 +172,6 @@ impl WorkspaceShell {
         let status_bar_border = theme.status_bar_border;
         let status_bar_bg = theme.status_bar;
         let muted_fg = theme.muted_foreground;
-        let pill_border = theme.border;
-        let pill_bg = theme.background;
-        let pill_fg = theme.foreground;
 
         let show_fps = self.settings_store.settings().show_fps;
         let fps_indicator = show_fps.then(|| {
@@ -228,55 +197,34 @@ impl WorkspaceShell {
                 .child(fps)
         });
 
-        let active_editor = self.active_editor_status(window, cx);
-        let cursor_pill = active_editor.map(|((line, col, selected_chars), _)| {
-            let label = format!("Ln {line}, Col {col}");
-            let aria = format!("Cursor position: {label}");
-            let tooltip_text = if selected_chars > 0 {
-                format!("Line {line}, Column {col} ({selected_chars} selected)")
-            } else {
-                format!("Line {line}, Column {col}")
-            };
-            div()
-                .id("status-bar-cursor-position")
-                .test_support()
-                .aria_label(aria)
-                .flex_none()
-                .flex()
-                .items_center()
-                .h(rems(1.75))
-                .px_2()
-                .rounded_sm()
-                .whitespace_nowrap()
-                .font_family(mono_font.clone())
-                .text_color(muted_fg)
-                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-                .child(label)
-        });
-        let language_pill = active_editor.and_then(|(_, language)| {
-            let label = language_display_name(language?);
-            let aria = format!("Language: {label}");
-            let tooltip_text = format!("Active file language: {label}");
-            Some(
-                div()
-                    .id("status-bar-language-pill")
-                    .test_support()
-                    .aria_label(aria)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .h(rems(1.75))
-                    .px_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(pill_border)
-                    .bg(pill_bg)
-                    .text_color(pill_fg)
-                    .whitespace_nowrap()
-                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
-                    .child(label),
-            )
-        });
+        let cursor_pill =
+            self.active_editor_cursor(window, cx)
+                .map(|(line, col, selected_chars)| {
+                    let label = format!("Ln {line}, Col {col}");
+                    let aria = format!("Cursor position: {label}");
+                    let tooltip_text = if selected_chars > 0 {
+                        format!("Line {line}, Column {col} ({selected_chars} selected)")
+                    } else {
+                        format!("Line {line}, Column {col}")
+                    };
+                    div()
+                        .id("status-bar-cursor-position")
+                        .test_support()
+                        .aria_label(aria)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(rems(1.75))
+                        .px_2()
+                        .rounded_sm()
+                        .whitespace_nowrap()
+                        .font_family(mono_font.clone())
+                        .text_color(muted_fg)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tooltip_text.clone()).build(window, cx)
+                        })
+                        .child(label)
+                });
 
         let diagnostics_pill = self.render_diagnostics_pill(cx);
         let load_pill = self
@@ -337,7 +285,6 @@ impl WorkspaceShell {
                     .items_center()
                     .gap_1()
                     .children(cursor_pill)
-                    .children(language_pill)
                     .children(backend_pill)
                     .children(board_pill)
                     .children(fps_indicator),

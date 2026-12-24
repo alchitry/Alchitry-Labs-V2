@@ -528,7 +528,7 @@ fn backend_pill_switches_artix7_and_ice40_backends_independently_and_persists(
 }
 
 #[gpui_kit::test]
-fn status_bar_shows_live_cursor_position_and_active_language_pill(cx: &mut TestAppContext) {
+fn status_bar_shows_live_cursor_position_without_language_pill(cx: &mut TestAppContext) {
     let (_directory, project_path) = project();
     let (window_handle, shell) = workspace(cx);
 
@@ -546,9 +546,9 @@ fn status_bar_shows_live_cursor_position_and_active_language_pill(cx: &mut TestA
             window.find("status-bar-cursor-position").label(),
             Some("Cursor position: Ln 1, Col 1")
         );
-        assert_eq!(
-            window.find("status-bar-language-pill").label(),
-            Some("Language: Lucid")
+        assert!(
+            window.try_find("status-bar-language-pill").is_none(),
+            "active file language pill should not be shown in status bar"
         );
 
         // Moving the cursor in the active editor updates Ln/Col cleanly.
@@ -573,25 +573,7 @@ fn status_bar_shows_live_cursor_position_and_active_language_pill(cx: &mut TestA
             window.find("status-bar-cursor-position").label(),
             Some("Cursor position: Ln 2, Col 5")
         );
-
-        // Switching to a constraint (.acf) file updates the language pill to ACF.
-        let acf_id = shell
-            .read(cx)
-            .shared
-            .documents
-            .borrow()
-            .iter()
-            .find(|doc| doc.language == alchitry_project::Language::Acf)
-            .map(|doc| doc.id)
-            .expect("base project should include an ACF constraint file");
-        shell.update(cx, |shell, cx| {
-            shell.open_file(acf_id, window, cx);
-        });
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("status-bar-language-pill").label(),
-            Some("Language: ACF")
-        );
+        assert!(window.try_find("status-bar-language-pill").is_none());
     })
     .unwrap();
 }
@@ -639,7 +621,7 @@ fn status_bar_diagnostics_pill_displays_counts_and_focuses_project_summary(
 }
 
 #[gpui_kit::test]
-fn status_bar_fps_indicator_is_opt_in_via_settings(cx: &mut TestAppContext) {
+fn status_bar_fps_indicator_is_opt_in_via_appearance_ui_options(cx: &mut TestAppContext) {
     use gpui_kit::test::TestQueryExt;
 
     let (window_handle, shell) = workspace(cx);
@@ -661,7 +643,35 @@ fn status_bar_fps_indicator_is_opt_in_via_settings(cx: &mut TestAppContext) {
         .expect("settings dialog should open");
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
+
+        // Theme page should no longer host the FPS toggle.
         window.click("settings-section-theme", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-show-fps").is_none());
+
+        // Both Scroll Bars and UI Options live under Appearance, not Editor.
+        let appearance_bounds = window
+            .find("tree-content-settings-group-appearance")
+            .bounds();
+        let editor_bounds = window.find("tree-content-settings-group-editor").bounds();
+        let scrollbars_bounds = window.find("settings-section-scrollbars").bounds();
+        let ui_options_bounds = window.find("settings-section-ui-options").bounds();
+        assert!(
+            scrollbars_bounds.top() >= appearance_bounds.top()
+                && scrollbars_bounds.bottom() <= appearance_bounds.bottom(),
+            "Scroll Bars should be inside Appearance group"
+        );
+        assert!(
+            ui_options_bounds.top() >= appearance_bounds.top()
+                && ui_options_bounds.bottom() <= appearance_bounds.bottom(),
+            "UI Options should be inside Appearance group"
+        );
+        assert!(
+            scrollbars_bounds.bottom() <= editor_bounds.top(),
+            "Scroll Bars should appear above Editor group"
+        );
+
+        window.click("settings-section-ui-options", cx);
         window.render_frame(cx);
         window.click("settings-show-fps", cx);
         window.click("save-settings", cx);
