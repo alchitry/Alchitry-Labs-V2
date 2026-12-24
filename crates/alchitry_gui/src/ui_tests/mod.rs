@@ -2,6 +2,7 @@
 
 mod code_actions;
 mod command_palette_and_search;
+mod component_library;
 mod dock_layout;
 mod documents;
 mod editor;

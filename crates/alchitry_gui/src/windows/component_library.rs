@@ -1,5 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    path::Path,
+    rc::Rc,
     sync::OnceLock,
 };
 
@@ -8,19 +10,27 @@ use alchitry_project::ProjectInfo;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme,
+        ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
+        input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
+        scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
-use crate::ui::{
-    AlchitryDialogOptions, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
-    form_error, smooth_vertical_scroll_region,
+use crate::{
+    language::highlighter_factory,
+    panels::{code_editor_style, code_gutter_style},
+    ui::{
+        AlchitryDialogOptions, EditorChrome, SmoothEditorScroll, SmoothScrollEditor,
+        SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
+        form_error, smooth_vertical_scroll_region,
+    },
+    workspace::WorkspaceShell,
 };
 
-use crate::workspace::WorkspaceShell;
+use super::component_signature::{ModuleSignature, PortDirection, parse_component_signature};
 
 static BUILTIN_COMPONENT_CATALOG: OnceLock<Vec<LibraryComponent>> = OnceLock::new();
 
@@ -44,6 +54,13 @@ pub(crate) fn warm_component_catalog() {
     });
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DetailTab {
+    #[default]
+    Overview,
+    Source,
+}
+
 #[derive(Default)]
 struct ComponentTreeNode<'a> {
     components: Vec<&'a LibraryComponent>,
@@ -56,10 +73,19 @@ pub(crate) struct ComponentLibraryWindow {
     catalog: Vec<LibraryComponent>,
     installed: HashSet<String>,
     project_open: bool,
+    search_input: Entity<InputState>,
+    _search_subscription: Subscription,
+    saved_collapsed: Option<HashSet<String>>,
     tree_state: TreeViewState,
     selected: Option<String>,
+    selected_signature: Option<ModuleSignature>,
+    active_tab: DetailTab,
+    source_editor: Entity<EditorState>,
+    source_scroll: SmoothEditorScroll,
     tree_scroll: SmoothScrollHandle,
     detail_scroll: SmoothScrollHandle,
+    params_table_scroll: SmoothScrollHandle,
+    ports_table_scroll: SmoothScrollHandle,
     error: Option<String>,
 }
 
@@ -70,32 +96,158 @@ impl ComponentLibraryWindow {
         catalog: Vec<LibraryComponent>,
         installed: HashSet<String>,
         project_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
         let mut tree_state = TreeViewState::default();
         for path in &installed {
             tree_state.set_checked_leaf(path.clone(), true);
         }
+        tree_state.seed_collapsed(category_keys_for_components(catalog.iter()));
+
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search components…"));
+        search_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+        });
+        let search_subscription = cx.subscribe(
+            &search_input,
+            |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.on_search_changed(cx);
+                }
+            },
+        );
+
+        let source_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("lucid")
+                .searchable(false)
+                .line_number(true)
+                .folding(true)
+                .indent_guides(true)
+                .soft_wrap(false)
+                .tab_size(TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+        });
+        source_editor.update(cx, |state, cx| {
+            state.set_highlighter_factory(highlighter_factory(), cx);
+            state.set_highlighter("lucid", cx);
+        });
+        let source_scroll = SmoothEditorScroll::new(&source_editor);
+
         Self {
             shell,
             main_window,
             catalog,
             installed,
             project_open,
+            search_input,
+            _search_subscription: search_subscription,
+            saved_collapsed: None,
             tree_state,
             selected: None,
+            selected_signature: None,
+            active_tab: DetailTab::Overview,
+            source_editor,
+            source_scroll,
             tree_scroll: SmoothScrollHandle::default(),
             detail_scroll: SmoothScrollHandle::default(),
+            params_table_scroll: SmoothScrollHandle::default(),
+            ports_table_scroll: SmoothScrollHandle::default(),
             error: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source_editor(&self) -> &Entity<EditorState> {
+        &self.source_editor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn params_table_scroll(&self) -> &SmoothScrollHandle {
+        &self.params_table_scroll
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ports_table_scroll(&self) -> &SmoothScrollHandle {
+        &self.ports_table_scroll
     }
 
     fn tree_state_mut(&mut self) -> &mut TreeViewState {
         &mut self.tree_state
     }
 
-    fn tree_items(&self, collapsed: &mut Vec<String>, cx: &Context<Self>) -> Vec<TreeItem<Self>> {
+    fn search_query(&self, cx: &App) -> String {
+        self.search_input.read(cx).value().to_string()
+    }
+
+    fn on_search_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_query(cx);
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            if let Some(saved) = self.saved_collapsed.take() {
+                self.tree_state.restore_collapsed(saved);
+            }
+        } else {
+            if self.saved_collapsed.is_none() {
+                self.saved_collapsed = Some(self.tree_state.snapshot_collapsed());
+            }
+            let matching = filter_components(&self.catalog, trimmed);
+            let matching_categories = category_keys_for_components(matching.into_iter());
+            self.tree_state.expand_keys(matching_categories);
+        }
+        self.tree_scroll.reset_to_origin();
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+            input.focus(window, cx);
+        });
+        self.on_search_changed(cx);
+    }
+
+    fn select_component(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.selected.as_deref() != Some(file.as_str());
+        self.selected = Some(file.clone());
+        let component = self.catalog.iter().find(|component| component.file == file);
+        self.selected_signature = component
+            .and_then(|entry| parse_component_signature(&entry.file, &entry.component.text));
+        if changed {
+            self.detail_scroll.reset_to_origin();
+            self.params_table_scroll.reset_to_origin();
+            self.ports_table_scroll.reset_to_origin();
+            if let Some(entry) = component {
+                let lang = language_id_for_file(&entry.file);
+                let text = entry.component.text.clone();
+                self.source_editor.update(cx, |state, cx| {
+                    state.set_highlighter(lang, cx);
+                    state.set_value(text, window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_active_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn tree_items(
+        &self,
+        components: &[&LibraryComponent],
+        collapsed: &mut Vec<String>,
+        cx: &Context<Self>,
+    ) -> Vec<TreeItem<Self>> {
         let mut root = ComponentTreeNode::default();
-        for component in &self.catalog {
+        for component in components {
             let mut node = &mut root;
             for category in &component.categories {
                 node = node.categories.entry(category.clone()).or_default();
@@ -140,48 +292,96 @@ impl ComponentLibraryWindow {
         cx.notify();
     }
 
-    fn render_details(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_details(&self, cx: &mut Context<Self>) -> AnyElement {
         let component = self
             .selected
             .as_deref()
             .and_then(|path| self.catalog.iter().find(|component| component.file == path));
         let theme = cx.theme();
-        let mut content = div().flex().flex_col().gap_4().p_4();
-        if let Some(component) = component {
-            let is_user = component.is_user();
-            let source_label = if is_user {
-                "User Library"
-            } else {
-                "Built-in Library"
-            };
-            let source_badge = div()
-                .id("component-source-badge")
-                .test_support()
-                .aria_label(source_label)
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .border_1()
-                .border_color(if is_user {
-                    theme.primary.alpha(0.5)
-                } else {
-                    theme.border
-                })
-                .bg(if is_user {
-                    theme.primary.alpha(0.18)
-                } else {
-                    theme.muted
-                })
-                .text_sm()
-                .font_medium()
-                .text_color(if is_user {
-                    theme.foreground
-                } else {
-                    theme.muted_foreground
-                })
-                .child(source_label);
 
-            let mut header = div().flex().flex_col().gap_1p5().child(
+        let Some(component) = component else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .p_4()
+                .child(div().text_sm().text_color(theme.muted_foreground).child(
+                    "Select a component to view its description, parameters, ports, and source.",
+                ))
+                .into_any_element();
+        };
+
+        let is_user = component.is_user();
+        let source_label = if is_user {
+            "User Library"
+        } else {
+            "Built-in Library"
+        };
+        let source_badge = div()
+            .id("component-source-badge")
+            .test_support()
+            .aria_label(source_label)
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(if is_user {
+                theme.primary.alpha(0.5)
+            } else {
+                theme.border
+            })
+            .bg(if is_user {
+                theme.primary.alpha(0.18)
+            } else {
+                theme.muted
+            })
+            .text_sm()
+            .font_medium()
+            .text_color(if is_user {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .child(source_label);
+
+        let path_subtitle = if is_user {
+            component.component.path.clone()
+        } else {
+            component.file.clone()
+        };
+
+        let overview_btn = Button::new("component-tab-overview")
+            .small()
+            .icon(IconName::Info)
+            .label("Overview")
+            .on_click(cx.listener(|this, _, _, cx| this.set_active_tab(DetailTab::Overview, cx)));
+        let overview_btn = if self.active_tab == DetailTab::Overview {
+            overview_btn.primary()
+        } else {
+            overview_btn.ghost()
+        };
+
+        let source_btn = Button::new("component-tab-source")
+            .small()
+            .icon(IconName::File)
+            .label("Source")
+            .on_click(cx.listener(|this, _, _, cx| this.set_active_tab(DetailTab::Source, cx)));
+        let source_btn = if self.active_tab == DetailTab::Source {
+            source_btn.primary()
+        } else {
+            source_btn.ghost()
+        };
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .pt_4()
+            .pb_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
                 div()
                     .flex()
                     .items_center()
@@ -194,59 +394,550 @@ impl ComponentLibraryWindow {
                             .child(component.component.name.clone()),
                     )
                     .child(source_badge),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(path_subtitle),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(overview_btn)
+                    .child(source_btn),
             );
-            if is_user {
-                header = header.child(
+
+        let body = match self.active_tab {
+            DetailTab::Overview => {
+                let overview = self.render_overview_tab(component, cx);
+                smooth_vertical_scroll_region(
+                    "component-library-details-region",
+                    "component-library-details-scroll",
+                    &self.detail_scroll,
+                    overview,
+                )
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .into_any_element()
+            }
+            DetailTab::Source => self.render_source_tab(component, cx).into_any_element(),
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_overview_tab(
+        &self,
+        component: &LibraryComponent,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let mono_font_family = theme.mono_font_family.clone();
+
+        let mut content = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .child(
+                div()
+                    .text_sm()
+                    .when(component.component.description.is_empty(), |this| {
+                        this.text_color(theme.muted_foreground)
+                    })
+                    .child(if component.component.description.is_empty() {
+                        "No description available.".to_owned()
+                    } else {
+                        component.component.description.clone()
+                    }),
+            );
+
+        if let Some(signature) = &self.selected_signature {
+            if !signature.params.is_empty() {
+                let param_col_width = mono_column_width(
+                    140.0,
+                    signature
+                        .params
+                        .iter()
+                        .map(|param| param.name.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .max("Parameter".len()),
+                );
+                let default_col_width = mono_column_width(
+                    90.0,
+                    signature
+                        .params
+                        .iter()
+                        .map(|param| param.default.as_deref().unwrap_or("-").chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .max("Default".len()),
+                );
+
+                let mut table_content = div().flex_none().min_w_full().flex().flex_col().child(
                     div()
-                        .text_sm()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .bg(theme.muted.alpha(0.5))
+                        .text_xs()
+                        .font_semibold()
                         .text_color(theme.muted_foreground)
-                        .child(component.component.path.clone()),
+                        .child(
+                            div()
+                                .w(px(param_col_width))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Parameter"),
+                        )
+                        .child(
+                            div()
+                                .w(px(default_col_width))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Default"),
+                        )
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Constraint"),
+                        ),
+                );
+
+                for (idx, param) in signature.params.iter().enumerate() {
+                    let default_text = param.default.as_deref().unwrap_or("-").to_owned();
+                    let default_color = if param.default.is_some() {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    };
+                    let constraint_text = param.constraint.as_deref().unwrap_or("-").to_owned();
+                    table_content = table_content.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .font_family(mono_font_family.clone())
+                            .child(
+                                div()
+                                    .w(px(param_col_width))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_semibold()
+                                    .child(param.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("component-param-default-{idx}"))
+                                    .test_support()
+                                    .aria_label(default_text.clone())
+                                    .w(px(default_col_width))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_color(default_color)
+                                    .child(default_text),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("component-param-constraint-{idx}"))
+                                    .test_support()
+                                    .aria_label(constraint_text.clone())
+                                    .flex_grow(1.0)
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_color(theme.muted_foreground)
+                                    .child(constraint_text),
+                            ),
+                    );
+                }
+
+                let table = render_horizontal_scroll_table(
+                    "component-parameters-table",
+                    "component-parameters-table-scroll",
+                    &self.params_table_scroll,
+                    table_content,
+                    theme.border,
+                    theme.radius,
+                );
+
+                content = content.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .child(format!("Parameters ({})", signature.params.len())),
+                        )
+                        .child(table),
                 );
             }
 
-            content = content
-                .child(header)
-                .child(
+            if !signature.ports.is_empty() {
+                let port_col_width = mono_column_width(
+                    150.0,
+                    signature
+                        .ports
+                        .iter()
+                        .map(|port| port.name.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .max("Port".len()),
+                );
+
+                let mut table_content = div().flex_none().min_w_full().flex().flex_col().child(
                     div()
-                        .text_sm()
-                        .child(if component.component.description.is_empty() {
-                            "No description available.".to_owned()
-                        } else {
-                            component.component.description.clone()
-                        }),
-                )
-                .child(div().text_sm().font_medium().child("Dependencies"));
-            if component.dependencies.is_empty() {
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .bg(theme.muted.alpha(0.5))
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .w(px(74.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Direction"),
+                        )
+                        .child(
+                            div()
+                                .w(px(port_col_width))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Port"),
+                        )
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Width / Type"),
+                        ),
+                );
+
+                for (idx, port) in signature.ports.iter().enumerate() {
+                    let (badge_bg, badge_border, badge_fg) = match port.direction {
+                        PortDirection::Input => (
+                            theme.info.alpha(0.16),
+                            theme.info.alpha(0.45),
+                            theme.foreground,
+                        ),
+                        PortDirection::Output => (
+                            theme.primary.alpha(0.16),
+                            theme.primary.alpha(0.45),
+                            theme.foreground,
+                        ),
+                        PortDirection::Inout => (
+                            theme.warning.alpha(0.18),
+                            theme.warning.alpha(0.5),
+                            theme.foreground,
+                        ),
+                    };
+                    let dir_badge = div()
+                        .w(px(74.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(badge_border)
+                                .bg(badge_bg)
+                                .text_xs()
+                                .font_family(mono_font_family.clone())
+                                .text_color(badge_fg)
+                                .child(port.direction.label()),
+                        );
+                    let formatted_type = port.formatted_type();
+
+                    table_content = table_content.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .child(dir_badge)
+                            .child(
+                                div()
+                                    .w(px(port_col_width))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(mono_font_family.clone())
+                                    .font_semibold()
+                                    .child(port.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("component-port-type-{idx}"))
+                                    .test_support()
+                                    .aria_label(formatted_type.clone())
+                                    .flex_grow(1.0)
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(mono_font_family.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(formatted_type),
+                            ),
+                    );
+                }
+
+                let table = render_horizontal_scroll_table(
+                    "component-ports-table",
+                    "component-ports-table-scroll",
+                    &self.ports_table_scroll,
+                    table_content,
+                    theme.border,
+                    theme.radius,
+                );
+
                 content = content.child(
                     div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("None"),
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .child(format!("Ports ({})", signature.ports.len())),
+                        )
+                        .child(table),
                 );
-            } else {
-                let mut dependencies = div().flex().flex_col().gap_1();
-                for dependency in &component.dependencies {
-                    let entry = self.catalog.iter().find(|entry| entry.file == *dependency);
-                    let label = match entry {
-                        Some(entry) if entry.is_user() => {
-                            format!("• {} (User Library)", entry.component.name)
-                        }
-                        Some(entry) => format!("• {}", entry.component.name),
-                        None => format!("• {dependency}"),
-                    };
-                    dependencies = dependencies.child(div().text_sm().child(label));
-                }
-                content = content.child(dependencies);
             }
-        } else {
-            content = content.child(
+        }
+
+        let mut deps_section = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(div().text_sm().font_medium().child("Dependencies"));
+        if component.dependencies.is_empty() {
+            deps_section = deps_section.child(
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Select a component to view its description and dependencies."),
+                    .child("None"),
             );
+        } else {
+            let mut dependencies = div().flex().flex_col().gap_1();
+            for dependency in &component.dependencies {
+                let entry = self.catalog.iter().find(|entry| entry.file == *dependency);
+                let label = match entry {
+                    Some(entry) if entry.is_user() => {
+                        format!("• {} (User Library)", entry.component.name)
+                    }
+                    Some(entry) => format!("• {}", entry.component.name),
+                    None => format!("• {dependency}"),
+                };
+                dependencies = dependencies.child(div().text_sm().child(label));
+            }
+            deps_section = deps_section.child(dependencies);
         }
-        content
+
+        content.child(deps_section)
+    }
+
+    fn render_source_tab(
+        &self,
+        component: &LibraryComponent,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let editor_bg = theme
+            .highlight_theme
+            .style
+            .editor_background
+            .unwrap_or(theme.background);
+        let mono_font_family = theme.mono_font_family.clone();
+        let mono_font_size = theme.mono_font_size;
+
+        let editor_view = SmoothScrollEditor::new(
+            "component-source-editor-scroll",
+            &self.source_scroll,
+            Editor::new(&self.source_editor)
+                .gutter_style(code_gutter_style(cx))
+                .aria_label(format!("Source preview for {}", component.component.name))
+                .size_full()
+                .bordered(false)
+                .rounded_none()
+                .appearance(false)
+                .readonly(true),
+        );
+        let editor_chrome =
+            EditorChrome::new(&self.source_editor, &self.source_scroll, editor_view)
+                .editor_style(Rc::new(code_editor_style));
+
+        div()
+            .id("component-source-preview")
+            .test_support()
+            .aria_label(format!("Source preview: {}", component.file))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p_3()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(editor_bg)
+                    .font_family(mono_font_family)
+                    .text_size(mono_font_size)
+                    .overflow_hidden()
+                    .child(editor_chrome),
+            )
+    }
+}
+
+fn mono_column_width(min_width: f32, max_chars: usize) -> f32 {
+    const MONO_XS_CHAR_WIDTH: f32 = 8.5;
+    const CELL_SLACK: f32 = 16.0;
+    min_width.max(max_chars as f32 * MONO_XS_CHAR_WIDTH + CELL_SLACK)
+}
+
+fn render_horizontal_scroll_table(
+    table_id: impl Into<ElementId>,
+    scroll_id: impl Into<ElementId>,
+    scroll_handle: &SmoothScrollHandle,
+    table_content: impl IntoElement,
+    border_color: Hsla,
+    radius: Pixels,
+) -> impl IntoElement {
+    div()
+        .id(table_id)
+        .test_support()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded(radius)
+        .border_1()
+        .border_color(border_color)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(scroll_id)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .child(table_content)
+                .smooth_scroll(scroll_handle),
+        )
+        .horizontal_scrollbar(scroll_handle.scroll_handle())
+}
+
+pub(crate) fn component_matches_query(component: &LibraryComponent, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|token| token.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let name = component.component.name.to_ascii_lowercase();
+    let category_path = component.categories.join("/").to_ascii_lowercase();
+    let file = component.file.to_ascii_lowercase();
+    let description = component.component.description.to_ascii_lowercase();
+    tokens.iter().all(|token| {
+        name.contains(token.as_str())
+            || category_path.contains(token.as_str())
+            || file.contains(token.as_str())
+            || description.contains(token.as_str())
+    })
+}
+
+pub(crate) fn filter_components<'a>(
+    catalog: &'a [LibraryComponent],
+    query: &str,
+) -> Vec<&'a LibraryComponent> {
+    catalog
+        .iter()
+        .filter(|component| component_matches_query(component, query))
+        .collect()
+}
+
+fn category_keys_for_components<'a>(
+    components: impl Iterator<Item = &'a LibraryComponent>,
+) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    for component in components {
+        let mut path = String::new();
+        for category in &component.categories {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(category);
+            keys.insert(format!("category:{path}"));
+        }
+    }
+    keys.into_iter().collect()
+}
+
+fn language_id_for_file(file: &str) -> &'static str {
+    let extension = Path::new(file)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("luc") => "lucid",
+        Some("sv") => "systemverilog",
+        Some("v") => "verilog",
+        Some("acf") => "acf",
+        Some("xdc") => "xdc",
+        Some("pcf") => "pcf",
+        Some("sdc") => "sdc",
+        Some("py") => "python",
+        _ => "text",
     }
 }
 
@@ -306,9 +997,8 @@ fn component_tree_items(
         .checkbox(true)
         .check_locked(is_installed)
         .selected(selected_row)
-        .on_click(move |this: &mut ComponentLibraryWindow, _, _, cx| {
-            this.selected = Some(key.clone());
-            cx.notify();
+        .on_click(move |this: &mut ComponentLibraryWindow, _, window, cx| {
+            this.select_component(key.clone(), window, cx);
         });
         if component.is_user() {
             item = item.badge(
@@ -325,15 +1015,125 @@ fn component_tree_items(
 
 impl Render for ComponentLibraryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border_color = cx.theme().border;
-        let details = self.render_details(cx).into_any_element();
-        let mut collapsed = Vec::new();
-        let tree_items = self.tree_items(&mut collapsed, cx);
-        self.tree_state.seed_collapsed(collapsed);
-        let tree = TreeView::new("component-library-tree", tree_items, Self::tree_state_mut)
-            .indent_step(8.0)
-            .render(&self.tree_state, window, cx)
-            .into_any_element();
+        let theme = cx.theme();
+        let border_color = theme.border;
+        let muted_foreground = theme.muted_foreground;
+
+        let raw_query = self.search_query(cx);
+        let trimmed_query = raw_query.trim();
+        let is_filtering = !trimmed_query.is_empty();
+        let filtered = filter_components(&self.catalog, trimmed_query);
+        let match_count = filtered.len();
+        let total_count = self.catalog.len();
+
+        let details = self.render_details(cx);
+
+        let mut search_field = Input::new(&self.search_input)
+            .id("component-library-search-input")
+            .small()
+            .w_full()
+            .prefix(
+                Icon::new(IconName::Search)
+                    .small()
+                    .text_color(muted_foreground),
+            );
+        if !raw_query.is_empty() {
+            search_field = search_field.suffix(
+                Button::new("component-library-search-clear")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip("Clear search")
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+            );
+        }
+
+        let match_summary = format!("{match_count} of {total_count} matching");
+        let search_header = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(border_color)
+            .child(search_field)
+            .when(is_filtering, |this| {
+                this.child(
+                    div()
+                        .id("component-library-match-count")
+                        .test_support()
+                        .aria_label(match_summary.clone())
+                        .px_1()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child(match_summary),
+                )
+            });
+
+        let tree_body = if is_filtering && filtered.is_empty() {
+            div()
+                .id("component-library-empty-state")
+                .test_support()
+                .aria_label("No matching components")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_4()
+                .child(Icon::new(IconName::Search).text_color(muted_foreground))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .child("No matching components"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child("Try a different name, category, or keyword."),
+                )
+                .child(
+                    Button::new("component-library-empty-clear")
+                        .outline()
+                        .small()
+                        .label("Clear Search")
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                )
+                .into_any_element()
+        } else {
+            let mut collapsed = Vec::new();
+            let tree_items = self.tree_items(&filtered, &mut collapsed, cx);
+            self.tree_state.seed_collapsed(collapsed);
+            let tree = TreeView::new("component-library-tree", tree_items, Self::tree_state_mut)
+                .indent_step(8.0)
+                .render(&self.tree_state, window, cx)
+                .into_any_element();
+            smooth_vertical_scroll_region(
+                "component-library-tree-region",
+                "component-library-tree-scroll",
+                &self.tree_scroll,
+                div().p_2().child(tree),
+            )
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        };
+
+        let left_pane = div()
+            .w(px(290.))
+            .flex_shrink_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(border_color)
+            .child(search_header)
+            .child(tree_body);
+
         let can_add = self.project_open && !self.checked_component_paths().is_empty();
 
         div()
@@ -346,30 +1146,8 @@ impl Render for ComponentLibraryWindow {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(
-                        smooth_vertical_scroll_region(
-                            "component-library-tree-region",
-                            "component-library-tree-scroll",
-                            &self.tree_scroll,
-                            div().p_2().child(tree),
-                        )
-                        .w(px(270.))
-                        .flex_shrink_0()
-                        .min_h_0()
-                        .border_r_1()
-                        .border_color(border_color),
-                    )
-                    .child(
-                        smooth_vertical_scroll_region(
-                            "component-library-details-region",
-                            "component-library-details-scroll",
-                            &self.detail_scroll,
-                            details,
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0(),
-                    ),
+                    .child(left_pane)
+                    .child(details),
             )
             .child(
                 dialog_footer(cx)
@@ -423,12 +1201,20 @@ impl WorkspaceShell {
         let main_window = window.window_handle();
         self.open_dialog(
             AlchitryDialogOptions::new("Component Library")
-                .default_size(size(px(800.), px(550.)))
-                .min_size(size(px(600.), px(400.))),
+                .default_size(size(px(900.), px(600.)))
+                .min_size(size(px(640.), px(440.))),
             window,
             cx,
-            move |_, _| {
-                ComponentLibraryWindow::new(shell, main_window, catalog, installed, project_open)
+            move |window, cx| {
+                ComponentLibraryWindow::new(
+                    shell,
+                    main_window,
+                    catalog,
+                    installed,
+                    project_open,
+                    window,
+                    cx,
+                )
             },
         );
         cx.notify();
@@ -493,8 +1279,9 @@ mod tests {
     use gpui_kit::transparent_black;
 
     use super::{
-        ComponentTreeNode, checked_component_paths_for, component_tree_items,
-        installed_catalog_components_in,
+        ComponentTreeNode, category_keys_for_components, checked_component_paths_for,
+        component_matches_query, component_tree_items, filter_components,
+        installed_catalog_components_in, language_id_for_file,
     };
     use crate::ui::TreeViewState;
 
@@ -504,11 +1291,21 @@ mod tests {
         categories: &[&str],
         dependencies: &[&str],
     ) -> LibraryComponent {
+        make_component_with_desc(file, name, "", categories, dependencies)
+    }
+
+    fn make_component_with_desc(
+        file: &str,
+        name: &str,
+        description: &str,
+        categories: &[&str],
+        dependencies: &[&str],
+    ) -> LibraryComponent {
         LibraryComponent {
             component: Component {
                 path: format!("alchitry-component:/{file}"),
                 name: name.to_owned(),
-                description: String::new(),
+                description: description.to_owned(),
                 supported_boards: Vec::new(),
                 text: String::new(),
                 origin: ComponentOrigin::Builtin,
@@ -622,5 +1419,120 @@ mod tests {
             comm_children[0].child_items().unwrap()[0].key(),
             "comm/spi/master.luc"
         );
+    }
+
+    #[test]
+    fn search_filtering_matches_name_category_file_and_description_case_insensitively() {
+        let catalog = vec![
+            make_component_with_desc(
+                "Interfaces/uart_tx.luc",
+                "UART TX",
+                "Serial transmitter with configurable baud rate.",
+                &["Interfaces"],
+                &[],
+            ),
+            make_component_with_desc(
+                "Memory/simple_ram.v",
+                "Simple RAM",
+                "Single-port block memory module.",
+                &["Memory"],
+                &[],
+            ),
+            make_component_with_desc(
+                "Video/DVI/dvi_encoder.luc",
+                "DVI Encoder",
+                "Encodes RGB pixel streams for HDMI/DVI.",
+                &["Video", "DVI"],
+                &[],
+            ),
+        ];
+
+        // Empty or whitespace-only query returns everything.
+        assert_eq!(filter_components(&catalog, "   ").len(), 3);
+
+        // Name match (case-insensitive).
+        let by_name = filter_components(&catalog, "uart");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].file, "Interfaces/uart_tx.luc");
+
+        // Category path match (including nested category path).
+        let by_category = filter_components(&catalog, "video/dvi");
+        assert_eq!(by_category.len(), 1);
+        assert_eq!(by_category[0].file, "Video/DVI/dvi_encoder.luc");
+
+        // File path match.
+        let by_file = filter_components(&catalog, "simple_ram.v");
+        assert_eq!(by_file.len(), 1);
+        assert_eq!(by_file[0].file, "Memory/simple_ram.v");
+
+        // Description match.
+        let by_desc = filter_components(&catalog, "BAUD");
+        assert_eq!(by_desc.len(), 1);
+        assert_eq!(by_desc[0].file, "Interfaces/uart_tx.luc");
+
+        // Multi-token match across fields.
+        assert!(component_matches_query(&catalog[0], "interfaces baud"));
+        assert!(!component_matches_query(&catalog[0], "memory baud"));
+
+        // Unmatched query returns empty.
+        assert!(filter_components(&catalog, "nonexistent_xyz").is_empty());
+    }
+
+    #[test]
+    fn filtering_and_expanding_categories_preserves_checked_selections() {
+        let catalog = vec![
+            make_component("Interfaces/uart_tx.luc", "UART TX", &["Interfaces"], &[]),
+            make_component("Memory/simple_ram.v", "Simple RAM", &["Memory"], &[]),
+            make_component(
+                "Video/DVI/dvi_encoder.luc",
+                "DVI Encoder",
+                &["Video", "DVI"],
+                &[],
+            ),
+        ];
+        let installed = HashSet::new();
+        let mut tree = TreeViewState::default();
+        tree.seed_collapsed(category_keys_for_components(catalog.iter()));
+        assert!(tree.is_collapsed("category:Interfaces"));
+        assert!(tree.is_collapsed("category:Video/DVI"));
+
+        // Check a component before searching.
+        tree.set_checked_leaf("Interfaces/uart_tx.luc", true);
+
+        // Filter down to DVI and auto-expand matching categories.
+        let saved = tree.snapshot_collapsed();
+        let filtered = filter_components(&catalog, "dvi");
+        tree.expand_keys(category_keys_for_components(filtered.into_iter()));
+        assert!(!tree.is_collapsed("category:Video"));
+        assert!(!tree.is_collapsed("category:Video/DVI"));
+        assert!(tree.is_collapsed("category:Interfaces"));
+
+        // Check another component while filtered.
+        tree.set_checked_leaf("Video/DVI/dvi_encoder.luc", true);
+
+        // Both checked selections remain present even though UART TX is currently filtered out.
+        let checked = checked_component_paths_for(&tree, &installed, &catalog);
+        assert_eq!(
+            checked,
+            vec!["Interfaces/uart_tx.luc", "Video/DVI/dvi_encoder.luc"]
+        );
+
+        // Restoring collapse state when search clears still keeps checked selections.
+        tree.restore_collapsed(saved);
+        assert!(tree.is_collapsed("category:Video/DVI"));
+        let checked_after_clear = checked_component_paths_for(&tree, &installed, &catalog);
+        assert_eq!(
+            checked_after_clear,
+            vec!["Interfaces/uart_tx.luc", "Video/DVI/dvi_encoder.luc"]
+        );
+    }
+
+    #[test]
+    fn language_id_for_file_maps_supported_extensions() {
+        assert_eq!(language_id_for_file("Interfaces/uart_tx.luc"), "lucid");
+        assert_eq!(language_id_for_file("Memory/simple_ram.v"), "verilog");
+        assert_eq!(language_id_for_file("Custom/alu.sv"), "systemverilog");
+        assert_eq!(language_id_for_file("Constraints/alchitry.acf"), "acf");
+        assert_eq!(language_id_for_file("README.md"), "text");
     }
 }
