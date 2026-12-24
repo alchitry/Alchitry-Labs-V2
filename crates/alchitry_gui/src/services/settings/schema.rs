@@ -209,6 +209,7 @@ pub(crate) enum SavedTab {
     SerialTerminal,
     RegisterInterface,
     Simulation,
+    PinPlanner,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -33,7 +33,8 @@ fn saved_tab_groups(pane: &SavedPane) -> Vec<Vec<PathBuf>> {
                     SavedTab::File { path } => Some(path.clone()),
                     SavedTab::SerialTerminal
                     | SavedTab::RegisterInterface
-                    | SavedTab::Simulation => None,
+                    | SavedTab::Simulation
+                    | SavedTab::PinPlanner => None,
                 })
                 .collect(),
         ],

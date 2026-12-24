@@ -38,7 +38,7 @@ use crate::{
             CreateModuleTestbench, CreateSystemVerilogTestbench, ImportConstraintFiles,
             ImportFiles, ImportSourceFiles, NewAcfFile, NewLucidFile, NewPcfFile,
             NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
-            NewXdcFile,
+            NewXdcFile, OpenPinPlanner,
         },
         workflows::project::module_names_in_document,
     },
@@ -254,7 +254,9 @@ fn build_new_file_menu(
             .separator()
             .menu("Import Source Files…", Box::new(ImportSourceFiles)),
         Some(CategoryKind::Constraints) => add_native_constraint_menu_items(
-            menu.menu("New ACF File…", Box::new(NewAcfFile)),
+            menu.menu("Open Pin Planner", Box::new(OpenPinPlanner))
+                .separator()
+                .menu("New ACF File…", Box::new(NewAcfFile)),
             board_family,
         )
         .separator()
@@ -437,7 +439,7 @@ impl ProjectPanel {
                 })
                 .context_menu(move |menu| {
                     target_cell.set(Some(id));
-                    let (module_names, is_runnable_test, is_deleted_now) = shared
+                    let (module_names, is_runnable_test, is_deleted_now, is_acf) = shared
                         .documents
                         .borrow()
                         .get(id)
@@ -449,12 +451,13 @@ impl ProjectPanel {
                                     doc.language,
                                     Language::Python | Language::SystemVerilog
                                 );
+                            let is_acf = !deleted && doc.language == Language::Acf;
                             let modules = if doc.role == FileRole::Test || deleted {
                                 Vec::new()
                             } else {
                                 module_names_in_document(doc)
                             };
-                            (modules, runnable, deleted)
+                            (modules, runnable, deleted, is_acf)
                         })
                         .unwrap_or_default();
                     let delete_label = if read_only || is_deleted_now {
@@ -465,6 +468,9 @@ impl ProjectPanel {
                     let mut menu = menu
                         .action_context(action_context.clone())
                         .menu("Open", Box::new(OpenContextFile));
+                    if is_acf {
+                        menu = menu.menu("Open Pin Planner", Box::new(OpenPinPlanner));
+                    }
                     if is_runnable_test {
                         menu = menu.menu("Run Testbench", Box::new(RunContextTestbench));
                     }

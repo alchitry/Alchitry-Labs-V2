@@ -35,6 +35,7 @@ actions!(
         OpenComponentLibrary,
         OpenSerialTerminal,
         OpenRegisterInterface,
+        OpenPinPlanner,
         FormatDocument,
         ShowCodeActions,
         RenameSymbol,
@@ -118,6 +119,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "view.toggle_editor_line_wrap"
             | "view.toggle_build_log_line_wrap"
             | "view.open_component_library"
+            | "view.open_pin_planner"
             | "view.open_serial_terminal"
             | "view.open_register_interface"
             | "editor.format_document"
@@ -161,6 +163,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_component_library))
             .on_action(cx.listener(Self::on_open_serial_terminal))
             .on_action(cx.listener(Self::on_open_register_interface))
+            .on_action(cx.listener(Self::on_open_pin_planner))
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_show_code_actions))
             .on_action(cx.listener(Self::on_rename_symbol))
@@ -225,6 +228,9 @@ impl WorkspaceShell {
                 self.toggle_line_wrap(LineWrapTarget::BuildLog, window, cx)
             }
             "view.open_component_library" => self.open_component_library(window, cx),
+            "view.open_pin_planner" => {
+                self.open_pin_planner(window, cx);
+            }
             "view.open_serial_terminal" => self.open_serial_terminal(window, cx),
             "view.open_register_interface" => self.open_register_interface(window, cx),
             "editor.format_document" => self.format_active_editor(window, cx),
@@ -473,6 +479,15 @@ impl WorkspaceShell {
         self.open_register_interface(window, cx);
     }
 
+    fn on_open_pin_planner(
+        &mut self,
+        _: &OpenPinPlanner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_pin_planner(window, cx);
+    }
+
     fn on_format_document(
         &mut self,
         _: &FormatDocument,
@@ -567,6 +582,7 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),
+        MenuItem::action("Pin Planner", OpenPinPlanner),
         MenuItem::action("Cancel Job", CancelJob),
         MenuItem::action("Settings…", OpenSettings),
     ])]);

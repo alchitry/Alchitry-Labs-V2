@@ -959,7 +959,7 @@ mod tests {
             ),
             make_diag(unknown_id, 0, Severity::Info, "I002", "orphan"),
         ];
-        let analysis = AnalysisController::new(workspace, [a_id, b_id], diagnostics);
+        let analysis = AnalysisController::new(workspace, [a_id, b_id], diagnostics, None);
         let session = ProjectSession {
             analysis,
             documents: DocumentStore::default(),

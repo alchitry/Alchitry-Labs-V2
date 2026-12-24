@@ -45,6 +45,85 @@ impl WorkspaceShell {
         self.notify_sv_previews_document_changed(file, window, cx);
     }
 
+    pub(crate) fn apply_acf_document_edit(
+        &mut self,
+        file: FileId,
+        new_text: String,
+        status_message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let updated_doc = {
+            let mut documents = self.shared.documents.borrow_mut();
+            if documents.get(file).is_none_or(|doc| doc.read_only) {
+                return false;
+            }
+            if !documents.update_text(file, new_text) {
+                return false;
+            }
+            documents.get(file).cloned()
+        };
+        let Some(document) = updated_doc else {
+            return false;
+        };
+        if let Some(session) = self.shared.session.borrow_mut().as_mut() {
+            let _ = session.analysis.update_document(
+                document.id,
+                document.path.clone(),
+                document.text.clone(),
+                document.role,
+                document.revision,
+            );
+        }
+        self.sync_document_views(file, window, cx);
+        self.schedule_autosave(window, cx);
+        *self.shared.status.borrow_mut() = status_message;
+        self.notify_panels(cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn ensure_writable_acf_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<FileId> {
+        let existing = {
+            let documents = self.shared.documents.borrow();
+            let mut writable: Vec<_> = documents
+                .iter()
+                .filter(|doc| doc.language == alchitry_project::Language::Acf && !doc.read_only)
+                .map(|doc| (doc.id, doc.path.clone()))
+                .collect();
+            writable.sort_by(|a, b| a.1.cmp(&b.1));
+            writable.first().map(|(id, _)| *id)
+        };
+        if existing.is_some() {
+            return existing;
+        }
+        let project_path = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())?;
+        let relative = std::path::Path::new("constraint/custom.acf");
+        let created_path = alchitry_project::create_project_file(
+            &project_path,
+            relative,
+            alchitry_project::NewFileKind::Acf,
+            "// Pin and clock constraints\n",
+        )
+        .ok()?;
+        self.refresh_project_preserving_overlays(window, cx, None);
+        self.shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|doc| doc.path == created_path && !doc.read_only)
+            .map(|doc| doc.id)
+    }
+
     pub(crate) fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismissed_external_hashes.clear();
         self.save_all_documents(cx);

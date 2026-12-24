@@ -4,9 +4,9 @@ use super::{
     actions::{
         FindInProject, ImportFiles, LaunchInteractiveSimulation, NewAcfFile, NewLucidFile,
         NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
-        NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenProject, OpenSettings,
-        PreviewGeneratedSystemVerilog, QuickOpen, ReplaceInProject, RunSimulation, SaveFiles,
-        SaveProjectCopy, SwitchToLoader,
+        NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenPinPlanner, OpenProject,
+        OpenSettings, PreviewGeneratedSystemVerilog, QuickOpen, ReplaceInProject, RunSimulation,
+        SaveFiles, SaveProjectCopy, SwitchToLoader,
     },
     shell::WorkspaceShell,
 };
@@ -314,6 +314,7 @@ impl WorkspaceShell {
                                                     },
                                                 )),
                                         )
+                                        .menu("Pin Planner", Box::new(OpenPinPlanner))
                                         .separator()
                                         .menu("Settings…", Box::new(OpenSettings))
                                         .separator()

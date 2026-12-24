@@ -13,7 +13,7 @@ use std::{
 use alchitry_diagnostics::{Diagnostic, FileId, LineIndex, Origin, Severity};
 use alchitry_project::{
     DesignHierarchy, FileRole, Language, PythonChecker, RenameTarget, Workspace,
-    WorkspaceCodeAction, WorkspaceCompletion, WorkspaceHover,
+    WorkspaceCodeAction, WorkspaceCompletion, WorkspaceHover, constraints::TopPorts,
 };
 use gpui_kit::BackgroundExecutor;
 use text_size::{TextRange, TextSize};
@@ -25,6 +25,7 @@ pub(crate) struct AnalysisController {
     events: Option<async_channel::Receiver<AnalysisEvent>>,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
     hierarchy: Arc<Mutex<DesignHierarchy>>,
+    top_ports: Arc<Mutex<Option<TopPorts>>>,
     generation: u64,
     sequence: Arc<AtomicU64>,
     pending_worker: Option<WorkerState>,
@@ -37,6 +38,7 @@ struct WorkerState {
     events: async_channel::Sender<AnalysisEvent>,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
     hierarchy: Arc<Mutex<DesignHierarchy>>,
+    top_ports: Arc<Mutex<Option<TopPorts>>>,
     generation: u64,
 }
 
@@ -189,6 +191,7 @@ impl AnalysisController {
         workspace: Workspace,
         files: impl IntoIterator<Item = FileId>,
         initial_diagnostics: Vec<Diagnostic>,
+        initial_top_ports: Option<TopPorts>,
     ) -> Self {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -198,6 +201,8 @@ impl AnalysisController {
         let worker_diagnostics = diagnostics.clone();
         let hierarchy = Arc::new(Mutex::new(workspace.design_hierarchy()));
         let worker_hierarchy = hierarchy.clone();
+        let top_ports = Arc::new(Mutex::new(initial_top_ports));
+        let worker_top_ports = top_ports.clone();
         let sequence = Arc::new(AtomicU64::new(0));
         let revisions = files.into_iter().map(|file| (file, 0)).collect();
         let pending_worker = Some(WorkerState {
@@ -207,6 +212,7 @@ impl AnalysisController {
             events: event_sender,
             diagnostics: worker_diagnostics,
             hierarchy: worker_hierarchy,
+            top_ports: worker_top_ports,
             generation,
         });
         Self {
@@ -214,6 +220,7 @@ impl AnalysisController {
             events: Some(events),
             diagnostics,
             hierarchy,
+            top_ports,
             generation,
             sequence,
             pending_worker,
@@ -225,8 +232,10 @@ impl AnalysisController {
         workspace: Workspace,
         files: impl IntoIterator<Item = FileId>,
         initial_diagnostics: Vec<Diagnostic>,
+        initial_top_ports: Option<TopPorts>,
     ) -> Self {
-        let mut controller = Self::new_deferred(workspace, files, initial_diagnostics);
+        let mut controller =
+            Self::new_deferred(workspace, files, initial_diagnostics, initial_top_ports);
         controller.start_background_thread();
         controller
     }
@@ -283,6 +292,13 @@ impl AnalysisController {
             .lock()
             .map(|hierarchy| hierarchy.clone())
             .unwrap_or_default()
+    }
+
+    pub fn top_ports(&self) -> Option<TopPorts> {
+        self.top_ports
+            .lock()
+            .ok()
+            .and_then(|top_ports| top_ports.clone())
     }
 
     pub fn refresh_diagnostics(&self) -> Result<u64, String> {
@@ -526,11 +542,15 @@ impl WorkerState {
             } => {
                 let latest_diagnostics = self.workspace.diagnostics();
                 let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_top_ports = self.workspace.top_ports();
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
                 if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
+                }
+                if let Ok(mut current) = self.top_ports.lock() {
+                    *current = latest_top_ports;
                 }
                 let _ = self.events.try_send(AnalysisEvent {
                     generation: self.generation,
@@ -546,11 +566,15 @@ impl WorkerState {
             } => {
                 let latest_diagnostics = self.workspace.diagnostics();
                 let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_top_ports = self.workspace.top_ports();
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
                 if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
+                }
+                if let Ok(mut current) = self.top_ports.lock() {
+                    *current = latest_top_ports;
                 }
                 let _ = self.events.try_send(AnalysisEvent {
                     generation: self.generation,
@@ -608,11 +632,15 @@ impl WorkerState {
                 };
                 let latest_diagnostics = self.workspace.diagnostics();
                 let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_top_ports = self.workspace.top_ports();
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
                 if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
+                }
+                if let Ok(mut current) = self.top_ports.lock() {
+                    *current = latest_top_ports;
                 }
                 let _ = self.events.try_send(AnalysisEvent {
                     generation: self.generation,
@@ -631,6 +659,10 @@ impl WorkerState {
                 self.revisions.remove(&file);
                 let latest_diagnostics = self.workspace.diagnostics();
                 let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_top_ports = self.workspace.top_ports();
+                if let Ok(mut current) = self.top_ports.lock() {
+                    *current = latest_top_ports;
+                }
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
@@ -1050,7 +1082,7 @@ mod tests {
         let file = workspace
             .upsert_file("top.luc", text, FileRole::Source)
             .unwrap();
-        let controller = AnalysisController::new(workspace, [file], Vec::new());
+        let controller = AnalysisController::new(workspace, [file], Vec::new(), None);
         (controller, file, text)
     }
 
@@ -1184,7 +1216,7 @@ mod tests {
                 FileRole::Test,
             )
             .unwrap();
-        let mut controller = AnalysisController::new(workspace, [lucid, py], Vec::new());
+        let mut controller = AnalysisController::new(workspace, [lucid, py], Vec::new(), None);
         let events = controller.take_events().unwrap();
 
         let sequence = controller
@@ -1218,7 +1250,7 @@ mod tests {
             .unwrap();
         workspace.set_top(Some("top".to_owned()));
 
-        let mut controller = AnalysisController::new(workspace, [top, sub], Vec::new());
+        let mut controller = AnalysisController::new(workspace, [top, sub], Vec::new(), None);
         let events = controller.take_events().unwrap();
 
         let initial = controller.hierarchy();
@@ -1250,7 +1282,7 @@ mod tests {
         let file = workspace
             .upsert_file("source/blink.luc", initial, FileRole::Source)
             .unwrap();
-        let controller = AnalysisController::new(workspace, [file], Vec::new());
+        let controller = AnalysisController::new(workspace, [file], Vec::new(), None);
 
         let preview = controller
             .translate_preview(file, 0)
@@ -1321,7 +1353,7 @@ module first_mod (input x, output y) {
         let file = workspace
             .upsert_file("source/multi.luc", source, FileRole::Source)
             .unwrap();
-        let controller = AnalysisController::new(workspace, [file], Vec::new());
+        let controller = AnalysisController::new(workspace, [file], Vec::new(), None);
 
         let preview = controller
             .translate_preview(file, 0)
@@ -1355,7 +1387,7 @@ module first_mod (input x, output y) {
                 FileRole::Source,
             )
             .unwrap();
-        let controller = AnalysisController::new(workspace, [bad_lucid, sv_file], Vec::new());
+        let controller = AnalysisController::new(workspace, [bad_lucid, sv_file], Vec::new(), None);
 
         let preview = controller
             .translate_preview(bad_lucid, 0)

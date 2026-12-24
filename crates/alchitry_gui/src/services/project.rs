@@ -85,6 +85,11 @@ impl ProjectSession {
         } else {
             Vec::new()
         };
+        let initial_top_ports = if compute_initial_diagnostics {
+            workspace.top_ports()
+        } else {
+            None
+        };
         let diagnostic_count = diagnostics.len();
         let documents = DocumentStore::from_project(&workspace, &info);
         if compute_initial_diagnostics {
@@ -94,6 +99,7 @@ impl ProjectSession {
             workspace,
             info.files.iter().map(|file| file.id),
             diagnostics,
+            initial_top_ports,
         );
         Ok(Self {
             analysis,
