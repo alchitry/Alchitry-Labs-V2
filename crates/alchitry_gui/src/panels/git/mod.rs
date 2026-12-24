@@ -1337,23 +1337,54 @@ fn run_switch_branch(
         this.branch_menu_open = false;
         cx.notify();
     });
-    let Some(shell) = shell.upgrade() else {
+    let Some(shell_entity) = shell.upgrade() else {
         return;
     };
-    let result = shell.update(cx, |shell, cx| shell.git_switch_branch(&name, window, cx));
-    panel_entity.update(cx, |this, cx| {
-        match result {
-            Ok(()) => {
+    let result = shell_entity.update(cx, |shell, cx| shell.git_switch_branch(&name, window, cx));
+    match result {
+        Ok(()) => {
+            panel_entity.update(cx, |this, cx| {
                 this.error = None;
                 this.feedback = Some(format!("Switched to branch '{name}'."));
-            }
-            Err(error) => {
-                this.feedback = None;
-                this.error = Some(error);
-            }
+                cx.notify();
+            });
         }
-        cx.notify();
-    });
+        Err(error) => {
+            panel_entity.update(cx, |this, cx| {
+                this.feedback = None;
+                this.error = None;
+                cx.notify();
+            });
+            let message = format_branch_switch_error(&name, &error);
+            let shell_for_dialog = shell.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = shell_for_dialog.update(cx, |shell, cx| {
+                    shell.show_git_error_dialog("Could Not Switch Branch", message, window, cx);
+                });
+            });
+        }
+    }
+}
+
+fn format_branch_switch_error(branch_name: &str, error: &str) -> String {
+    const MAX_LINES: usize = 18;
+    const HEAD_LINES: usize = 14;
+    const TAIL_LINES: usize = 2;
+
+    let lines: Vec<&str> = error.trim().lines().collect();
+    let detail = if lines.len() > MAX_LINES {
+        let omitted = lines.len() - HEAD_LINES - TAIL_LINES;
+        let mut condensed = Vec::with_capacity(HEAD_LINES + TAIL_LINES + 1);
+        condensed.extend_from_slice(&lines[..HEAD_LINES]);
+        condensed.push("");
+        let mut out = condensed.join("\n");
+        out.push_str(&format!("… ({omitted} more lines)\n"));
+        out.push_str(&lines[lines.len() - TAIL_LINES..].join("\n"));
+        out
+    } else {
+        lines.join("\n")
+    };
+    format!("Could not switch to branch '{branch_name}':\n\n{detail}")
 }
 
 fn compute_loaded_diff(

@@ -176,6 +176,22 @@ impl WorkspaceShell {
         Ok(())
     }
 
+    pub(crate) fn show_git_error_dialog(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_confirmation_dialog(
+            title,
+            ConfirmationPrompt::info(message, "OK"),
+            window,
+            cx,
+            |_, _, _, _| {},
+        );
+    }
+
     pub(crate) fn confirm_git_discard_file(
         &mut self,
         entry: GitFileEntry,

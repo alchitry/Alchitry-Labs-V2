@@ -535,3 +535,122 @@ fn git_panel_virtualizes_large_modified_file_list(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn git_panel_branch_switch_error_opens_dialog_instead_of_toolbar_error(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    if locate_git().is_none() {
+        return;
+    }
+    let (directory, project_path) = project();
+    let project_dir = directory.0.join("project");
+    let top_path = project_dir.join("source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8b0\n    }\n}\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.simulate_window_resize(window_handle.into(), size(px(1400.), px(900.)));
+    cx.run_until_parked();
+
+    let initial_branch = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                shell.git_init_repository(cx).unwrap();
+            });
+            configure_test_git_identity(&project_dir);
+            shell.update(cx, |shell, cx| {
+                shell.git_commit("Initial commit", cx).unwrap();
+                let initial_branch = shell
+                    .shared
+                    .git
+                    .borrow()
+                    .snapshot
+                    .branch
+                    .clone()
+                    .expect("initial branch");
+                shell.git_create_branch("other-branch", cx).unwrap();
+                fs::write(
+                    &top_path,
+                    "module alchitry_top (input clk, output led[8]) {\n    always {\n        led = 8hAA\n    }\n}\n",
+                )
+                .unwrap();
+                shell.refresh_git_status(cx);
+                shell.git_commit("Other branch change", cx).unwrap();
+                shell
+                    .git_switch_branch(&initial_branch, window, cx)
+                    .unwrap();
+                initial_branch
+            })
+        })
+        .unwrap();
+
+    // Introduce an uncommitted edit in the open editor buffer that conflicts with `other-branch`.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let editor_panel = shell.read(cx).editor_panels[0].panel.clone();
+        let editor = editor_panel.read(cx).editor.clone();
+        editor.update(cx, |state, cx| {
+            let current = state.text().to_string();
+            let start = current.find("8b0").expect("initial branch contains 8b0");
+            state.replace_text_in_range(Some(start..start + 3), "8h55", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let git_panel_id = PanelId::from(shell.read(cx).git_panel.entity_id());
+        shell.update(cx, |shell, cx| {
+            shell.shared.documents.borrow_mut().save_all().unwrap();
+            shell.output_dock_area.update(cx, |area, cx| {
+                area.select_panel(git_panel_id, window, cx);
+            });
+            shell.refresh_git_status(cx);
+        });
+        window.render_frame(cx);
+
+        // Attempt to switch to `other-branch` via the branch switcher UI.
+        window.click("git-branch-picker-button", cx);
+        window.render_frame(cx);
+        let target_branch_item = window.find_by_label("other-branch");
+        window.click(target_branch_item.path().last().unwrap().clone(), cx);
+        window.render_frame(cx);
+
+        // Error must not be crammed into the Git toolbar.
+        assert!(window.try_find("git-error").is_none());
+        assert_eq!(
+            shell
+                .read(cx)
+                .shared
+                .git
+                .borrow()
+                .snapshot
+                .branch
+                .as_deref(),
+            Some(initial_branch.as_str())
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Instead, a modal info dialog opens explaining the checkout error.
+    let error_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("branch switch error should open a modal dialog");
+    fit_dialog_window(cx, error_dialog);
+    cx.run_until_parked();
+    cx.update_window(error_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("confirmation-message").is_some());
+        assert!(window.try_find("confirmation-cancel").is_none());
+        assert!(window.try_find_by_label("OK").is_some());
+        window.click("confirmation-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(cx.update(|cx| shell.read(cx).dialog_window), None);
+}
