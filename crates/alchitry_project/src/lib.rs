@@ -1,7 +1,9 @@
 mod alp;
 mod completion;
 mod diagnostics;
+mod hierarchy;
 mod hover;
+mod outline;
 mod project_ops;
 mod python;
 mod symbols;
@@ -15,7 +17,9 @@ pub use alchitry_constraints::{
 };
 pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo, UNSUPPORTED_VERSION};
 pub use completion::{CompletionKind, WorkspaceCompletion};
+pub use hierarchy::{DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode};
 pub use hover::{HoverDeclaration, WorkspaceHover};
+pub use outline::{OutlineItem, OutlineKind, extract_file_outline};
 pub use project_ops::{
     CONSTRAINT_DIR, CORES_DIR, IpCoreScan, NewFileKind, SOURCE_DIR, TEST_DIR,
     add_project_components, copy_component_to_project, create_project_file, delete_project_file,

@@ -1,3 +1,5 @@
+mod hierarchy;
+mod outline;
 mod tree;
 
 use std::{
@@ -9,22 +11,27 @@ use std::{
 use alchitry_boards::FpgaFamily;
 use alchitry_diagnostics::{FileId, Severity};
 use alchitry_library::mig_project;
-use alchitry_project::{FileRole, Language};
+use alchitry_project::{FileRole, HierarchyLocation, Language};
 use alchitry_sim::TestStatus;
 use gpui_kit::{
-    base::TestSupportExt,
+    base::{StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, IconName,
+        ActiveTheme, Icon, IconName, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         menu::ContextMenuExt,
+        resizable::{ResizableState, resizable_panel, v_resizable},
         scroll::ScrollableElement,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 
 use crate::{
     services::jobs::SimulationJobConfig,
-    ui::{SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState},
+    ui::{
+        SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
+        sash_handle_appearance,
+    },
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
@@ -36,6 +43,8 @@ use crate::{
     },
 };
 
+use hierarchy::{build_hierarchy_items, collect_default_collapsed_hierarchy_keys};
+use outline::{OutlineCache, build_outline_items};
 use tree::{CategoryKind, TreeNode, build_project_tree, collect_default_collapsed_keys};
 
 actions!(
@@ -51,36 +60,65 @@ actions!(
         RegenerateAllIpCores,
         SyncIpCores,
         OpenVivadoIpCatalog,
-        GenerateMigCore
+        GenerateMigCore,
+        OpenHierarchyDefinition,
+        GoToHierarchyInstantiation
     ]
 );
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SidebarMode {
+    #[default]
+    Files,
+    Hierarchy,
+}
 
 pub(crate) struct ProjectPanel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) shared: SharedWorkspace,
     pub(crate) shell: WeakEntity<WorkspaceShell>,
     pub(crate) scroll: SmoothScrollHandle,
+    hierarchy_scroll: SmoothScrollHandle,
+    pub(crate) outline_scroll: SmoothScrollHandle,
+    mode: SidebarMode,
     tree_state: TreeViewState,
+    hierarchy_tree_state: TreeViewState,
+    outline_tree_state: TreeViewState,
+    outline_collapsed: bool,
+    outline_resizable: Entity<ResizableState>,
+    outline_cache: Option<OutlineCache>,
     context_target_file: Rc<Cell<Option<FileId>>>,
     context_target_ip_core: Rc<RefCell<Option<String>>>,
+    pub(super) context_hierarchy_definition: Rc<Cell<Option<HierarchyLocation>>>,
+    pub(super) context_hierarchy_instantiation: Rc<Cell<Option<HierarchyLocation>>>,
     #[cfg(test)]
     render_count: Cell<usize>,
 }
 
 impl ProjectPanel {
     pub(crate) fn new(
-        focus_handle: FocusHandle,
         shared: SharedWorkspace,
         shell: WeakEntity<WorkspaceShell>,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            focus_handle,
+            focus_handle: cx.focus_handle(),
             shared,
             shell,
             scroll: SmoothScrollHandle::default(),
+            hierarchy_scroll: SmoothScrollHandle::default(),
+            outline_scroll: SmoothScrollHandle::default(),
+            mode: SidebarMode::Files,
             tree_state: TreeViewState::default(),
+            hierarchy_tree_state: TreeViewState::default(),
+            outline_tree_state: TreeViewState::default(),
+            outline_collapsed: false,
+            outline_resizable: cx.new(|_| ResizableState::default()),
+            outline_cache: None,
             context_target_file: Rc::new(Cell::new(None)),
             context_target_ip_core: Rc::new(RefCell::new(None)),
+            context_hierarchy_definition: Rc::new(Cell::new(None)),
+            context_hierarchy_instantiation: Rc::new(Cell::new(None)),
             #[cfg(test)]
             render_count: Cell::new(0),
         }
@@ -88,6 +126,20 @@ impl ProjectPanel {
 
     pub(crate) fn reset_scroll(&self) {
         self.scroll.reset_to_origin();
+        self.hierarchy_scroll.reset_to_origin();
+        self.outline_scroll.reset_to_origin();
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_outline(&mut self, cx: &mut Context<Self>) {
+        self.outline_collapsed = !self.outline_collapsed;
+        cx.notify();
     }
 
     pub(crate) fn toggle_folder(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -95,9 +147,37 @@ impl ProjectPanel {
         cx.notify();
     }
 
+    pub(super) fn toggle_hierarchy_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.hierarchy_tree_state.toggle(key);
+        cx.notify();
+    }
+
+    pub(super) fn navigate_to_location(
+        &self,
+        file: FileId,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        *self.shared.active_file.borrow_mut() = Some(file);
+        let _ = self.shell.update(cx, |shell, cx| {
+            shell.open_file_at_offset(file, offset, window, cx);
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn is_folder_collapsed(&self, key: &str) -> bool {
         self.tree_state.is_collapsed(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> SidebarMode {
+        self.mode
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_outline_collapsed(&self) -> bool {
+        self.outline_collapsed
     }
 
     #[cfg(test)]
@@ -138,7 +218,7 @@ impl Panel for ProjectPanel {
     }
 }
 
-fn severity_color(severity: Option<Severity>, default: Hsla, cx: &App) -> Hsla {
+pub(super) fn severity_color(severity: Option<Severity>, default: Hsla, cx: &App) -> Hsla {
     match severity {
         Some(Severity::Error) => cx.theme().danger,
         Some(Severity::Warning) => cx.theme().warning,
@@ -499,28 +579,81 @@ impl ProjectPanel {
     fn tree_state_mut(&mut self) -> &mut TreeViewState {
         &mut self.tree_state
     }
-}
 
-impl Render for ProjectPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(test)]
-        self.render_count.set(self.render_count.get() + 1);
-        let mut file_severities: HashMap<FileId, Severity> = HashMap::new();
-        for diagnostic in self.shared.diagnostics.borrow().iter() {
-            if !matches!(diagnostic.severity, Severity::Error | Severity::Warning) {
-                continue;
-            }
-            file_severities
-                .entry(diagnostic.file)
-                .and_modify(|existing| {
-                    if diagnostic.severity == Severity::Error {
-                        *existing = Severity::Error;
-                    }
+    fn hierarchy_tree_state_mut(&mut self) -> &mut TreeViewState {
+        &mut self.hierarchy_tree_state
+    }
+
+    fn outline_tree_state_mut(&mut self) -> &mut TreeViewState {
+        &mut self.outline_tree_state
+    }
+
+    fn render_mode_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let active_mode = self.mode;
+        let segment = |id: &'static str, label: &'static str, mode: SidebarMode| {
+            let selected = active_mode == mode;
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .when(selected, |this| {
+                    this.bg(theme.tab_active)
+                        .text_color(theme.foreground)
+                        .font_semibold()
                 })
-                .or_insert(diagnostic.severity);
-        }
-        let active_file = *self.shared.active_file.borrow();
+                .when(!selected, |this| {
+                    this.text_color(theme.muted_foreground)
+                        .hover(|style| style.text_color(theme.foreground))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_mode(mode, cx);
+                }))
+                .test_support()
+                .child(label)
+        };
 
+        div()
+            .flex_none()
+            .w_full()
+            .px_2()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.tab_active)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded_sm()
+                    .bg(theme.muted)
+                    .child(segment("project-mode-files", "Files", SidebarMode::Files))
+                    .child(segment(
+                        "project-mode-hierarchy",
+                        "Hierarchy",
+                        SidebarMode::Hierarchy,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_files_pane(
+        &mut self,
+        file_severities: &HashMap<FileId, Severity>,
+        active_file: Option<FileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let session = self.shared.session.borrow();
         let mut content = div().flex().flex_col().gap_0p5().p_2().text_sm();
         if let Some(session) = session.as_ref() {
@@ -528,7 +661,7 @@ impl Render for ProjectPanel {
             let mut default_collapsed = HashSet::new();
             collect_default_collapsed_keys(&tree, &mut default_collapsed);
             self.tree_state.seed_collapsed(default_collapsed);
-            let item = self.tree_item(&tree, &file_severities, active_file, cx);
+            let item = self.tree_item(&tree, file_severities, active_file, cx);
             content = content.child(
                 TreeView::new("project-tree", vec![item], Self::tree_state_mut)
                     .indent_step(14.0)
@@ -558,7 +691,7 @@ impl Render for ProjectPanel {
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .child(content.flex_none().w_full().h_auto().min_h_full());
-        let scroll_area = if has_project {
+        let scroll_body = if has_project {
             div()
                 .size_full()
                 .context_menu(move |menu, _, _| {
@@ -569,12 +702,281 @@ impl Render for ProjectPanel {
         } else {
             scroll_area.smooth_scroll(&self.scroll).into_any_element()
         };
+
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .child(scroll_body)
+            .vertical_scrollbar(self.scroll.scroll_handle())
+            .into_any_element()
+    }
+
+    fn render_hierarchy_pane(
+        &mut self,
+        file_severities: &HashMap<FileId, Severity>,
+        active_file: Option<FileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_project = self.shared.session.borrow().is_some();
+        let mut content = div().flex().flex_col().gap_0p5().p_2().text_sm();
+        if !has_project {
+            content = content.child(
+                div()
+                    .p_2()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Open or create a project"),
+            );
+        } else {
+            let hierarchy = self.shared.hierarchy.borrow().clone();
+            let mut default_collapsed = HashSet::new();
+            collect_default_collapsed_hierarchy_keys(&hierarchy, &mut default_collapsed);
+            self.hierarchy_tree_state.seed_collapsed(default_collapsed);
+            let items = build_hierarchy_items(self, &hierarchy, file_severities, active_file, cx);
+            if items.is_empty() {
+                content = content.child(
+                    div()
+                        .p_2()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No modules found in project"),
+                );
+            } else {
+                content = content.child(
+                    TreeView::new("hierarchy-tree", items, Self::hierarchy_tree_state_mut)
+                        .indent_step(14.0)
+                        .render(&self.hierarchy_tree_state, window, cx),
+                );
+            }
+        }
+
+        let scroll_area = div()
+            .id("hierarchy-scroll-area")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .child(content.flex_none().w_full().h_auto().min_h_full());
+
+        div()
+            .id("project-hierarchy-view")
+            .test_support()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .child(scroll_area.smooth_scroll(&self.hierarchy_scroll))
+            .vertical_scrollbar(self.hierarchy_scroll.scroll_handle())
+            .into_any_element()
+    }
+
+    fn render_outline_section(
+        &mut self,
+        active_file: Option<FileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active_doc = active_file.and_then(|id| self.shared.documents.borrow().get(id).cloned());
+        let active_file_name = active_doc.as_ref().and_then(|doc| {
+            doc.path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        let collapsed = self.outline_collapsed;
+        let chevron = if collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let theme = cx.theme();
+        let header = div()
+            .id("project-outline-toggle")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .when(!collapsed, |this| this.border_b_1())
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.muted))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_outline(cx);
+            }))
+            .test_support()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_none()
+                    .child(
+                        Icon::new(chevron)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("Outline"),
+                    ),
+            )
+            .when_some(active_file_name, |this, file_name| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(file_name),
+                )
+            });
+
+        if collapsed {
+            return header.into_any_element();
+        }
+
+        let mut content = div().flex().flex_col().gap_0p5().p_1p5().text_sm();
+        if let Some(doc) = active_doc.as_ref() {
+            let outline_items = OutlineCache::get_or_update(&mut self.outline_cache, doc).to_vec();
+            if outline_items.is_empty() {
+                content = content.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No symbols in this file"),
+                );
+            } else {
+                let items = build_outline_items(doc.id, &outline_items, cx);
+                content = content.child(
+                    TreeView::new("outline-tree", items, Self::outline_tree_state_mut)
+                        .indent_step(12.0)
+                        .compact(true)
+                        .render(&self.outline_tree_state, window, cx),
+                );
+            }
+        } else {
+            content = content.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Open a file to view outline"),
+            );
+        }
+
+        let scroll_area = div()
+            .id("outline-scroll-area")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .child(content.flex_none().w_full().h_auto().min_h_full());
+
+        div()
+            .id("project-outline-section")
+            .test_support()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(scroll_area.smooth_scroll(&self.outline_scroll))
+                    .vertical_scrollbar(self.outline_scroll.scroll_handle()),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ProjectPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
+        let mut file_severities: HashMap<FileId, Severity> = HashMap::new();
+        for diagnostic in self.shared.diagnostics.borrow().iter() {
+            if !matches!(diagnostic.severity, Severity::Error | Severity::Warning) {
+                continue;
+            }
+            file_severities
+                .entry(diagnostic.file)
+                .and_modify(|existing| {
+                    if diagnostic.severity == Severity::Error {
+                        *existing = Severity::Error;
+                    }
+                })
+                .or_insert(diagnostic.severity);
+        }
+        let active_file = *self.shared.active_file.borrow();
+
+        let mode_switcher = self.render_mode_switcher(cx);
+        let primary_pane = match self.mode {
+            SidebarMode::Files => self.render_files_pane(&file_severities, active_file, window, cx),
+            SidebarMode::Hierarchy => {
+                self.render_hierarchy_pane(&file_severities, active_file, window, cx)
+            }
+        };
+        let outline_section = self.render_outline_section(active_file, window, cx);
+
+        let body = if self.outline_collapsed {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(div().flex_1().min_h_0().w_full().child(primary_pane))
+                .child(outline_section)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    v_resizable("project-panel-vertical")
+                        .with_state(&self.outline_resizable)
+                        .with_handle_appearance(sash_handle_appearance())
+                        .child(resizable_panel().child(primary_pane))
+                        .child(
+                            resizable_panel()
+                                .size(px(185.0))
+                                .size_range(px(80.0)..px(480.0))
+                                .child(outline_section),
+                        ),
+                )
+                .into_any_element()
+        };
+
         div()
             .id("project-region")
             .track_focus(&self.focus_handle)
             .size_full()
+            .flex()
+            .flex_col()
             .overflow_hidden()
-            .relative()
             .bg(cx.theme().tab_active)
             .on_action(cx.listener(|this, _: &OpenContextFile, window, cx| {
                 if let Some(id) = this.context_target_file.get() {
@@ -584,6 +986,28 @@ impl Render for ProjectPanel {
                     });
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &OpenHierarchyDefinition, window, cx| {
+                    if let Some(target) = this.context_hierarchy_definition.get() {
+                        *this.shared.active_file.borrow_mut() = Some(target.file);
+                        let offset = usize::from(target.range.start());
+                        this.defer_shell(window, cx, move |shell, window, cx| {
+                            shell.open_file_at_offset(target.file, offset, window, cx);
+                        });
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &GoToHierarchyInstantiation, window, cx| {
+                    if let Some(target) = this.context_hierarchy_instantiation.get() {
+                        *this.shared.active_file.borrow_mut() = Some(target.file);
+                        let offset = usize::from(target.range.start());
+                        this.defer_shell(window, cx, move |shell, window, cx| {
+                            shell.open_file_at_offset(target.file, offset, window, cx);
+                        });
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &RunContextTestbench, window, cx| {
                 if let Some(id) = this.context_target_file.get()
                     && let Some(path) = this
@@ -665,8 +1089,8 @@ impl Render for ProjectPanel {
                     shell.request_mig_core(window, cx);
                 });
             }))
-            .child(scroll_area)
-            .vertical_scrollbar(self.scroll.scroll_handle())
+            .child(mode_switcher)
+            .child(body)
             .test_support()
     }
 }

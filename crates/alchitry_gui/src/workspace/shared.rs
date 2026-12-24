@@ -9,6 +9,7 @@ use crate::{
 };
 use alchitry_build::{TimingSummary, UtilizationSummary};
 use alchitry_diagnostics::{Diagnostic, FileId};
+use alchitry_project::DesignHierarchy;
 
 #[derive(Clone, Debug)]
 pub(crate) enum BuildState {
@@ -32,6 +33,8 @@ pub(crate) struct SharedWorkspace {
     pub(crate) active_file: Rc<RefCell<Option<FileId>>>,
     pub(crate) generation: Rc<Cell<u64>>,
     pub(crate) diagnostics: Rc<RefCell<Vec<Diagnostic>>>,
+    pub(crate) hierarchy: Rc<RefCell<DesignHierarchy>>,
+    pub(crate) hierarchy_revision: Rc<Cell<u64>>,
     pub(crate) status: Rc<RefCell<String>>,
     pub(crate) job_output: Rc<RefCell<Vec<String>>>,
     pub(crate) last_build: Rc<RefCell<Option<BuildState>>>,

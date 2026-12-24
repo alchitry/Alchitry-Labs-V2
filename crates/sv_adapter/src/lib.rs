@@ -1,3 +1,10 @@
+mod structure;
+
+pub use structure::{
+    SvInstanceSummary, SvModuleSummary, SvOutlineKind, SvOutlineNode, extract_module_summaries,
+    extract_outline,
+};
+
 use std::{
     collections::{HashMap, HashSet},
     io,

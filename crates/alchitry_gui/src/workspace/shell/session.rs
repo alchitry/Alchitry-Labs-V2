@@ -70,6 +70,7 @@ impl WorkspaceShell {
         self.pending_load_after_build = None;
         let documents = std::mem::take(&mut session.documents);
         let initial_diagnostics = session.analysis.diagnostics();
+        let initial_hierarchy = session.analysis.hierarchy();
         let active_file = if open_initial_file {
             session.info.files.first().map(|file| file.id)
         } else {
@@ -101,6 +102,10 @@ impl WorkspaceShell {
         *self.shared.documents.borrow_mut() = documents;
         *self.shared.active_file.borrow_mut() = active_file;
         *self.shared.diagnostics.borrow_mut() = initial_diagnostics;
+        *self.shared.hierarchy.borrow_mut() = initial_hierarchy;
+        self.shared
+            .hierarchy_revision
+            .set(self.shared.hierarchy_revision.get().wrapping_add(1));
         self.shared.generation.set(generation);
         let async_build_lookup = match preloaded_build {
             Some(last_build) => {

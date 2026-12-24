@@ -230,6 +230,10 @@ impl WorkspaceShell {
             return;
         }
         *self.shared.diagnostics.borrow_mut() = event.diagnostics.clone();
+        *self.shared.hierarchy.borrow_mut() = event.hierarchy;
+        self.shared
+            .hierarchy_revision
+            .set(self.shared.hierarchy_revision.get().wrapping_add(1));
         self.prune_closed_editor_panels(cx);
         for entry in &self.editor_panels {
             entry.panel.update(cx, |panel, cx| {
