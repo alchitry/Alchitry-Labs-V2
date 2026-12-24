@@ -620,6 +620,31 @@ mod tests {
     }
 
     #[test]
+    fn load_bin_rejects_invalid_and_ice40_bit_before_hardware_access() {
+        let temp = TestDirectory::new();
+        let corrupt_bit = temp.0.join("corrupt.bit");
+        fs::write(&corrupt_bit, b"not a valid xilinx bit file").unwrap();
+
+        let job = JobHandle::load_bin(
+            Board::AuV2T35,
+            0,
+            Some(corrupt_bit.clone()),
+            LoadTarget::Flash,
+            None,
+        );
+        let JobEvent::Failed(error) = terminal_event(job) else {
+            panic!("expected corrupt .bit load to fail");
+        };
+        assert!(error.contains("Invalid bitstream"), "error was: {error}");
+
+        let cu_job = JobHandle::load_bin(Board::Cu, 0, Some(corrupt_bit), LoadTarget::Flash, None);
+        let JobEvent::Failed(cu_error) = terminal_event(cu_job) else {
+            panic!("expected .bit load on Cu to fail");
+        };
+        assert!(cu_error.contains("not supported"), "error was: {cu_error}");
+    }
+
+    #[test]
     fn load_job_reports_project_without_board() {
         let temp = TestDirectory::new();
         let project = create_cu_project(&temp.0);

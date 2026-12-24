@@ -804,9 +804,11 @@ impl SettingsWindow {
                 self.toolchain_progress = None;
                 self.toolchain_message = Some(message);
                 self.toolchain_error = None;
-                let _ = self.shell.update(cx, |shell, cx| {
-                    shell.refresh_git_status(cx);
-                });
+                if let SettingsHost::Labs(shell) = &self.host {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.refresh_git_status(cx);
+                    });
+                }
             }
             ToolchainEvent::Failed { message, snapshot } => {
                 self.toolchain_manager.finish_operation();

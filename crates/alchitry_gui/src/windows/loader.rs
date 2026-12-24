@@ -6,10 +6,14 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::LazyLock,
+    time::SystemTime,
 };
 
 use alchitry_boards::{Board, FpgaFamily};
-use alchitry_interface::{UsbBackend, UsbUtil, has_d2xx, has_libusb, preferred_backend};
+use alchitry_interface::{
+    BoardHardwareExt, UsbBackend, UsbUtil, XilinxBitHeader, bit_part_matches_board, has_d2xx,
+    has_libusb, is_bit_path, is_xilinx_bit, parse_xilinx_bit, preferred_backend,
+};
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
@@ -56,8 +60,8 @@ static LOGO_SVG: LazyLock<SvgSource> = LazyLock::new(|| {
 
 pub(crate) const LOADER_DEFAULT_WIDTH: f32 = 660.0;
 pub(crate) const LOADER_DEFAULT_HEIGHT: f32 = 630.0;
-pub(crate) const LOADER_MIN_WIDTH: f32 = 540.0;
-pub(crate) const LOADER_MIN_HEIGHT: f32 = 560.0;
+pub(crate) const LOADER_MIN_WIDTH: f32 = 480.0;
+pub(crate) const LOADER_MIN_HEIGHT: f32 = 360.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IndexedBoard {
@@ -76,29 +80,169 @@ impl IndexedBoard {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum BinFileValidation {
+enum BitstreamFormat {
+    Bin {
+        bytes: u64,
+    },
+    Bit {
+        payload_bytes: u64,
+        header: XilinxBitHeader,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BitstreamFileState {
     Empty,
     WrongExtension,
     NotFound,
-    Valid { bytes: u64 },
+    Invalid(String),
+    Valid(BitstreamFormat),
 }
 
-fn validate_bin_path(raw: &str) -> (Option<PathBuf>, BinFileValidation) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BitstreamValidation {
+    Empty,
+    WrongExtension,
+    NotFound,
+    Invalid(String),
+    UnsupportedOnBoard(String),
+    PartMismatch(String),
+    Valid(BitstreamFormat),
+}
+
+impl BitstreamValidation {
+    fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid(_))
+    }
+
+    fn error_message(&self) -> Option<String> {
+        match self {
+            Self::Empty => Some("Select a valid .bit or .bin file first.".to_owned()),
+            Self::WrongExtension => Some("Expected a .bit or .bin file.".to_owned()),
+            Self::NotFound => Some("Selected bitstream file was not found.".to_owned()),
+            Self::Invalid(msg) | Self::UnsupportedOnBoard(msg) | Self::PartMismatch(msg) => {
+                Some(msg.clone())
+            }
+            Self::Valid(_) => None,
+        }
+    }
+}
+
+struct CachedBitstreamProbe {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    state: BitstreamFileState,
+}
+
+fn is_bitstream_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bit") || ext.eq_ignore_ascii_case("bin"))
+}
+
+fn probe_bitstream_path(
+    raw: &str,
+    cache: &mut Option<CachedBitstreamProbe>,
+) -> (Option<PathBuf>, BitstreamFileState) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (None, BinFileValidation::Empty);
+        return (None, BitstreamFileState::Empty);
     }
     let path = PathBuf::from(trimmed);
-    let is_bin = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"));
-    if !is_bin {
-        return (Some(path), BinFileValidation::WrongExtension);
+    if !is_bitstream_extension(&path) {
+        return (Some(path), BitstreamFileState::WrongExtension);
     }
-    match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() => (Some(path), BinFileValidation::Valid { bytes: meta.len() }),
-        _ => (Some(path), BinFileValidation::NotFound),
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return (Some(path), BitstreamFileState::NotFound);
+    };
+    if !meta.is_file() {
+        return (Some(path), BitstreamFileState::NotFound);
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    if let Some(cached) = cache.as_ref()
+        && cached.path == path
+        && cached.len == len
+        && cached.modified == modified
+    {
+        return (Some(path), cached.state.clone());
+    }
+
+    let state = match std::fs::read(&path) {
+        Ok(bytes) => {
+            if is_bit_path(&path) || is_xilinx_bit(&bytes) {
+                match parse_xilinx_bit(&bytes) {
+                    Ok(parsed) => BitstreamFileState::Valid(BitstreamFormat::Bit {
+                        payload_bytes: parsed.payload.len() as u64,
+                        header: parsed.header,
+                    }),
+                    Err(error) => BitstreamFileState::Invalid(error.to_string()),
+                }
+            } else {
+                BitstreamFileState::Valid(BitstreamFormat::Bin { bytes: len })
+            }
+        }
+        Err(error) => BitstreamFileState::Invalid(format!("Could not read file: {error}")),
+    };
+
+    *cache = Some(CachedBitstreamProbe {
+        path: path.clone(),
+        len,
+        modified,
+        state: state.clone(),
+    });
+    (Some(path), state)
+}
+
+fn validate_bitstream_for_board(
+    state: &BitstreamFileState,
+    selected_board: Option<Board>,
+) -> BitstreamValidation {
+    match state {
+        BitstreamFileState::Empty => BitstreamValidation::Empty,
+        BitstreamFileState::WrongExtension => BitstreamValidation::WrongExtension,
+        BitstreamFileState::NotFound => BitstreamValidation::NotFound,
+        BitstreamFileState::Invalid(msg) => BitstreamValidation::Invalid(msg.clone()),
+        BitstreamFileState::Valid(BitstreamFormat::Bin { bytes }) => {
+            BitstreamValidation::Valid(BitstreamFormat::Bin { bytes: *bytes })
+        }
+        BitstreamFileState::Valid(BitstreamFormat::Bit {
+            payload_bytes,
+            header,
+        }) => {
+            if let Some(board) = selected_board {
+                if !board.is_xilinx() {
+                    return BitstreamValidation::UnsupportedOnBoard(format!(
+                        ".bit files are not supported on {} (.bin only)",
+                        board.name()
+                    ));
+                }
+                match header.part_name.as_deref() {
+                    Some(part) if bit_part_matches_board(part, board) => {
+                        BitstreamValidation::Valid(BitstreamFormat::Bit {
+                            payload_bytes: *payload_bytes,
+                            header: header.clone(),
+                        })
+                    }
+                    Some(part) => BitstreamValidation::PartMismatch(format!(
+                        "Part mismatch: {part} (expected {})",
+                        board.fpga_part()
+                    )),
+                    None => BitstreamValidation::Invalid(format!(
+                        ".bit file missing target part (expected {})",
+                        board.fpga_part()
+                    )),
+                }
+            } else if header.part_name.is_none() {
+                BitstreamValidation::Invalid(".bit file is missing target part metadata".to_owned())
+            } else {
+                BitstreamValidation::Valid(BitstreamFormat::Bit {
+                    payload_bytes: *payload_bytes,
+                    header: header.clone(),
+                })
+            }
+        }
     }
 }
 
@@ -165,6 +309,7 @@ pub(crate) struct LoaderWindow {
     pub(crate) settings_store: SettingsStore,
     pub(crate) bin_input: Entity<InputState>,
     _bin_input_subscription: Subscription,
+    cached_bitstream_probe: Option<CachedBitstreamProbe>,
     pub(crate) boards: Vec<IndexedBoard>,
     pub(crate) board_counts: HashMap<Board, usize>,
     pub(crate) selected_board: Option<IndexedBoard>,
@@ -172,6 +317,8 @@ pub(crate) struct LoaderWindow {
     pub(crate) active_job: Option<JobControl>,
     pub(crate) load_status: Option<LoadUiState>,
     pub(crate) show_log: bool,
+    pub(crate) window_scroll: SmoothScrollHandle,
+    pub(crate) status_scroll: SmoothScrollHandle,
     log_scroll: SmoothScrollHandle,
     pub(crate) status_message: String,
     browse_pending: bool,
@@ -214,13 +361,17 @@ impl LoaderWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         LabsTheme::from_settings(settings_store.settings()).apply(cx);
-        apply_keybindings(&settings_store.settings().shortcuts, cx);
+        apply_keybindings(
+            settings_store.settings().keymap,
+            &settings_store.settings().shortcuts,
+            cx,
+        );
 
-        if let Some(ref bin) = initial_bin {
-            if validate_bin_path(&bin.to_string_lossy()).1 != BinFileValidation::WrongExtension {
-                settings_store.record_loader_recent_file(bin.clone());
+        if let Some(ref bitstream) = initial_bin {
+            if is_bitstream_extension(bitstream) {
+                settings_store.record_loader_recent_file(bitstream.clone());
             } else {
-                settings_store.set_loader_bin_file(Some(bin.clone()));
+                settings_store.set_loader_bin_file(Some(bitstream.clone()));
             }
         }
 
@@ -228,7 +379,7 @@ impl LoaderWindow {
             initial_bin.or_else(|| settings_store.settings().loader_bin_file.clone());
         let bin_input = path_input_state(
             initial_path.as_deref(),
-            "Drop a .bin file here or click Browse…",
+            "Drop a .bit or .bin file here or click Browse…",
             window,
             cx,
         );
@@ -315,6 +466,7 @@ impl LoaderWindow {
             settings_store,
             bin_input,
             _bin_input_subscription: bin_input_subscription,
+            cached_bitstream_probe: None,
             boards: Vec::new(),
             board_counts: HashMap::new(),
             selected_board: None,
@@ -322,6 +474,8 @@ impl LoaderWindow {
             active_job: None,
             load_status: None,
             show_log: false,
+            window_scroll: SmoothScrollHandle::default(),
+            status_scroll: SmoothScrollHandle::default(),
             log_scroll: SmoothScrollHandle::default(),
             status_message: "Ready".to_owned(),
             browse_pending: false,
@@ -525,8 +679,10 @@ impl LoaderWindow {
 
         cx.spawn_in(window, async move |this, cx| {
             let mut dialog = AsyncFileDialog::new()
-                .set_title("Select a Bitstream (.bin) File")
-                .add_filter("Bitstream (*.bin)", &["bin"]);
+                .set_title("Select a Bitstream (.bit / .bin) File")
+                .add_filter("Bitstream (*.bit, *.bin)", &["bit", "bin"])
+                .add_filter("Xilinx Bitstream (*.bit)", &["bit"])
+                .add_filter("Raw Bitstream (*.bin)", &["bin"]);
             if let Some(dir) = starting_dir {
                 dialog = dialog.set_directory(dir);
             }
@@ -568,14 +724,17 @@ impl LoaderWindow {
             None
         } else {
             let raw = self.bin_input.read(cx).value().to_string();
-            let (path, validation) = validate_bin_path(&raw);
+            let (path, state) = probe_bitstream_path(&raw, &mut self.cached_bitstream_probe);
+            let validation = validate_bitstream_for_board(&state, Some(selected.board));
             match (path, validation) {
-                (Some(path), BinFileValidation::Valid { .. }) => {
+                (Some(path), BitstreamValidation::Valid(_)) => {
                     self.settings_store.record_loader_recent_file(path.clone());
                     Some(path)
                 }
-                _ => {
-                    self.status_message = "Select a valid .bin file first.".to_owned();
+                (_, validation) => {
+                    self.status_message = validation
+                        .error_message()
+                        .unwrap_or_else(|| "Select a valid .bit or .bin file first.".to_owned());
                     cx.notify();
                     return;
                 }
@@ -820,6 +979,7 @@ impl LoaderWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let keymap = updated.keymap;
         let shortcuts = updated.shortcuts.clone();
         self.settings_store.update(updated)?;
         alchitry_analytics::set_analytics_enabled(
@@ -835,7 +995,7 @@ impl LoaderWindow {
                 .unwrap_or(false),
         );
         self.track_loader_opened(window);
-        apply_keybindings(&shortcuts, cx);
+        apply_keybindings(keymap, &shortcuts, cx);
         LabsTheme::from_settings(self.settings_store.settings()).apply(cx);
         cx.refresh_windows();
         self.status_message = "Saved settings.".to_owned();
@@ -853,6 +1013,10 @@ impl LoaderWindow {
         self.settings_store.set_window_mode(AppWindowMode::Labs);
         let settings = self.settings_store.settings().clone();
         crate::windows::warm_component_catalog();
+        std::thread::Builder::new()
+            .name("alchitry-primitive-sv-warm".to_owned())
+            .spawn(alchitry_project::warm_primitive_sv_cache)
+            .ok();
         let open_task = open_labs_window(&settings, cx);
         let current_window = window.window_handle();
         cx.spawn(async move |this, cx| match open_task.await {
@@ -1020,153 +1184,78 @@ impl LoaderWindow {
         let selected = self.selected_board;
         let view = cx.entity();
 
-        let (status_color, status_text) = match boards.len() {
-            0 => (theme.danger, "No boards detected".to_owned()),
-            1 => (theme.success, "1 board connected".to_owned()),
-            n => (theme.success, format!("{n} boards connected")),
-        };
-
-        let selector_label = selected
-            .map(|entry| entry.display_label(&counts))
-            .unwrap_or_else(|| "No Alchitry boards detected".to_owned());
-
-        let (family_label, caps_label) = match selected.map(|entry| entry.board.family()) {
-            Some(FpgaFamily::Artix7) => ("Artix-7", "RAM & Flash"),
-            Some(FpgaFamily::Ice40) => ("iCE40", "Flash only"),
-            None => ("Disconnected", "Check USB"),
+        let selector = if boards.is_empty() {
+            Button::new("loader-board-selector")
+                .flex_1()
+                .outline()
+                .label("No boards detected — Click to scan")
+                .tooltip("Scan USB for connected Alchitry boards")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.scan_boards(window, cx);
+                }))
+                .into_any_element()
+        } else {
+            let selector_label = selected
+                .map(|entry| entry.display_label(&counts))
+                .unwrap_or_else(|| "Select a board".to_owned());
+            Button::new("loader-board-selector")
+                .flex_1()
+                .outline()
+                .label(selector_label)
+                .disabled(busy)
+                .dropdown_menu(move |menu, window, _cx| {
+                    let view_for_items = view.clone();
+                    let counts_for_items = counts.clone();
+                    let menu = boards.iter().copied().fold(menu, |menu, entry| {
+                        let label = entry.display_label(&counts_for_items);
+                        menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(selected == Some(entry))
+                                .on_click(window.listener_for(
+                                    &view_for_items,
+                                    move |loader, _, _, cx| {
+                                        loader.selected_board = Some(entry);
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                    });
+                    let view_for_refresh = view.clone();
+                    menu.separator()
+                        .item(
+                            PopupMenuItem::new("Rescan USB").on_click(window.listener_for(
+                                &view_for_refresh,
+                                |loader, _, window, cx| {
+                                    loader.scan_boards(window, cx);
+                                },
+                            )),
+                        )
+                })
+                .into_any_element()
         };
 
         card(cx)
             .id("loader-board-card")
             .test_support()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap_3()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.muted_foreground)
-                                    .child("BOARD"),
-                            )
-                            .child(
-                                div()
-                                    .id("loader-board-status-pill")
-                                    .test_support()
-                                    .aria_label(status_text.clone())
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(status_color.alpha(0.14))
-                                    .text_xs()
-                                    .text_color(status_color)
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .rounded_full()
-                                            .bg(status_color)
-                                            .flex_none(),
-                                    )
-                                    .child(status_text),
-                            ),
-                    )
-                    .child(
-                        Button::new("loader-rescan-boards")
-                            .ghost()
-                            .small()
-                            .label("Scan")
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.scan_boards(window, cx);
-                            })),
-                    ),
+                    .flex_none()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child("BOARD"),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("loader-board-selector")
-                            .flex_1()
-                            .outline()
-                            .label(selector_label)
-                            .disabled(busy || boards.is_empty())
-                            .dropdown_menu(move |menu, window, _cx| {
-                                let view_for_items = view.clone();
-                                let counts_for_items = counts.clone();
-                                let menu = boards.iter().copied().fold(menu, |menu, entry| {
-                                    let label = entry.display_label(&counts_for_items);
-                                    menu.item(
-                                        PopupMenuItem::new(label)
-                                            .checked(selected == Some(entry))
-                                            .on_click(window.listener_for(
-                                                &view_for_items,
-                                                move |loader, _, _, cx| {
-                                                    loader.selected_board = Some(entry);
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                });
-                                let view_for_refresh = view.clone();
-                                menu.separator()
-                                    .item(PopupMenuItem::new("Rescan USB").on_click(
-                                        window.listener_for(
-                                            &view_for_refresh,
-                                            |loader, _, window, cx| {
-                                                loader.scan_boards(window, cx);
-                                            },
-                                        ),
-                                    ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("loader-board-capabilities")
-                            .test_support()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2p5()
-                            .h(rems(2.0))
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.muted)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                div()
-                                    .font_medium()
-                                    .text_color(if selected.is_some() {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(family_label),
-                            )
-                            .child("·")
-                            .child(caps_label),
-                    ),
-            )
+            .child(selector)
     }
 
     fn render_bin_card(
         &self,
-        validation: &BinFileValidation,
+        validation: &BitstreamValidation,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -1174,19 +1263,43 @@ impl LoaderWindow {
         let accent = theme.primary;
         let drop_bg = theme.drop_target;
 
-        let (meta_text, meta_color, has_error) = match validation {
-            BinFileValidation::Empty => {
-                ("No file selected".to_owned(), theme.muted_foreground, false)
-            }
-            BinFileValidation::WrongExtension => {
-                ("Expected a .bin file".to_owned(), theme.danger, true)
-            }
-            BinFileValidation::NotFound => ("File not found".to_owned(), theme.danger, true),
-            BinFileValidation::Valid { bytes } => (
-                format!("{} · Valid .bin", format_bytes(*bytes)),
+        let (meta_text, meta_tooltip, meta_color, has_error) = match validation {
+            BitstreamValidation::Empty => (
+                "No file selected".to_owned(),
+                None,
                 theme.muted_foreground,
                 false,
             ),
+            BitstreamValidation::WrongExtension => (
+                "Expected a .bit or .bin file".to_owned(),
+                None,
+                theme.danger,
+                true,
+            ),
+            BitstreamValidation::NotFound => {
+                ("File not found".to_owned(), None, theme.danger, true)
+            }
+            BitstreamValidation::Invalid(msg)
+            | BitstreamValidation::UnsupportedOnBoard(msg)
+            | BitstreamValidation::PartMismatch(msg) => {
+                (msg.clone(), Some(msg.clone()), theme.danger, true)
+            }
+            BitstreamValidation::Valid(BitstreamFormat::Bin { bytes }) => (
+                format!("{} · Valid .bin", format_bytes(*bytes)),
+                None,
+                theme.muted_foreground,
+                false,
+            ),
+            BitstreamValidation::Valid(BitstreamFormat::Bit {
+                payload_bytes,
+                header,
+            }) => {
+                let label = match header.part_name.as_deref() {
+                    Some(part) => format!("{} · Valid .bit ({part})", format_bytes(*payload_bytes)),
+                    None => format!("{} · Valid .bit", format_bytes(*payload_bytes)),
+                };
+                (label, header.summary(), theme.muted_foreground, false)
+            }
         };
 
         let recent_files = self.settings_store.settings().loader_recent_files.clone();
@@ -1206,7 +1319,7 @@ impl LoaderWindow {
                 .items_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Drop a .bin file here or browse to select one")
+                .child("Drop a .bit or .bin file here or browse to select one")
                 .into_any_element()
         } else {
             let mut row = div()
@@ -1276,6 +1389,7 @@ impl LoaderWindow {
         card(cx)
             .id("loader-bin-card")
             .test_support()
+            .flex_none()
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_color(accent).bg(drop_bg)
             })
@@ -1285,8 +1399,12 @@ impl LoaderWindow {
                 }
                 if let Some(first) = paths.paths().first() {
                     let is_valid = matches!(
-                        validate_bin_path(&first.to_string_lossy()).1,
-                        BinFileValidation::Valid { .. }
+                        probe_bitstream_path(
+                            &first.to_string_lossy(),
+                            &mut this.cached_bitstream_probe
+                        )
+                        .1,
+                        BitstreamFileState::Valid(_)
                     );
                     this.select_bin_path(first.clone(), is_valid, window, cx);
                 }
@@ -1299,6 +1417,7 @@ impl LoaderWindow {
                     .gap_2()
                     .child(
                         div()
+                            .flex_none()
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
@@ -1309,8 +1428,17 @@ impl LoaderWindow {
                             .id("loader-bin-meta")
                             .test_support()
                             .aria_label(meta_text.clone())
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_xs()
                             .text_color(meta_color)
+                            .when_some(meta_tooltip, |el, tip| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                            })
                             .child(meta_text),
                     ),
             )
@@ -1348,6 +1476,7 @@ impl LoaderWindow {
             .is_some_and(LoadUiState::can_cancel);
 
         div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
@@ -1469,6 +1598,7 @@ impl LoaderWindow {
 
         let progress_bar = {
             let track = div()
+                .flex_none()
                 .w_full()
                 .h(px(6.))
                 .rounded_full()
@@ -1540,8 +1670,7 @@ impl LoaderWindow {
                     .text_color(theme.muted_foreground)
                     .child(log_text),
             )
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .rounded(theme.radius)
             .border_1()
             .border_color(theme.border)
@@ -1556,13 +1685,11 @@ impl LoaderWindow {
                 } => (summary.clone(), detail.clone()),
                 _ => (String::new(), None),
             };
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
+            smooth_vertical_scroll_region(
+                "loader-status-region",
+                "loader-status-scroll",
+                &self.status_scroll,
+                div().w_full().flex().flex_col().gap_2().pr_2().child(
                     div()
                         .id("loader-error-banner")
                         .test_support()
@@ -1589,8 +1716,10 @@ impl LoaderWindow {
                                     .child(detail),
                             )
                         }),
-                )
-                .into_any_element()
+                ),
+            )
+            .size_full()
+            .into_any_element()
         } else {
             let preview_stages: Vec<LoadStageEntry>;
             let stages: &[LoadStageEntry] = match &self.load_status {
@@ -1697,44 +1826,46 @@ impl LoaderWindow {
                     _ => None,
                 });
 
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(stage_rows)
-                .when_some(failure_banner, |container, (summary, detail)| {
-                    container.child(
-                        div()
-                            .id("loader-error-banner")
-                            .test_support()
-                            .mt_auto()
-                            .p_2()
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(theme.danger.alpha(0.55))
-                            .bg(theme.danger.alpha(0.1))
-                            .text_xs()
-                            .child(
-                                div()
-                                    .font_semibold()
-                                    .text_color(theme.danger)
-                                    .child(summary),
-                            )
-                            .when_some(detail.filter(|d| !d.is_empty()), |el, detail| {
-                                el.child(
+            smooth_vertical_scroll_region(
+                "loader-status-region",
+                "loader-status-scroll",
+                &self.status_scroll,
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pr_2()
+                    .children(stage_rows)
+                    .when_some(failure_banner, |container, (summary, detail)| {
+                        container.child(
+                            div()
+                                .id("loader-error-banner")
+                                .test_support()
+                                .mt_2()
+                                .p_2()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(theme.danger.alpha(0.55))
+                                .bg(theme.danger.alpha(0.1))
+                                .text_xs()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
                                     div()
-                                        .text_color(theme.muted_foreground)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(detail),
+                                        .font_semibold()
+                                        .text_color(theme.danger)
+                                        .child(summary),
                                 )
-                            }),
-                    )
-                })
-                .into_any_element()
+                                .when_some(detail.filter(|d| !d.is_empty()), |el, detail| {
+                                    el.child(div().text_color(theme.muted_foreground).child(detail))
+                                }),
+                        )
+                    }),
+            )
+            .size_full()
+            .into_any_element()
         };
 
         div()
@@ -1829,7 +1960,14 @@ impl LoaderWindow {
                     .gap_2p5()
                     .p_3()
                     .child(progress_bar)
-                    .child(body_content),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .relative()
+                            .child(div().absolute().inset_0().child(body_content)),
+                    ),
             )
     }
 
@@ -1888,8 +2026,10 @@ impl LoaderWindow {
 impl Render for LoaderWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let raw_bin = self.bin_input.read(cx).value().to_string();
-        let (_, validation) = validate_bin_path(&raw_bin);
-        let bin_valid = matches!(validation, BinFileValidation::Valid { .. });
+        let (_, file_state) = probe_bitstream_path(&raw_bin, &mut self.cached_bitstream_probe);
+        let validation =
+            validate_bitstream_for_board(&file_state, self.selected_board.map(|b| b.board));
+        let bin_valid = validation.is_valid();
 
         let (top, right, bottom, left) = match window.window_decorations() {
             Decorations::Client { tiling } => (
@@ -1921,17 +2061,25 @@ impl Render for LoaderWindow {
             .rounded_br(radii.bottom_right)
             .child(self.render_titlebar(cx))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .child(self.render_board_card(cx))
-                    .child(self.render_bin_card(&validation, cx))
-                    .child(self.render_action_row(bin_valid, cx))
-                    .child(self.render_progress_panel(cx)),
+                smooth_vertical_scroll_region(
+                    "loader-window-scroll-region",
+                    "loader-window-scroll",
+                    &self.window_scroll,
+                    div()
+                        .w_full()
+                        .min_h_full()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_4()
+                        .child(self.render_board_card(cx))
+                        .child(self.render_bin_card(&validation, cx))
+                        .child(self.render_action_row(bin_valid, cx))
+                        .child(self.render_progress_panel(cx)),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full(),
             )
             .child(self.render_status_bar(cx))
             .when(dialog_modal_blocked, |this| {

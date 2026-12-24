@@ -262,10 +262,20 @@ pub(crate) fn open_alchitry_dialog<V: Render + 'static>(
     on_close: impl FnOnce(AnyWindowHandle, &mut App) + 'static,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<AlchitryDialog>)>> {
     let parent_bounds = parent.bounds();
+    let display_bounds = parent
+        .display(cx)
+        .or_else(|| cx.primary_display())
+        .map(|display| display.bounds());
     let title_bar_height = TITLE_BAR_HEIGHT.to_pixels(parent.rem_size());
+    let max_window = match options.default_size {
+        DialogSize::Fixed(default_size) => display_bounds
+            .map(|bounds| bounds.size)
+            .unwrap_or(default_size),
+        DialogSize::FitContent => parent_bounds.size,
+    };
     let max_content = size(
-        parent_bounds.size.width,
-        (parent_bounds.size.height - title_bar_height).max(px(0.)),
+        max_window.width,
+        (max_window.height - title_bar_height).max(px(0.)),
     );
     let min_content = size(
         options.min_size.width.min(max_content.width),
@@ -276,23 +286,24 @@ pub(crate) fn open_alchitry_dialog<V: Render + 'static>(
         DialogSize::Fixed(default_size) => default_size,
         DialogSize::FitContent => ESTIMATED_FIT_SIZE,
     };
-    let default_size = fit_dialog_size(estimated_size, min_size, parent_bounds.size);
+    let default_size = fit_dialog_size(estimated_size, min_size, max_window);
     let pending_fit =
         matches!(options.default_size, DialogSize::FitContent).then_some(FitConstraints {
             min_content,
             max_content,
-            max_window: parent_bounds.size,
+            max_window,
         });
+    let mut dialog_bounds = Bounds::centered_at(parent_bounds.center(), default_size);
+    if let Some(display) = display_bounds {
+        dialog_bounds = clamp_bounds_to_display(dialog_bounds, display);
+    }
     let mut window_options = TitleBar::window_options();
     window_options.kind = if cfg!(target_os = "linux") {
         WindowKind::Floating
     } else {
         WindowKind::Dialog
     };
-    window_options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered_at(
-        parent_bounds.center(),
-        default_size,
-    )));
+    window_options.window_bounds = Some(WindowBounds::Windowed(dialog_bounds));
     window_options.window_min_size = Some(min_size);
     window_options.is_minimizable = false;
 
@@ -311,6 +322,18 @@ pub(crate) fn open_alchitry_dialog<V: Render + 'static>(
         debug_assert!(dialog.read(cx).content::<V>().is_some());
         dialog
     })
+}
+
+fn clamp_bounds_to_display(bounds: Bounds<Pixels>, display: Bounds<Pixels>) -> Bounds<Pixels> {
+    let max_x = (display.right() - bounds.size.width).max(display.left());
+    let max_y = (display.bottom() - bounds.size.height).max(display.top());
+    Bounds::new(
+        point(
+            bounds.origin.x.clamp(display.left(), max_x),
+            bounds.origin.y.clamp(display.top(), max_y),
+        ),
+        bounds.size,
+    )
 }
 
 fn fit_dialog_size(size: Size<Pixels>, min: Size<Pixels>, max: Size<Pixels>) -> Size<Pixels> {
