@@ -1,0 +1,556 @@
+use std::{
+    fs,
+    io::Cursor,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use alchitry_mcp::{McpConfig, McpServer, run_io};
+use serde_json::{Value, json};
+
+static DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "alchitry-mcp-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rpc(server: &mut McpServer, id: u64, method: &str, params: Value) -> Value {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    let resp = server
+        .handle_line(&req.to_string())
+        .expect("request must produce a response");
+    serde_json::to_value(resp).unwrap()
+}
+
+fn call_tool(server: &mut McpServer, id: u64, name: &str, arguments: Value) -> Value {
+    let resp = rpc(
+        server,
+        id,
+        "tools/call",
+        json!({
+            "name": name,
+            "arguments": arguments,
+        }),
+    );
+    assert!(resp.get("error").is_none(), "unexpected RPC error: {resp}");
+    resp["result"].clone()
+}
+
+#[test]
+fn stdio_protocol_lifecycle_framing_and_errors() {
+    let input = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "nonexistent/method"
+        })
+        .to_string(),
+        "{not valid json".to_owned(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut output = Vec::new();
+    run_io(Cursor::new(input), &mut output, McpConfig::default()).unwrap();
+
+    let lines: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    // Notification must not produce a response: 4 responses for 5 messages.
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "alchitry-mcp");
+    assert!(lines[0]["result"]["capabilities"]["tools"].is_object());
+    assert!(lines[0]["result"]["capabilities"]["resources"].is_object());
+    assert!(lines[0]["result"]["capabilities"]["prompts"].is_object());
+
+    assert_eq!(lines[1]["id"], 2);
+    assert_eq!(lines[1]["result"], json!({}));
+
+    assert_eq!(lines[2]["id"], 3);
+    assert_eq!(lines[2]["error"]["code"], -32601);
+
+    assert_eq!(lines[3]["error"]["code"], -32700);
+}
+
+#[test]
+fn tools_list_gates_mutating_hardware_tools_by_default() {
+    let mut safe_server = McpServer::new(McpConfig::default());
+    let safe_tools = rpc(&mut safe_server, 1, "tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(safe_tools.contains(&"check_project".to_owned()));
+    assert!(safe_tools.contains(&"waveform_query".to_owned()));
+    assert!(safe_tools.contains(&"hardware_boards".to_owned()));
+    assert!(!safe_tools.contains(&"hardware_load".to_owned()));
+    assert!(!safe_tools.contains(&"register_write".to_owned()));
+
+    // Calling a gated hardware tool directly must still fail cleanly.
+    let blocked = call_tool(
+        &mut safe_server,
+        2,
+        "register_write",
+        json!({ "address": 0, "value": 42 }),
+    );
+    assert_eq!(blocked["isError"], true);
+    assert!(
+        blocked["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-hardware")
+    );
+
+    let mut hw_server = McpServer::new(McpConfig {
+        allow_hardware: true,
+        ..McpConfig::default()
+    });
+    let hw_tools = rpc(&mut hw_server, 1, "tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(hw_tools.contains(&"hardware_load".to_owned()));
+    assert!(hw_tools.contains(&"register_read".to_owned()));
+    assert!(hw_tools.contains(&"register_write".to_owned()));
+}
+
+#[test]
+fn resources_and_prompts_expose_boards_components_templates_and_docs() {
+    let mut server = McpServer::new(McpConfig::default());
+
+    let listed = rpc(&mut server, 1, "resources/list", json!({}))["result"]["resources"].clone();
+    assert!(listed.as_array().unwrap().len() >= 5);
+
+    let templates =
+        rpc(&mut server, 2, "resources/templates/list", json!({}))["result"]["resourceTemplates"]
+            .clone();
+    assert_eq!(templates.as_array().unwrap().len(), 2);
+
+    // Boards catalog + specific board pinout
+    let boards_res = rpc(
+        &mut server,
+        3,
+        "resources/read",
+        json!({ "uri": "alchitry://boards" }),
+    );
+    let boards_json: Value = serde_json::from_str(
+        boards_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(boards_json["boards"].as_array().unwrap().len() >= 8);
+
+    let au_v2 = rpc(
+        &mut server,
+        4,
+        "resources/read",
+        json!({ "uri": "alchitry://boards/AuV2-35T" }),
+    );
+    let au_v2_json: Value =
+        serde_json::from_str(au_v2["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(au_v2_json["name"], "Alchitry Au V2 35T");
+    assert!(!au_v2_json["converters"].as_array().unwrap().is_empty());
+    assert!(au_v2_json["ioElementPinout"].is_object());
+
+    // Component catalog + component source
+    let comps = rpc(
+        &mut server,
+        5,
+        "resources/read",
+        json!({ "uri": "alchitry://components" }),
+    );
+    let comps_json: Value =
+        serde_json::from_str(comps["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    let comp_list = comps_json["components"].as_array().unwrap();
+    assert!(!comp_list.is_empty());
+    let edge = rpc(
+        &mut server,
+        6,
+        "resources/read",
+        json!({ "uri": "alchitry://components/Pulses/edge_detector.luc" }),
+    );
+    let edge_json: Value =
+        serde_json::from_str(edge["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        edge_json["source"]
+            .as_str()
+            .unwrap()
+            .contains("module edge_detector")
+    );
+
+    // Templates + Lucid V2 docs
+    let tpl_res = rpc(
+        &mut server,
+        7,
+        "resources/read",
+        json!({ "uri": "alchitry://templates" }),
+    );
+    let tpl_json: Value =
+        serde_json::from_str(tpl_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(!tpl_json["templates"].as_array().unwrap().is_empty());
+
+    let docs = rpc(
+        &mut server,
+        8,
+        "resources/read",
+        json!({ "uri": "alchitry://docs/lucid-v2" }),
+    );
+    assert!(
+        docs["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("alchitry.lucid(dut)")
+    );
+
+    // Prompts
+    let prompts = rpc(&mut server, 9, "prompts/list", json!({}))["result"]["prompts"].clone();
+    assert_eq!(prompts.as_array().unwrap().len(), 4);
+
+    let prompt = rpc(
+        &mut server,
+        10,
+        "prompts/get",
+        json!({ "name": "write-testbench", "arguments": { "module": "counter" } }),
+    );
+    assert!(
+        prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("counter")
+    );
+
+    let missing_arg = rpc(
+        &mut server,
+        11,
+        "prompts/get",
+        json!({ "name": "write-testbench", "arguments": {} }),
+    );
+    assert_eq!(missing_arg["error"]["code"], -32602);
+}
+
+#[test]
+fn end_to_end_project_create_check_hierarchy_translate_and_manage() {
+    let dir = TempDir::new("project-e2e");
+    let mut server = McpServer::new(McpConfig::default());
+
+    // Discover a valid template ID first.
+    let tpl_res = rpc(
+        &mut server,
+        1,
+        "resources/read",
+        json!({ "uri": "alchitry://templates" }),
+    );
+    let tpl_json: Value =
+        serde_json::from_str(tpl_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    let template = tpl_json["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            t["compatibleBoards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b == "Alchitry Au V2 35T")
+                && t["requiresMig"] == false
+        })
+        .expect("expected a non-MIG template compatible with Au V2 35T");
+    let template_id = template["id"].as_str().unwrap();
+
+    // 1. Create project from template
+    let project_dir = dir.0.join("blink_demo");
+    let created = call_tool(
+        &mut server,
+        2,
+        "manage_project",
+        json!({
+            "action": "create_project",
+            "template": template_id,
+            "name": "blink_demo",
+            "board": "AuV2-35T",
+            "destination": project_dir.display().to_string(),
+        }),
+    );
+    assert_eq!(created["isError"], false, "{created}");
+    let alp_path = created["structuredContent"]["projectPath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Check project cleanly (and read active project summary resource)
+    let checked = call_tool(
+        &mut server,
+        3,
+        "check_project",
+        json!({ "project": alp_path }),
+    );
+    assert_eq!(checked["isError"], false);
+    assert_eq!(checked["structuredContent"]["ok"], true, "{checked}");
+
+    let summary_res = rpc(
+        &mut server,
+        4,
+        "resources/read",
+        json!({ "uri": "alchitry://project/summary" }),
+    );
+    let summary_json: Value = serde_json::from_str(
+        summary_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary_json["board"], "Alchitry Au V2 35T");
+
+    // 3. Hierarchy + module declarations
+    let hierarchy = call_tool(&mut server, 5, "get_hierarchy", json!({}));
+    assert_eq!(hierarchy["isError"], false);
+    let top_name = hierarchy["structuredContent"]["topModule"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        hierarchy["structuredContent"]["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == top_name)
+    );
+
+    // 4. Translate Lucid -> SystemVerilog with name map
+    let translated = call_tool(
+        &mut server,
+        6,
+        "translate_to_sv",
+        json!({ "includeNameMap": true }),
+    );
+    assert_eq!(translated["isError"], false, "{translated}");
+    assert!(
+        !translated["structuredContent"]["files"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(translated["structuredContent"]["nameMap"]["modules"].is_array());
+
+    // 5. Add a built-in component + create a new Lucid module + scaffold testbench
+    let added = call_tool(
+        &mut server,
+        7,
+        "manage_project",
+        json!({
+            "action": "add_component",
+            "components": ["Pulses/edge_detector.luc"],
+        }),
+    );
+    assert_eq!(added["isError"], false, "{added}");
+
+    let new_mod = call_tool(
+        &mut server,
+        8,
+        "manage_project",
+        json!({
+            "action": "create_file",
+            "path": "source/adder.luc",
+            "kind": "lucid",
+            "contents": "module adder (\ninput a[8],\ninput b[8],\noutput sum[8]\n) {\nalways {\nsum = a + b\n}\n}\n",
+        }),
+    );
+    assert_eq!(new_mod["isError"], false, "{new_mod}");
+
+    // Format the newly created file
+    let formatted = call_tool(
+        &mut server,
+        9,
+        "manage_project",
+        json!({
+            "action": "format_file",
+            "path": "source/adder.luc",
+            "write": true,
+        }),
+    );
+    assert_eq!(formatted["isError"], false, "{formatted}");
+
+    // Scaffold a Python testbench for `adder`
+    let tb = call_tool(
+        &mut server,
+        10,
+        "manage_project",
+        json!({
+            "action": "scaffold_testbench",
+            "module": "adder",
+            "language": "python",
+            "write": true,
+        }),
+    );
+    assert_eq!(tb["isError"], false, "{tb}");
+    assert!(
+        tb["structuredContent"]["contents"]
+            .as_str()
+            .unwrap()
+            .contains("@alchitry.target(\"adder\")")
+    );
+
+    // Introduce an intentional error and confirm structured diagnostics report line/column
+    let broken_file = project_dir.join("source/adder.luc");
+    fs::write(
+        &broken_file,
+        "module adder (input a[8], output sum[8]) {\n    always {\n        sum = missing_signal\n    }\n}\n",
+    )
+    .unwrap();
+    let bad_check = call_tool(&mut server, 11, "check_project", json!({}));
+    assert_eq!(bad_check["isError"], false);
+    assert_eq!(bad_check["structuredContent"]["ok"], false);
+    let diags = bad_check["structuredContent"]["diagnostics"]
+        .as_array()
+        .unwrap();
+    assert!(diags.iter().any(|d| {
+        d["severity"] == "error"
+            && d["line"].as_u64().unwrap_or(0) == 3
+            && d["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("missing_signal")
+    }));
+}
+
+#[test]
+fn waveform_signals_and_query_parse_vcd_transitions_samples_and_x_detection() {
+    let dir = TempDir::new("waveform");
+    let vcd_path = dir.0.join("demo.vcd");
+    let vcd = "\
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! clk $end
+$var wire 8 \" count [7:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b00000000 \"
+#5
+1!
+b00000001 \"
+#10
+0!
+#15
+1!
+b00001010 \"
+#20
+0!
+bxxxxxxxx \"
+#25
+1!
+";
+    fs::write(&vcd_path, vcd).unwrap();
+
+    let mut server = McpServer::new(McpConfig::default());
+    let sigs = call_tool(
+        &mut server,
+        1,
+        "waveform_signals",
+        json!({ "trace": vcd_path.display().to_string() }),
+    );
+    assert_eq!(sigs["isError"], false, "{sigs}");
+    let sig_list = sigs["structuredContent"]["signals"].as_array().unwrap();
+    assert!(sig_list.iter().any(|s| s["name"] == "clk"));
+    assert!(sig_list.iter().any(|s| s["name"] == "count"));
+
+    let query = call_tool(
+        &mut server,
+        2,
+        "waveform_query",
+        json!({
+            "trace": vcd_path.display().to_string(),
+            "signals": ["count", "missing_sig"],
+            "startPs": 0,
+            "endPs": 25_000,
+            "sampleTimesPs": [5_000, 15_000],
+            "radix": "dec",
+            "findXOrZ": true,
+        }),
+    );
+    assert_eq!(query["isError"], false, "{query}");
+    assert_eq!(
+        query["structuredContent"]["notFound"],
+        json!(["missing_sig"])
+    );
+    let count_res = &query["structuredContent"]["signals"][0];
+    assert_eq!(count_res["name"], "count");
+    assert_eq!(count_res["samples"][0]["value"], "1");
+    assert_eq!(count_res["samples"][1]["value"], "10");
+    assert_eq!(count_res["firstXPs"], 20_000);
+}
+
+#[test]
+fn build_status_board_sim_list_and_toolchain_status_work_without_hardware() {
+    let mut server = McpServer::new(McpConfig::default());
+
+    let tc = call_tool(&mut server, 1, "toolchain_status", json!({}));
+    assert_eq!(tc["isError"], false, "{tc}");
+    assert!(tc["structuredContent"]["platform"].is_string());
+
+    let builds = call_tool(&mut server, 2, "build_status", json!({}));
+    assert_eq!(builds["isError"], false);
+    assert_eq!(builds["structuredContent"]["builds"], json!([]));
+
+    let missing_build = call_tool(
+        &mut server,
+        3,
+        "build_cancel",
+        json!({ "buildId": "build-999" }),
+    );
+    assert_eq!(missing_build["isError"], true);
+
+    let sims = call_tool(&mut server, 4, "board_sim", json!({ "action": "list" }));
+    assert_eq!(sims["isError"], false);
+    assert_eq!(sims["structuredContent"]["sessions"], json!([]));
+}

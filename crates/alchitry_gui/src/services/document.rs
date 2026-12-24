@@ -215,7 +215,6 @@ impl DocumentStore {
         Ok(true)
     }
 
-    #[cfg(test)]
     pub fn external_changes(&self) -> Vec<FileId> {
         self.documents
             .values()

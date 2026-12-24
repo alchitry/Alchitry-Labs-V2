@@ -264,6 +264,7 @@ dependencies = [
  "alchitry_interface",
  "alchitry_library",
  "alchitry_lsp",
+ "alchitry_mcp",
  "alchitry_project",
  "alchitry_python",
  "alchitry_sim",
@@ -370,6 +371,26 @@ dependencies = [
  "serde_json",
  "text-size",
  "url",
+]
+
+[[package]]
+name = "alchitry_mcp"
+version = "2.1.0"
+dependencies = [
+ "alchitry_boards",
+ "alchitry_build",
+ "alchitry_diagnostics",
+ "alchitry_interface",
+ "alchitry_library",
+ "alchitry_project",
+ "alchitry_python",
+ "alchitry_sim",
+ "alchitry_toolchain",
+ "alchitry_waveform",
+ "lucid_sv",
+ "serde",
+ "serde_json",
+ "text-size",
 ]
 
 [[package]]

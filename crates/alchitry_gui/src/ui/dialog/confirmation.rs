@@ -32,7 +32,6 @@ impl ConfirmationPrompt {
             confirm_label: confirm_label.into(),
             cancel_label: Some(cancel_label.into()),
             destructive: false,
-            dismiss_result: false,
         }
     }
 

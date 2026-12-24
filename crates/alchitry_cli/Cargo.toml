@@ -16,6 +16,7 @@ alchitry_diagnostics = { path = "../alchitry_diagnostics" }
 alchitry_interface = { path = "../alchitry_interface" }
 alchitry_library = { path = "../alchitry_library" }
 alchitry_lsp = { path = "../alchitry_lsp" }
+alchitry_mcp = { path = "../alchitry_mcp" }
 alchitry_project = { path = "../alchitry_project" }
 alchitry_python = { path = "../alchitry_python" }
 alchitry_sim = { path = "../alchitry_sim" }

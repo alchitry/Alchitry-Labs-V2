@@ -1,0 +1,490 @@
+use alchitry_boards::{
+    BOARDS, Board, BoardSide, ConverterVersion, FpgaFamily, IO_V1_PINOUT, IO_V2_PINOUT, IoPinout,
+    Toolchain,
+};
+use alchitry_build::{BitstreamStatus, bitstream_status, board_bin_path, read_build_reports};
+use alchitry_library::list_templates;
+use serde_json::{Value, json};
+
+use crate::{
+    protocol::{ResourceContent, ResourceDefinition, ResourceTemplateDefinition, RpcError},
+    state::ServerState,
+};
+
+pub fn list_resources() -> Vec<ResourceDefinition> {
+    vec![
+        ResourceDefinition {
+            uri: "alchitry://boards".to_owned(),
+            name: "Alchitry Boards".to_owned(),
+            description: "Catalog of all supported Alchitry FPGA boards, FPGA parts, toolchains, and pin converter headers.".to_owned(),
+            mime_type: "application/json".to_owned(),
+        },
+        ResourceDefinition {
+            uri: "alchitry://components".to_owned(),
+            name: "Component Library".to_owned(),
+            description: "Catalog of built-in and configured user Lucid/constraint components, categories, supported boards, and transitive dependencies.".to_owned(),
+            mime_type: "application/json".to_owned(),
+        },
+        ResourceDefinition {
+            uri: "alchitry://templates".to_owned(),
+            name: "Project Templates".to_owned(),
+            description: "Starter project templates available for creating new Alchitry Labs projects.".to_owned(),
+            mime_type: "application/json".to_owned(),
+        },
+        ResourceDefinition {
+            uri: "alchitry://docs/lucid-v2".to_owned(),
+            name: "Lucid V2, ACF & Testbench Reference".to_owned(),
+            description: "Concise reference covering Lucid V2 syntax, ACF pin/clock constraints, and Alchitry cocotb Python testbenches.".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+        },
+        ResourceDefinition {
+            uri: "alchitry://project/summary".to_owned(),
+            name: "Active Project Summary".to_owned(),
+            description: "Summary of the active or default Alchitry .alp project, including files, board, top module, bitstream freshness, and cached build reports.".to_owned(),
+            mime_type: "application/json".to_owned(),
+        },
+    ]
+}
+
+pub fn list_resource_templates() -> Vec<ResourceTemplateDefinition> {
+    vec![
+        ResourceTemplateDefinition {
+            uri_template: "alchitry://boards/{board}".to_owned(),
+            name: "Board Pinout & IO Standards".to_owned(),
+            description: "Full pinout, bank voltages, IO standards, and Alchitry Io element pin mapping for a specific board (e.g., alchitry://boards/AuV2-35T or alchitry://boards/CuV2).".to_owned(),
+            mime_type: "application/json".to_owned(),
+        },
+        ResourceTemplateDefinition {
+            uri_template: "alchitry://components/{path}".to_owned(),
+            name: "Library Component Source".to_owned(),
+            description: "Metadata, dependencies, and full source text of a built-in or user component (e.g., alchitry://components/Pulses/edge_detector.luc).".to_owned(),
+            mime_type: "application/json".to_owned(),
+        },
+    ]
+}
+
+pub fn read_resource(state: &mut ServerState, uri: &str) -> Result<ResourceContent, RpcError> {
+    if uri == "alchitry://boards" {
+        let payload = boards_catalog_json();
+        return Ok(json_resource(uri, payload));
+    }
+    if let Some(board_name) = uri.strip_prefix("alchitry://boards/") {
+        let decoded = percent_decode(board_name);
+        let board = Board::from_name(&decoded)
+            .ok_or_else(|| RpcError::invalid_params(format!("unknown board '{decoded}'")))?;
+        return Ok(json_resource(uri, board_detail_json(board)));
+    }
+    if uri == "alchitry://components" {
+        let library = state.component_library(&[]);
+        let items: Vec<Value> = library
+            .catalog()
+            .into_iter()
+            .map(|entry| {
+                json!({
+                    "path": entry.file,
+                    "name": entry.component.name,
+                    "description": entry.component.description,
+                    "categories": entry.categories,
+                    "supportedBoards": entry.component.supported_boards,
+                    "dependencies": entry.dependencies,
+                    "isUser": entry.is_user(),
+                })
+            })
+            .collect();
+        return Ok(json_resource(uri, json!({ "components": items })));
+    }
+    if let Some(component_path) = uri.strip_prefix("alchitry://components/") {
+        let decoded = percent_decode(component_path);
+        let library = state.component_library(&[]);
+        let catalog = library.catalog();
+        if let Some(entry) = catalog.into_iter().find(|entry| entry.file == decoded) {
+            return Ok(json_resource(
+                uri,
+                json!({
+                    "path": entry.file,
+                    "name": entry.component.name,
+                    "description": entry.component.description,
+                    "categories": entry.categories,
+                    "supportedBoards": entry.component.supported_boards,
+                    "dependencies": entry.dependencies,
+                    "isUser": entry.is_user(),
+                    "source": entry.component.text,
+                }),
+            ));
+        }
+        if let Some(component) = library.find(&decoded) {
+            return Ok(json_resource(
+                uri,
+                json!({
+                    "path": decoded,
+                    "name": component.name,
+                    "description": component.description,
+                    "supportedBoards": component.supported_boards,
+                    "source": component.text,
+                }),
+            ));
+        }
+        return Err(RpcError::invalid_params(format!(
+            "component not found: '{decoded}'"
+        )));
+    }
+    if uri == "alchitry://templates" {
+        let templates = list_templates()
+            .map_err(|error| RpcError::internal(format!("failed to list templates: {error}")))?;
+        let items: Vec<Value> = templates
+            .into_iter()
+            .map(|template| {
+                json!({
+                    "id": template.id,
+                    "name": template.name,
+                    "description": template.description,
+                    "compatibleBoards": template
+                        .compatible_boards
+                        .iter()
+                        .map(|board| board.name())
+                        .collect::<Vec<_>>(),
+                    "requiresMig": template.requires_mig,
+                })
+            })
+            .collect();
+        return Ok(json_resource(uri, json!({ "templates": items })));
+    }
+    if uri == "alchitry://docs/lucid-v2" {
+        return Ok(ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            text: LUCID_V2_REFERENCE.to_owned(),
+        });
+    }
+    if uri == "alchitry://project/summary" {
+        let project_path = state
+            .resolve_project_path(None)
+            .map_err(RpcError::invalid_params)?;
+        let info = state
+            .load_project(&project_path, &[])
+            .map_err(RpcError::invalid_params)?;
+        return Ok(json_resource(uri, project_info_summary_json(&info)));
+    }
+
+    Err(RpcError::invalid_params(format!(
+        "unknown resource URI: {uri}"
+    )))
+}
+
+fn json_resource(uri: &str, value: Value) -> ResourceContent {
+    ResourceContent {
+        uri: uri.to_owned(),
+        mime_type: "application/json".to_owned(),
+        text: serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+    }
+}
+
+fn boards_catalog_json() -> Value {
+    let boards: Vec<Value> = BOARDS
+        .iter()
+        .map(|&board| {
+            json!({
+                "name": board.name(),
+                "aliases": board.aliases(),
+                "fpgaPart": board.fpga_part(),
+                "family": family_str(board.family()),
+                "toolchain": toolchain_str(board.toolchain()),
+                "spiBusWidth": board.spi_bus_width(),
+                "converters": board.converters().iter().map(|c| {
+                    json!({
+                        "name": c.name,
+                        "side": side_str(c.side),
+                        "version": c.version.as_str(),
+                        "pinCount": c.pins.len(),
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "boards": boards })
+}
+
+fn board_detail_json(board: Board) -> Value {
+    let converters: Vec<Value> = board
+        .converters()
+        .iter()
+        .map(|converter| {
+            json!({
+                "name": converter.name,
+                "side": side_str(converter.side),
+                "version": converter.version.as_str(),
+                "bankVoltages": converter.bank_vcco.iter().map(|bank| {
+                    json!({
+                        "bank": bank.bank,
+                        "vcco": bank.vcco,
+                    })
+                }).collect::<Vec<_>>(),
+                "ioStandards": converter.standards.iter().map(|standard| {
+                    json!({
+                        "name": standard.name,
+                        "vcco": standard.vcco,
+                        "inputAnyVcco": standard.input_any_vcco,
+                        "drive": standard.drive,
+                        "slew": standard.slew.map(|slews| slews.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>()),
+                        "directions": standard.directions.iter().map(|d| format!("{d:?}")).collect::<Vec<_>>(),
+                        "diffTerm": standard.diff_term,
+                        "vref": standard.vref,
+                    })
+                }).collect::<Vec<_>>(),
+                "pins": converter.pins.iter().map(|pin| {
+                    json!({
+                        "name": pin.name,
+                        "fpgaPin": pin.fpga_pin,
+                        "bank": pin.bank,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let io_pinout = board
+        .converters()
+        .iter()
+        .find_map(|converter| match converter.version {
+            ConverterVersion::V1 => Some(io_pinout_json(&IO_V1_PINOUT)),
+            ConverterVersion::V2 => Some(io_pinout_json(&IO_V2_PINOUT)),
+            ConverterVersion::PtAlpha => None,
+        });
+
+    json!({
+        "name": board.name(),
+        "aliases": board.aliases(),
+        "fpgaPart": board.fpga_part(),
+        "family": family_str(board.family()),
+        "toolchain": toolchain_str(board.toolchain()),
+        "iceDevice": board.ice_device(),
+        "icePackage": board.ice_package(),
+        "spiBusWidth": board.spi_bus_width(),
+        "converters": converters,
+        "ioElementPinout": io_pinout,
+    })
+}
+
+fn io_pinout_json(pinout: &IoPinout) -> Value {
+    json!({
+        "version": pinout.version.as_str(),
+        "leds": pinout.leds,
+        "dips": pinout.dips,
+        "buttons": pinout.buttons,
+        "selects": pinout.selects,
+        "segments": pinout.segments,
+    })
+}
+
+pub fn project_info_summary_json(info: &alchitry_project::ProjectInfo) -> Value {
+    let build_dir = info
+        .path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("build");
+    let freshness = match bitstream_status(info, &build_dir) {
+        BitstreamStatus::Missing => "missing",
+        BitstreamStatus::Fresh => "fresh",
+        BitstreamStatus::Stale => "stale",
+    };
+    let bitstream_path = info.board.and_then(|board| {
+        let candidate = board_bin_path(&build_dir, board);
+        candidate
+            .is_file()
+            .then_some(candidate.display().to_string())
+    });
+    let reports = info
+        .board
+        .map(|board| read_build_reports(&build_dir, board, None));
+    let timing = reports
+        .as_ref()
+        .and_then(|r| r.timing.as_ref())
+        .map(timing_to_json);
+    let utilization = reports
+        .as_ref()
+        .and_then(|r| r.utilization.as_ref())
+        .map(utilization_to_json);
+
+    json!({
+        "name": info.name,
+        "path": info.path.display().to_string(),
+        "board": info.board.map(|b| b.name()),
+        "top": info.top,
+        "files": info.files.iter().map(|file| {
+            json!({
+                "path": file.path.display().to_string(),
+                "role": format!("{:?}", file.role),
+                "language": format!("{:?}", file.language),
+                "isTop": info.top_file == Some(file.id),
+                "isComponent": file.role == alchitry_project::FileRole::Library,
+            })
+        }).collect::<Vec<_>>(),
+        "ipCores": info.ip_cores.iter().map(|core| {
+            json!({
+                "name": core.name,
+                "files": core.files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+        "bitstream": {
+            "status": freshness,
+            "path": bitstream_path,
+        },
+        "latestBuildReports": {
+            "timing": timing,
+            "utilization": utilization,
+        }
+    })
+}
+
+pub fn timing_to_json(timing: &alchitry_build::TimingSummary) -> Value {
+    json!({
+        "constraintsMet": timing.constraints_met,
+        "wnsNs": timing.wns_ns,
+        "tnsNs": timing.tns_ns,
+        "clocks": timing.clocks.iter().map(|clock| {
+            json!({
+                "name": clock.name,
+                "periodNs": clock.period_ns,
+                "wnsNs": clock.wns_ns,
+                "tnsNs": clock.tns_ns,
+                "constraintsMet": clock.constraints_met,
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+pub fn utilization_to_json(utilization: &alchitry_build::UtilizationSummary) -> Value {
+    json!({
+        "resources": utilization.resources.iter().map(|res| {
+            json!({
+                "name": res.name,
+                "used": res.used,
+                "available": res.available,
+                "percent": res.percent(),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn family_str(family: FpgaFamily) -> &'static str {
+    match family {
+        FpgaFamily::Artix7 => "Artix7",
+        FpgaFamily::Ice40 => "Ice40",
+    }
+}
+
+fn toolchain_str(toolchain: Toolchain) -> &'static str {
+    match toolchain {
+        Toolchain::Vivado => "Vivado",
+        Toolchain::IceCube2 => "IceCube2",
+    }
+}
+
+fn side_str(side: BoardSide) -> &'static str {
+    match side {
+        BoardSide::Top => "Top",
+        BoardSide::Bottom => "Bottom",
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+const LUCID_V2_REFERENCE: &str = r#"# Lucid V2, ACF & Alchitry Testbench Reference
+
+## Lucid V2 Quick Reference
+- **No semicolons required** at the end of statements in Lucid V2 (unlike Lucid V1).
+- **Module declaration:**
+  ```lucid
+  module counter #(
+      WIDTH = 8 : WIDTH > 0
+  )(
+      input clk,
+      input rst,
+      output count[WIDTH]
+  ) {
+      dff ctr[WIDTH](.clk(clk), .rst(rst), #INIT(0))
+      sig next_val[WIDTH]
+
+      always {
+          next_val = ctr.q + 1
+          ctr.d = next_val
+          count = ctr.q
+      }
+  }
+  ```
+- **Clock/reset groups (`.clk(clk)` blocks):**
+  ```lucid
+  .clk(clk) {
+      edge_detector rise(#RISE(1), #FALL(0))
+      .rst(rst) {
+          dff state[4]
+      }
+  }
+  ```
+- **Signals & registers:**
+  - `sig name[W]` — combinational wire (must be driven on every path in `always`).
+  - `dff name[W]` — flip-flop; read `name.q`, write `name.d` (retains `name.q` if unassigned).
+  - `signed` keyword precedes name/width: `sig signed val[16]`.
+  - Constants & enums: `const MAX = 100`, `enum States { IDLE, RUN, DONE }` (used via `States.IDLE`).
+  - Structs: `struct Packet { valid, data[8] }`.
+- **Loops:** Use `repeat(i, COUNT)` (Lucid V2) instead of `for` loops.
+- **Bit sizing & literals:** `8hFF`, `4b1010`, `16d1000`, `8x{1b0}` (replication), `c{a, b}` (concatenation), `$clog2(N)`, `$width(sig)`, `$signed(x)`, `$unsigned(x)`.
+- **Arrays:** Multidimensional `[OUTER][INNER]`, slice with `[hi:lo]` or `[start+:width]` / `[start-:width]`.
+
+## ACF (Alchitry Constraints Format)
+- Always check `alchitry://boards/{board}` for valid pin names, banks, and IO standards.
+- Basic pin & clock syntax:
+  ```acf
+  STANDARD(LVCMOS33), SIDE(TOP) {
+      pin clk CLOCK FREQUENCY(100MHz)
+      pin rst_n RESET
+      pin led[0] LED0
+      pin button[0] A24 PULLDOWN
+  }
+  ```
+
+## Alchitry Python Testbenches (cocotb)
+- Place test files under `tests/` and register them in the `.alp` project (or use `manage_project` with `action: "scaffold_testbench"`).
+- Use `@alchitry.target("<module_name>", PARAM=val)` + `@cocotb.test()`, and wrap `dut` with `io = alchitry.lucid(dut)` for Lucid modules:
+  ```python
+  import cocotb
+  from cocotb.triggers import ClockCycles, ReadOnly
+  import alchitry
+
+  @alchitry.target("counter", WIDTH=8)
+  @cocotb.test()
+  async def test_counter(dut):
+      io = alchitry.lucid(dut)
+      alchitry.clock(io.clk, "100MHz")
+      await alchitry.reset(io.rst, cycles=2, active_low=False, clock=io.clk)
+      await ClockCycles(io.clk, 5)
+      await ReadOnly()
+      assert int(io.count.value) == 5
+  ```
+"#;

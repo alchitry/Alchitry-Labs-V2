@@ -308,7 +308,7 @@ impl AnalysisController {
     pub fn remove_document(&self, file: FileId, path: PathBuf) -> Result<u64, String> {
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         self.sender
-            .send(AnalysisRequest::Remove {
+            .send_blocking(AnalysisRequest::Remove {
                 file,
                 path,
                 sequence,
@@ -586,16 +586,21 @@ impl WorkerState {
                 path,
                 sequence: request_sequence,
             } => {
-                workspace.remove_file(&path);
-                revisions.remove(&file);
-                let latest_diagnostics = workspace.diagnostics();
-                if let Ok(mut current) = diagnostics.lock() {
+                self.workspace.remove_file(&path);
+                self.revisions.remove(&file);
+                let latest_diagnostics = self.workspace.diagnostics();
+                let latest_hierarchy = self.workspace.design_hierarchy();
+                if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
-                let _ = events.send_blocking(AnalysisEvent {
-                    generation,
+                if let Ok(mut current) = self.hierarchy.lock() {
+                    *current = latest_hierarchy.clone();
+                }
+                let _ = self.events.try_send(AnalysisEvent {
+                    generation: self.generation,
                     sequence: request_sequence,
                     diagnostics: latest_diagnostics,
+                    hierarchy: latest_hierarchy,
                     error: None,
                 });
             }

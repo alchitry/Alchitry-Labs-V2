@@ -1,5 +1,6 @@
 use std::{fs, path::PathBuf};
 
+use alchitry_boards::Board;
 use alchitry_library::list_templates;
 use alchitry_project::{FileRole, NewFileKind, create_project_file, set_project_board};
 use gpui_kit::{
