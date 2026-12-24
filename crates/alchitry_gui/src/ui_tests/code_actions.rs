@@ -46,24 +46,6 @@ module alchitry_top (input clk, output led[2]) {
 }
 ";
 
-fn wait_until(
-    cx: &mut TestAppContext,
-    timeout: std::time::Duration,
-    mut condition: impl FnMut(&mut gpui_kit::App) -> bool,
-) {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        cx.run_until_parked();
-        if cx.update(&mut condition) {
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 fn pump_next_analysis_event(
     cx: &mut TestAppContext,
     shell: &Entity<WorkspaceShell>,
@@ -80,10 +62,8 @@ fn pump_next_analysis_event(
             .analysis
             .current_sequence()
     });
-    loop {
-        let mut event = events
-            .recv_blocking()
-            .expect("expected analysis event after quick fix");
+    cx.run_until_parked();
+    while let Ok(mut event) = events.try_recv() {
         let seq = event.sequence;
         cx.update(|cx| {
             event.generation = shell.read(cx).shared.generation.get();
@@ -93,9 +73,10 @@ fn pump_next_analysis_event(
         });
         cx.run_until_parked();
         if seq >= target_sequence {
-            break;
+            return;
         }
     }
+    panic!("expected analysis event after quick fix");
 }
 
 type TopFixture = (
@@ -108,7 +89,6 @@ type TopFixture = (
 );
 
 fn open_top_fixture(cx: &mut TestAppContext, source: &str) -> TopFixture {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     fs::write(&top_path, source).unwrap();
@@ -162,9 +142,7 @@ fn keyboard_shortcut_opens_quick_fix_popover_navigates_and_applies_missing_clk(
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).code_actions_menu().is_some()
-    });
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -240,9 +218,7 @@ fn escape_dismisses_code_actions_popover_without_modifying_buffer(cx: &mut TestA
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).code_actions_menu().is_some()
-    });
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -298,9 +274,6 @@ fn diagnostic_hover_popover_exposes_quick_fix_button_and_resolves_error(cx: &mut
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(600));
     cx.run_until_parked();
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).symbol_hover().is_some()
-    });
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -375,9 +348,7 @@ fn gutter_has_no_code_actions_button_and_shortcut_inserts_fsm_branches(cx: &mut 
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).code_actions_menu().is_some()
-    });
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -459,9 +430,7 @@ fn right_click_menu_has_single_code_actions_entry_and_opens_popover(cx: &mut Tes
         .unwrap();
     }
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).code_actions_menu().is_some()
-    });
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -509,9 +478,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).rename_session().is_some()
-    });
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -530,12 +497,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel
-            .read(cx)
-            .rename_session()
-            .is_some_and(|session| session.error.is_some())
-    });
+    cx.run_until_parked();
 
     // Enter valid identifier and submit.
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -549,9 +511,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).rename_session().is_none()
-    });
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let text = editor.read(cx).value().to_string();
@@ -576,9 +536,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).code_actions_menu().is_some()
-    });
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -614,9 +572,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).rename_session().is_none()
-    });
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let text = editor.read(cx).value().to_string();
@@ -639,9 +595,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).rename_session().is_some()
-    });
+    cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         let session = panel.read(cx).rename_session().unwrap();
@@ -656,9 +610,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
     })
     .unwrap();
 
-    wait_until(cx, std::time::Duration::from_secs(3), |cx| {
-        panel.read(cx).rename_session().is_none()
-    });
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let text = editor.read(cx).value().to_string();

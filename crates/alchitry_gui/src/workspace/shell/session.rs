@@ -76,6 +76,7 @@ impl WorkspaceShell {
         } else {
             None
         };
+        session.analysis.start_on_executor(cx.background_executor());
         #[cfg(not(test))]
         let generation = session.analysis.generation();
         #[cfg(test)]

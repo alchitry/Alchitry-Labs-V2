@@ -1,12 +1,12 @@
+#[cfg(test)]
+use std::thread;
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc,
     },
-    thread,
 };
 
 use alchitry_diagnostics::{Diagnostic, FileId};
@@ -14,19 +14,29 @@ use alchitry_project::{
     DesignHierarchy, FileRole, Language, PythonChecker, RenameTarget, Workspace,
     WorkspaceCodeAction, WorkspaceCompletion, WorkspaceHover,
 };
+use gpui_kit::BackgroundExecutor;
 use text_size::{TextRange, TextSize};
 
 pub(crate) type WorkspaceTextEdit = (FileId, TextRange, String);
 
 pub(crate) struct AnalysisController {
-    sender: mpsc::Sender<AnalysisRequest>,
+    sender: async_channel::Sender<AnalysisRequest>,
     events: Option<async_channel::Receiver<AnalysisEvent>>,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
     hierarchy: Arc<Mutex<DesignHierarchy>>,
     generation: u64,
     sequence: Arc<AtomicU64>,
-    #[cfg(test)]
-    document_highlights_enabled: bool,
+    pending_worker: Option<WorkerState>,
+}
+
+struct WorkerState {
+    workspace: Workspace,
+    revisions: HashMap<FileId, u64>,
+    receiver: async_channel::Receiver<AnalysisRequest>,
+    events: async_channel::Sender<AnalysisEvent>,
+    diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
+    hierarchy: Arc<Mutex<DesignHierarchy>>,
+    generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -114,14 +124,18 @@ enum AnalysisRequest {
 }
 
 impl AnalysisController {
-    pub fn new(
+    /// Creates an analysis controller whose worker is started later via
+    /// [`Self::start_on_executor`] (or [`Self::start_background_thread`] in
+    /// non-GPUI tests). Requests sent before startup are buffered in the
+    /// unbounded request channel and processed once the worker starts.
+    pub fn new_deferred(
         workspace: Workspace,
         files: impl IntoIterator<Item = FileId>,
         initial_diagnostics: Vec<Diagnostic>,
     ) -> Self {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = async_channel::unbounded();
         let (event_sender, events) = async_channel::unbounded();
         let diagnostics = Arc::new(Mutex::new(initial_diagnostics));
         let worker_diagnostics = diagnostics.clone();
@@ -129,20 +143,15 @@ impl AnalysisController {
         let worker_hierarchy = hierarchy.clone();
         let sequence = Arc::new(AtomicU64::new(0));
         let revisions = files.into_iter().map(|file| (file, 0)).collect();
-        thread::Builder::new()
-            .name("alchitry-workspace-analysis".to_owned())
-            .spawn(move || {
-                run_worker(
-                    workspace,
-                    revisions,
-                    receiver,
-                    event_sender,
-                    worker_diagnostics,
-                    worker_hierarchy,
-                    generation,
-                );
-            })
-            .expect("start workspace analysis worker");
+        let pending_worker = Some(WorkerState {
+            workspace,
+            revisions,
+            receiver,
+            events: event_sender,
+            diagnostics: worker_diagnostics,
+            hierarchy: worker_hierarchy,
+            generation,
+        });
         Self {
             sender,
             events: Some(events),
@@ -150,9 +159,46 @@ impl AnalysisController {
             hierarchy,
             generation,
             sequence,
-            #[cfg(test)]
-            document_highlights_enabled: true,
+            pending_worker,
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(
+        workspace: Workspace,
+        files: impl IntoIterator<Item = FileId>,
+        initial_diagnostics: Vec<Diagnostic>,
+    ) -> Self {
+        let mut controller = Self::new_deferred(workspace, files, initial_diagnostics);
+        controller.start_background_thread();
+        controller
+    }
+
+    /// Starts the analysis worker on a dedicated GPUI scheduler session.
+    ///
+    /// Under `PlatformScheduler` (production), this runs on its own dedicated OS
+    /// thread so heavy analysis does not starve the shared background pool.
+    /// Under `TestScheduler` (GPUI UI tests), this runs deterministically on the
+    /// test scheduler's own thread with no OS thread spawned.
+    pub fn start_on_executor(&mut self, executor: &BackgroundExecutor) {
+        let Some(worker) = self.pending_worker.take() else {
+            return;
+        };
+        executor
+            .scheduler_executor()
+            .spawn_dedicated(move |_| worker.run_async())
+            .detach();
+    }
+
+    #[cfg(test)]
+    pub fn start_background_thread(&mut self) {
+        let Some(worker) = self.pending_worker.take() else {
+            return;
+        };
+        thread::Builder::new()
+            .name("alchitry-workspace-analysis".to_owned())
+            .spawn(move || worker.run_blocking())
+            .expect("start workspace analysis worker");
     }
 
     pub fn generation(&self) -> u64 {
@@ -185,7 +231,7 @@ impl AnalysisController {
     pub fn refresh_diagnostics(&self) -> Result<u64, String> {
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         self.sender
-            .send(AnalysisRequest::Refresh { sequence })
+            .send_blocking(AnalysisRequest::Refresh { sequence })
             .map_err(|error| error.to_string())?;
         Ok(sequence)
     }
@@ -197,7 +243,7 @@ impl AnalysisController {
     ) -> Result<u64, String> {
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         self.sender
-            .send(AnalysisRequest::InitialRefresh {
+            .send_blocking(AnalysisRequest::InitialRefresh {
                 sequence,
                 python_checker,
             })
@@ -215,7 +261,7 @@ impl AnalysisController {
     ) -> Result<u64, String> {
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         self.sender
-            .send(AnalysisRequest::Update {
+            .send_blocking(AnalysisRequest::Update {
                 file,
                 path,
                 text,
@@ -234,7 +280,7 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<Vec<WorkspaceCompletion>, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        let _ = self.sender.send(AnalysisRequest::Completion {
+        let _ = self.sender.send_blocking(AnalysisRequest::Completion {
             file,
             offset,
             revision,
@@ -250,7 +296,7 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<Option<WorkspaceHover>, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        let _ = self.sender.send(AnalysisRequest::Hover {
+        let _ = self.sender.send_blocking(AnalysisRequest::Hover {
             file,
             offset,
             revision,
@@ -266,7 +312,7 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<Option<DefinitionTarget>, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        let _ = self.sender.send(AnalysisRequest::Definition {
+        let _ = self.sender.send_blocking(AnalysisRequest::Definition {
             file,
             offset,
             revision,
@@ -281,7 +327,7 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<String, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        let _ = self.sender.send(AnalysisRequest::Format {
+        let _ = self.sender.send_blocking(AnalysisRequest::Format {
             file,
             revision,
             reply,
@@ -296,18 +342,13 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<Vec<WorkspaceCodeAction>, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        let _ = self.sender.send(AnalysisRequest::CodeActions {
+        let _ = self.sender.send_blocking(AnalysisRequest::CodeActions {
             file,
             range,
             revision,
             reply,
         });
         receiver
-    }
-
-    #[cfg(test)]
-    pub fn set_document_highlights_enabled(&mut self, enabled: bool) {
-        self.document_highlights_enabled = enabled;
     }
 
     pub fn document_highlights(
@@ -317,17 +358,14 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<Vec<TextRange>, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        #[cfg(test)]
-        if !self.document_highlights_enabled {
-            let _ = reply.send_blocking(Ok(Vec::new()));
-            return receiver;
-        }
-        let _ = self.sender.send(AnalysisRequest::DocumentHighlights {
-            file,
-            offset,
-            revision,
-            reply,
-        });
+        let _ = self
+            .sender
+            .send_blocking(AnalysisRequest::DocumentHighlights {
+                file,
+                offset,
+                revision,
+                reply,
+            });
         receiver
     }
 
@@ -338,7 +376,7 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<RenameTarget, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        let _ = self.sender.send(AnalysisRequest::PrepareRename {
+        let _ = self.sender.send_blocking(AnalysisRequest::PrepareRename {
             file,
             offset,
             revision,
@@ -355,7 +393,7 @@ impl AnalysisController {
         revision: u64,
     ) -> async_channel::Receiver<Result<Vec<WorkspaceTextEdit>, String>> {
         let (reply, receiver) = async_channel::bounded(1);
-        let _ = self.sender.send(AnalysisRequest::Rename {
+        let _ = self.sender.send_blocking(AnalysisRequest::Rename {
             file,
             offset,
             new_name,
@@ -366,30 +404,35 @@ impl AnalysisController {
     }
 }
 
-fn run_worker(
-    mut workspace: Workspace,
-    mut revisions: HashMap<FileId, u64>,
-    receiver: mpsc::Receiver<AnalysisRequest>,
-    events: async_channel::Sender<AnalysisEvent>,
-    diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
-    hierarchy: Arc<Mutex<DesignHierarchy>>,
-    generation: u64,
-) {
-    while let Ok(request) = receiver.recv() {
+impl WorkerState {
+    async fn run_async(mut self) {
+        while let Ok(request) = self.receiver.recv().await {
+            self.handle_request(request);
+        }
+    }
+
+    #[cfg(test)]
+    fn run_blocking(mut self) {
+        while let Ok(request) = self.receiver.recv_blocking() {
+            self.handle_request(request);
+        }
+    }
+
+    fn handle_request(&mut self, request: AnalysisRequest) {
         match request {
             AnalysisRequest::Refresh {
                 sequence: request_sequence,
             } => {
-                let latest_diagnostics = workspace.diagnostics();
-                let latest_hierarchy = workspace.design_hierarchy();
-                if let Ok(mut current) = diagnostics.lock() {
+                let latest_diagnostics = self.workspace.diagnostics();
+                let latest_hierarchy = self.workspace.design_hierarchy();
+                if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
-                if let Ok(mut current) = hierarchy.lock() {
+                if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
                 }
-                let _ = events.send_blocking(AnalysisEvent {
-                    generation,
+                let _ = self.events.try_send(AnalysisEvent {
+                    generation: self.generation,
                     sequence: request_sequence,
                     diagnostics: latest_diagnostics,
                     hierarchy: latest_hierarchy,
@@ -400,33 +443,34 @@ fn run_worker(
                 sequence: request_sequence,
                 python_checker,
             } => {
-                let latest_diagnostics = workspace.diagnostics();
-                let latest_hierarchy = workspace.design_hierarchy();
-                if let Ok(mut current) = diagnostics.lock() {
+                let latest_diagnostics = self.workspace.diagnostics();
+                let latest_hierarchy = self.workspace.design_hierarchy();
+                if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
-                if let Ok(mut current) = hierarchy.lock() {
+                if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
                 }
-                let _ = events.send_blocking(AnalysisEvent {
-                    generation,
+                let _ = self.events.try_send(AnalysisEvent {
+                    generation: self.generation,
                     sequence: request_sequence,
                     diagnostics: latest_diagnostics,
                     hierarchy: latest_hierarchy.clone(),
                     error: None,
                 });
                 if let Some(checker) = python_checker {
-                    workspace.set_python_checker_boxed(checker);
-                    if workspace
+                    self.workspace.set_python_checker_boxed(checker);
+                    if self
+                        .workspace
                         .files()
                         .any(|file| file.language == Language::Python)
                     {
-                        let latest_diagnostics = workspace.diagnostics();
-                        if let Ok(mut current) = diagnostics.lock() {
+                        let latest_diagnostics = self.workspace.diagnostics();
+                        if let Ok(mut current) = self.diagnostics.lock() {
                             *current = latest_diagnostics.clone();
                         }
-                        let _ = events.send_blocking(AnalysisEvent {
-                            generation,
+                        let _ = self.events.try_send(AnalysisEvent {
+                            generation: self.generation,
                             sequence: request_sequence,
                             diagnostics: latest_diagnostics,
                             hierarchy: latest_hierarchy,
@@ -443,12 +487,12 @@ fn run_worker(
                 revision,
                 sequence: request_sequence,
             } => {
-                if revision <= revisions.get(&file).copied().unwrap_or_default() {
-                    continue;
+                if revision <= self.revisions.get(&file).copied().unwrap_or_default() {
+                    return;
                 }
-                let result = workspace.upsert_file(path, text, role).map(|updated| {
+                let result = self.workspace.upsert_file(path, text, role).map(|updated| {
                     if updated == file {
-                        revisions.insert(file, revision);
+                        self.revisions.insert(file, revision);
                         Ok(())
                     } else {
                         Err(format!(
@@ -461,16 +505,16 @@ fn run_worker(
                     Ok(Err(error)) => Some(error),
                     Err(error) => Some(error.to_string()),
                 };
-                let latest_diagnostics = workspace.diagnostics();
-                let latest_hierarchy = workspace.design_hierarchy();
-                if let Ok(mut current) = diagnostics.lock() {
+                let latest_diagnostics = self.workspace.diagnostics();
+                let latest_hierarchy = self.workspace.design_hierarchy();
+                if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
-                if let Ok(mut current) = hierarchy.lock() {
+                if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
                 }
-                let _ = events.send_blocking(AnalysisEvent {
-                    generation,
+                let _ = self.events.try_send(AnalysisEvent {
+                    generation: self.generation,
                     sequence: request_sequence,
                     diagnostics: latest_diagnostics,
                     hierarchy: latest_hierarchy,
@@ -483,11 +527,11 @@ fn run_worker(
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let result = workspace.completions(file, offset);
-                let _ = reply.send_blocking(Ok(result));
+                let result = self.workspace.completions(file, offset);
+                let _ = reply.try_send(Ok(result));
             }
             AnalysisRequest::Hover {
                 file,
@@ -495,11 +539,11 @@ fn run_worker(
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let result = workspace.hover(file, offset);
-                let _ = reply.send_blocking(Ok(result));
+                let result = self.workspace.hover(file, offset);
+                let _ = reply.try_send(Ok(result));
             }
             AnalysisRequest::Definition {
                 file,
@@ -507,34 +551,38 @@ fn run_worker(
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let origin_range = workspace
+                let origin_range = self
+                    .workspace
                     .occurrence_at(file, offset)
                     .map(|occurrence| occurrence.range);
-                let result = workspace.definition(file, offset).and_then(|definition| {
-                    workspace
-                        .file(definition.file)
-                        .map(|target| DefinitionTarget {
-                            path: target.path.clone(),
-                            text: target.text.clone(),
-                            range: definition.range,
-                            origin_range,
-                        })
-                });
-                let _ = reply.send_blocking(Ok(result));
+                let result = self
+                    .workspace
+                    .definition(file, offset)
+                    .and_then(|definition| {
+                        self.workspace
+                            .file(definition.file)
+                            .map(|target| DefinitionTarget {
+                                path: target.path.clone(),
+                                text: target.text.clone(),
+                                range: definition.range,
+                                origin_range,
+                            })
+                    });
+                let _ = reply.try_send(Ok(result));
             }
             AnalysisRequest::Format {
                 file,
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let result = workspace.format(file);
-                let _ = reply.send_blocking(result);
+                let result = self.workspace.format(file);
+                let _ = reply.try_send(result);
             }
             AnalysisRequest::CodeActions {
                 file,
@@ -542,11 +590,11 @@ fn run_worker(
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let result = workspace.code_actions(file, range);
-                let _ = reply.send_blocking(Ok(result));
+                let result = self.workspace.code_actions(file, range);
+                let _ = reply.try_send(Ok(result));
             }
             AnalysisRequest::DocumentHighlights {
                 file,
@@ -554,15 +602,16 @@ fn run_worker(
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let result = workspace
+                let result = self
+                    .workspace
                     .document_highlights(file, offset)
                     .into_iter()
                     .map(|occurrence| occurrence.range)
                     .collect();
-                let _ = reply.send_blocking(Ok(result));
+                let _ = reply.try_send(Ok(result));
             }
             AnalysisRequest::PrepareRename {
                 file,
@@ -570,11 +619,11 @@ fn run_worker(
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let result = workspace.prepare_rename(file, offset);
-                let _ = reply.send_blocking(result);
+                let result = self.workspace.prepare_rename(file, offset);
+                let _ = reply.try_send(result);
             }
             AnalysisRequest::Rename {
                 file,
@@ -583,11 +632,11 @@ fn run_worker(
                 revision,
                 reply,
             } => {
-                if revisions.get(&file).copied().unwrap_or_default() != revision {
-                    continue;
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
                 }
-                let result = workspace.rename(file, offset, &new_name);
-                let _ = reply.send_blocking(result);
+                let result = self.workspace.rename(file, offset, &new_name);
+                let _ = reply.try_send(result);
             }
         }
     }

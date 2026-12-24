@@ -90,7 +90,7 @@ impl ProjectSession {
         if compute_initial_diagnostics {
             workspace.set_python_checker(TyChecker::new());
         }
-        let analysis = AnalysisController::new(
+        let analysis = AnalysisController::new_deferred(
             workspace,
             info.files.iter().map(|file| file.id),
             diagnostics,
@@ -378,6 +378,7 @@ mod tests {
                 .iter()
                 .any(|file| { file.role == FileRole::Test && file.path.ends_with("new_test.py") })
         );
+        refreshed.analysis.start_background_thread();
         let event = refreshed
             .analysis
             .take_events()

@@ -33,26 +33,6 @@ fn advance_hover(cx: &mut TestAppContext, millis: u64, include_base_delay: bool)
             .advance_clock(std::time::Duration::from_millis(millis));
         cx.run_until_parked();
     }
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    cx.run_until_parked();
-}
-
-fn wait_until(
-    cx: &mut TestAppContext,
-    timeout: std::time::Duration,
-    mut condition: impl FnMut(&mut gpui_kit::App) -> bool,
-) {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        cx.run_until_parked();
-        if cx.update(&mut condition) {
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
 }
 
 fn open_hover_fixture(
@@ -63,7 +43,6 @@ fn open_hover_fixture(
     Entity<EditorTabPanel>,
     Entity<EditorState>,
 ) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     fs::write(&top_path, HOVER_FIXTURE_SOURCE).unwrap();
@@ -93,7 +72,6 @@ fn open_struct_component_project(
     FileId,
     Entity<EditorState>,
 ) {
-    cx.executor().allow_parking();
     let directory = TestDirectory::new();
     let source_dir = directory.0.join("source");
     fs::create_dir_all(&source_dir).unwrap();
@@ -235,7 +213,6 @@ fn typing_requests_signal_completions_for_the_text_that_includes_the_keystroke(
     use gpui_kit::{EntityInputHandler, base::input::CompletionProvider};
     use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
 
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     let top_text = "module child (input child_input, output child_output) {}\nmodule alchitry_top (input clk, input rst_n, output led[8]) {\n    sig counter[8]\n    child my_inst ()\n    always {\n        counter = 0\n        \n        led = counter\n    }\n}\n";
@@ -517,9 +494,7 @@ fn hover_suppresses_declaration_site_and_delays_usage_tooltip(cx: &mut TestAppCo
     .unwrap();
 
     advance_hover(cx, 550, false);
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_hover().is_some()
-    });
+    cx.run_until_parked();
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let state = editor.read(cx);
@@ -619,9 +594,7 @@ fn diagnostic_hover_delays_and_shows_error_and_warning_tooltips(cx: &mut TestApp
     .unwrap();
 
     advance_hover(cx, 500, false);
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_hover().is_some()
-    });
+    cx.run_until_parked();
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let popover = panel
@@ -661,9 +634,7 @@ fn diagnostic_hover_delays_and_shows_error_and_warning_tooltips(cx: &mut TestApp
     .unwrap();
 
     advance_hover(cx, 500, false);
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_hover().is_some()
-    });
+    cx.run_until_parked();
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let popover = panel
@@ -705,43 +676,49 @@ fn hover_formats_parameter_constraints_and_struct_members(cx: &mut TestAppContex
     let (_directory, _window_handle, shell, top_file, _globals_file, _component_file, _editor) =
         open_struct_component_project(cx);
 
-    cx.update(|cx| {
+    let (div_receiver, data_receiver) = cx.update(|cx| {
         let shared = &shell.read(cx).shared;
         let session_ref = shared.session.borrow();
         let session = session_ref.as_ref().unwrap();
 
         let div_offset = STRUCT_COMPONENT_TOP_SOURCE.find("+ DIV").unwrap() + 2;
-        let div_hover = session
+        let div_receiver = session
             .analysis
-            .hover(top_file, TextSize::from(div_offset as u32), 0)
-            .recv_blocking()
-            .unwrap()
-            .unwrap()
-            .expect("parameter hover");
-        match language::format_hover(STRUCT_COMPONENT_TOP_SOURCE, div_hover).contents {
-            HoverContents::Markup(markup) => {
-                assert_eq!(markup.value, "```lucid\n#DIV = 4 : DIV > 1\n```");
-            }
-            other => panic!("expected markdown hover, got {other:?}"),
-        }
+            .hover(top_file, TextSize::from(div_offset as u32), 0);
 
         let data_offset = STRUCT_COMPONENT_TOP_SOURCE.find("pkt.data").unwrap() + 4;
-        let data_hover = session
+        let data_receiver = session
             .analysis
-            .hover(top_file, TextSize::from(data_offset as u32), 0)
-            .recv_blocking()
-            .unwrap()
-            .unwrap()
-            .expect("struct member hover");
-        match language::format_hover(STRUCT_COMPONENT_TOP_SOURCE, data_hover).contents {
-            HoverContents::Markup(markup) => {
-                assert!(markup.value.contains("struct Types.packet"));
-                assert!(markup.value.contains("data[8]"));
-                assert!(!markup.value.contains("Width:"));
-            }
-            other => panic!("expected markdown hover, got {other:?}"),
-        }
+            .hover(top_file, TextSize::from(data_offset as u32), 0);
+        (div_receiver, data_receiver)
     });
+    cx.run_until_parked();
+
+    let div_hover = div_receiver
+        .try_recv()
+        .unwrap()
+        .unwrap()
+        .expect("parameter hover");
+    match language::format_hover(STRUCT_COMPONENT_TOP_SOURCE, div_hover).contents {
+        HoverContents::Markup(markup) => {
+            assert_eq!(markup.value, "```lucid\n#DIV = 4 : DIV > 1\n```");
+        }
+        other => panic!("expected markdown hover, got {other:?}"),
+    }
+
+    let data_hover = data_receiver
+        .try_recv()
+        .unwrap()
+        .unwrap()
+        .expect("struct member hover");
+    match language::format_hover(STRUCT_COMPONENT_TOP_SOURCE, data_hover).contents {
+        HoverContents::Markup(markup) => {
+            assert!(markup.value.contains("struct Types.packet"));
+            assert!(markup.value.contains("data[8]"));
+            assert!(!markup.value.contains("Width:"));
+        }
+        other => panic!("expected markdown hover, got {other:?}"),
+    }
 }
 
 #[gpui_kit::test]
@@ -775,9 +752,7 @@ fn ctrl_click_on_struct_member_navigates_to_declaration_file(cx: &mut TestAppCon
         );
     })
     .unwrap();
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        *shell.read(cx).shared.active_file.borrow() == Some(globals_file)
-    });
+    cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(
             *shell.read(cx).shared.active_file.borrow(),
@@ -790,7 +765,6 @@ const SYMBOL_HIGHLIGHT_SOURCE: &str = "module helper (input din, output dout) {\
 
 #[gpui_kit::test]
 fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let (directory, project_path) = project();
     let top_path = directory.0.join("project/source/alchitry_top.luc");
     fs::write(&top_path, SYMBOL_HIGHLIGHT_SOURCE).unwrap();
@@ -799,9 +773,6 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         .update_window(window_handle.into(), |_, window, cx| {
             shell.update(cx, |shell, cx| {
                 open_project_for_ui_test(shell, project_path, window, cx);
-                if let Some(session) = shell.shared.session.borrow_mut().as_mut() {
-                    session.analysis.set_document_highlights_enabled(true);
-                }
             });
             window.render_frame(cx);
             let panel = shell.read(cx).editor_panels[0].panel.clone();
@@ -829,9 +800,7 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         window.render_frame(cx);
     })
     .unwrap();
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_highlight_ranges(cx).len() == 3
-    });
+    cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(highlighted_texts(cx), vec!["counter", "counter", "counter"]);
     });
@@ -859,10 +828,7 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         window.render_frame(cx);
     })
     .unwrap();
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_highlight_ranges(cx).len() == 3
-            && highlighted_texts(cx).iter().all(|text| text == "helper")
-    });
+    cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(highlighted_texts(cx), vec!["helper", "helper", "helper"]);
     });
@@ -876,9 +842,7 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         window.render_frame(cx);
     })
     .unwrap();
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_highlight_ranges(cx).len() == 2
-    });
+    cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(highlighted_texts(cx), vec!["inst1", "inst1"]);
     });
@@ -892,8 +856,9 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         window.render_frame(cx);
     })
     .unwrap();
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_highlight_ranges(cx).len() == 3
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(highlighted_texts(cx), vec!["counter", "counter", "counter"]);
     });
     cx.update_window(window_handle.into(), |_, window, cx| {
         editor.update(cx, |state, cx| {
@@ -937,9 +902,7 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         window.render_frame(cx);
     })
     .unwrap();
-    wait_until(cx, std::time::Duration::from_secs(2), |cx| {
-        panel.read(cx).symbol_highlight_ranges(cx).len() == 4
-    });
+    cx.run_until_parked();
     cx.update(|cx| {
         assert_eq!(
             highlighted_texts(cx),
