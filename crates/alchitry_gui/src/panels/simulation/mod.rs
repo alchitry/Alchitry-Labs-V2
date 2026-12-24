@@ -44,7 +44,7 @@ use crate::{
         BoundsObserver, DragSessionListener, PanelToolbar, ReorderBoundsRegistry,
         SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
         drag_reorder::{DRAG_ALPHA, pick_drop_slot},
-        fading_tab_close_button, sash_handle_appearance, tab_close_button,
+        fading_tab_close_button, sash_handle_appearance, tab_close_button, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -839,27 +839,7 @@ impl SimulationPanel {
         };
 
         let chip = |id: &'static str, label: &'static str, active: bool| {
-            let bg = if active {
-                theme.primary.alpha(0.22)
-            } else {
-                theme.muted.alpha(0.45)
-            };
-            let fg = if active {
-                theme.foreground
-            } else {
-                theme.muted_foreground
-            };
-            Button::new(id)
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(bg)
-                        .foreground(fg)
-                        .hover(theme.muted)
-                        .hover_foreground(theme.foreground)
-                        .active(theme.primary.alpha(0.30)),
-                )
-                .small()
-                .label(label)
+            toggle_button(id, label, active).small()
         };
 
         let small_btn = |id: &'static str, label: &'static str| {
@@ -2306,25 +2286,8 @@ impl SimulationPanel {
 
         let filter_chip = |id: &'static str, target: ConsoleFilter| {
             let active = filter == target;
-            Button::new(id)
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(if active {
-                            theme.primary.alpha(0.22)
-                        } else {
-                            theme.muted.alpha(0.4)
-                        })
-                        .foreground(if active {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .hover(theme.muted)
-                        .hover_foreground(theme.foreground)
-                        .active(theme.primary.alpha(0.30)),
-                )
+            toggle_button(id, target.label(), active)
                 .small()
-                .label(target.label())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shared.simulation.borrow_mut().console_filter = target;
                     cx.notify();
