@@ -1,0 +1,98 @@
+name: Deploy Hosted MCP
+
+on:
+  push:
+    branches:
+      # Switch to `master` when ready; the GCP Workload Identity Provider
+      # already authorizes both `rust-v2.1.0` and `master`.
+      - rust-v2.1.0
+    paths:
+      - "crates/alchitry_mcp/**"
+      - "crates/alchitry_boards/**"
+      - "crates/alchitry_constraints/**"
+      - "crates/alchitry_diagnostics/**"
+      - "crates/alchitry_library/**"
+      - "crates/alchitry_project/**"
+      - "crates/acf_syntax/**"
+      - "crates/lucid_syntax/**"
+      - "crates/lucid_analysis/**"
+      - "crates/lucid_sv/**"
+      - "crates/sv_adapter/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/deploy-mcp.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-mcp
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT_ID: alchitry-mcp
+  GCP_REGION: us-east1
+  CLOUD_RUN_SERVICE: alchitry-mcp
+  WIF_PROVIDER: projects/634017199742/locations/global/workloadIdentityPools/github-actions/providers/github
+  DEPLOYER_SA: github-mcp-deployer@alchitry-mcp.iam.gserviceaccount.com
+  RUNTIME_SA: alchitry-mcp-runtime@alchitry-mcp.iam.gserviceaccount.com
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config gcc g++ libudev-dev
+
+      - name: Test alchitry_mcp
+        run: cargo test -p alchitry_mcp --no-fail-fast
+
+      - name: Build hosted MCP release binary
+        run: cargo build --release -p alchitry_mcp --bin alchitry-mcp-hosted
+
+      - name: Stage Cloud Run upload directory
+        run: |
+          rm -rf deploy-stage
+          mkdir -p deploy-stage
+          cp target/release/alchitry-mcp-hosted deploy-stage/alchitry-mcp-hosted
+          chmod +x deploy-stage/alchitry-mcp-hosted
+          printf 'web: ./alchitry-mcp-hosted\n' > deploy-stage/Procfile
+          printf '.git/\n.env*\n' > deploy-stage/.gcloudignore
+
+      - name: Authenticate to Google Cloud (keyless WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+
+      - name: Set up gcloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: alpha
+
+      - name: Deploy to Cloud Run
+        working-directory: deploy-stage
+        run: |
+          CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${CLOUD_RUN_SERVICE}" \
+            --project="${GCP_PROJECT_ID}" \
+            --source . \
+            --no-build \
+            --base-image=osonly24 \
+            --run-upload \
+            --command=./alchitry-mcp-hosted \
+            --service-account="${RUNTIME_SA}" \
+            --region="${GCP_REGION}" \
+            --allow-unauthenticated \
+            --labels=managed-by=antigravity \
+            --quiet
