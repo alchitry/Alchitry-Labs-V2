@@ -29,7 +29,7 @@ use crate::{
     ui::{
         SmoothScrollExt, SmoothScrollHandle, card, fading_tab_close_button, sash_handle_appearance,
         svg_image::{SvgSource, svg_image},
-        tab_close_button,
+        tab_close_button, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -1832,37 +1832,11 @@ impl PinPlannerPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.filter == target;
-        let theme = cx.theme();
-        div()
-            .id(id)
-            .test_support()
-            .px_2()
-            .py_0p5()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(if active { theme.primary } else { theme.border })
-            .bg(if active {
-                theme.primary.alpha(0.18)
-            } else {
-                theme.background
-            })
-            .text_xs()
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active {
-                theme.foreground
-            } else {
-                theme.muted_foreground
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(theme.accent))
+        toggle_button(id, label, active)
+            .xsmall()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_filter(target, cx);
             }))
-            .child(label)
             .into_any_element()
     }
 
@@ -2082,25 +2056,21 @@ impl PinPlannerPanel {
 
         if !row.read_only {
             let signal_for_pick = row.signal.clone();
-            let pick_btn = Button::new(format!("pin-pick-map-{signal_key}"))
-                .xsmall()
-                .map(|btn| {
-                    if is_picking {
-                        btn.primary()
-                    } else {
-                        btn.outline()
-                    }
-                })
-                .label(if is_picking { "Click Pin…" } else { "Pick" })
-                .tooltip(if is_picking {
-                    "Click any free pin pill on the board map"
-                } else {
-                    "Pick a pin on the visual board map"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.begin_pick_pin_for(signal_for_pick.clone(), cx);
-                }));
+            let pick_btn = toggle_button(
+                format!("pin-pick-map-{signal_key}"),
+                if is_picking { "Click Pin…" } else { "Pick" },
+                is_picking,
+            )
+            .xsmall()
+            .tooltip(if is_picking {
+                "Click any free pin pill on the board map"
+            } else {
+                "Pick a pin on the visual board map"
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.begin_pick_pin_for(signal_for_pick.clone(), cx);
+            }));
             actions = actions.child(pick_btn);
 
             if !free_pins.is_empty() {

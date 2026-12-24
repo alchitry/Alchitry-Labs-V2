@@ -110,6 +110,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "view.toggle_editor_line_wrap"
             | "view.toggle_build_log_line_wrap"
             | "view.open_component_library"
+            | "view.open_pin_planner"
             | "view.open_serial_terminal"
             | "view.open_register_interface"
             | "editor.format_document"
@@ -216,6 +217,9 @@ impl WorkspaceShell {
                 self.toggle_line_wrap(LineWrapTarget::BuildLog, window, cx)
             }
             "view.open_component_library" => self.open_component_library(window, cx),
+            "view.open_pin_planner" => {
+                self.open_pin_planner(window, cx);
+            }
             "view.open_serial_terminal" => self.open_serial_terminal(window, cx),
             "view.open_register_interface" => self.open_register_interface(window, cx),
             "editor.format_document" => self.format_active_editor(window, cx),

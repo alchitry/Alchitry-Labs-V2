@@ -568,6 +568,10 @@ impl WorkspaceShell {
                 .sv_preview_panels
                 .iter()
                 .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            || self
+                .pin_planners
+                .iter()
+                .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
     }
 
     fn closable_panels_in_group(&self, node_id: NodeId, cx: &App) -> Vec<PanelId> {
@@ -635,6 +639,13 @@ impl WorkspaceShell {
             area.remove_panel(panel, window, cx);
         } else if let Some(panel) = self
             .sv_preview_panels
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            .cloned()
+        {
+            area.remove_panel(panel, window, cx);
+        } else if let Some(panel) = self
+            .pin_planners
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
             .cloned()

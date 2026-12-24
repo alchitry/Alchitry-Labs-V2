@@ -207,8 +207,8 @@ impl AnalysisController {
         workspace: Workspace,
         files: impl IntoIterator<Item = FileId>,
         initial_diagnostics: Vec<Diagnostic>,
+        initial_top_ports: Option<TopPorts>,
     ) -> Self {
-        let initial_top_ports = workspace.top_ports();
         let mut controller =
             Self::new_deferred(workspace, files, initial_diagnostics, initial_top_ports);
         controller.start_background_thread();
@@ -1087,7 +1087,7 @@ mod tests {
             .unwrap();
         workspace.set_top(Some("top".to_owned()));
 
-        let mut controller = AnalysisController::new(workspace, [top, sub], Vec::new());
+        let mut controller = AnalysisController::new(workspace, [top, sub], Vec::new(), None);
         let events = controller.take_events().unwrap();
 
         let initial = controller.hierarchy();
@@ -1119,7 +1119,7 @@ mod tests {
         let file = workspace
             .upsert_file("source/blink.luc", initial, FileRole::Source)
             .unwrap();
-        let controller = AnalysisController::new(workspace, [file], Vec::new());
+        let controller = AnalysisController::new(workspace, [file], Vec::new(), None);
 
         let preview = controller
             .translate_preview(file, 0)
@@ -1190,7 +1190,7 @@ module first_mod (input x, output y) {
         let file = workspace
             .upsert_file("source/multi.luc", source, FileRole::Source)
             .unwrap();
-        let controller = AnalysisController::new(workspace, [file], Vec::new());
+        let controller = AnalysisController::new(workspace, [file], Vec::new(), None);
 
         let preview = controller
             .translate_preview(file, 0)
@@ -1224,7 +1224,7 @@ module first_mod (input x, output y) {
                 FileRole::Source,
             )
             .unwrap();
-        let controller = AnalysisController::new(workspace, [bad_lucid, sv_file], Vec::new());
+        let controller = AnalysisController::new(workspace, [bad_lucid, sv_file], Vec::new(), None);
 
         let preview = controller
             .translate_preview(bad_lucid, 0)
