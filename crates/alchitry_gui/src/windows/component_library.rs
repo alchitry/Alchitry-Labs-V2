@@ -3,7 +3,6 @@ use std::{
     path::Path,
     rc::Rc,
     sync::OnceLock,
-    time::Duration,
 };
 
 use alchitry_library::{ComponentLibrary, LibraryComponent};
@@ -14,27 +13,24 @@ use gpui_kit::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
+        scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
 use crate::{
-    language::{highlight_code_block, highlighter_factory},
+    language::highlighter_factory,
     panels::{code_editor_style, code_gutter_style},
     ui::{
         AlchitryDialogOptions, EditorChrome, SmoothEditorScroll, SmoothScrollEditor,
-        SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer, form_error,
-        smooth_vertical_scroll_region,
+        SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
+        form_error, smooth_vertical_scroll_region,
     },
     workspace::WorkspaceShell,
 };
 
-use super::component_signature::{
-    ModuleSignature, PortDirection, generate_lucid_instantiation, parse_component_signature,
-};
-
-const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1800);
+use super::component_signature::{ModuleSignature, PortDirection, parse_component_signature};
 
 static BUILTIN_COMPONENT_CATALOG: OnceLock<Vec<LibraryComponent>> = OnceLock::new();
 
@@ -83,14 +79,13 @@ pub(crate) struct ComponentLibraryWindow {
     tree_state: TreeViewState,
     selected: Option<String>,
     selected_signature: Option<ModuleSignature>,
-    selected_snippet: Option<String>,
     active_tab: DetailTab,
     source_editor: Entity<EditorState>,
     source_scroll: SmoothEditorScroll,
-    copied_feedback: bool,
-    copy_feedback_generation: u64,
     tree_scroll: SmoothScrollHandle,
     detail_scroll: SmoothScrollHandle,
+    params_table_scroll: SmoothScrollHandle,
+    ports_table_scroll: SmoothScrollHandle,
     error: Option<String>,
 }
 
@@ -155,14 +150,13 @@ impl ComponentLibraryWindow {
             tree_state,
             selected: None,
             selected_signature: None,
-            selected_snippet: None,
             active_tab: DetailTab::Overview,
             source_editor,
             source_scroll,
-            copied_feedback: false,
-            copy_feedback_generation: 0,
             tree_scroll: SmoothScrollHandle::default(),
             detail_scroll: SmoothScrollHandle::default(),
+            params_table_scroll: SmoothScrollHandle::default(),
+            ports_table_scroll: SmoothScrollHandle::default(),
             error: None,
         }
     }
@@ -170,6 +164,16 @@ impl ComponentLibraryWindow {
     #[cfg(test)]
     pub(crate) fn source_editor(&self) -> &Entity<EditorState> {
         &self.source_editor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn params_table_scroll(&self) -> &SmoothScrollHandle {
+        &self.params_table_scroll
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ports_table_scroll(&self) -> &SmoothScrollHandle {
+        &self.ports_table_scroll
     }
 
     fn tree_state_mut(&mut self) -> &mut TreeViewState {
@@ -213,14 +217,10 @@ impl ComponentLibraryWindow {
         let component = self.catalog.iter().find(|component| component.file == file);
         self.selected_signature = component
             .and_then(|entry| parse_component_signature(&entry.file, &entry.component.text));
-        self.selected_snippet = self
-            .selected_signature
-            .as_ref()
-            .map(generate_lucid_instantiation);
         if changed {
-            self.copied_feedback = false;
-            self.copy_feedback_generation = self.copy_feedback_generation.wrapping_add(1);
             self.detail_scroll.reset_to_origin();
+            self.params_table_scroll.reset_to_origin();
+            self.ports_table_scroll.reset_to_origin();
             if let Some(entry) = component {
                 let lang = language_id_for_file(&entry.file);
                 let text = entry.component.text.clone();
@@ -238,28 +238,6 @@ impl ComponentLibraryWindow {
             self.active_tab = tab;
             cx.notify();
         }
-    }
-
-    fn copy_instantiation(&mut self, cx: &mut Context<Self>) {
-        let Some(snippet) = self.selected_snippet.clone() else {
-            return;
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
-        self.copied_feedback = true;
-        self.copy_feedback_generation = self.copy_feedback_generation.wrapping_add(1);
-        let generation = self.copy_feedback_generation;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(COPY_FEEDBACK_DURATION).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.copy_feedback_generation == generation && this.copied_feedback {
-                    this.copied_feedback = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     fn tree_items(
@@ -327,14 +305,9 @@ impl ComponentLibraryWindow {
                 .min_w_0()
                 .min_h_0()
                 .p_4()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            "Select a component to view its description, ports, instantiation snippet, and source.",
-                        ),
-                )
+                .child(div().text_sm().text_color(theme.muted_foreground).child(
+                    "Select a component to view its description, parameters, ports, and source.",
+                ))
                 .into_any_element();
         };
 
@@ -472,126 +445,94 @@ impl ComponentLibraryWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let editor_bg = theme
-            .highlight_theme
-            .style
-            .editor_background
-            .unwrap_or(theme.muted);
         let mono_font_family = theme.mono_font_family.clone();
-        let mono_font_size = theme.mono_font_size;
 
-        let mut content = div().flex().flex_col().gap_4().p_4().child(
-            div()
-                .text_sm()
-                .when(component.component.description.is_empty(), |this| {
-                    this.text_color(theme.muted_foreground)
-                })
-                .child(if component.component.description.is_empty() {
-                    "No description available.".to_owned()
-                } else {
-                    component.component.description.clone()
-                }),
-        );
+        let mut content = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .child(
+                div()
+                    .text_sm()
+                    .when(component.component.description.is_empty(), |this| {
+                        this.text_color(theme.muted_foreground)
+                    })
+                    .child(if component.component.description.is_empty() {
+                        "No description available.".to_owned()
+                    } else {
+                        component.component.description.clone()
+                    }),
+            );
 
-        if let Some(snippet) = &self.selected_snippet {
-            let highlights = highlight_code_block("lucid", snippet);
-            let copy_label = if self.copied_feedback {
-                "Copied!"
-            } else {
-                "Copy Instantiation"
-            };
-            let copy_icon = if self.copied_feedback {
-                IconName::Check
-            } else {
-                IconName::Copy
-            };
-            let copy_button = Button::new("component-copy-instantiation")
-                .small()
-                .icon(copy_icon)
-                .label(copy_label)
-                .on_click(cx.listener(|this, _, _, cx| this.copy_instantiation(cx)));
-            let copy_button = if self.copied_feedback {
-                copy_button.primary()
-            } else {
-                copy_button.outline()
-            };
+        if let Some(signature) = &self.selected_signature {
+            if !signature.params.is_empty() {
+                let param_col_width = mono_column_width(
+                    140.0,
+                    signature
+                        .params
+                        .iter()
+                        .map(|param| param.name.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .max("Parameter".len()),
+                );
+                let default_col_width = mono_column_width(
+                    90.0,
+                    signature
+                        .params
+                        .iter()
+                        .map(|param| param.default.as_deref().unwrap_or("-").chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .max("Default".len()),
+                );
 
-            let snippet_card = div()
-                .flex()
-                .flex_col()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .overflow_hidden()
-                .child(
+                let mut table_content = div().flex_none().min_w_full().flex().flex_col().child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap_2()
                         .px_3()
                         .py_1p5()
                         .bg(theme.muted.alpha(0.5))
-                        .border_b_1()
-                        .border_color(theme.border)
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
                         .child(
                             div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.muted_foreground)
-                                .child("Instantiation"),
+                                .w(px(param_col_width))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Parameter"),
                         )
-                        .child(copy_button),
-                )
-                .child(
-                    div()
-                        .id("component-instantiation-preview")
-                        .test_support()
-                        .aria_label(snippet.clone())
-                        .p_3()
-                        .bg(editor_bg)
-                        .font_family(mono_font_family.clone())
-                        .text_size(mono_font_size)
-                        .child(StyledText::new(snippet.clone()).with_highlights(highlights)),
+                        .child(
+                            div()
+                                .w(px(default_col_width))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Default"),
+                        )
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Constraint"),
+                        ),
                 );
-            content = content.child(snippet_card);
-        }
 
-        if let Some(signature) = &self.selected_signature {
-            if !signature.params.is_empty() {
-                let mut table = div()
-                    .id("component-parameters-table")
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1p5()
-                            .bg(theme.muted.alpha(0.5))
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(div().w(px(140.)).flex_shrink_0().child("Parameter"))
-                            .child(div().w(px(120.)).flex_shrink_0().child("Default"))
-                            .child(div().flex_1().min_w_0().child("Constraint")),
-                    );
-
-                for param in &signature.params {
-                    let default_text = match (param.default.as_deref(), param.required) {
-                        (Some(val), true) => format!("{val} (required)"),
-                        (Some(val), false) => val.to_owned(),
-                        (None, _) => "required".to_owned(),
+                for (idx, param) in signature.params.iter().enumerate() {
+                    let default_text = param.default.as_deref().unwrap_or("-").to_owned();
+                    let default_color = if param.default.is_some() {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
                     };
-                    let constraint_text = param.constraint.as_deref().unwrap_or("—").to_owned();
-                    table = table.child(
+                    let constraint_text = param.constraint.as_deref().unwrap_or("-").to_owned();
+                    table_content = table_content.child(
                         div()
                             .flex()
                             .items_center()
@@ -604,33 +545,50 @@ impl ComponentLibraryWindow {
                             .font_family(mono_font_family.clone())
                             .child(
                                 div()
-                                    .w(px(140.))
+                                    .w(px(param_col_width))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .font_semibold()
-                                    .truncate()
                                     .child(param.name.clone()),
                             )
                             .child(
                                 div()
-                                    .w(px(120.))
+                                    .id(format!("component-param-default-{idx}"))
+                                    .test_support()
+                                    .aria_label(default_text.clone())
+                                    .w(px(default_col_width))
                                     .flex_shrink_0()
-                                    .text_color(theme.foreground)
-                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_color(default_color)
                                     .child(default_text),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .id(format!("component-param-constraint-{idx}"))
+                                    .test_support()
+                                    .aria_label(constraint_text.clone())
+                                    .flex_grow(1.0)
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_color(theme.muted_foreground)
-                                    .truncate()
                                     .child(constraint_text),
                             ),
                     );
                 }
 
+                let table = render_horizontal_scroll_table(
+                    "component-parameters-table",
+                    "component-parameters-table-scroll",
+                    &self.params_table_scroll,
+                    table_content,
+                    theme.border,
+                    theme.radius,
+                );
+
                 content = content.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1p5()
@@ -645,32 +603,52 @@ impl ComponentLibraryWindow {
             }
 
             if !signature.ports.is_empty() {
-                let mut table = div()
-                    .id("component-ports-table")
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1p5()
-                            .bg(theme.muted.alpha(0.5))
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(div().w(px(74.)).flex_shrink_0().child("Direction"))
-                            .child(div().w(px(150.)).flex_shrink_0().child("Port"))
-                            .child(div().flex_1().min_w_0().child("Width / Type")),
-                    );
+                let port_col_width = mono_column_width(
+                    150.0,
+                    signature
+                        .ports
+                        .iter()
+                        .map(|port| port.name.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .max("Port".len()),
+                );
 
-                for port in &signature.ports {
+                let mut table_content = div().flex_none().min_w_full().flex().flex_col().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .bg(theme.muted.alpha(0.5))
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .w(px(74.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Direction"),
+                        )
+                        .child(
+                            div()
+                                .w(px(port_col_width))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Port"),
+                        )
+                        .child(
+                            div()
+                                .flex_grow(1.0)
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child("Width / Type"),
+                        ),
+                );
+
+                for (idx, port) in signature.ports.iter().enumerate() {
                     let (badge_bg, badge_border, badge_fg) = match port.direction {
                         PortDirection::Input => (
                             theme.info.alpha(0.16),
@@ -706,8 +684,9 @@ impl ComponentLibraryWindow {
                                 .text_color(badge_fg)
                                 .child(port.direction.label()),
                         );
+                    let formatted_type = port.formatted_type();
 
-                    table = table.child(
+                    table_content = table_content.child(
                         div()
                             .flex()
                             .items_center()
@@ -720,27 +699,41 @@ impl ComponentLibraryWindow {
                             .child(dir_badge)
                             .child(
                                 div()
-                                    .w(px(150.))
+                                    .w(px(port_col_width))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .font_family(mono_font_family.clone())
                                     .font_semibold()
-                                    .truncate()
                                     .child(port.name.clone()),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .id(format!("component-port-type-{idx}"))
+                                    .test_support()
+                                    .aria_label(formatted_type.clone())
+                                    .flex_grow(1.0)
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .font_family(mono_font_family.clone())
                                     .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(port.formatted_type()),
+                                    .child(formatted_type),
                             ),
                     );
                 }
 
+                let table = render_horizontal_scroll_table(
+                    "component-ports-table",
+                    "component-ports-table-scroll",
+                    &self.ports_table_scroll,
+                    table_content,
+                    theme.border,
+                    theme.radius,
+                );
+
                 content = content.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1p5()
@@ -842,6 +835,45 @@ impl ComponentLibraryWindow {
                     .child(editor_chrome),
             )
     }
+}
+
+fn mono_column_width(min_width: f32, max_chars: usize) -> f32 {
+    const MONO_XS_CHAR_WIDTH: f32 = 8.5;
+    const CELL_SLACK: f32 = 16.0;
+    min_width.max(max_chars as f32 * MONO_XS_CHAR_WIDTH + CELL_SLACK)
+}
+
+fn render_horizontal_scroll_table(
+    table_id: impl Into<ElementId>,
+    scroll_id: impl Into<ElementId>,
+    scroll_handle: &SmoothScrollHandle,
+    table_content: impl IntoElement,
+    border_color: Hsla,
+    radius: Pixels,
+) -> impl IntoElement {
+    div()
+        .id(table_id)
+        .test_support()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded(radius)
+        .border_1()
+        .border_color(border_color)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(scroll_id)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .child(table_content)
+                .smooth_scroll(scroll_handle),
+        )
+        .horizontal_scrollbar(scroll_handle.scroll_handle())
 }
 
 pub(crate) fn component_matches_query(component: &LibraryComponent, query: &str) -> bool {
