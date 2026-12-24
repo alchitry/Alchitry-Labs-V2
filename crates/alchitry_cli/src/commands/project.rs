@@ -39,6 +39,30 @@ pub(crate) fn run_lsp(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     Ok(0)
 }
 
+pub(crate) fn run_mcp(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+    let mut config = alchitry_mcp::McpConfig::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].to_str() {
+            Some("--project") => {
+                config.default_project = Some(next_arg_path(args, &mut index, usage_error)?);
+            }
+            Some("--components") => {
+                config
+                    .component_paths
+                    .push(next_arg_path(args, &mut index, usage_error)?);
+            }
+            Some("--allow-hardware") => {
+                config.allow_hardware = true;
+            }
+            _ => return Err(usage_error().into()),
+        }
+        index += 1;
+    }
+    alchitry_mcp::run_stdio(config)?;
+    Ok(0)
+}
+
 pub(crate) fn run_project(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let parsed = parse_project_args(args)?;
     let mut workspace = Workspace::new();

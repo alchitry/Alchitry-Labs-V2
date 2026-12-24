@@ -23,6 +23,7 @@ pub(crate) fn run() -> Result<i32, Box<dyn Error>> {
 pub(crate) fn run_with_args(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     match args.first().map(OsString::as_os_str) {
         Some(command) if command == OsStr::new("lsp") => project::run_lsp(&args[1..]),
+        Some(command) if command == OsStr::new("mcp") => project::run_mcp(&args[1..]),
         Some(command) if command == OsStr::new("parse") => check::run_parse(&args[1..]),
         Some(command) if command == OsStr::new("check") => check::run_check(&args[1..]),
         Some(command) if command == OsStr::new("project") => project::run_project(&args[1..]),
