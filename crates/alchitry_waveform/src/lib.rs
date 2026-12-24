@@ -58,7 +58,8 @@ pub enum SignalRole {
 }
 
 /// Display format for multi-bit waveform signals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ValueRadix {
     Hex,
     UnsignedDec,
@@ -66,6 +67,7 @@ pub enum ValueRadix {
     Binary,
     Ascii,
     Analog,
+    Enum,
 }
 
 impl ValueRadix {
@@ -76,6 +78,7 @@ impl ValueRadix {
         Self::Binary,
         Self::Ascii,
         Self::Analog,
+        Self::Enum,
     ];
 
     pub fn label(self) -> &'static str {
@@ -86,8 +89,173 @@ impl ValueRadix {
             Self::Binary => "Bin",
             Self::Ascii => "ASCII",
             Self::Analog => "Analog",
+            Self::Enum => "Enum",
         }
     }
+}
+
+/// Mapping from integer state encodings to human-readable FSM/enum state names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumStateTable {
+    pub enum_name: String,
+    pub states: Vec<(u64, String)>,
+}
+
+impl EnumStateTable {
+    pub fn new(enum_name: impl Into<String>, states: Vec<(u64, String)>) -> Self {
+        Self {
+            enum_name: enum_name.into(),
+            states,
+        }
+    }
+
+    /// Returns the state name corresponding to integer `value`, if present.
+    pub fn decode(&self, value: u64) -> Option<&str> {
+        self.states
+            .iter()
+            .find(|(encoded, _)| *encoded == value)
+            .map(|(_, name)| name.as_str())
+    }
+
+    /// Decodes a two-state waveform signal value into its state name, if present.
+    pub fn decode_value(&self, value: &SignalValueKind) -> Option<&str> {
+        value.to_u64().and_then(|encoded| self.decode(encoded))
+    }
+
+    /// Resolves a state name (optionally prefixed with `EnumName.`) to its encoded integer value.
+    pub fn lookup_name(&self, query: &str) -> Option<u64> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = trimmed
+            .rsplit_once('.')
+            .filter(|(prefix, _)| {
+                self.enum_name.is_empty() || prefix.eq_ignore_ascii_case(&self.enum_name)
+            })
+            .map(|(_, member)| member)
+            .unwrap_or(trimmed);
+
+        // Prefer exact case-sensitive match before case-insensitive fallback.
+        self.states
+            .iter()
+            .find(|(_, name)| name == candidate)
+            .or_else(|| {
+                self.states
+                    .iter()
+                    .find(|(_, name)| name.eq_ignore_ascii_case(candidate))
+            })
+            .map(|(encoded, _)| *encoded)
+    }
+}
+
+/// Parsed query for searching matching transitions on a waveform signal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueSearchQuery {
+    /// Unsigned integer match (from hex, binary, unsigned decimal, or decoded FSM state name).
+    Unsigned(BigUint),
+    /// Signed integer match (from negative decimal, e.g. `-5`).
+    Signed(BigInt),
+    /// Four-state logic match (`0`, `1`, `X`, `Z`).
+    FourState(BitState),
+    /// Explicit lowercase bit-pattern containing `0`/`1`/`x`/`z` (e.g. `0b10x1`).
+    BitPattern(String),
+    /// Case-insensitive text match (for string signals or unmatched identifiers).
+    Text(String),
+}
+
+/// Parses a user value search string (hex `0x..`, binary `0b..`, decimal, signed decimal,
+/// `0`/`1`/`X`/`Z`, or an FSM/enum state name) into a [`ValueSearchQuery`].
+pub fn parse_value_query(
+    input: &str,
+    enum_table: Option<&EnumStateTable>,
+) -> Option<ValueSearchQuery> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(table) = enum_table
+        && let Some(encoded) = table.lookup_name(trimmed)
+    {
+        return Some(ValueSearchQuery::Unsigned(BigUint::from(encoded)));
+    }
+
+    if trimmed.eq_ignore_ascii_case("x") {
+        return Some(ValueSearchQuery::FourState(BitState::X));
+    }
+    if trimmed.eq_ignore_ascii_case("z") {
+        return Some(ValueSearchQuery::FourState(BitState::Z));
+    }
+
+    if let Some(hex_raw) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        let clean: String = hex_raw.chars().filter(|&ch| ch != '_').collect();
+        if !clean.is_empty() {
+            if let Some(val) = BigUint::parse_bytes(clean.as_bytes(), 16) {
+                return Some(ValueSearchQuery::Unsigned(val));
+            }
+            if clean
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b'x' | b'X' | b'z' | b'Z'))
+            {
+                let mut pattern = String::with_capacity(clean.len() * 4);
+                for ch in clean.chars() {
+                    match ch.to_ascii_lowercase() {
+                        'x' => pattern.push_str("xxxx"),
+                        'z' => pattern.push_str("zzzz"),
+                        digit => {
+                            let val = digit.to_digit(16).unwrap_or(0);
+                            pattern.push_str(&format!("{val:04b}"));
+                        }
+                    }
+                }
+                return Some(ValueSearchQuery::BitPattern(pattern));
+            }
+        }
+    }
+
+    if let Some(bin_raw) = trimmed
+        .strip_prefix("0b")
+        .or_else(|| trimmed.strip_prefix("0B"))
+    {
+        let clean: String = bin_raw.chars().filter(|&ch| ch != '_').collect();
+        if !clean.is_empty() {
+            if clean.bytes().all(|b| matches!(b, b'0' | b'1'))
+                && let Some(val) = BigUint::parse_bytes(clean.as_bytes(), 2)
+            {
+                return Some(ValueSearchQuery::Unsigned(val));
+            }
+            if clean
+                .bytes()
+                .all(|b| matches!(b, b'0' | b'1' | b'x' | b'X' | b'z' | b'Z'))
+            {
+                return Some(ValueSearchQuery::BitPattern(clean.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    if let Some(neg_digits) = trimmed.strip_prefix('-') {
+        let clean: String = neg_digits.chars().filter(|&ch| ch != '_').collect();
+        if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
+            let signed_str = format!("-{clean}");
+            if let Some(val) = BigInt::parse_bytes(signed_str.as_bytes(), 10) {
+                return Some(ValueSearchQuery::Signed(val));
+            }
+        }
+    }
+
+    let dec_clean: String = trimmed.chars().filter(|&ch| ch != '_').collect();
+    if !dec_clean.is_empty()
+        && dec_clean.bytes().all(|b| b.is_ascii_digit())
+        && let Some(val) = BigUint::parse_bytes(dec_clean.as_bytes(), 10)
+    {
+        return Some(ValueSearchQuery::Unsigned(val));
+    }
+
+    Some(ValueSearchQuery::Text(trimmed.to_owned()))
 }
 
 /// Single-bit 4-state logic level.
@@ -163,6 +331,27 @@ impl SignalValueKind {
         }
     }
 
+    pub fn to_u64(&self) -> Option<u64> {
+        match self {
+            Self::Bit(BitState::Zero) => Some(0),
+            Self::Bit(BitState::One) => Some(1),
+            Self::Bits(bits) => {
+                if bits.is_empty() || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+                    return None;
+                }
+                let trimmed = bits.trim_start_matches('0');
+                if trimmed.is_empty() {
+                    Some(0)
+                } else if trimmed.len() <= 64 {
+                    u64::from_str_radix(trimmed, 2).ok()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn to_f64(&self, signed: bool) -> Option<f64> {
         match self {
             Self::Bit(BitState::Zero) => Some(0.0),
@@ -191,6 +380,86 @@ impl SignalValueKind {
             Self::Real(value) => format!("{value:.4}"),
             Self::Text(text) => text.clone(),
             Self::Bits(bits) => format_bits(bits, radix, signed),
+        }
+    }
+
+    /// Formats this value, decoding enum/FSM state names when `radix == ValueRadix::Enum`
+    /// and a matching [`EnumStateTable`] entry exists.
+    pub fn format_with_enum(
+        &self,
+        radix: ValueRadix,
+        signed: bool,
+        enum_table: Option<&EnumStateTable>,
+    ) -> String {
+        if radix == ValueRadix::Enum
+            && let Some(table) = enum_table
+            && let Some(state_name) = table.decode_value(self)
+        {
+            return state_name.to_owned();
+        }
+        self.format(radix, signed)
+    }
+
+    /// Returns whether this value matches a parsed [`ValueSearchQuery`].
+    pub fn matches_query(&self, query: &ValueSearchQuery, signed: bool) -> bool {
+        match query {
+            ValueSearchQuery::Unsigned(target) => match self {
+                Self::Bit(BitState::Zero) => *target == BigUint::from(0u8),
+                Self::Bit(BitState::One) => *target == BigUint::from(1u8),
+                Self::Bits(bits) => {
+                    if bits.is_empty() || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+                        return false;
+                    }
+                    BigUint::parse_bytes(bits.as_bytes(), 2).as_ref() == Some(target)
+                }
+                Self::Real(v) => target.to_string().parse::<f64>().ok() == Some(*v),
+                Self::Bit(_) | Self::Text(_) => false,
+            },
+            ValueSearchQuery::Signed(target) => match self {
+                Self::Bit(BitState::Zero) => *target == BigInt::from(0),
+                Self::Bit(BitState::One) => {
+                    if signed {
+                        *target == BigInt::from(-1)
+                    } else {
+                        *target == BigInt::from(1)
+                    }
+                }
+                Self::Bits(bits) => parse_signed_bigint(bits).as_ref() == Some(target),
+                Self::Real(v) => target.to_string().parse::<f64>().ok() == Some(*v),
+                Self::Bit(_) | Self::Text(_) => false,
+            },
+            ValueSearchQuery::FourState(bit) => {
+                match self {
+                    Self::Bit(actual) => actual == bit,
+                    Self::Bits(_) => match bit {
+                        BitState::X => self.has_x(),
+                        BitState::Z => self.is_all_z(),
+                        BitState::Zero => self
+                            .matches_query(&ValueSearchQuery::Unsigned(BigUint::from(0u8)), signed),
+                        BitState::One => self
+                            .matches_query(&ValueSearchQuery::Unsigned(BigUint::from(1u8)), signed),
+                    },
+                    _ => false,
+                }
+            }
+            ValueSearchQuery::BitPattern(pattern) => match self {
+                Self::Bit(actual) => {
+                    pattern.len() == 1
+                        && pattern
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| BitState::from_char(ch) == *actual)
+                }
+                Self::Bits(bits) => {
+                    let width = bits.len().max(pattern.len());
+                    normalize_bit_width(bits, width) == normalize_bit_width(pattern, width)
+                }
+                _ => false,
+            },
+            ValueSearchQuery::Text(needle) => match self {
+                Self::Text(text) => text.eq_ignore_ascii_case(needle),
+                _ => false,
+            },
         }
     }
 }
@@ -241,6 +510,38 @@ impl WaveSignal {
             .transitions
             .partition_point(|transition| transition.time_ps <= time_ps);
         self.transitions.get(idx).map(|t| t.time_ps)
+    }
+
+    /// Returns timestamps of all transitions where this signal matches `query`.
+    pub fn matching_transitions(&self, query: &ValueSearchQuery) -> Vec<u64> {
+        self.transitions
+            .iter()
+            .filter(|transition| transition.value.matches_query(query, self.signed))
+            .map(|transition| transition.time_ps)
+            .collect()
+    }
+
+    /// Returns the previous transition strictly before `time_ps` matching `query`.
+    pub fn prev_value_match(&self, time_ps: u64, query: &ValueSearchQuery) -> Option<u64> {
+        let idx = self
+            .transitions
+            .partition_point(|transition| transition.time_ps < time_ps);
+        self.transitions[..idx]
+            .iter()
+            .rev()
+            .find(|transition| transition.value.matches_query(query, self.signed))
+            .map(|transition| transition.time_ps)
+    }
+
+    /// Returns the next transition strictly after `time_ps` matching `query`.
+    pub fn next_value_match(&self, time_ps: u64, query: &ValueSearchQuery) -> Option<u64> {
+        let idx = self
+            .transitions
+            .partition_point(|transition| transition.time_ps <= time_ps);
+        self.transitions[idx..]
+            .iter()
+            .find(|transition| transition.value.matches_query(query, self.signed))
+            .map(|transition| transition.time_ps)
     }
 
     /// Returns `(min, max)` numeric range across all resolvable transitions (for Analog view).
@@ -1289,6 +1590,15 @@ fn format_bits(bits: &str, radix: ValueRadix, default_signed: bool) -> String {
                 }
             }
             format!("\"{text}\"")
+        }
+        ValueRadix::Enum => {
+            if all_zero_one && bits.len() <= 4 {
+                BigUint::parse_bytes(bits.as_bytes(), 2)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| format_hex(bits))
+            } else {
+                format_hex(bits)
+            }
         }
     }
 }
@@ -2455,5 +2765,188 @@ b0101 !
         assert!(json.contains("\"kind\":\"bits\""));
         let decoded: PortShape = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, shape);
+    }
+
+    #[test]
+    fn enum_state_table_decodes_and_looks_up_states() {
+        let table = EnumStateTable::new(
+            "States",
+            vec![
+                (0, "IDLE".to_owned()),
+                (1, "START_BIT".to_owned()),
+                (2, "DATA".to_owned()),
+                (3, "STOP_BIT".to_owned()),
+            ],
+        );
+
+        let v0 = SignalValueKind::Bits("00".to_owned());
+        let v2 = SignalValueKind::Bits("10".to_owned());
+        let vx = SignalValueKind::Bits("1x".to_owned());
+        let v_unknown = SignalValueKind::Bits("101".to_owned());
+
+        assert_eq!(
+            v0.format_with_enum(ValueRadix::Enum, false, Some(&table)),
+            "IDLE"
+        );
+        assert_eq!(
+            v2.format_with_enum(ValueRadix::Enum, false, Some(&table)),
+            "DATA"
+        );
+        assert_eq!(
+            v2.format_with_enum(ValueRadix::Hex, false, Some(&table)),
+            "0x2"
+        );
+        assert_eq!(
+            v2.format_with_enum(ValueRadix::UnsignedDec, false, Some(&table)),
+            "2"
+        );
+        // X/Z or unmapped integer values gracefully fall back to numeric formatting.
+        assert_eq!(
+            vx.format_with_enum(ValueRadix::Enum, false, Some(&table)),
+            "0xX"
+        );
+        assert_eq!(
+            v_unknown.format_with_enum(ValueRadix::Enum, false, Some(&table)),
+            "5"
+        );
+        // 1-bit 2-state FSM values decode cleanly too.
+        assert_eq!(
+            SignalValueKind::Bit(BitState::One).format_with_enum(
+                ValueRadix::Enum,
+                false,
+                Some(&table)
+            ),
+            "START_BIT"
+        );
+
+        assert_eq!(table.lookup_name("DATA"), Some(2));
+        assert_eq!(table.lookup_name("start_bit"), Some(1));
+        assert_eq!(table.lookup_name("States.STOP_BIT"), Some(3));
+        assert_eq!(table.lookup_name("Other.IDLE"), None);
+        assert_eq!(table.lookup_name("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn value_search_parses_hex_bin_dec_signed_bits_and_fsm_names() {
+        let table = EnumStateTable::new(
+            "State",
+            vec![
+                (0, "IDLE".to_owned()),
+                (1, "TX_BYTE".to_owned()),
+                (2, "DONE".to_owned()),
+            ],
+        );
+
+        assert_eq!(parse_value_query("   ", Some(&table)), None);
+        assert_eq!(
+            parse_value_query("0x1A", None),
+            Some(ValueSearchQuery::Unsigned(BigUint::from(0x1Au32)))
+        );
+        assert_eq!(
+            parse_value_query("0b1010", None),
+            Some(ValueSearchQuery::Unsigned(BigUint::from(10u32)))
+        );
+        assert_eq!(
+            parse_value_query("42", None),
+            Some(ValueSearchQuery::Unsigned(BigUint::from(42u32)))
+        );
+        assert_eq!(
+            parse_value_query("-5", None),
+            Some(ValueSearchQuery::Signed(BigInt::from(-5)))
+        );
+        assert_eq!(
+            parse_value_query("X", None),
+            Some(ValueSearchQuery::FourState(BitState::X))
+        );
+        assert_eq!(
+            parse_value_query("z", None),
+            Some(ValueSearchQuery::FourState(BitState::Z))
+        );
+        assert_eq!(
+            parse_value_query("tx_byte", Some(&table)),
+            Some(ValueSearchQuery::Unsigned(BigUint::from(1u32)))
+        );
+        assert_eq!(
+            parse_value_query("State.DONE", Some(&table)),
+            Some(ValueSearchQuery::Unsigned(BigUint::from(2u32)))
+        );
+        assert_eq!(
+            parse_value_query("0b10x1", None),
+            Some(ValueSearchQuery::BitPattern("10x1".to_owned()))
+        );
+
+        let sig = make_signal(
+            "state.q",
+            4,
+            false,
+            false,
+            vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Bits("0000".to_owned()),
+                },
+                Transition {
+                    time_ps: 10_000,
+                    value: SignalValueKind::Bits("0001".to_owned()),
+                },
+                Transition {
+                    time_ps: 20_000,
+                    value: SignalValueKind::Bits("0010".to_owned()),
+                },
+                Transition {
+                    time_ps: 30_000,
+                    value: SignalValueKind::Bits("0001".to_owned()),
+                },
+                Transition {
+                    time_ps: 40_000,
+                    value: SignalValueKind::Bits("10x1".to_owned()),
+                },
+                Transition {
+                    time_ps: 50_000,
+                    value: SignalValueKind::Bits("zzzz".to_owned()),
+                },
+            ],
+        );
+
+        let q_tx = parse_value_query("TX_BYTE", Some(&table)).unwrap();
+        assert_eq!(sig.matching_transitions(&q_tx), vec![10_000, 30_000]);
+        assert_eq!(sig.next_value_match(0, &q_tx), Some(10_000));
+        assert_eq!(sig.next_value_match(10_000, &q_tx), Some(30_000));
+        assert_eq!(sig.next_value_match(30_000, &q_tx), None);
+        assert_eq!(sig.prev_value_match(35_000, &q_tx), Some(30_000));
+        assert_eq!(sig.prev_value_match(30_000, &q_tx), Some(10_000));
+        assert_eq!(sig.prev_value_match(10_000, &q_tx), None);
+
+        let q_hex = parse_value_query("0x2", None).unwrap();
+        assert_eq!(sig.matching_transitions(&q_hex), vec![20_000]);
+
+        let q_x = parse_value_query("X", None).unwrap();
+        assert_eq!(sig.matching_transitions(&q_x), vec![40_000]);
+
+        let q_z = parse_value_query("Z", None).unwrap();
+        assert_eq!(sig.matching_transitions(&q_z), vec![50_000]);
+
+        let q_pat = parse_value_query("0b10x1", None).unwrap();
+        assert_eq!(sig.matching_transitions(&q_pat), vec![40_000]);
+
+        // Signed negative search on signed bus.
+        let signed_sig = make_signal(
+            "delta",
+            8,
+            true,
+            false,
+            vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Bits("00000101".to_owned()), // +5
+                },
+                Transition {
+                    time_ps: 10_000,
+                    value: SignalValueKind::Bits("11111011".to_owned()), // -5
+                },
+            ],
+        );
+        let q_neg = parse_value_query("-5", None).unwrap();
+        assert_eq!(signed_sig.matching_transitions(&q_neg), vec![10_000]);
     }
 }

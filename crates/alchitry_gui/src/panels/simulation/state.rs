@@ -1,15 +1,26 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use alchitry_sim::{Simulator, TestReport, TestStatus};
-use alchitry_waveform::{LoadedWaveform, ValueRadix, WaveGroup, WaveSignal, format_time_ps};
+use alchitry_sim::{NameMap, Simulator, TestReport, TestStatus};
+#[cfg(test)]
+use alchitry_waveform::SignalValueKind;
+use alchitry_waveform::{
+    EnumStateTable, LoadedWaveform, ValueRadix, WaveGroup, WaveSignal, format_time_ps,
+};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 use crate::services::jobs::SimulationJobConfig;
+
+use super::analysis::ProjectWaveformIndex;
+
+pub(crate) const PINNED_GROUP_ID: &str = "pinned";
+const LAYOUTS_FILE_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SimulationRunState {
@@ -35,7 +46,8 @@ pub(crate) enum WaveformLoadState {
     Failed(String),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum SignalScopeFilter {
     #[default]
     Ports,
@@ -51,6 +63,93 @@ impl SignalScopeFilter {
             Self::All => "All",
         }
     }
+}
+
+/// Per-testbench waveform layout preferences persisted in `.alchitry/waveform_layouts.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedWaveformLayout {
+    #[serde(default)]
+    pub(crate) pinned_signals: Vec<String>,
+    #[serde(default)]
+    pub(crate) radix_overrides: BTreeMap<String, ValueRadix>,
+    #[serde(default)]
+    pub(crate) global_radix: Option<ValueRadix>,
+    #[serde(default)]
+    pub(crate) expanded_groups: Vec<String>,
+    #[serde(default)]
+    pub(crate) expanded_signals: Vec<String>,
+    #[serde(default)]
+    pub(crate) scope_filter: SignalScopeFilter,
+    #[serde(default)]
+    pub(crate) hide_static: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedWaveformLayoutsFile {
+    #[serde(default = "default_layouts_version")]
+    pub(crate) version: u32,
+    #[serde(default)]
+    pub(crate) layouts: BTreeMap<String, SavedWaveformLayout>,
+}
+
+fn default_layouts_version() -> u32 {
+    LAYOUTS_FILE_VERSION
+}
+
+impl Default for SavedWaveformLayoutsFile {
+    fn default() -> Self {
+        Self {
+            version: LAYOUTS_FILE_VERSION,
+            layouts: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) fn waveform_layouts_path(project_root: &Path) -> PathBuf {
+    project_root.join(".alchitry").join("waveform_layouts.json")
+}
+
+pub(crate) fn load_saved_layouts_file(project_root: &Path) -> HashMap<String, SavedWaveformLayout> {
+    let path = waveform_layouts_path(project_root);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<SavedWaveformLayoutsFile>(&text)
+        .map(|file| file.layouts.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_layouts_file(
+    project_root: &Path,
+    layouts: &HashMap<String, SavedWaveformLayout>,
+) -> std::io::Result<()> {
+    let path = waveform_layouts_path(project_root);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = SavedWaveformLayoutsFile {
+        version: LAYOUTS_FILE_VERSION,
+        layouts: layouts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&file)
+        .map_err(|err| std::io::Error::other(format!("serialize waveform layouts: {err}")))?;
+    fs::write(path, json)
+}
+
+pub(crate) fn layout_key_for_entry(entry: &TestEntry, project_root: Option<&Path>) -> String {
+    if let Some(root) = project_root
+        && let Ok(rel) = entry.report.file.strip_prefix(root)
+    {
+        return format!(
+            "{}::{}",
+            rel.to_string_lossy().replace('\\', "/"),
+            entry.report.name
+        );
+    }
+    entry.key.clone()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +192,7 @@ pub(crate) struct TestEntry {
     pub(crate) key: String,
     pub(crate) report: TestReport,
     pub(crate) waveform: WaveformLoadState,
+    pub(crate) name_map: Option<Arc<NameMap>>,
     pub(crate) console_lines: Vec<ConsoleLine>,
 }
 
@@ -109,6 +209,7 @@ impl TestEntry {
             key,
             report,
             waveform,
+            name_map: None,
             console_lines,
         }
     }
@@ -133,6 +234,7 @@ pub(crate) struct WaveformViewport {
     pub(crate) ref_cursor_ps: Option<u64>,
     pub(crate) hover_ps: Option<u64>,
     pub(crate) selected_signal_id: Option<String>,
+    pub(crate) pinned_signals: Vec<String>,
     pub(crate) expanded_groups: HashSet<String>,
     pub(crate) seeded_groups: HashSet<String>,
     pub(crate) expanded_signals: HashSet<String>,
@@ -141,6 +243,9 @@ pub(crate) struct WaveformViewport {
     pub(crate) scope_filter: SignalScopeFilter,
     pub(crate) hide_static: bool,
     pub(crate) signal_filter: String,
+    pub(crate) value_search_query: String,
+    pub(crate) target_module: Option<String>,
+    pub(crate) waveform_index: Arc<ProjectWaveformIndex>,
 }
 
 impl Default for WaveformViewport {
@@ -153,6 +258,7 @@ impl Default for WaveformViewport {
             ref_cursor_ps: None,
             hover_ps: None,
             selected_signal_id: None,
+            pinned_signals: Vec::new(),
             expanded_groups: HashSet::new(),
             seeded_groups: HashSet::new(),
             expanded_signals: HashSet::new(),
@@ -161,11 +267,15 @@ impl Default for WaveformViewport {
             scope_filter: SignalScopeFilter::Ports,
             hide_static: false,
             signal_filter: String::new(),
+            value_search_query: String::new(),
+            target_module: None,
+            waveform_index: Arc::new(ProjectWaveformIndex::default()),
         }
     }
 }
 
 impl WaveformViewport {
+    #[cfg(test)]
     pub(crate) fn sync_for_waveform(
         &mut self,
         wave: &LoadedWaveform,
@@ -179,6 +289,78 @@ impl WaveformViewport {
         self.cursor_ps = failure_time_ps.filter(|&t| t > 0).or(Some(0));
     }
 
+    pub(crate) fn sync_for_waveform_with_layout(
+        &mut self,
+        wave: &LoadedWaveform,
+        failure_time_ps: Option<u64>,
+        target_module: Option<String>,
+        saved_layout: Option<&SavedWaveformLayout>,
+    ) {
+        self.target_module = target_module;
+        if let Some(layout) = saved_layout {
+            self.apply_saved_layout(layout, wave);
+        } else {
+            self.pinned_signals.clear();
+            self.radix_overrides.clear();
+            self.global_radix = None;
+            self.expanded_groups.clear();
+            self.seeded_groups.clear();
+            self.expanded_signals.clear();
+            self.scope_filter = SignalScopeFilter::Ports;
+            self.hide_static = false;
+            self.seed_group_defaults(&wave.groups);
+        }
+        self.duration_ps = wave.duration_ps.max(1);
+        self.fit_to_duration();
+        self.ref_cursor_ps = None;
+        self.hover_ps = None;
+        self.cursor_ps = failure_time_ps.filter(|&t| t > 0).or(Some(0));
+    }
+
+    pub(crate) fn to_saved_layout(&self) -> SavedWaveformLayout {
+        let mut expanded_groups: Vec<String> = self.expanded_groups.iter().cloned().collect();
+        expanded_groups.sort();
+        let mut expanded_signals: Vec<String> = self.expanded_signals.iter().cloned().collect();
+        expanded_signals.sort();
+        SavedWaveformLayout {
+            pinned_signals: self.pinned_signals.clone(),
+            radix_overrides: self
+                .radix_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            global_radix: self.global_radix,
+            expanded_groups,
+            expanded_signals,
+            scope_filter: self.scope_filter,
+            hide_static: self.hide_static,
+        }
+    }
+
+    pub(crate) fn apply_saved_layout(
+        &mut self,
+        layout: &SavedWaveformLayout,
+        wave: &LoadedWaveform,
+    ) {
+        self.pinned_signals = layout.pinned_signals.clone();
+        self.radix_overrides = layout
+            .radix_overrides
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        self.global_radix = layout.global_radix;
+        self.expanded_groups = layout.expanded_groups.iter().cloned().collect();
+        self.expanded_signals = layout.expanded_signals.iter().cloned().collect();
+        self.scope_filter = layout.scope_filter;
+        self.hide_static = layout.hide_static;
+        // Mark all existing groups as seeded so saved collapse states are respected.
+        self.seeded_groups.clear();
+        mark_groups_seeded(&wave.groups, &mut self.seeded_groups);
+        if !self.pinned_signals.is_empty() && !self.seeded_groups.contains(PINNED_GROUP_ID) {
+            self.seeded_groups.insert(PINNED_GROUP_ID.to_owned());
+        }
+    }
+
     fn seed_group_defaults(&mut self, groups: &[WaveGroup]) {
         for group in groups {
             if self.seeded_groups.insert(group.id.clone()) && group.default_expanded {
@@ -186,6 +368,72 @@ impl WaveformViewport {
             }
             self.seed_group_defaults(&group.subgroups);
         }
+    }
+
+    pub(crate) fn is_pinned(&self, signal_id: &str) -> bool {
+        self.pinned_signals.iter().any(|id| id == signal_id)
+    }
+
+    pub(crate) fn pin_signal(&mut self, signal_id: &str) -> bool {
+        if self.is_pinned(signal_id) {
+            return false;
+        }
+        self.pinned_signals.push(signal_id.to_owned());
+        self.expanded_groups.insert(PINNED_GROUP_ID.to_owned());
+        self.seeded_groups.insert(PINNED_GROUP_ID.to_owned());
+        true
+    }
+
+    pub(crate) fn unpin_signal(&mut self, signal_id: &str) -> bool {
+        let before = self.pinned_signals.len();
+        self.pinned_signals.retain(|id| id != signal_id);
+        self.pinned_signals.len() != before
+    }
+
+    pub(crate) fn toggle_pin(&mut self, signal_id: &str) -> bool {
+        if self.is_pinned(signal_id) {
+            self.unpin_signal(signal_id);
+            false
+        } else {
+            self.pin_signal(signal_id);
+            true
+        }
+    }
+
+    pub(crate) fn move_pinned_up(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx >= self.pinned_signals.len() {
+            return false;
+        }
+        self.pinned_signals.swap(idx - 1, idx);
+        true
+    }
+
+    pub(crate) fn move_pinned_down(&mut self, idx: usize) -> bool {
+        if idx + 1 >= self.pinned_signals.len() {
+            return false;
+        }
+        self.pinned_signals.swap(idx, idx + 1);
+        true
+    }
+
+    /// Reorders pinned signal at `from_idx` into drop slot `slot` (`0..=pinned_signals.len()`).
+    pub(crate) fn reorder_pinned_to_slot(&mut self, from_idx: usize, slot: usize) -> bool {
+        let len = self.pinned_signals.len();
+        if from_idx >= len {
+            return false;
+        }
+        let target = slot.min(len);
+        let dest = if target > from_idx {
+            target - 1
+        } else {
+            target
+        };
+        if dest == from_idx {
+            return false;
+        }
+        let item = self.pinned_signals.remove(from_idx);
+        self.pinned_signals.insert(dest, item);
+        true
     }
 
     pub(crate) fn fit_to_duration(&mut self) {
@@ -281,12 +529,33 @@ impl WaveformViewport {
         }
     }
 
+    pub(crate) fn enum_table_for(&self, signal: &WaveSignal) -> Option<Arc<EnumStateTable>> {
+        self.waveform_index
+            .resolve_fsm_table(signal, self.target_module.as_deref())
+    }
+
     pub(crate) fn effective_radix(&self, signal: &WaveSignal) -> ValueRadix {
-        self.radix_overrides
-            .get(&signal.id)
-            .copied()
-            .or(self.global_radix)
-            .unwrap_or(signal.default_radix)
+        if let Some(&override_radix) = self.radix_overrides.get(&signal.id) {
+            return override_radix;
+        }
+        if let Some(global) = self.global_radix {
+            return global;
+        }
+        if self.enum_table_for(signal).is_some() {
+            return ValueRadix::Enum;
+        }
+        signal.default_radix
+    }
+
+    #[cfg(test)]
+    pub(crate) fn format_signal_value(
+        &self,
+        signal: &WaveSignal,
+        value: &SignalValueKind,
+        radix: ValueRadix,
+    ) -> String {
+        let table = self.enum_table_for(signal);
+        value.format_with_enum(radix, signal.signed, table.as_deref())
     }
 
     pub(crate) fn inspect_time_ps(&self) -> u64 {
@@ -346,6 +615,13 @@ impl WaveformViewport {
     }
 }
 
+fn mark_groups_seeded(groups: &[WaveGroup], seeded: &mut HashSet<String>) {
+    for group in groups {
+        seeded.insert(group.id.clone());
+        mark_groups_seeded(&group.subgroups, seeded);
+    }
+}
+
 fn expand_all_groups(groups: &[WaveGroup], expanded: &mut HashSet<String>) {
     for group in groups {
         expanded.insert(group.id.clone());
@@ -369,10 +645,45 @@ pub(crate) enum VisibleRow {
         has_children: bool,
         expanded: bool,
         radix: ValueRadix,
+        pinned_index: Option<usize>,
+        is_pinned: bool,
+        enum_table: Option<Arc<EnumStateTable>>,
     },
 }
 
-/// Flattens a `LoadedWaveform` into visible rows according to expansion, scope, static toggle, and filter text.
+/// Finds a signal by ID anywhere in the waveform tree (including expanded children).
+pub(crate) fn find_signal_by_id<'a>(
+    wave: &'a LoadedWaveform,
+    signal_id: &str,
+) -> Option<&'a WaveSignal> {
+    fn search_signals<'a>(signals: &'a [WaveSignal], target: &str) -> Option<&'a WaveSignal> {
+        for sig in signals {
+            if sig.id == target {
+                return Some(sig);
+            }
+            if let Some(found) = search_signals(&sig.children, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn search_groups<'a>(groups: &'a [WaveGroup], target: &str) -> Option<&'a WaveSignal> {
+        for group in groups {
+            if let Some(found) = search_signals(&group.signals, target) {
+                return Some(found);
+            }
+            if let Some(found) = search_groups(&group.subgroups, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    search_groups(&wave.groups, signal_id)
+}
+
+/// Flattens a `LoadedWaveform` into visible rows according to pinning, expansion, scope, static toggle, and filter text.
 pub(crate) fn flatten_visible_rows(
     wave: &LoadedWaveform,
     viewport: &WaveformViewport,
@@ -380,6 +691,41 @@ pub(crate) fn flatten_visible_rows(
     let filter = viewport.signal_filter.trim().to_ascii_lowercase();
     let filtering = !filter.is_empty();
     let mut rows = Vec::new();
+
+    // Top "Pinned" section (ignores scope_filter and hide_static so curated debug signals stay visible).
+    if !viewport.pinned_signals.is_empty() {
+        let resolved_pinned: Vec<(usize, &WaveSignal)> = viewport
+            .pinned_signals
+            .iter()
+            .enumerate()
+            .filter_map(|(pin_idx, sig_id)| {
+                let sig = find_signal_by_id(wave, sig_id)?;
+                if filtering && !subtree_signal_matches(sig, &filter, false) {
+                    return None;
+                }
+                Some((pin_idx, sig))
+            })
+            .collect();
+
+        if !resolved_pinned.is_empty() {
+            let expanded = filtering || viewport.expanded_groups.contains(PINNED_GROUP_ID);
+            rows.push(VisibleRow::GroupHeader {
+                id: PINNED_GROUP_ID.to_owned(),
+                label: "Pinned".to_owned(),
+                depth: 0,
+                expanded,
+                signal_count: resolved_pinned.len(),
+            });
+            if expanded {
+                for (pin_idx, signal) in resolved_pinned {
+                    collect_pinned_signal_rows(
+                        signal, pin_idx, &filter, filtering, viewport, &mut rows,
+                    );
+                }
+            }
+        }
+    }
+
     for group in &wave.groups {
         if !filtering && !group_visible_for_scope(group, viewport.scope_filter) {
             continue;
@@ -387,6 +733,39 @@ pub(crate) fn flatten_visible_rows(
         collect_group_rows(group, 0, &filter, filtering, viewport, &mut rows);
     }
     rows
+}
+
+fn collect_pinned_signal_rows(
+    signal: &WaveSignal,
+    pin_idx: usize,
+    filter: &str,
+    filtering: bool,
+    viewport: &WaveformViewport,
+    out: &mut Vec<VisibleRow>,
+) {
+    let has_children = !signal.children.is_empty();
+    let child_matches = signal
+        .children
+        .iter()
+        .any(|child| subtree_signal_matches(child, filter, false));
+    let expanded = has_children
+        && ((filtering && child_matches) || viewport.expanded_signals.contains(&signal.id));
+    let enum_table = viewport.enum_table_for(signal);
+    out.push(VisibleRow::Signal {
+        signal: signal.clone(),
+        depth: 1,
+        has_children,
+        expanded,
+        radix: viewport.effective_radix(signal),
+        pinned_index: Some(pin_idx),
+        is_pinned: true,
+        enum_table,
+    });
+    if expanded {
+        for child in &signal.children {
+            collect_signal_rows(child, 2, filter, filtering, viewport, out);
+        }
+    }
 }
 
 fn group_visible_for_scope(group: &WaveGroup, scope: SignalScopeFilter) -> bool {
@@ -449,12 +828,16 @@ fn collect_signal_rows(
     let has_children = !signal.children.is_empty();
     let expanded = has_children
         && ((filtering && child_matches) || viewport.expanded_signals.contains(&signal.id));
+    let enum_table = viewport.enum_table_for(signal);
     out.push(VisibleRow::Signal {
         signal: signal.clone(),
         depth,
         has_children,
         expanded,
         radix: viewport.effective_radix(signal),
+        pinned_index: None,
+        is_pinned: viewport.is_pinned(&signal.id),
+        enum_table,
     });
     if expanded {
         for child in &signal.children {
@@ -507,6 +890,9 @@ pub(crate) struct SimulationModel {
     pub(crate) tests: Vec<TestEntry>,
     pub(crate) selected_test: Option<usize>,
     pub(crate) viewport: WaveformViewport,
+    pub(crate) saved_layouts: HashMap<String, SavedWaveformLayout>,
+    pub(crate) layouts_loaded_for_root: Option<PathBuf>,
+    pub(crate) waveform_index_sig: Option<(usize, u64)>,
     pub(crate) console_filter: ConsoleFilter,
     pub(crate) console_line_wrap: bool,
     pub(crate) run_log: Vec<String>,
@@ -522,6 +908,45 @@ impl SimulationModel {
         self.tests.clear();
         self.selected_test = None;
         self.run_log.clear();
+    }
+
+    pub(crate) fn ensure_layouts_loaded(&mut self, project_root: Option<&Path>) {
+        let Some(root) = project_root else {
+            return;
+        };
+        if self.layouts_loaded_for_root.as_deref() == Some(root) {
+            return;
+        }
+        let disk_layouts = load_saved_layouts_file(root);
+        for (key, layout) in disk_layouts {
+            self.saved_layouts.entry(key).or_insert(layout);
+        }
+        self.layouts_loaded_for_root = Some(root.to_path_buf());
+    }
+
+    pub(crate) fn persist_selected_layout(&mut self, project_root: Option<&Path>) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        let key = layout_key_for_entry(entry, project_root);
+        let layout = self.viewport.to_saved_layout();
+        self.saved_layouts.insert(key, layout);
+        if let Some(root) = project_root {
+            let _ = save_layouts_file(root, &self.saved_layouts);
+        }
+    }
+
+    pub(crate) fn saved_layout_for_entry(
+        &mut self,
+        entry: &TestEntry,
+        project_root: Option<&Path>,
+    ) -> Option<SavedWaveformLayout> {
+        self.ensure_layouts_loaded(project_root);
+        let key = layout_key_for_entry(entry, project_root);
+        self.saved_layouts
+            .get(&key)
+            .or_else(|| self.saved_layouts.get(&entry.key))
+            .cloned()
     }
 
     pub(crate) fn push_report(&mut self, report: TestReport) -> (usize, bool) {
@@ -1131,5 +1556,104 @@ def helper():
         assert_eq!(out_lines[0].severity, ConsoleSeverity::Info);
         assert_eq!(out_lines[1].severity, ConsoleSeverity::Warning);
         assert_eq!(out_lines[2].severity, ConsoleSeverity::Pass);
+    }
+
+    #[test]
+    fn pinning_reordering_and_pinned_group_flattening_work() {
+        let wave = sample_waveform();
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform(&wave, None);
+        vp.scope_filter = SignalScopeFilter::Ports;
+        vp.hide_static = true;
+
+        // Pin a submodule signal and a static port signal; both should appear at top in Pinned
+        // even under Ports scope and hide_static.
+        assert!(vp.pin_signal("sub_rx"));
+        assert!(!vp.pin_signal("sub_rx")); // duplicate pin is a no-op
+        assert!(vp.pin_signal("rst"));
+        assert!(vp.pin_signal("bus"));
+        assert_eq!(vp.pinned_signals, vec!["sub_rx", "rst", "bus"]);
+
+        // Reorder with move_up / move_down / reorder_pinned_to_slot.
+        assert!(vp.move_pinned_up(2));
+        assert_eq!(vp.pinned_signals, vec!["sub_rx", "bus", "rst"]);
+        assert!(vp.move_pinned_down(0));
+        assert_eq!(vp.pinned_signals, vec!["bus", "sub_rx", "rst"]);
+        assert!(vp.reorder_pinned_to_slot(2, 0));
+        assert_eq!(vp.pinned_signals, vec!["rst", "bus", "sub_rx"]);
+
+        let rows = flatten_visible_rows(&wave, &vp);
+        let pinned_prefix: Vec<(&str, Option<usize>)> = rows
+            .iter()
+            .take(4)
+            .map(|r| match r {
+                VisibleRow::GroupHeader { id, .. } => (id.as_str(), None),
+                VisibleRow::Signal {
+                    signal,
+                    pinned_index,
+                    ..
+                } => (signal.id.as_str(), *pinned_index),
+            })
+            .collect();
+        assert_eq!(
+            pinned_prefix,
+            vec![
+                (PINNED_GROUP_ID, None),
+                ("rst", Some(0)),
+                ("bus", Some(1)),
+                ("sub_rx", Some(2)),
+            ]
+        );
+
+        assert!(!vp.toggle_pin("bus"));
+        assert_eq!(vp.pinned_signals, vec!["rst", "sub_rx"]);
+    }
+
+    #[test]
+    fn saved_waveform_layouts_round_trip_to_disk() {
+        let wave = sample_waveform();
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform(&wave, None);
+        vp.pin_signal("cnt");
+        vp.pin_signal("bus");
+        vp.radix_overrides
+            .insert("bus".to_owned(), ValueRadix::Binary);
+        vp.global_radix = Some(ValueRadix::UnsignedDec);
+        vp.scope_filter = SignalScopeFilter::WithInternal;
+        vp.hide_static = true;
+        vp.expanded_groups.insert("internal".to_owned());
+
+        let layout = vp.to_saved_layout();
+        let temp_root = std::env::temp_dir().join(format!(
+            "alchitry-waveform-layout-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+        let mut map = HashMap::new();
+        map.insert("testbench/test_a.py::case_one".to_owned(), layout.clone());
+        save_layouts_file(&temp_root, &map).expect("save layout json");
+
+        let loaded = load_saved_layouts_file(&temp_root);
+        let restored = loaded
+            .get("testbench/test_a.py::case_one")
+            .expect("expected saved layout entry");
+        assert_eq!(*restored, layout);
+
+        let mut vp2 = WaveformViewport::default();
+        vp2.sync_for_waveform_with_layout(
+            &wave,
+            Some(20_000),
+            Some("top".to_owned()),
+            Some(restored),
+        );
+        assert_eq!(vp2.pinned_signals, vec!["cnt", "bus"]);
+        assert_eq!(vp2.radix_overrides.get("bus"), Some(&ValueRadix::Binary));
+        assert_eq!(vp2.global_radix, Some(ValueRadix::UnsignedDec));
+        assert_eq!(vp2.scope_filter, SignalScopeFilter::WithInternal);
+        assert!(vp2.hide_static);
+        assert!(vp2.expanded_groups.contains("internal"));
+        assert_eq!(vp2.cursor_ps, Some(20_000));
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
