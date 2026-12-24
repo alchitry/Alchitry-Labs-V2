@@ -191,7 +191,15 @@ fn new_project_dialog_git_checkbox_defaults_checked_and_disables_with_tooltip_wh
         .update(|cx| shell.read(cx).project_directory())
         .expect("project should be created and opened");
     assert!(created_project_dir.join(".git").exists());
-    assert!(created_project_dir.join(".gitignore").is_file());
+    let gitignore_path = created_project_dir.join(".gitignore");
+    assert!(gitignore_path.is_file());
+    let gitignore = fs::read_to_string(&gitignore_path).unwrap();
+    assert!(
+        gitignore
+            .lines()
+            .any(|line| line.trim() == "workspace.json"),
+        "generated .gitignore should include workspace.json, got:\n{gitignore}"
+    );
 
     // 2. Unchecking the checkbox creates the project without initializing a Git repository.
     let no_git_workspace = TestDirectory::new();

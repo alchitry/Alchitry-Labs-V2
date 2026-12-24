@@ -2,7 +2,9 @@ use alchitry_build::read_build_reports;
 use gpui_kit::*;
 
 use crate::{
-    panels::simulation::SimulationModel, services::project::ProjectSession, workspace::BuildState,
+    panels::simulation::SimulationModel,
+    services::{project::ProjectSession, settings::load_project_workspace},
+    workspace::BuildState,
 };
 
 use super::WorkspaceShell;
@@ -113,7 +115,8 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shared.session.borrow().is_some() {
+        let previous_project_root = self.current_project_root();
+        if previous_project_root.is_some() {
             self.save_workspace_state(window, cx);
         }
         self.project_revision = self.project_revision.wrapping_add(1);
@@ -236,7 +239,15 @@ impl WorkspaceShell {
                 .map(|(_, fingerprint)| fingerprint);
         self.project_file_deleted_warned = false;
         self.dismissed_external_hashes.clear();
+        let project_root = project_path.parent().map(std::path::Path::to_path_buf);
         *self.shared.session.borrow_mut() = Some(session);
+        let loaded_workspace = project_root
+            .as_deref()
+            .and_then(|root| load_project_workspace(root).ok().flatten())
+            .unwrap_or_default();
+        if open_initial_file || previous_project_root != project_root {
+            self.apply_workspace_layout(loaded_workspace.layout, cx);
+        }
         self.close_all_board_simulations(window, cx);
         self.close_all_sv_previews(window, cx);
         self.reset_editor_tabs(window, cx);
@@ -262,15 +273,19 @@ impl WorkspaceShell {
             );
         }
         let restored_layout = open_initial_file
-            && self
-                .settings_store
-                .editor_layout(&project_path)
-                .cloned()
-                .is_some_and(|layout| self.restore_editor_layout(&layout, window, cx));
+            && loaded_workspace
+                .editor_layout
+                .as_ref()
+                .is_some_and(|layout| self.restore_editor_layout(layout, window, cx));
         if !restored_layout && let Some(file) = active_file {
             self.open_file(file, window, cx);
         }
         self.refresh_git_status(cx);
+        for panel in self.register_interfaces.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.reload_for_current_project(window, cx);
+            });
+        }
         #[cfg(not(test))]
         if let Some(events) = analysis_events {
             let shell = cx.entity().downgrade();

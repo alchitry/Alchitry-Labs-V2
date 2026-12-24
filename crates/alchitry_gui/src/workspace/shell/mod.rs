@@ -32,7 +32,10 @@ use crate::{
         file_watcher::DiskFingerprint,
         git::GitWorkspaceState,
         jobs::{JobControl, LoadTarget},
-        settings::{LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode},
+        settings::{
+            LineWrapTarget, SavedWindowBounds, SavedWindowMode, SettingsStore, ThemeMode,
+            WorkspaceLayout, load_project_workspace,
+        },
     },
     ui::{
         AlchitryDockRenderer, FrameRateMonitor, FrameRateSample, SmoothScrollHandle,
@@ -116,6 +119,7 @@ pub(crate) struct WorkspaceShell {
     pub(crate) references_focus: FocusHandle,
     pub(crate) references_scroll: SmoothScrollHandle,
     pub(crate) settings_store: SettingsStore,
+    pub(crate) workspace_layout: WorkspaceLayout,
     pub(crate) dialog_window: Option<AnyWindowHandle>,
     pub(crate) dialog_window_pending: bool,
     pub(super) switching_window_mode: bool,
@@ -373,6 +377,18 @@ impl WorkspaceShell {
         let displayed_fps = frame_rate.current();
         let references_focus = cx.focus_handle();
 
+        #[cfg(not(test))]
+        let initial_workspace_layout = settings_store
+            .settings()
+            .last_project
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .and_then(|root| load_project_workspace(root).ok().flatten())
+            .map(|workspace| workspace.layout)
+            .unwrap_or_default();
+        #[cfg(test)]
+        let initial_workspace_layout = WorkspaceLayout::default();
+
         #[cfg_attr(test, allow(unused_mut))]
         let mut shell = Self {
             dock_area,
@@ -404,6 +420,7 @@ impl WorkspaceShell {
             references_focus,
             references_scroll: SmoothScrollHandle::default(),
             settings_store,
+            workspace_layout: initial_workspace_layout,
             dialog_window: None,
             dialog_window_pending: false,
             switching_window_mode: false,
@@ -648,9 +665,7 @@ impl Render for WorkspaceShell {
                                     .child(
                                         resizable_panel()
                                             .size(px(self
-                                                .settings_store
-                                                .settings()
-                                                .layout
+                                                .workspace_layout
                                                 .project_panel_width
                                                 .unwrap_or(260.)))
                                             .fixed()
@@ -662,9 +677,7 @@ impl Render for WorkspaceShell {
                         .child(
                             resizable_panel()
                                 .size(px(self
-                                    .settings_store
-                                    .settings()
-                                    .layout
+                                    .workspace_layout
                                     .output_panel_height
                                     .unwrap_or(220.)))
                                 .child(output_dock_area),
@@ -787,7 +800,13 @@ pub(crate) fn open_labs_window(
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<WorkspaceShell>)>> {
     let mut window_options = TitleBar::window_options();
     window_options.window_min_size = Some(Size::new(px(800.), px(600.)));
-    if let Some(saved) = saved_settings.layout.window.clone() {
+    let saved_window = saved_settings
+        .last_project
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .and_then(|root| load_project_workspace(root).ok().flatten())
+        .and_then(|workspace| workspace.layout.window);
+    if let Some(saved) = saved_window {
         let bounds = Bounds::new(
             point(px(saved.x), px(saved.y)),
             Size::new(px(saved.width), px(saved.height)),

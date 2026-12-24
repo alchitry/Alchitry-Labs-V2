@@ -1,6 +1,9 @@
 //! Number radix, fixed-point formatting/parsing, and field state for Register Interface.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Radix {
     #[default]
     Decimal,
@@ -143,6 +146,17 @@ impl NumberFieldState {
         } else {
             self.reformat();
         }
+    }
+
+    /// Flips bit `bit` (`0..32`) of the underlying 32-bit value, updates the formatted
+    /// text to match the current radix/signedness/fractional-bit configuration, and
+    /// returns the updated raw `i32` value.
+    pub(crate) fn toggle_bit(&mut self, bit: u32) -> i32 {
+        if bit < 32 {
+            let next = ((self.value as u32) ^ (1u32 << bit)) as i32;
+            *self = self.with_new_value(next);
+        }
+        self.value
     }
 }
 
@@ -457,5 +471,52 @@ mod tests {
         assert!(state.valid);
         assert_eq!(state.value, 6);
         assert_eq!(state.text, "1.5");
+    }
+
+    #[test]
+    fn toggle_bit_updates_value_and_text_across_radices_signed_and_fixed_point() {
+        // Unsigned Hex
+        let mut hex = NumberFieldState::new(0, 0, false, Radix::Hex);
+        assert_eq!(hex.toggle_bit(0), 1);
+        assert_eq!(hex.text, "1");
+        assert_eq!(hex.toggle_bit(31), i32::MIN + 1);
+        assert_eq!(hex.text, "80000001");
+        assert_eq!(hex.toggle_bit(31), 1);
+        assert_eq!(hex.text, "1");
+
+        // Signed Decimal (MSB flips sign to i32::MIN)
+        let mut signed_dec = NumberFieldState::new(0, 0, true, Radix::Decimal);
+        assert_eq!(signed_dec.toggle_bit(31), i32::MIN);
+        assert_eq!(signed_dec.text, "-2147483648");
+        assert_eq!(signed_dec.toggle_bit(0), i32::MIN + 1);
+        assert_eq!(signed_dec.text, "-2147483647");
+        assert_eq!(signed_dec.toggle_bit(31), 1);
+        assert_eq!(signed_dec.text, "1");
+
+        // Unsigned Binary
+        let mut bin = NumberFieldState::new(0b1010, 0, false, Radix::Binary);
+        assert_eq!(bin.toggle_bit(0), 0b1011);
+        assert_eq!(bin.text, "1011");
+        assert_eq!(bin.toggle_bit(3), 0b0011);
+        assert_eq!(bin.text, "11");
+
+        // Fixed-point (4 fractional bits: 1 LSB = 1/16 = 0.0625; bit 4 = 1.0)
+        let mut fixed = NumberFieldState::new(0, 4, true, Radix::Decimal);
+        assert_eq!(fixed.toggle_bit(3), 8); // +0.5
+        assert_eq!(fixed.text, "0.5");
+        assert_eq!(fixed.toggle_bit(4), 24); // +1.0 => 1.5
+        assert_eq!(fixed.text, "1.5");
+        assert_eq!(fixed.toggle_bit(3), 16); // -0.5 => 1.0
+        assert_eq!(fixed.text, "1.0");
+
+        // Out-of-range bit index is ignored safely; toggling also recovers from invalid text.
+        let mut invalid = NumberFieldState::new(0x04, 0, false, Radix::Decimal);
+        invalid.set_text("bad".to_owned());
+        assert!(!invalid.valid);
+        assert_eq!(invalid.toggle_bit(32), 0x04);
+        assert!(!invalid.valid);
+        assert_eq!(invalid.toggle_bit(0), 0x05);
+        assert!(invalid.valid);
+        assert_eq!(invalid.text, "5");
     }
 }

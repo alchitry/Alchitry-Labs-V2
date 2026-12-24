@@ -1,14 +1,18 @@
+mod project_workspace;
 mod schema;
 mod store;
 mod validation;
 
+#[cfg(test)]
+pub(crate) use project_workspace::project_workspace_path;
+pub(crate) use project_workspace::{load_project_workspace, update_project_workspace};
+#[cfg(test)]
+pub(crate) use schema::MAX_RECENT_PROJECTS;
 pub(crate) use schema::{
     AppWindowMode, EditorLayout, KeymapPreset, LineWrapTarget, RecentProject, SavedPane,
     SavedPaneAxis, SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle,
-    StaleBuildBehavior, ThemeMode, ToolSettings,
+    StaleBuildBehavior, ThemeMode, ToolSettings, WorkspaceLayout,
 };
-#[cfg(test)]
-pub(crate) use schema::{MAX_RECENT_PROJECTS, WorkspaceLayout};
 pub(crate) use store::SettingsStore;
 pub(crate) use validation::{
     clean_input_path, clean_path, icecube_license_status, icecube_status, user_library_status,
@@ -22,10 +26,9 @@ mod tests {
     use alchitry_build::{Artix7Backend, Ice40Backend};
 
     use super::{
-        EditorLayout, KeymapPreset, LineWrapTarget, MAX_RECENT_PROJECTS, RecentProject, SavedPane,
-        SavedPaneAxis, SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode,
-        ScrollbarStyle, SettingsStore, StaleBuildBehavior, ThemeMode, ToolSettings,
-        WorkspaceLayout,
+        KeymapPreset, LineWrapTarget, MAX_RECENT_PROJECTS, RecentProject, SavedWindowBounds,
+        SavedWindowMode, ScrollbarStyle, SettingsStore, StaleBuildBehavior, ThemeMode,
+        ToolSettings,
     };
 
     #[test]
@@ -88,44 +91,6 @@ mod tests {
             build_log_line_wrap: false,
             editor_scrollbar: ScrollbarStyle::Minimal,
             build_log_scrollbar: ScrollbarStyle::Minimap,
-            layout: WorkspaceLayout {
-                window: Some(SavedWindowBounds {
-                    mode: SavedWindowMode::Maximized,
-                    x: 50.0,
-                    y: 75.0,
-                    width: 1200.0,
-                    height: 800.0,
-                }),
-                project_panel_width: Some(300.0),
-                output_panel_height: Some(240.0),
-            },
-            editor_layouts: BTreeMap::from([(
-                root.join("demo/demo.alp"),
-                EditorLayout {
-                    center: SavedPane::Split {
-                        axis: SavedPaneAxis::Horizontal,
-                        children: vec![
-                            SavedPaneChild {
-                                pane: SavedPane::Tabs {
-                                    tabs: vec![SavedTab::File {
-                                        path: root.join("demo/source/top.luc"),
-                                    }],
-                                    active: 0,
-                                },
-                                size: Some(500.0),
-                            },
-                            SavedPaneChild {
-                                pane: SavedPane::Tabs {
-                                    tabs: vec![SavedTab::SerialTerminal],
-                                    active: 0,
-                                },
-                                size: Some(700.0),
-                            },
-                        ],
-                    },
-                    active_file: Some(root.join("demo/source/top.luc")),
-                },
-            )]),
             keymap: KeymapPreset::VsCode,
             shortcuts: BTreeMap::from([
                 ("build.build_project".to_owned(), Some("f7".to_owned())),
@@ -183,11 +148,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let settings_path = root.join("gui_settings.json");
 
-        // Older settings files without wrap fields keep their paths and use defaults.
+        // Older settings files containing legacy layout/editor_layouts/tclsh_path fields still load cleanly.
         fs::create_dir_all(&root).unwrap();
         fs::write(
             &settings_path,
-            r#"{"last_project":"/tmp/demo.alp","tclsh_path":"/usr/bin/tclsh"}"#,
+            r#"{"last_project":"/tmp/demo.alp","tclsh_path":"/usr/bin/tclsh","layout":{"project_panel_width":300.0},"editor_layouts":{}}"#,
         )
         .unwrap();
         let mut store = SettingsStore::load_from(settings_path.clone());
@@ -203,8 +168,6 @@ mod tests {
             store.settings().stale_build_behavior,
             StaleBuildBehavior::Ask
         );
-        assert_eq!(store.settings().layout, WorkspaceLayout::default());
-        assert!(store.settings().editor_layouts.is_empty());
         assert_eq!(
             store.settings().to_build_config().ice40_backend,
             Ice40Backend::IceCube
@@ -227,50 +190,6 @@ mod tests {
         );
         assert_eq!(reloaded.settings().theme, ThemeMode::Dark);
 
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn workspace_and_editor_layout_setters_persist() {
-        let root = std::env::temp_dir().join(format!("alchitry-gui-layout-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let settings_path = root.join("gui_settings.json");
-        let project = root.join("Demo").join("Demo.alp");
-        let layout = WorkspaceLayout {
-            window: Some(SavedWindowBounds {
-                mode: SavedWindowMode::Windowed,
-                x: 25.0,
-                y: 40.0,
-                width: 1100.0,
-                height: 750.0,
-            }),
-            project_panel_width: Some(280.0),
-            output_panel_height: Some(210.0),
-        };
-        let editor_layout = EditorLayout {
-            center: SavedPane::Tabs {
-                tabs: vec![SavedTab::File {
-                    path: root.join("Demo").join("top.luc"),
-                }],
-                active: 0,
-            },
-            active_file: Some(root.join("Demo").join("top.luc")),
-        };
-
-        let mut store = SettingsStore::load_from(settings_path.clone());
-        store.set_workspace_layout(layout.clone());
-        store.set_editor_layout(project.clone(), Some(editor_layout.clone()));
-        let reloaded = SettingsStore::load_from(settings_path.clone());
-        assert_eq!(reloaded.settings().layout, layout);
-        assert_eq!(reloaded.editor_layout(&project), Some(&editor_layout));
-
-        store.set_editor_layout(project.clone(), None);
-        assert!(
-            SettingsStore::load_from(settings_path)
-                .editor_layout(&project)
-                .is_none()
-        );
         let _ = fs::remove_dir_all(root);
     }
 
