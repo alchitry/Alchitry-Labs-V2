@@ -867,3 +867,529 @@ fn editor_tabs_switch_on_click_and_reorder_by_drag(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+fn right_click_panel_tab(
+    window: &mut gpui_kit::Window,
+    panel_id: gpui_kit::EntityId,
+    cx: &mut gpui_kit::App,
+) {
+    window.render_frame(cx);
+    let pos = window
+        .find(("close-tab", panel_id.as_u64()))
+        .bounds()
+        .center();
+    window.pointer_move(pos, None, cx);
+    window.render_frame(cx);
+    window.pointer_down(pos, MouseButton::Right, cx);
+    window.pointer_up(pos, MouseButton::Right, cx);
+}
+
+fn find_popup_menu_item(window: &gpui_kit::Window, label: &str) -> gpui_kit::test::ElementSnapshot {
+    window
+        .find_all_by_label(label)
+        .into_iter()
+        .find(|el| {
+            el.path()
+                .iter()
+                .any(|segment| *segment == gpui_kit::ElementId::Name("popup-menu".into()))
+        })
+        .unwrap_or_else(|| panic!("expected popup-menu item labeled {label:?}"))
+}
+
+fn click_menu_item(
+    window_handle: gpui_kit::WindowHandle<gpui_kit::base::Root>,
+    label: &str,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let pos = find_popup_menu_item(window, label).bounds().center();
+        window.pointer_move(pos, None, cx);
+        window.render_frame(cx);
+        window.pointer_down(pos, MouseButton::Left, cx);
+        window.pointer_up(pos, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn tab_context_menu_close_actions_only_affect_target_tab_group(cx: &mut TestAppContext) {
+    let (_directory, path) = project();
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        create_project_file(
+            &path,
+            format!("source/{name}.luc"),
+            NewFileKind::Lucid,
+            &format!("module {name} () {{\n}}\n"),
+        )
+        .unwrap();
+    }
+    let (window_handle, shell) = super::support::workspace_at_width(cx, 2200.);
+    let (files, left_panels, right_panels, serial_panel_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, path, window, cx);
+            });
+            let mut files: Vec<_> = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .filter(|doc| {
+                    doc.language == Language::Lucid
+                        && !doc.read_only
+                        && !doc
+                            .path
+                            .to_string_lossy()
+                            .starts_with("alchitry-component:")
+                })
+                .map(|doc| {
+                    (
+                        doc.path.file_name().unwrap().to_string_lossy().into_owned(),
+                        doc.id,
+                    )
+                })
+                .collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            let file_by_name = |name: &str| {
+                files
+                    .iter()
+                    .find(|(file_name, _)| file_name == name)
+                    .unwrap_or_else(|| panic!("missing file {name}"))
+                    .1
+            };
+            let top = file_by_name("alchitry_top.luc");
+            let alpha = file_by_name("alpha.luc");
+            let beta = file_by_name("beta.luc");
+            let gamma = file_by_name("gamma.luc");
+            let delta = file_by_name("delta.luc");
+
+            // Open top, alpha, beta, gamma, delta, and a Serial Terminal in the left group.
+            let (left_top, left_alpha, left_beta, left_gamma, left_delta, serial_id) = shell
+                .update(cx, |shell, cx| {
+                    let top_p = shell.open_file(top, window, cx).unwrap().entity_id();
+                    let alpha_p = shell.open_file(alpha, window, cx).unwrap().entity_id();
+                    let beta_p = shell.open_file(beta, window, cx).unwrap().entity_id();
+                    let gamma_p = shell.open_file(gamma, window, cx).unwrap().entity_id();
+                    let delta_p = shell.open_file(delta, window, cx).unwrap().entity_id();
+                    shell.open_serial_terminal(window, cx);
+                    let serial_p = shell.serial_terminals[0].entity_id();
+                    (top_p, alpha_p, beta_p, gamma_p, delta_p, serial_p)
+                });
+            window.render_frame(cx);
+
+            // Split top.luc into a right split and also place a duplicate alpha.luc tab there.
+            let (right_top, right_alpha) = shell.update(cx, |shell, cx| {
+                shell.open_file(top, window, cx).unwrap();
+                shell.on_split_editor_right(&SplitEditorRight, window, cx);
+                let right_top_p = shell
+                    .editor_panels
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.panel.read(cx).file == top)
+                    .unwrap()
+                    .panel
+                    .entity_id();
+
+                // Focus left_alpha, split it right to create a second alpha panel, then move it
+                // into right_top's tab group.
+                let left_alpha_editor = shell
+                    .editor_panels
+                    .iter()
+                    .find(|entry| entry.panel.entity_id() == left_alpha)
+                    .unwrap()
+                    .panel
+                    .read(cx)
+                    .editor
+                    .clone();
+                left_alpha_editor.focus_handle(cx).focus(window, cx);
+                shell.on_split_editor_right(&SplitEditorRight, window, cx);
+                let right_alpha_p = shell
+                    .editor_panels
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.panel.read(cx).file == alpha)
+                    .unwrap()
+                    .panel
+                    .entity_id();
+                let right_node = shell
+                    .dock_area
+                    .read(cx)
+                    .layout(DockPlacement::Center)
+                    .unwrap()
+                    .find_panel_node(PanelId::from(right_top_p))
+                    .unwrap();
+                shell.dock_area.update(cx, |area, cx| {
+                    area.move_panel(
+                        PanelId::from(right_alpha_p),
+                        InsertTarget::Tabs {
+                            node: right_node,
+                            ix: None,
+                            activate: false,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                (right_top_p, right_alpha_p)
+            });
+            window.render_frame(cx);
+
+            let left_ids = vec![left_top, left_alpha, left_beta, left_gamma, left_delta];
+            let right_ids = vec![right_top, right_alpha];
+            (
+                (top, alpha, beta, gamma, delta),
+                left_ids,
+                right_ids,
+                serial_id,
+            )
+        })
+        .unwrap();
+
+    let (_top, _alpha, _beta, _gamma, delta) = files;
+    let [left_top, left_alpha, left_beta, left_gamma, left_delta] = left_panels[..] else {
+        unreachable!()
+    };
+    let [right_top, right_alpha] = right_panels[..] else {
+        unreachable!()
+    };
+    let expected_right = vec![PanelId::from(right_top), PanelId::from(right_alpha)];
+
+    // 1. Right-click the leftmost tab in the left split: "Close Tabs to the Left" must be disabled.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        right_click_panel_tab(window, left_top, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(find_popup_menu_item(window, "Close").disabled(), Some(true));
+        assert_ne!(
+            find_popup_menu_item(window, "Close Other Tabs").disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            find_popup_menu_item(window, "Close All Tabs").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            find_popup_menu_item(window, "Close Tabs to the Left").disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            find_popup_menu_item(window, "Close Tabs to the Right").disabled(),
+            Some(true)
+        );
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_none(),
+            "expected Escape to dismiss the tab context menu"
+        );
+    })
+    .unwrap();
+
+    // 2. Right-click left_beta (middle tab) and click "Close Tabs to the Left".
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        right_click_panel_tab(window, left_beta, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for label in [
+            "Close",
+            "Close Other Tabs",
+            "Close All Tabs",
+            "Close Tabs to the Left",
+            "Close Tabs to the Right",
+        ] {
+            assert_ne!(
+                find_popup_menu_item(window, label).disabled(),
+                Some(true),
+                "expected {label:?} to be enabled on a middle tab"
+            );
+        }
+    })
+    .unwrap();
+    click_menu_item(window_handle, "Close Tabs to the Left", cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = shell
+            .read(cx)
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .root();
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(left_beta)),
+            Some(vec![
+                PanelId::from(left_beta),
+                PanelId::from(left_gamma),
+                PanelId::from(left_delta),
+                PanelId::from(serial_panel_id),
+            ])
+        );
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(right_top)),
+            Some(expected_right.clone())
+        );
+        assert!(
+            shell
+                .read(cx)
+                .dock_area
+                .read(cx)
+                .panel(PanelId::from(left_top))
+                .is_none()
+        );
+        assert!(
+            shell
+                .read(cx)
+                .dock_area
+                .read(cx)
+                .panel(PanelId::from(left_alpha))
+                .is_none()
+        );
+    })
+    .unwrap();
+
+    // 3. Right-click left_gamma and click "Close Tabs to the Right" (closes left_delta + Serial Terminal).
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        right_click_panel_tab(window, left_gamma, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click_menu_item(window_handle, "Close Tabs to the Right", cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = shell
+            .read(cx)
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .root();
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(left_beta)),
+            Some(vec![PanelId::from(left_beta), PanelId::from(left_gamma)])
+        );
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(right_top)),
+            Some(expected_right.clone())
+        );
+        assert!(shell.read(cx).serial_terminals.is_empty());
+    })
+    .unwrap();
+
+    // 4. Re-open delta.luc in the left group, then right-click left_gamma and click "Close".
+    let reopened_delta = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let panel = shell.update(cx, |shell, cx| {
+                // Focus left_beta first so open_file targets the left split.
+                let left_beta_editor = shell
+                    .editor_panels
+                    .iter()
+                    .find(|entry| entry.panel.entity_id() == left_beta)
+                    .unwrap()
+                    .panel
+                    .read(cx)
+                    .editor
+                    .clone();
+                left_beta_editor.focus_handle(cx).focus(window, cx);
+                shell.open_file(delta, window, cx).unwrap().entity_id()
+            });
+            window.render_frame(cx);
+            panel
+        })
+        .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        right_click_panel_tab(window, left_gamma, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click_menu_item(window_handle, "Close", cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = shell
+            .read(cx)
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .root();
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(left_beta)),
+            Some(vec![
+                PanelId::from(left_beta),
+                PanelId::from(reopened_delta)
+            ])
+        );
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(right_top)),
+            Some(expected_right.clone())
+        );
+    })
+    .unwrap();
+
+    // 5. Right-click reopened_delta (rightmost tab): "Close Tabs to the Right" disabled; click "Close Other Tabs".
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        right_click_panel_tab(window, reopened_delta, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(
+            find_popup_menu_item(window, "Close Tabs to the Left").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            find_popup_menu_item(window, "Close Tabs to the Right").disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+    click_menu_item(window_handle, "Close Other Tabs", cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = shell
+            .read(cx)
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .root();
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(reopened_delta)),
+            Some(vec![PanelId::from(reopened_delta)])
+        );
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(right_top)),
+            Some(expected_right.clone())
+        );
+    })
+    .unwrap();
+
+    // 6. Right-click sole tab in left split: Others/Left/Right disabled; click "Close All Tabs".
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        right_click_panel_tab(window, reopened_delta, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(find_popup_menu_item(window, "Close").disabled(), Some(true));
+        assert_eq!(
+            find_popup_menu_item(window, "Close Other Tabs").disabled(),
+            Some(true)
+        );
+        assert_ne!(
+            find_popup_menu_item(window, "Close All Tabs").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            find_popup_menu_item(window, "Close Tabs to the Left").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            find_popup_menu_item(window, "Close Tabs to the Right").disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+    click_menu_item(window_handle, "Close All Tabs", cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let root = shell
+            .read(cx)
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .unwrap()
+            .root();
+        // Left split collapsed; right split remained intact and no placeholder appeared.
+        assert_eq!(
+            tab_group_panels(root, PanelId::from(right_top)),
+            Some(expected_right.clone())
+        );
+        assert!(
+            shell
+                .read(cx)
+                .dock_area
+                .read(cx)
+                .panel(PanelId::from(reopened_delta))
+                .is_none()
+        );
+        let empty_id = PanelId::from(shell.read(cx).empty_editor_panel.entity_id());
+        assert!(shell.read(cx).dock_area.read(cx).panel(empty_id).is_none());
+    })
+    .unwrap();
+
+    // 7. "Close All Tabs" on the last remaining tab group restores EmptyEditorPanel.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        right_click_panel_tab(window, right_top, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click_menu_item(window_handle, "Close All Tabs", cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).editor_panels.is_empty());
+        let empty_id = PanelId::from(shell.read(cx).empty_editor_panel.entity_id());
+        assert!(shell.read(cx).dock_area.read(cx).panel(empty_id).is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn non_closable_tabs_do_not_open_tab_context_menu(cx: &mut TestAppContext) {
+    let (window_handle, _shell) = workspace(cx);
+
+    // Fresh workspace has two dock-tab-0 elements: EmptyEditorPanel ("No File Open")
+    // and Project Summary (in output_dock_area). Neither should open a tab context menu.
+    let tab_centers = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let tabs = window.find_all(("dock-tab", 0_usize));
+            assert_eq!(tabs.len(), 2);
+            tabs.into_iter()
+                .map(|tab| tab.bounds().center())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+
+    for center in tab_centers {
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.pointer_move(center, None, cx);
+            window.render_frame(cx);
+            window.pointer_down(center, MouseButton::Right, cx);
+            window.pointer_up(center, MouseButton::Right, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("popup-menu").is_none(),
+                "non-closable tab should not open a context menu"
+            );
+            assert!(window.try_find_by_label("Close All Tabs").is_none());
+        })
+        .unwrap();
+    }
+}
