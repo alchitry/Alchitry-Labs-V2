@@ -2,23 +2,44 @@
 source: crates/lucid_sv/tests/translation_snapshots.rs
 expression: "translate_fixture(\"instances\")"
 ---
-// ---- child.sv ----
-module child #(
-    parameter WIDTH = 3'd4,
-    parameter DEPTH = ($bits(WIDTH) + 2)'((WIDTH * 2'd2))
-) (
+// ---- child__WIDTH_4__DEPTH_8.sv ----
+module child__WIDTH_4__DEPTH_8 (
     input logic clk,
     input logic rst,
-    input logic [(WIDTH)-1:0] data,
-    output logic [(DEPTH)-1:0] result,
-    output logic [($clog2(DEPTH))-1:0] count
+    input logic [(4)-1:0] data,
+    output logic [(8)-1:0] result,
+    output logic [(3)-1:0] count
 );
-    logic [(DEPTH)-1:0] D_total_d, D_total_q = '0;
+    logic [7:0] D_total_d, D_total_q = '0;
     always_comb begin
         D_total_d = D_total_q;
-        D_total_d = (((($bits(D_total_q)) > ($bits(data))) ? ($bits(D_total_q)) : ($bits(data))) + 1)'((D_total_q + data));
+        D_total_d = 9'((D_total_q + data));
         result = D_total_q;
-        count = D_total_q[(((((($clog2(DEPTH)) == 0 ? 1 : $clog2(($clog2(DEPTH)) + 1))) > (1)) ? ((($clog2(DEPTH)) == 0 ? 1 : $clog2(($clog2(DEPTH)) + 1))) : (1)) + 1)'(($unsigned((($clog2(DEPTH)) == 0 ? 1 : $clog2(($clog2(DEPTH)) + 1))'($clog2(DEPTH))) - 1'b1)):1'b0];
+        count = D_total_q[3'b010:1'b0];
+    end
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            D_total_q <= '0;
+        end else begin
+            D_total_q <= D_total_d;
+        end
+    end
+endmodule
+
+// ---- child__WIDTH_6__DEPTH_12.sv ----
+module child__WIDTH_6__DEPTH_12 (
+    input logic clk,
+    input logic rst,
+    input logic [(6)-1:0] data,
+    output logic [(12)-1:0] result,
+    output logic [(4)-1:0] count
+);
+    logic [11:0] D_total_d, D_total_q = '0;
+    always_comb begin
+        D_total_d = D_total_q;
+        D_total_d = 13'((D_total_q + data));
+        result = D_total_q;
+        count = D_total_q[4'b0011:1'b0];
     end
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -30,38 +51,26 @@ module child #(
 endmodule
 
 // ---- top.sv ----
-module top #(
-    parameter SIZE = 3'd6
-) (
+module top (
     input logic clk,
     input logic rst,
-    input logic [(SIZE)-1:0] data,
-    output logic [((SIZE * 2))-1:0] result,
+    input logic [(6)-1:0] data,
+    output logic [(12)-1:0] result,
     output logic [(3)-1:0] L_small
 );
     logic [(3)-1:0] narrow;
-    localparam _MP_wide_WIDTH = SIZE;
-    localparam _MP_wide_DEPTH = ($bits(_MP_wide_WIDTH) + 2)'((_MP_wide_WIDTH * 2'd2));
-    logic [(_MP_wide_DEPTH)-1:0] M_wide_result;
-    logic [($clog2(_MP_wide_DEPTH))-1:0] M_wide_count;
-    localparam _MP_fixed_WIDTH = 3'd4;
-    localparam _MP_fixed_DEPTH = ($bits(_MP_fixed_WIDTH) + 2)'((_MP_fixed_WIDTH * 2'd2));
-    logic [(_MP_fixed_DEPTH)-1:0] M_fixed_result;
-    logic [($clog2(_MP_fixed_DEPTH))-1:0] M_fixed_count;
-    child #(
-        .WIDTH(_MP_wide_WIDTH),
-        .DEPTH(_MP_wide_DEPTH)
-    ) wide (
+    logic [11:0] M_wide_result;
+    logic [3:0] M_wide_count;
+    logic [7:0] M_fixed_result;
+    logic [2:0] M_fixed_count;
+    child__WIDTH_6__DEPTH_12 wide (
         .clk(clk),
         .rst(rst),
         .data(data),
         .result(M_wide_result),
         .count(M_wide_count)
     );
-    child #(
-        .WIDTH(_MP_fixed_WIDTH),
-        .DEPTH(_MP_fixed_DEPTH)
-    ) fixed (
+    child__WIDTH_4__DEPTH_8 fixed (
         .clk(clk),
         .rst(rst),
         .data(narrow),

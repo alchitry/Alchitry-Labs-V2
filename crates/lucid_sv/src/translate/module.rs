@@ -184,7 +184,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .param_list()
             .map(|parameters| parameters.params().collect::<Vec<_>>())
             .unwrap_or_default();
-        if !params.is_empty() {
+        if !self.state.monomorphized && !params.is_empty() {
             output.push_str(" #(\n");
             for (index, parameter) in params.iter().enumerate() {
                 let name = parameter

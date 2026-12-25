@@ -21,6 +21,14 @@ pub struct StagedDesign {
 }
 
 pub fn stage(workspace: &mut Workspace, out: impl Into<PathBuf>) -> Result<StagedDesign, SimError> {
+    stage_with_benches(workspace, out, &[])
+}
+
+pub fn stage_with_benches(
+    workspace: &mut Workspace,
+    out: impl Into<PathBuf>,
+    system_verilog_benches: &[PathBuf],
+) -> Result<StagedDesign, SimError> {
     let inouts = workspace
         .top_inout_ports()
         .into_iter()
@@ -45,7 +53,21 @@ pub fn stage(workspace: &mut Workspace, out: impl Into<PathBuf>) -> Result<Stage
     }
 
     let inputs = workspace.build_inputs();
-    let translation = workspace.translate_with(&TranslateOptions { simulation: true });
+    let extra_sv: Vec<(PathBuf, String)> = system_verilog_benches
+        .iter()
+        .filter_map(|path| {
+            fs::read_to_string(path)
+                .ok()
+                .map(|text| (path.clone(), text))
+        })
+        .collect();
+    let translation = workspace.translate_with_extra_sv(
+        &TranslateOptions {
+            simulation: true,
+            ..Default::default()
+        },
+        &extra_sv,
+    );
     let translation_errors = translation
         .diagnostics
         .iter()

@@ -1,5 +1,10 @@
+mod discover;
 mod structure;
 
+pub use discover::{
+    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvLucidInstantiation, SvRootOverride,
+    discover_lucid_instantiations,
+};
 pub use structure::{
     SvInstanceSummary, SvModuleSummary, SvOutlineKind, SvOutlineNode, extract_module_summaries,
     extract_outline,

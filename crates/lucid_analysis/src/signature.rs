@@ -150,6 +150,7 @@ pub struct HlsAttributes {
 pub struct ParamSignature {
     pub name: String,
     pub default: Option<ExprInfo>,
+    pub default_expr: Option<String>,
     pub test_only: bool,
     pub has_constraint: bool,
     pub constraint: Option<String>,
@@ -359,6 +360,10 @@ fn build_module_signature(
                     );
                 }
             }
+            let default_expr = param
+                .default()
+                .and_then(|default| default.expr())
+                .map(|expression| expression.syntax().text().to_string());
             let constraint = param
                 .constraint()
                 .and_then(|constraint| constraint.expr())
@@ -366,6 +371,7 @@ fn build_module_signature(
             params.push(ParamSignature {
                 name: name_text,
                 default,
+                default_expr,
                 test_only: param.default().is_some_and(|default| {
                     default
                         .syntax()

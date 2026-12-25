@@ -23,7 +23,7 @@ pub(super) fn translate_globals(
     project: Project,
     globals: &[(String, GlobalId<'_>)],
     global_names: &HashSet<String>,
-    options: TranslateOptions,
+    options: &TranslateOptions,
 ) -> GlobalTranslation {
     let mut entries: Vec<(String, SourceFile, ast::Global, GlobalId<'_>)> = Vec::new();
     let mut struct_types = HashMap::new();
@@ -65,16 +65,18 @@ pub(super) fn translate_globals(
         return (None, struct_types, enum_widths, Vec::new());
     }
     let empty_types = ModuleTypes::default();
+    let module_kinds = HashMap::new();
     let ctx = ProjectContext {
         db,
         project,
         modules: &[],
         module_names: HashMap::new(),
+        module_kinds: &module_kinds,
         global_names: global_names.clone(),
         struct_layouts: HashMap::new(),
         global_struct_types: struct_types.clone(),
         global_enum_widths: enum_widths.clone(),
-        options,
+        options: options.clone(),
     };
     let mut state = ModuleState::new(
         entries[0].1.id(db),

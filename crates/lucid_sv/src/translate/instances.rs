@@ -1,10 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
 
-use lucid_analysis::{ModuleRef, ModuleTypes, module_types, value::Width};
+use lucid_analysis::{
+    ModuleRef, ModuleTypes, ParamEnv, module_types, module_types_in,
+    value::{Value, Width},
+};
 use lucid_syntax::ast;
 
-use crate::names::{
-    instance_parameter_name, instance_port_name, module_name, parameter_name, signal_name,
+use crate::{
+    monomorphize::ModuleTranslationKind,
+    names::{
+        instance_parameter_name, instance_port_name, module_name, parameter_name, signal_name,
+    },
 };
 
 use super::{
@@ -35,18 +41,21 @@ struct ChildPort {
 }
 
 enum ChildModule<'a> {
-    Lucid(ast::Module, &'a ModuleTypes),
+    Lucid(ast::Module, &'a ModuleTypes, Option<ParamEnv<'a>>),
     External(lucid_analysis::ModuleInterface),
 }
 
 impl<'ctx, 'a> Translator<'ctx, 'a> {
-    fn child_module(&self, name: &str) -> Option<ChildModule<'a>> {
+    fn child_module(&self, name: &str, mono_env: Option<ParamEnv<'a>>) -> Option<ChildModule<'a>> {
         let (_, module_ref) = self.ctx.modules.iter().find(|(module, _)| module == name)?;
         match *module_ref {
             ModuleRef::Lucid(module) => {
                 let ast_module = find_ast_module(self.ctx.db, module.file(self.ctx.db), name)?;
-                let types = module_types(self.ctx.db, self.ctx.project, module);
-                Some(ChildModule::Lucid(ast_module, types))
+                let types = match mono_env {
+                    Some(env) => module_types_in(self.ctx.db, self.ctx.project, module, env),
+                    None => module_types(self.ctx.db, self.ctx.project, module),
+                };
+                Some(ChildModule::Lucid(ast_module, types, mono_env))
             }
             ModuleRef::External(module) => {
                 Some(ChildModule::External(module.interface(self.ctx.db).clone()))
@@ -66,7 +75,18 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .map(|name| name.text())
             .unwrap_or_default();
         let instance_name = instance.name().map(|name| name.text()).unwrap_or_default();
-        let Some(child) = self.child_module(&module) else {
+        let inst_start = instance
+            .name()
+            .map(|name| u32::from(name.syntax().text_range().start()))
+            .unwrap_or_else(|| u32::from(instance.syntax().text_range().start()));
+        let child_is_mono = self.ctx.module_kinds.get(&module)
+            == Some(&ModuleTranslationKind::Monomorphized)
+            && self.state.child_specs.contains_key(&(inst_start, 0));
+        let mono_env_0 = child_is_mono
+            .then(|| self.state.child_envs.get(&(inst_start, 0)).copied())
+            .flatten();
+
+        let Some(child) = self.child_module(&module, mono_env_0) else {
             self.unsupported(
                 instance.syntax().text_range(),
                 "Instances of unknown modules cannot be translated",
@@ -102,87 +122,123 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .collect::<String>();
         let arrayed = !counts.is_empty();
 
-        // Parameter values are evaluated in the parent, as Labs does with `_MP_` localparams.
         let mut rename = HashMap::new();
         let mut overrides = Vec::new();
-        let child_params: Vec<(String, String, Option<String>)> = match &child {
-            ChildModule::Lucid(child_module, _) => child_module
-                .param_list()
-                .map(|list| {
-                    list.params()
-                        .filter_map(|param| {
-                            let name = param.name()?.text();
-                            Some((name.clone(), parameter_name(&name), None))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            ChildModule::External(interface) => interface
-                .params
-                .iter()
-                .map(|param| {
-                    (
-                        param.name.clone(),
-                        param.name.clone(),
-                        param.default.as_ref().and_then(value_literal),
-                    )
-                })
-                .collect(),
-        };
-        for (name, sv_name, external_default) in child_params {
-            let local_name = instance_parameter_name(&instance_name, &name);
-            let connection = params.get(&name);
-            let value = if let Some(connection) = connection {
-                self.connection_value(connection, &name, true, SignalMode::Read)
-            } else if let ChildModule::Lucid(child_module, child_types) = &child {
-                let default = child_module
+        if !child_is_mono {
+            // Parameter values are evaluated in the parent, as Labs does with `_MP_` localparams.
+            let child_params: Vec<(String, String, Option<String>)> = match &child {
+                ChildModule::Lucid(child_module, _, _) => child_module
                     .param_list()
-                    .and_then(|list| {
+                    .map(|list| {
                         list.params()
-                            .find(|param| param.name().is_some_and(|param| param.text() == name))
+                            .filter_map(|param| {
+                                let name = param.name()?.text();
+                                Some((name.clone(), parameter_name(&name), None))
+                            })
+                            .collect()
                     })
-                    .and_then(|param| param.default())
-                    .and_then(|default| default.expr());
-                match default {
-                    Some(default) => {
-                        let mut child_translator =
-                            self.derived(child_types, &module, rename.clone());
-                        child_translator.expression(&default)
-                    }
-                    None => "0".to_owned(),
-                }
-            } else {
-                external_default.unwrap_or_else(|| "0".to_owned())
+                    .unwrap_or_default(),
+                ChildModule::External(interface) => interface
+                    .params
+                    .iter()
+                    .map(|param| {
+                        (
+                            param.name.clone(),
+                            param.name.clone(),
+                            param.default.as_ref().and_then(value_literal),
+                        )
+                    })
+                    .collect(),
             };
-            let ty = connection
-                .and_then(|connection| connection.expr.as_ref())
-                .and_then(|expression| self.expression_info(expression))
-                .map(|info| info.info.width())
-                .and_then(|width| self.localparam_type(&width))
-                .unwrap_or_default();
-            push_localparam(
-                &mut sections.instance_declarations,
-                &ty,
-                &local_name,
-                &value,
-            );
-            rename.insert(name.clone(), local_name.clone());
-            let per_instance = arrayed && connection.is_some_and(|connection| connection.local);
-            if connection.is_some() || matches!(child, ChildModule::Lucid(..)) {
-                overrides.push((
-                    sv_name,
-                    if per_instance {
-                        format!("{local_name}{index_suffix}")
-                    } else {
-                        local_name
-                    },
-                ));
+            for (name, sv_name, external_default) in child_params {
+                let local_name = instance_parameter_name(&instance_name, &name);
+                let connection = params.get(&name);
+                let value = if let Some(connection) = connection {
+                    self.connection_value(connection, &name, true, SignalMode::Read)
+                } else if let ChildModule::Lucid(child_module, child_types, _) = &child {
+                    let default = child_module
+                        .param_list()
+                        .and_then(|list| {
+                            list.params().find(|param| {
+                                param.name().is_some_and(|param| param.text() == name)
+                            })
+                        })
+                        .and_then(|param| param.default())
+                        .and_then(|default| default.expr());
+                    match default {
+                        Some(default) => {
+                            let mut child_translator =
+                                self.derived(child_types, &module, rename.clone());
+                            child_translator.expression(&default)
+                        }
+                        None => "0".to_owned(),
+                    }
+                } else {
+                    external_default.unwrap_or_else(|| "0".to_owned())
+                };
+                let ty = connection
+                    .and_then(|connection| connection.expr.as_ref())
+                    .and_then(|expression| self.expression_info(expression))
+                    .map(|info| info.info.width())
+                    .and_then(|width| self.localparam_type(&width))
+                    .unwrap_or_default();
+                push_localparam(
+                    &mut sections.instance_declarations,
+                    &ty,
+                    &local_name,
+                    &value,
+                );
+                rename.insert(name.clone(), local_name.clone());
+                let per_instance = arrayed && connection.is_some_and(|connection| connection.local);
+                if connection.is_some() || matches!(child, ChildModule::Lucid(..)) {
+                    overrides.push((
+                        sv_name,
+                        if per_instance {
+                            format!("{local_name}{index_suffix}")
+                        } else {
+                            local_name
+                        },
+                    ));
+                }
             }
         }
 
         let child_ports = self.child_ports(&child, &module, &instance_name, &rename, &counts);
-        let mut port_connections = Vec::new();
-        for port in &child_ports {
+
+        // Check if this is a heterogeneous monomorphized instance array (elements
+        // resolve to different monomorphized SV modules -> unroll cleanly).
+        let unrolled_specs: Option<(Vec<usize>, Vec<String>)> = if child_is_mono && arrayed {
+            counts
+                .iter()
+                .map(|c| c.trim().parse::<usize>().ok())
+                .collect::<Option<Vec<usize>>>()
+                .and_then(|parsed_counts| {
+                    let total = parsed_counts.iter().copied().product::<usize>();
+                    let specs: Vec<String> = (0..total)
+                        .map(|k| {
+                            self.state
+                                .child_specs
+                                .get(&(inst_start, k))
+                                .or_else(|| self.state.child_specs.get(&(inst_start, 0)))
+                                .cloned()
+                                .unwrap_or_else(|| module_name(&module))
+                        })
+                        .collect();
+                    let heterogeneous = specs.windows(2).any(|w| w[0] != w[1]);
+                    heterogeneous.then_some((parsed_counts, specs))
+                })
+        } else {
+            None
+        };
+
+        // Pre-declare instance nets and assigns; record how each port connects to each element.
+        enum PortBinding {
+            Direct(String),
+            IndexedNet { net: String, port_idx: usize },
+            IndexedInout { base: String },
+        }
+        let mut port_bindings = Vec::with_capacity(child_ports.len());
+        for (port_idx, port) in child_ports.iter().enumerate() {
             let net = instance_port_name(&instance_name, &port.name);
             let full_dims = if port.flat_width.is_some() {
                 port.dims.iter().cloned().collect::<String>()
@@ -194,10 +250,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .collect::<String>()
             };
             let net_declaration = format!("    {}{} {net};\n", port.base, spaced(&full_dims));
-            let value = match ports.get(&port.name) {
+            let binding = match ports.get(&port.name) {
                 None => {
                     sections.instance_declarations.push_str(&net_declaration);
-                    child_net_slice(&net, port, &index_names, &counts, &index_suffix)
+                    if arrayed {
+                        PortBinding::IndexedNet { net, port_idx }
+                    } else {
+                        PortBinding::Direct(net)
+                    }
                 }
                 Some(connection) if arrayed && connection.local => match port.direction {
                     lucid_analysis::Direction::InOut => {
@@ -212,10 +272,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             })
                             .unwrap_or_else(|| port.name.clone());
                         self.state.bound_inouts.insert(root_name);
-                        format!(
-                            "{}{index_suffix}",
-                            self.connection_value(connection, &port.name, false, SignalMode::Raw)
-                        )
+                        PortBinding::IndexedInout {
+                            base: self.connection_value(
+                                connection,
+                                &port.name,
+                                false,
+                                SignalMode::Raw,
+                            ),
+                        }
                     }
                     lucid_analysis::Direction::Input => {
                         sections.instance_declarations.push_str(&net_declaration);
@@ -249,7 +313,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         sections
                             .assigns
                             .push_str(&format!("    assign {net} = {value};\n"));
-                        child_net_slice(&net, port, &index_names, &counts, &index_suffix)
+                        PortBinding::IndexedNet { net, port_idx }
                     }
                     lucid_analysis::Direction::Output => {
                         sections.instance_declarations.push_str(&net_declaration);
@@ -258,7 +322,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         sections
                             .assigns
                             .push_str(&format!("    assign {target} = {net};\n"));
-                        child_net_slice(&net, port, &index_names, &counts, &index_suffix)
+                        PortBinding::IndexedNet { net, port_idx }
                     }
                 },
                 Some(connection) => {
@@ -281,26 +345,81 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             .unwrap_or_else(|| port.name.clone());
                         self.state.bound_inouts.insert(root_name);
                     }
-                    value
+                    PortBinding::Direct(value)
                 }
             };
             let port_name = match &child {
                 ChildModule::Lucid(..) => signal_name(std::slice::from_ref(&port.name)),
                 ChildModule::External(_) => port.name.clone(),
             };
-            port_connections.push((port_name, value));
+            port_bindings.push((port_name, binding));
+        }
+
+        if let Some((parsed_counts, elem_specs)) = unrolled_specs {
+            let indent = "    ";
+            for (elem_idx, spec_sv_name) in elem_specs.iter().enumerate() {
+                let coords = linear_to_coords(elem_idx, &parsed_counts);
+                let coord_strs: Vec<String> = coords.iter().map(usize::to_string).collect();
+                let coord_suffix: String = coord_strs.iter().map(|c| format!("[{c}]")).collect();
+                let mut elem_connections = Vec::with_capacity(port_bindings.len());
+                for (port_name, binding) in &port_bindings {
+                    let expr = match binding {
+                        PortBinding::Direct(val) => val.clone(),
+                        PortBinding::IndexedNet { net, port_idx } => child_net_slice(
+                            net,
+                            &child_ports[*port_idx],
+                            &coord_strs,
+                            &counts,
+                            &coord_suffix,
+                        ),
+                        PortBinding::IndexedInout { base } => format!("{base}{coord_suffix}"),
+                    };
+                    elem_connections.push((port_name.clone(), expr));
+                }
+                let elem_inst_name =
+                    crate::names::legal_name(format!("{instance_name}_{elem_idx}"));
+                let mut text = format!("{indent}{spec_sv_name} {elem_inst_name} (\n");
+                push_named_connections(&mut text, indent, &elem_connections);
+                text.push_str(&format!("{indent});\n"));
+                sections.instances.push_str(&text);
+            }
+            return;
+        }
+
+        let mut port_connections = Vec::with_capacity(port_bindings.len());
+        for (port_name, binding) in port_bindings {
+            let expr = match binding {
+                PortBinding::Direct(val) => val,
+                PortBinding::IndexedNet { net, port_idx } => child_net_slice(
+                    &net,
+                    &child_ports[port_idx],
+                    &index_names,
+                    &counts,
+                    &index_suffix,
+                ),
+                PortBinding::IndexedInout { base } => format!("{base}{index_suffix}"),
+            };
+            port_connections.push((port_name, expr));
         }
 
         let indent = "    ".repeat(counts.len() + if arrayed { 2 } else { 1 });
         let mut text = String::new();
-        let sv_module = match &child {
-            ChildModule::Lucid(..) => self
-                .ctx
-                .module_names
-                .get(&module)
+        let sv_module = if child_is_mono {
+            self.state
+                .child_specs
+                .get(&(inst_start, 0))
                 .cloned()
-                .unwrap_or_else(|| module_name(&module)),
-            ChildModule::External(_) => module.clone(),
+                .unwrap_or_else(|| module_name(&module))
+        } else {
+            match &child {
+                ChildModule::Lucid(..) => self
+                    .ctx
+                    .module_names
+                    .get(&module)
+                    .cloned()
+                    .unwrap_or_else(|| module_name(&module)),
+                ChildModule::External(_) => module.clone(),
+            }
         };
         text.push_str(&format!("{indent}{sv_module}"));
         if !overrides.is_empty() {
@@ -347,8 +466,16 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         instance_dimensions: &[String],
     ) -> Vec<ChildPort> {
         match child {
-            ChildModule::Lucid(child_module, child_types) => {
+            ChildModule::Lucid(child_module, child_types, mono_env) => {
                 let mut child_translator = self.derived(child_types, module, rename.clone());
+                if let Some(env) = mono_env {
+                    child_translator.state.monomorphized = true;
+                    child_translator.state.param_values = env
+                        .values(self.ctx.db)
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.value.clone()))
+                        .collect::<HashMap<String, Value>>();
+                }
                 child_module
                     .port_list()
                     .map(|ports| ports.ports().collect::<Vec<_>>())
@@ -590,4 +717,15 @@ fn child_net_slice(
     } else {
         format!("{net}[{offset} +: ({width})]")
     }
+}
+
+fn linear_to_coords(mut linear: usize, dims: &[usize]) -> Vec<usize> {
+    let mut coords = vec![0; dims.len()];
+    for (idx, &dim) in dims.iter().enumerate().rev() {
+        if dim > 0 {
+            coords[idx] = linear % dim;
+            linear /= dim;
+        }
+    }
+    coords
 }

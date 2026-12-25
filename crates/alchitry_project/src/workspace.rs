@@ -13,12 +13,13 @@ use alchitry_library::{Component, ComponentLibrary};
 use lucid_analysis::value::{Bit, BitList, Value, Width};
 use lucid_analysis::{
     AnalysisDatabase, Direction, ExternalModule, ModuleInterface, ModuleRef, ParamInfo, PortInfo,
-    Project, SourceFile, TopInterface, parse_file, project_index, top_interface,
+    Project, SourceFile, TopInterface, module_signature, parse_file, project_index, top_interface,
 };
 use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
 use sv_adapter::{
-    SvAnalysis, SvDirection, SvModule, SvOptions, SvSource, SvSymbolKey, SvType, analyze,
+    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDirection, SvModule, SvOptions,
+    SvRootOverride, SvSource, SvSymbolKey, SvType, analyze, discover_lucid_instantiations,
 };
 use text_size::{TextRange, TextSize};
 
@@ -503,11 +504,148 @@ impl Workspace {
     }
 
     pub fn translate(&self) -> lucid_sv::Translation {
-        lucid_sv::translate(&self.db, self.project)
+        self.translate_with(&lucid_sv::TranslateOptions::default())
     }
 
     pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {
-        lucid_sv::translate_with(&self.db, self.project, options)
+        self.translate_with_extra_sv(options, &[])
+    }
+
+    /// Translates the Lucid project to SystemVerilog, automatically discovering
+    /// concrete instantiations of Lucid modules inside project SystemVerilog
+    /// sources (and testbenches when `options.simulation` is true, plus any
+    /// `extra_sv_sources`) so monomorphized modules emit zero-modification SV
+    /// dispatch wrappers.
+    pub fn translate_with_extra_sv(
+        &self,
+        options: &lucid_sv::TranslateOptions,
+        extra_sv_sources: &[(PathBuf, String)],
+    ) -> lucid_sv::Translation {
+        let mut sv_sources: Vec<SvSource> = self
+            .files
+            .values()
+            .filter(|file| {
+                file.language == Language::SystemVerilog
+                    && matches!(file.role, FileRole::Source | FileRole::Library)
+                    || (options.simulation
+                        && file.language == Language::SystemVerilog
+                        && file.role == FileRole::Test)
+            })
+            .map(|file| SvSource {
+                file: file.id,
+                path: file.path.clone(),
+                text: file.text.clone(),
+            })
+            .collect();
+        for (idx, (path, text)) in extra_sv_sources.iter().enumerate() {
+            sv_sources.push(SvSource {
+                file: FileId(0xF000_0000u32.saturating_add(idx as u32)),
+                path: path.clone(),
+                text: text.clone(),
+            });
+        }
+        if sv_sources.is_empty() {
+            return lucid_sv::translate_with(&self.db, self.project, options);
+        }
+
+        let sv_headers = self.sv_sources(Language::SystemVerilogHeader);
+        let lucid_stubs = self.lucid_stub_specs();
+        if lucid_stubs.is_empty() {
+            return lucid_sv::translate_with(&self.db, self.project, options);
+        }
+
+        let mut resolved_options = options.clone();
+        let mut sv_root_overrides: Vec<sv_adapter::SvRootOverride> = Vec::new();
+        let mut seen_root_overrides = HashSet::<(String, Vec<(String, String)>)>::new();
+
+        // Seed SV root overrides from Lucid->SV instantiations first so SV
+        // modules instantiated by Lucid are elaborated with Lucid's actual
+        // parameter values rather than leaking unused default instantiations.
+        for call in lucid_sv::external_sv_instantiations(&self.db, self.project, &resolved_options)
+        {
+            let key = (call.module.clone(), call.params.clone());
+            if seen_root_overrides.insert(key) {
+                sv_root_overrides.push(SvRootOverride {
+                    module: call.module,
+                    params: call.params,
+                });
+            }
+        }
+
+        for _ in 0..8 {
+            let discovered = discover_lucid_instantiations(
+                &sv_sources,
+                &sv_headers,
+                &lucid_stubs,
+                &sv_root_overrides,
+            );
+            resolved_options.external_instances = options.external_instances.clone();
+            for inst in discovered {
+                let ext = lucid_sv::ExternalLucidInstance {
+                    module: inst.module,
+                    params: inst
+                        .params
+                        .into_iter()
+                        .map(|(name, bits)| (name, sv_bits_to_lucid_param(&bits)))
+                        .collect(),
+                };
+                if !resolved_options.external_instances.contains(&ext) {
+                    resolved_options.external_instances.push(ext);
+                }
+            }
+
+            let sv_calls =
+                lucid_sv::external_sv_instantiations(&self.db, self.project, &resolved_options);
+            let mut added_root = false;
+            for call in sv_calls {
+                let key = (call.module.clone(), call.params.clone());
+                if seen_root_overrides.insert(key) {
+                    sv_root_overrides.push(SvRootOverride {
+                        module: call.module,
+                        params: call.params,
+                    });
+                    added_root = true;
+                }
+            }
+            if !added_root {
+                break;
+            }
+        }
+
+        lucid_sv::translate_with(&self.db, self.project, &resolved_options)
+    }
+
+    fn lucid_stub_specs(&self) -> Vec<LucidStubSpec> {
+        let index = project_index(&self.db, self.project);
+        let extern_files = self.project.extern_files(&self.db);
+        let mut specs = Vec::new();
+        for (name, module_ref) in &index.modules {
+            let ModuleRef::Lucid(module_id) = *module_ref else {
+                continue;
+            };
+            if extern_files.contains(&module_id.file(&self.db)) {
+                continue;
+            }
+            let sig = module_signature(&self.db, self.project, module_id);
+            let params = sig
+                .params
+                .iter()
+                .map(|param| {
+                    let default_expr = param
+                        .default
+                        .as_ref()
+                        .filter(|info| info.constness.is_known())
+                        .and_then(|info| lucid_value_to_sv_literal(&info.value))
+                        .unwrap_or_else(|| REQUIRED_PARAM_SENTINEL.to_owned());
+                    (param.name.clone(), default_expr)
+                })
+                .collect();
+            specs.push(LucidStubSpec {
+                name: name.clone(),
+                params,
+            });
+        }
+        specs
     }
 
     pub fn test_files(&self) -> Vec<WorkspaceFile> {
@@ -1173,6 +1311,60 @@ fn unknown_width(ty: &SvType) -> Width {
     match ty {
         SvType::Bits(_) | SvType::Unknown => Width::UnknownBits,
         SvType::Array(_, element) => Width::UnknownArray(Box::new(concrete_width(element))),
+    }
+}
+
+fn sv_bits_to_lucid_param(value: &SvBits) -> Value {
+    let raw = BitList::new(
+        value
+            .bits
+            .iter()
+            .map(|bit| if *bit { Bit::B1 } else { Bit::B0 })
+            .collect(),
+        value.signed,
+    );
+    // SystemVerilog unsized integer literals (e.g. `#(.SIZE(16))`) elaborate as
+    // 32-bit signed `int`. Narrow them to Lucid's minimum-bit literal width so
+    // concatenations and widths inside Lucid behave like native Lucid literals.
+    if value.bits.len() == 32
+        && value.signed
+        && let Some(int) = raw.to_bigint(true)
+    {
+        let width = BitList::minimum_bits(&int);
+        let signed = value.bits.last().copied().unwrap_or(false);
+        return Value::Bits(BitList::from_bigint(&int, width, signed));
+    }
+    Value::Bits(raw)
+}
+
+fn lucid_value_to_sv_literal(value: &Value) -> Option<String> {
+    match value {
+        Value::Bits(bits) => {
+            if bits.bits.is_empty() {
+                return None;
+            }
+            let digits = bits
+                .bits
+                .iter()
+                .rev()
+                .map(|bit| bit.as_char())
+                .collect::<String>();
+            Some(format!(
+                "{}'{}b{digits}",
+                bits.width(),
+                if bits.signed { "s" } else { "" }
+            ))
+        }
+        Value::Array(values) => Some(format!(
+            "{{{}}}",
+            values
+                .iter()
+                .rev()
+                .map(lucid_value_to_sv_literal)
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        )),
+        _ => None,
     }
 }
 

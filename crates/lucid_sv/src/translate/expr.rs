@@ -635,7 +635,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         self.symbolic_width(expression)
     }
 
-    fn references_locals(&self, expression: &ast::Expr) -> bool {
+    pub(super) fn references_locals(&self, expression: &ast::Expr) -> bool {
         expression
             .syntax()
             .descendants_with_tokens()
@@ -1360,6 +1360,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             [] if self.state.param_names.contains(first)
                 || self.state.param_map.contains_key(first) =>
             {
+                if self.state.monomorphized
+                    && let Some(val) = self.state.param_values.get(first)
+                    && let Some(lit) = constant_literal(val)
+                {
+                    return lit;
+                }
                 return self.param_sv(first);
             }
             _ => {}
@@ -1466,7 +1472,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
 }
 
 /// Folds constant bits and arrays; arrays list their highest index first, as Labs does.
-pub(super) fn constant_literal(value: &Value) -> Option<String> {
+pub(crate) fn constant_literal(value: &Value) -> Option<String> {
     match value {
         Value::Bits(_) => value_literal(value),
         Value::Array(values) => Some(format!(

@@ -8,7 +8,7 @@ use alchitry_toolchain::Toolchain;
 
 use crate::{
     PyDriverEvent, RunSummary, SimError, SimOptions, TestReport, run_python_tests_with_cancel,
-    run_sv_bench_with_cancel, stage,
+    run_sv_bench_with_cancel, stage::stage_with_benches,
 };
 
 #[derive(Clone, Debug)]
@@ -32,7 +32,11 @@ pub fn run_project_tests_with_cancel(
     request: SimulationRequest<'_>,
     on_event: &mut impl FnMut(&SimulationEvent),
 ) -> Result<RunSummary, SimError> {
-    let staged = stage(request.workspace, request.output_directory.join("staged"))?;
+    let staged = stage_with_benches(
+        request.workspace,
+        request.output_directory.join("staged"),
+        request.system_verilog_benches,
+    )?;
     let mut reports = run_python_tests_with_cancel(
         &staged,
         request.python_tests,

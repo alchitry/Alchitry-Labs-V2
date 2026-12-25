@@ -354,6 +354,7 @@ impl HostedMcpServer {
         }
         let translation = workspace.translate_with(&TranslateOptions {
             simulation: args.simulation,
+            ..Default::default()
         });
         let trans_errors = translation
             .diagnostics

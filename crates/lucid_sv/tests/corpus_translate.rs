@@ -296,32 +296,104 @@ fn check_instance_tree(
             .find(|(_, module)| matches!(module, ModuleRef::Lucid(id) if *id == module_id))
             .map(|(name, _)| name)
             .expect("elaborated module exists in the project index");
-        let sv_name = parity
+        let sv_names: HashSet<&str> = parity
             .mapping
             .iter()
-            .find(|module| module.lucid_module == *lucid_name)
+            .filter(|module| module.lucid_module == *lucid_name)
             .map(|module| module.sv_module.as_str())
-            .unwrap_or_else(|| panic!("no name-map entry for {lucid_name}"));
+            .collect();
+        assert!(!sv_names.is_empty(), "no name-map entry for {lucid_name}");
         let types = module_types_in(db, project, module_id, node.env);
-        let sv_module = parity
+        let interface = module_interface(db, project, node.module, node.env);
+
+        let source = module_id.file(db);
+        let parsed = parse_file(db, source);
+        let ast_module = parsed
+            .tree()
+            .items()
+            .find_map(|item| match item {
+                lucid_syntax::ast::Item::Module(module)
+                    if module.name().is_some_and(|name| name.text() == *lucid_name) =>
+                {
+                    Some(module)
+                }
+                _ => None,
+            })
+            .expect("Lucid module syntax exists");
+        let stats = ast_module
+            .body()
+            .map(|body| body.stats().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let expected_constants: Vec<(String, &BitList)> = stats
+            .into_iter()
+            .filter_map(|stat| match stat {
+                lucid_syntax::ast::Stat::Const(constant) => Some(constant),
+                _ => None,
+            })
+            .filter_map(|constant| {
+                let name = constant.name().unwrap().text();
+                let expression = constant.value().unwrap();
+                let range = expression.syntax().text_range();
+                let expected = types
+                    .expressions
+                    .iter()
+                    .find(|expression| {
+                        expression.start == u32::from(range.start())
+                            && expression.end == u32::from(range.end())
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("no recorded const value for {name} at {}", node.path)
+                    });
+                bits_value(&expected.info).map(|bits| (name, bits))
+            })
+            .collect();
+
+        let candidates: Vec<&SvModule> = parity
             .sv_modules
             .iter()
-            .filter(|module| module.name == sv_name)
+            .filter(|module| sv_names.contains(module.name.as_str()))
+            .collect();
+        let sv_module = candidates
+            .iter()
+            .copied()
             .find(|module| {
-                types.params.iter().all(|(name, value)| {
-                    let Some(expected) = bits_value(value) else {
-                        return true;
-                    };
-                    module
-                        .params
-                        .iter()
-                        .find(|param| !param.local && param.name == *name)
-                        .and_then(|param| param.default.as_ref())
-                        .is_some_and(|actual| bits_equal(expected, actual))
-                })
+                let has_sv_params = module.params.iter().any(|param| !param.local);
+                if has_sv_params {
+                    types.params.iter().all(|(name, value)| {
+                        let Some(expected) = bits_value(value) else {
+                            return true;
+                        };
+                        module
+                            .params
+                            .iter()
+                            .find(|param| !param.local && param.name == *name)
+                            .and_then(|param| param.default.as_ref())
+                            .is_some_and(|actual| bits_equal(expected, actual))
+                    })
+                } else {
+                    let ports_ok = interface.ports.iter().all(|port| {
+                        module
+                            .ports
+                            .iter()
+                            .find(|actual| actual.name == port.name)
+                            .is_some_and(|actual| {
+                                port.signed == actual.signed
+                                    && width_matches(&port.width, &actual.ty, parity.structs)
+                            })
+                    });
+                    let consts_ok = expected_constants.iter().all(|(name, expected)| {
+                        module
+                            .params
+                            .iter()
+                            .find(|param| param.local && param.name == *name)
+                            .and_then(|param| param.default.as_ref())
+                            .is_some_and(|actual| bits_equal(expected, actual))
+                    });
+                    ports_ok && consts_ok
+                }
             })
             .unwrap_or_else(|| panic!("no SV elaboration for {} ({lucid_name})", node.path));
-        let interface = module_interface(db, project, node.module, node.env);
+
         for port in &interface.ports {
             let actual = sv_module
                 .ports
@@ -343,44 +415,11 @@ fn check_instance_tree(
             );
         }
 
-        let source = module_id.file(db);
-        let parsed = parse_file(db, source);
-        let ast_module = parsed
-            .tree()
-            .items()
-            .find_map(|item| match item {
-                lucid_syntax::ast::Item::Module(module)
-                    if module.name().is_some_and(|name| name.text() == *lucid_name) =>
-                {
-                    Some(module)
-                }
-                _ => None,
-            })
-            .expect("Lucid module syntax exists");
-        let stats = ast_module
-            .body()
-            .map(|body| body.stats().collect::<Vec<_>>())
-            .unwrap_or_default();
-        for constant in stats.into_iter().filter_map(|stat| match stat {
-            lucid_syntax::ast::Stat::Const(constant) => Some(constant),
-            _ => None,
-        }) {
-            let name = constant.name().unwrap().text();
-            let expression = constant.value().unwrap();
-            let range = expression.syntax().text_range();
-            let Some(expected) = types.expressions.iter().find(|expression| {
-                expression.start == u32::from(range.start())
-                    && expression.end == u32::from(range.end())
-            }) else {
-                panic!("no recorded const value for {name} at {}", node.path);
-            };
-            let Some(expected) = bits_value(&expected.info) else {
-                continue;
-            };
+        for (name, expected) in &expected_constants {
             let actual = sv_module
                 .params
                 .iter()
-                .find(|param| param.local && param.name == name)
+                .find(|param| param.local && param.name == *name)
                 .and_then(|param| param.default.as_ref())
                 .unwrap_or_else(|| panic!("missing {lucid_name}.{name} at {}", node.path));
             assert!(
@@ -594,7 +633,10 @@ fn example_projects_translate_for_simulation_and_compile_with_icarus() {
         let simulation = lucid_sv::translate_with(
             &corpus.db,
             corpus.project,
-            &lucid_sv::TranslateOptions { simulation: true },
+            &lucid_sv::TranslateOptions {
+                simulation: true,
+                ..Default::default()
+            },
         );
         let errors = simulation
             .diagnostics

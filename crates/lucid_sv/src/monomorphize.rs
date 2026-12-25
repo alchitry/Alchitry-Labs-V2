@@ -1,0 +1,999 @@
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use lucid_analysis::{
+    Db, ModuleId, ModuleRef, ParamEnv, Project, Scope, check_module, default_env,
+    eval::evaluate,
+    global_scope, module_signature, module_types, parse_file, project_index,
+    value::{Constness, ExprInfo, Value, Width},
+};
+use lucid_syntax::ast;
+use num_bigint::BigInt;
+
+use crate::{
+    TranslateOptions,
+    names::module_name,
+    translate::{expr::constant_literal, find_ast_module},
+};
+
+/// A concrete Lucid module instantiation discovered outside Lucid (for example,
+/// inside a SystemVerilog source file or testbench).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalLucidInstance {
+    pub module: String,
+    /// Explicitly overridden parameter values; omitted parameters use Lucid defaults.
+    pub params: Vec<(String, Value)>,
+}
+
+/// A concrete instantiation of an external (SystemVerilog) module discovered
+/// inside elaborated Lucid modules, used to probe Lucid -> SV -> Lucid chains.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExternalSvCall {
+    pub module: String,
+    pub params: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModuleTranslationKind {
+    /// Parameterless RTL module: emitted once under its original Lucid name.
+    Single,
+    /// Parameterized RTL module with trivial parameter usage (such as an ID or
+    /// simple port/DFF width): emitted once as a clean generic SV module.
+    Generic,
+    /// Parameterized RTL module with non-trivial parameter usage, or any HLS
+    /// module/pipeline: emitted once per concrete specialization.
+    Monomorphized,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Specialization<'db> {
+    pub(crate) module_id: ModuleId<'db>,
+    pub(crate) lucid_name: String,
+    pub(crate) sv_name: String,
+    pub(crate) env: ParamEnv<'db>,
+    pub(crate) param_values: Vec<(String, Value)>,
+    pub(crate) monomorphized: bool,
+    pub(crate) child_specs: HashMap<(u32, usize), String>,
+    pub(crate) child_envs: HashMap<(u32, usize), ParamEnv<'db>>,
+}
+
+pub(crate) struct MonomorphizationPlan<'db> {
+    pub(crate) kinds: HashMap<String, ModuleTranslationKind>,
+    pub(crate) specializations: Vec<Specialization<'db>>,
+    /// For each monomorphized Lucid module called from SystemVerilog (or a
+    /// parameterized top with external overrides), maps `lucid_name` to the
+    /// specialization indices dispatched by its SV wrapper.
+    pub(crate) sv_wrappers: BTreeMap<String, Vec<usize>>,
+    pub(crate) external_sv_calls: Vec<ExternalSvCall>,
+}
+
+/// Discovers concrete external (SystemVerilog) module instantiations with
+/// parameter overrides made by reachable Lucid modules.
+pub fn external_sv_instantiations(
+    db: &dyn Db,
+    project: Project,
+    options: &TranslateOptions,
+) -> Vec<ExternalSvCall> {
+    build_plan(db, project, options).external_sv_calls
+}
+
+pub(crate) fn build_plan<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    options: &TranslateOptions,
+) -> MonomorphizationPlan<'db> {
+    let index = project_index(db, project);
+    let extern_files = project.extern_files(db);
+    let globals = index
+        .globals
+        .first()
+        .map(|(_, global)| global_scope(db, project, *global).clone())
+        .unwrap_or_default();
+
+    let mut all_lucid_modules = BTreeMap::<String, ModuleId<'db>>::new();
+    for (name, module_ref) in &index.modules {
+        if let ModuleRef::Lucid(module_id) = *module_ref
+            && !extern_files.contains(&module_id.file(db))
+        {
+            all_lucid_modules.insert(name.clone(), module_id);
+        }
+    }
+
+    // Build syntactic instantiation graph once to identify roots (`top == None`)
+    // and prune unreachable library modules when `top` is set.
+    let mut instantiated_by_lucid = HashSet::<String>::new();
+    let mut outgoing = HashMap::<String, Vec<String>>::new();
+    for (name, &module_id) in &all_lucid_modules {
+        let parsed = parse_file(db, module_id.file(db));
+        let mut children = Vec::new();
+        for inst in parsed
+            .syntax_node()
+            .descendants()
+            .filter_map(ast::ModuleInst::cast)
+        {
+            if let Some(target) = inst.module_name().map(|n| n.text())
+                && target != *name
+            {
+                instantiated_by_lucid.insert(target.clone());
+                children.push(target);
+            }
+        }
+        outgoing.insert(name.clone(), children);
+    }
+
+    let top_name = project.top(db).clone();
+    let lucid_modules = if let Some(top) = &top_name {
+        let mut reachable = HashSet::<String>::new();
+        let mut work = VecDeque::<String>::new();
+        if all_lucid_modules.contains_key(top) && reachable.insert(top.clone()) {
+            work.push_back(top.clone());
+        }
+        for ext in &options.external_instances {
+            if all_lucid_modules.contains_key(&ext.module) && reachable.insert(ext.module.clone()) {
+                work.push_back(ext.module.clone());
+            }
+        }
+        while let Some(cur) = work.pop_front() {
+            if let Some(children) = outgoing.get(&cur) {
+                for child in children {
+                    if all_lucid_modules.contains_key(child) && reachable.insert(child.clone()) {
+                        work.push_back(child.clone());
+                    }
+                }
+            }
+        }
+        all_lucid_modules
+            .into_iter()
+            .filter(|(name, _)| reachable.contains(name))
+            .collect()
+    } else {
+        all_lucid_modules
+    };
+
+    let mut kinds = classify_modules(db, project, &lucid_modules, &options.external_instances);
+
+    type SpecKey = (String, Vec<(String, Value)>);
+    type SpecQueueItem<'a> = (String, ModuleId<'a>, ParamEnv<'a>, Vec<(String, Value)>);
+    let mut queue = VecDeque::<SpecQueueItem<'db>>::new();
+    let mut seen_specs = HashMap::<SpecKey, usize>::new();
+    let mut raw_specs = Vec::<RawSpec<'db>>::new();
+    let mut sv_called_specs = BTreeMap::<String, Vec<usize>>::new();
+    let mut external_sv_calls = Vec::<ExternalSvCall>::new();
+    let mut seen_sv_calls = HashSet::<ExternalSvCall>::new();
+
+    let enqueue = |name: &str,
+                   module_id: ModuleId<'db>,
+                   env: ParamEnv<'db>,
+                   param_values: Vec<(String, Value)>,
+                   seen_specs: &mut HashMap<SpecKey, usize>,
+                   raw_specs: &mut Vec<RawSpec<'db>>,
+                   queue: &mut VecDeque<SpecQueueItem<'db>>|
+     -> usize {
+        let key = (name.to_owned(), param_values.clone());
+        if let Some(&idx) = seen_specs.get(&key) {
+            return idx;
+        }
+        let idx = raw_specs.len();
+        seen_specs.insert(key, idx);
+        raw_specs.push(RawSpec {
+            module_id,
+            lucid_name: name.to_owned(),
+            env,
+            param_values: param_values.clone(),
+            child_specs: HashMap::new(),
+            child_envs: HashMap::new(),
+        });
+        queue.push_back((name.to_owned(), module_id, env, param_values));
+        idx
+    };
+
+    // 1. Seed from SystemVerilog external instantiations first.
+    for ext in &options.external_instances {
+        let Some(&module_id) = lucid_modules.get(&ext.module) else {
+            continue;
+        };
+        if kinds[&ext.module] != ModuleTranslationKind::Monomorphized {
+            let def_env = *default_env(db, project, module_id);
+            let def_vals = env_values(db, def_env);
+            enqueue(
+                &ext.module,
+                module_id,
+                def_env,
+                def_vals,
+                &mut seen_specs,
+                &mut raw_specs,
+                &mut queue,
+            );
+            continue;
+        }
+        let (env, values) =
+            resolve_external_env(db, project, module_id, &ext.module, &ext.params, &globals);
+        let idx = enqueue(
+            &ext.module,
+            module_id,
+            env,
+            values,
+            &mut seen_specs,
+            &mut raw_specs,
+            &mut queue,
+        );
+        let entry = sv_called_specs.entry(ext.module.clone()).or_default();
+        if !entry.contains(&idx) {
+            entry.push(idx);
+        }
+    }
+
+    // 2. Seed from `project.top` (if Lucid), or from uninstantiated roots when `top` is `None`.
+    if let Some(top) = &top_name {
+        if let Some(&module_id) = lucid_modules.get(top) {
+            let env = *default_env(db, project, module_id);
+            let values = env_values(db, env);
+            enqueue(
+                top,
+                module_id,
+                env,
+                values,
+                &mut seen_specs,
+                &mut raw_specs,
+                &mut queue,
+            );
+        }
+    } else {
+        for (name, &module_id) in &lucid_modules {
+            if !instantiated_by_lucid.contains(name) {
+                let env = *default_env(db, project, module_id);
+                let values = env_values(db, env);
+                enqueue(
+                    name,
+                    module_id,
+                    env,
+                    values,
+                    &mut seen_specs,
+                    &mut raw_specs,
+                    &mut queue,
+                );
+            }
+        }
+    }
+
+    // 3. BFS over concrete Lucid elaborations to discover every reachable specialization.
+    let drain_queue = |queue: &mut VecDeque<SpecQueueItem<'db>>,
+                       seen_specs: &mut HashMap<SpecKey, usize>,
+                       raw_specs: &mut Vec<RawSpec<'db>>,
+                       kinds: &HashMap<String, ModuleTranslationKind>,
+                       external_sv_calls: &mut Vec<ExternalSvCall>,
+                       seen_sv_calls: &mut HashSet<ExternalSvCall>| {
+        while let Some((parent_name, parent_id, parent_env, parent_values)) = queue.pop_front() {
+            let parent_key = (parent_name.clone(), parent_values);
+            let parent_idx = seen_specs[&parent_key];
+            let facts = check_module(db, project, parent_id, parent_env);
+
+            for inst in &facts.instances {
+                let Some(child_ref) = index.module(&inst.module_name) else {
+                    continue;
+                };
+                match child_ref {
+                    ModuleRef::Lucid(child_id) => {
+                        if extern_files.contains(&child_id.file(db)) {
+                            continue;
+                        }
+                        let child_kind = kinds
+                            .get(&inst.module_name)
+                            .copied()
+                            .unwrap_or(ModuleTranslationKind::Single);
+                        let elem_envs = if inst.instance_params.is_empty() {
+                            vec![inst.params.clone()]
+                        } else {
+                            inst.instance_params.clone()
+                        };
+                        for (elem_idx, elem_values) in elem_envs.into_iter().enumerate() {
+                            let concrete_env = ParamEnv::new(db, elem_values.clone());
+                            if child_kind == ModuleTranslationKind::Monomorphized {
+                                let values = env_values_from_slice(&elem_values);
+                                let child_spec_idx = enqueue(
+                                    &inst.module_name,
+                                    child_id,
+                                    concrete_env,
+                                    values,
+                                    seen_specs,
+                                    raw_specs,
+                                    queue,
+                                );
+                                raw_specs[parent_idx]
+                                    .child_specs
+                                    .insert((inst.start, elem_idx), child_spec_idx);
+                                raw_specs[parent_idx]
+                                    .child_envs
+                                    .insert((inst.start, elem_idx), concrete_env);
+                            } else {
+                                // Still ensure reachable Single/Generic modules get explored
+                                // in case they transitively instantiate a Monomorphized module
+                                // with constant params.
+                                let def_env = *default_env(db, project, child_id);
+                                let def_vals = env_values(db, def_env);
+                                enqueue(
+                                    &inst.module_name,
+                                    child_id,
+                                    def_env,
+                                    def_vals,
+                                    seen_specs,
+                                    raw_specs,
+                                    queue,
+                                );
+                            }
+                        }
+                    }
+                    ModuleRef::External(_) => {
+                        let elem_envs = if inst.instance_params.is_empty() {
+                            vec![inst.params.clone()]
+                        } else {
+                            inst.instance_params.clone()
+                        };
+                        for elem_values in elem_envs {
+                            let mut sv_params = Vec::new();
+                            for (pname, pinfo) in &elem_values {
+                                if pinfo.constness.is_known()
+                                    && let Some(lit) = constant_literal(&pinfo.value)
+                                {
+                                    sv_params.push((pname.clone(), lit));
+                                }
+                            }
+                            if !sv_params.is_empty() {
+                                sv_params.sort_by(|a, b| a.0.cmp(&b.0));
+                                let call = ExternalSvCall {
+                                    module: inst.module_name.clone(),
+                                    params: sv_params,
+                                };
+                                if seen_sv_calls.insert(call.clone()) {
+                                    external_sv_calls.push(call);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    drain_queue(
+        &mut queue,
+        &mut seen_specs,
+        &mut raw_specs,
+        &kinds,
+        &mut external_sv_calls,
+        &mut seen_sv_calls,
+    );
+
+    // 4. When `top` is `None` (standalone library / multi-root translation), ensure every
+    // module is emitted so standalone translation and corpus checks cover all project files.
+    if top_name.is_none() {
+        for (name, &module_id) in &lucid_modules {
+            let kind = kinds[name];
+            let has_any = raw_specs.iter().any(|s| s.lucid_name == *name);
+            if !has_any {
+                let def_env = *default_env(db, project, module_id);
+                let def_vals = env_values(db, def_env);
+                let all_concrete = def_env
+                    .values(db)
+                    .iter()
+                    .all(|(_, v)| v.constness.is_known() && !v.width().is_unknown());
+                if kind == ModuleTranslationKind::Monomorphized && !all_concrete {
+                    // Uninstantiated library module with required/unknown params when top == None:
+                    // keep generic so standalone library translation succeeds.
+                    kinds.insert(name.clone(), ModuleTranslationKind::Generic);
+                }
+                enqueue(
+                    name,
+                    module_id,
+                    def_env,
+                    def_vals,
+                    &mut seen_specs,
+                    &mut raw_specs,
+                    &mut queue,
+                );
+            }
+        }
+        drain_queue(
+            &mut queue,
+            &mut seen_specs,
+            &mut raw_specs,
+            &kinds,
+            &mut external_sv_calls,
+            &mut seen_sv_calls,
+        );
+    }
+
+    // Count specializations per Lucid module and check which need SV wrappers.
+    let mut specs_per_module = HashMap::<String, Vec<usize>>::new();
+    for (idx, spec) in raw_specs.iter().enumerate() {
+        specs_per_module
+            .entry(spec.lucid_name.clone())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut sv_wrappers = BTreeMap::<String, Vec<usize>>::new();
+    for (name, spec_indices) in &specs_per_module {
+        if kinds[name] != ModuleTranslationKind::Monomorphized {
+            continue;
+        }
+        let sv_called = sv_called_specs.get(name);
+        let is_top = top_name.as_deref() == Some(name.as_str());
+        if let Some(called) = sv_called {
+            // If SV instantiates a monomorphized module, emit a dispatch wrapper
+            // under the original Lucid name covering all SV-called specs (plus
+            // top's default spec if this module is also `top`).
+            let mut dispatch = called.clone();
+            if is_top {
+                for &idx in spec_indices {
+                    if !dispatch.contains(&idx) {
+                        dispatch.push(idx);
+                    }
+                }
+            }
+            sv_wrappers.insert(name.clone(), dispatch);
+        }
+    }
+
+    // Assign deterministic, collision-free SV module names.
+    let mut used_names = HashSet::<String>::new();
+    for (name, _) in &index.modules {
+        used_names.insert(module_name(name));
+    }
+    let mut assigned_names = vec![String::new(); raw_specs.len()];
+    for (idx, spec) in raw_specs.iter().enumerate() {
+        let kind = kinds[&spec.lucid_name];
+        let base_sv = module_name(&spec.lucid_name);
+        let spec_count = specs_per_module[&spec.lucid_name].len();
+        let has_wrapper = sv_wrappers.contains_key(&spec.lucid_name);
+        let is_top = top_name.as_deref() == Some(spec.lucid_name.as_str());
+        let is_uninstantiated_root =
+            top_name.is_none() && !instantiated_by_lucid.contains(&spec.lucid_name);
+
+        let sv_name = if kind != ModuleTranslationKind::Monomorphized
+            || (!has_wrapper && spec_count == 1 && (is_top || is_uninstantiated_root))
+        {
+            base_sv
+        } else {
+            allocate_mono_name(&base_sv, &spec.param_values, &mut used_names)
+        };
+        assigned_names[idx] = sv_name;
+    }
+
+    // Materialize final Specialization list with resolved child SV module names.
+    let mut specializations = Vec::with_capacity(raw_specs.len());
+    for (idx, raw) in raw_specs.into_iter().enumerate() {
+        let kind = kinds[&raw.lucid_name];
+        let child_specs = raw
+            .child_specs
+            .into_iter()
+            .map(|(key, child_idx)| (key, assigned_names[child_idx].clone()))
+            .collect();
+        specializations.push(Specialization {
+            module_id: raw.module_id,
+            lucid_name: raw.lucid_name,
+            sv_name: assigned_names[idx].clone(),
+            env: raw.env,
+            param_values: raw.param_values,
+            monomorphized: kind == ModuleTranslationKind::Monomorphized,
+            child_specs,
+            child_envs: raw.child_envs,
+        });
+    }
+
+    MonomorphizationPlan {
+        kinds,
+        specializations,
+        sv_wrappers,
+        external_sv_calls,
+    }
+}
+
+struct RawSpec<'db> {
+    module_id: ModuleId<'db>,
+    lucid_name: String,
+    env: ParamEnv<'db>,
+    param_values: Vec<(String, Value)>,
+    child_specs: HashMap<(u32, usize), usize>,
+    child_envs: HashMap<(u32, usize), ParamEnv<'db>>,
+}
+
+/// Classifies every Lucid module in the project as `Single`, `Generic`, or `Monomorphized`.
+fn classify_modules<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    lucid_modules: &BTreeMap<String, ModuleId<'db>>,
+    external_instances: &[ExternalLucidInstance],
+) -> HashMap<String, ModuleTranslationKind> {
+    let mut kinds = HashMap::new();
+    let mut param_edges = HashMap::<String, HashSet<String>>::new();
+
+    for (name, &module_id) in lucid_modules {
+        let sig = module_signature(db, project, module_id);
+        if sig.kind.is_hls() {
+            kinds.insert(name.clone(), ModuleTranslationKind::Monomorphized);
+            continue;
+        }
+        if sig.params.is_empty() {
+            kinds.insert(name.clone(), ModuleTranslationKind::Single);
+            continue;
+        }
+        let Some(ast_module) = find_ast_module(db, module_id.file(db), name) else {
+            kinds.insert(name.clone(), ModuleTranslationKind::Generic);
+            continue;
+        };
+
+        let param_names: HashSet<String> = sig.params.iter().map(|p| p.name.clone()).collect();
+        let has_non_scalar_external = external_instances.iter().any(|ext| {
+            ext.module == *name
+                && ext
+                    .params
+                    .iter()
+                    .any(|(_, val)| !matches!(val, Value::Bits(_)))
+        });
+
+        let generic_types = module_types(db, project, module_id);
+        let non_trivial = has_non_scalar_external
+            || is_non_trivial_rtl_module(&ast_module, &sig.params, &param_names, generic_types);
+
+        if non_trivial {
+            kinds.insert(name.clone(), ModuleTranslationKind::Monomorphized);
+        } else {
+            kinds.insert(name.clone(), ModuleTranslationKind::Generic);
+            // Track children to which this module forwards any of its own parameters.
+            let forwarded = collect_param_forwarded_children(&ast_module, &param_names);
+            if !forwarded.is_empty() {
+                param_edges.insert(name.clone(), forwarded);
+            }
+        }
+    }
+
+    // Fixed-point transitive propagation: if a Generic module passes one of its
+    // parameters into a Monomorphized child, it must be Monomorphized too.
+    loop {
+        let mut changed = false;
+        for (parent, children) in &param_edges {
+            if kinds.get(parent) == Some(&ModuleTranslationKind::Monomorphized) {
+                continue;
+            }
+            if children
+                .iter()
+                .any(|child| kinds.get(child) == Some(&ModuleTranslationKind::Monomorphized))
+            {
+                kinds.insert(parent.clone(), ModuleTranslationKind::Monomorphized);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    kinds
+}
+
+fn is_non_trivial_rtl_module(
+    ast_module: &ast::Module,
+    params: &[lucid_analysis::ParamSignature],
+    param_names: &HashSet<String>,
+    generic_types: &lucid_analysis::ModuleTypes,
+) -> bool {
+    // 1. Check parameter defaults: non-scalar, dependent on another parameter, or function call.
+    for param in params {
+        if let Some(default) = &param.default
+            && !matches!(default.width(), Width::Bits(_))
+        {
+            return true;
+        }
+    }
+    if let Some(param_list) = ast_module.param_list() {
+        for param in param_list.params() {
+            if let Some(expr) = param.default().and_then(|d| d.expr())
+                && (expr_references_any(&expr, param_names) || expr_has_function_call(&expr))
+            {
+                return true;
+            }
+        }
+    }
+
+    // Build quick lookup from expression text range to generic ExprInfo.
+    let expr_map: HashMap<(u32, u32), &ExprInfo> = generic_types
+        .expressions
+        .iter()
+        .map(|e| ((e.start, e.end), &e.info))
+        .collect();
+
+    // 2. Check port widths: trivial allows at most a single bare parameter dim `[WIDTH]`.
+    if let Some(port_list) = ast_module.port_list() {
+        for port in port_list.ports() {
+            if let Some(width) = port.width()
+                && width_is_non_trivial(&width, param_names)
+            {
+                return true;
+            }
+        }
+    }
+
+    let Some(body) = ast_module.body() else {
+        return false;
+    };
+
+    for node in body.syntax().descendants() {
+        // Local sig/dff widths
+        if let Some(sig) = ast::SigDec::cast(node.clone()) {
+            if let Some(width) = sig.width()
+                && width_is_non_trivial(&width, param_names)
+            {
+                return true;
+            }
+        } else if let Some(dff) = ast::DffDec::cast(node.clone()) {
+            if let Some(width) = dff.width()
+                && width_is_non_trivial(&width, param_names)
+            {
+                return true;
+            }
+        } else if let Some(member) = ast::StructMember::cast(node.clone()) {
+            if let Some(width) = member.width()
+                && width_is_non_trivial(&width, param_names)
+            {
+                return true;
+            }
+        } else if let Some(const_dec) = ast::ConstDec::cast(node.clone()) {
+            if let Some(val) = const_dec.value()
+                && expr_references_any(&val, param_names)
+            {
+                return true;
+            }
+        } else if let Some(inst) = ast::ModuleInst::cast(node.clone()) {
+            // Parameter-dependent instance array dimensions require monomorphization.
+            for arr in inst.array_sizes() {
+                if let Some(expr) = arr.expr()
+                    && expr_references_any(&expr, param_names)
+                {
+                    return true;
+                }
+            }
+        } else if let Some(repeat) = ast::RepeatStat::cast(node.clone()) {
+            let exprs: Vec<_> = repeat.expressions().collect();
+            let start = usize::from(exprs.len() > 1);
+            for expr in &exprs[start..] {
+                if expr_references_any(expr, param_names) {
+                    return true;
+                }
+            }
+        } else if let Some(if_stat) = ast::IfStat::cast(node.clone()) {
+            // Constant parameter-only `if (DIV > 0)` / `if (TOP != 0)` benefits from
+            // monomorphization + dead-branch folding (whereas `if (addr == ID)` stays generic).
+            if let Some(cond) = if_stat.condition()
+                && expr_is_param_only(&cond, param_names)
+            {
+                return true;
+            }
+        } else if let Some(case_stat) = ast::CaseStat::cast(node.clone()) {
+            if let Some(expr) = case_stat.expr()
+                && expr_is_param_only(&expr, param_names)
+            {
+                return true;
+            }
+        } else if let Some(sel) = ast::BitSelection::cast(node.clone()) {
+            if node_references_any(sel.syntax(), param_names) {
+                return true;
+            }
+        } else if let Some(func) = ast::FunctionCall::cast(node.clone()) {
+            for arg in func.args() {
+                if expr_references_any(&arg, param_names) {
+                    return true;
+                }
+                let r = arg.syntax().text_range();
+                if let Some(info) = expr_map.get(&(u32::from(r.start()), u32::from(r.end())))
+                    && info.width().is_unknown()
+                {
+                    return true;
+                }
+            }
+        } else if let Some(bin) = ast::BinExpr::cast(node.clone()) {
+            if matches!(
+                bin.op(),
+                Some(
+                    ast::BinOp::Add
+                        | ast::BinOp::Subtract
+                        | ast::BinOp::Multiply
+                        | ast::BinOp::Divide
+                        | ast::BinOp::ShiftLeft
+                        | ast::BinOp::ShiftRight
+                        | ast::BinOp::ShiftLeftArithmetic
+                        | ast::BinOp::ShiftRightArithmetic
+                )
+            ) {
+                let r = bin.syntax().text_range();
+                if let Some(info) = expr_map.get(&(u32::from(r.start()), u32::from(r.end())))
+                    && info.width().is_unknown()
+                {
+                    return true;
+                }
+            }
+        } else if let Some(prefix) = ast::PrefixExpr::cast(node)
+            && matches!(
+                prefix.op(),
+                Some(ast::PrefixOp::Invert | ast::PrefixOp::Negate)
+            )
+        {
+            let r = prefix.syntax().text_range();
+            if let Some(info) = expr_map.get(&(u32::from(r.start()), u32::from(r.end())))
+                && info.width().is_unknown()
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// A width is trivial iff it does not reference any parameter, OR it is a simple
+/// 1-D non-struct bit-vector `[PARAM]` where `PARAM` is a single parameter identifier.
+fn width_is_non_trivial(width: &ast::SignalWidth, param_names: &HashSet<String>) -> bool {
+    if !node_references_any(width.syntax(), param_names) {
+        return false;
+    }
+    if width.struct_type().is_some() {
+        return true;
+    }
+    let sizes: Vec<_> = width.array_sizes().collect();
+    if sizes.len() != 1 {
+        return true;
+    }
+    let Some(expr) = sizes[0].expr() else {
+        return true;
+    };
+    !matches!(
+        &expr,
+        ast::Expr::Signal(sig)
+            if sig.bit_selection().is_none()
+                && sig.names().count() == 1
+                && sig.name().is_some_and(|n| param_names.contains(&n.text()))
+    )
+}
+
+fn collect_param_forwarded_children(
+    ast_module: &ast::Module,
+    param_names: &HashSet<String>,
+) -> HashSet<String> {
+    let mut children = HashSet::new();
+    let Some(body) = ast_module.body() else {
+        return children;
+    };
+
+    fn walk_assign_block(
+        block: &ast::AssignBlock,
+        param_names: &HashSet<String>,
+        inherited_has_param: bool,
+        out: &mut HashSet<String>,
+    ) {
+        let block_has_param = inherited_has_param
+            || block.con_list().is_some_and(|list| {
+                list.connections().any(|c| match c {
+                    ast::Connection::Param(p) => {
+                        p.value()
+                            .is_none_or(|v| expr_references_any(&v, param_names))
+                            || p.name().is_some_and(|n| param_names.contains(&n.text()))
+                    }
+                    ast::Connection::Sig(_) => false,
+                })
+            });
+        for inst in block.module_instances() {
+            if let Some(target) = inst.module_name().map(|n| n.text()) {
+                let local_has_param = inst.inst_cons().is_some_and(|list| {
+                    list.connections().any(|c| match c {
+                        ast::Connection::Param(p) => {
+                            p.value()
+                                .is_none_or(|v| expr_references_any(&v, param_names))
+                                || p.name().is_some_and(|n| param_names.contains(&n.text()))
+                        }
+                        ast::Connection::Sig(_) => false,
+                    })
+                });
+                if block_has_param || local_has_param {
+                    out.insert(target);
+                }
+            }
+        }
+        for nested in block.nested_blocks() {
+            walk_assign_block(&nested, param_names, block_has_param, out);
+        }
+    }
+
+    for stat in body.stats() {
+        match stat {
+            ast::Stat::ModuleInst(inst) => {
+                if let Some(target) = inst.module_name().map(|n| n.text())
+                    && inst.inst_cons().is_some_and(|list| {
+                        list.connections().any(|c| match c {
+                            ast::Connection::Param(p) => {
+                                p.value()
+                                    .is_none_or(|v| expr_references_any(&v, param_names))
+                                    || p.name().is_some_and(|n| param_names.contains(&n.text()))
+                            }
+                            ast::Connection::Sig(_) => false,
+                        })
+                    })
+                {
+                    children.insert(target);
+                }
+            }
+            ast::Stat::AssignBlock(block) => {
+                walk_assign_block(&block, param_names, false, &mut children);
+            }
+            _ => {}
+        }
+    }
+    children
+}
+
+fn expr_references_any(expr: &ast::Expr, names: &HashSet<String>) -> bool {
+    node_references_any(expr.syntax(), names)
+}
+
+fn node_references_any(node: &lucid_syntax::SyntaxNode, names: &HashSet<String>) -> bool {
+    node.descendants().filter_map(ast::Signal::cast).any(|sig| {
+        sig.names().count() == 1 && sig.name().is_some_and(|n| names.contains(&n.text()))
+    })
+}
+
+fn expr_has_function_call(expr: &ast::Expr) -> bool {
+    expr.syntax()
+        .descendants()
+        .any(|n| ast::FunctionCall::cast(n).is_some())
+}
+
+/// True iff `expr` references at least one parameter and NO non-parameter local/port signals.
+fn expr_is_param_only(expr: &ast::Expr, param_names: &HashSet<String>) -> bool {
+    let mut saw_param = false;
+    for sig in expr.syntax().descendants().filter_map(ast::Signal::cast) {
+        let parts: Vec<_> = sig.names().map(|n| n.text()).collect();
+        if parts.len() == 1 && param_names.contains(&parts[0]) {
+            saw_param = true;
+        } else {
+            return false;
+        }
+    }
+    saw_param
+}
+
+fn resolve_external_env<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module_id: ModuleId<'db>,
+    module_name: &str,
+    overrides: &[(String, Value)],
+    globals: &lucid_analysis::GlobalScope,
+) -> (ParamEnv<'db>, Vec<(String, Value)>) {
+    let sig = module_signature(db, project, module_id);
+    let parsed = parse_file(db, module_id.file(db));
+    let param_list = parsed.tree().items().find_map(|item| match item {
+        ast::Item::Module(m) if m.name().is_some_and(|n| n.text() == module_name) => m.param_list(),
+        ast::Item::HlsModule(m) if m.name().is_some_and(|n| n.text() == module_name) => {
+            m.param_list()
+        }
+        _ => None,
+    });
+
+    let override_map: HashMap<&str, &Value> =
+        overrides.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let mut scope = Scope::new(globals.clone());
+    let mut env_entries = Vec::with_capacity(sig.params.len());
+    let mut values = Vec::with_capacity(sig.params.len());
+
+    for param in &sig.params {
+        let info = if let Some(&override_val) = override_map.get(param.name.as_str()) {
+            ExprInfo::new(override_val.clone(), Constness::Constant)
+        } else if let Some(default_expr) = param_list
+            .as_ref()
+            .and_then(|list| {
+                list.params()
+                    .find(|p| p.name().is_some_and(|n| n.text() == param.name))
+            })
+            .and_then(|p| p.default())
+            .and_then(|d| d.expr())
+        {
+            let mut diags = Vec::new();
+            let evaluated = evaluate(&default_expr, &scope, &mut diags);
+            if evaluated.is_poisoned() {
+                param
+                    .default
+                    .clone()
+                    .unwrap_or_else(|| ExprInfo::undefined(Width::Unknown, Constness::Fixed))
+            } else {
+                evaluated
+            }
+        } else if let Some(default) = &param.default {
+            default.clone()
+        } else {
+            ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+        };
+        scope.add_param(param.name.clone(), info.clone());
+        values.push((param.name.clone(), info.value.clone()));
+        env_entries.push((param.name.clone(), info));
+    }
+
+    (ParamEnv::new(db, env_entries), values)
+}
+
+fn env_values(db: &dyn Db, env: ParamEnv<'_>) -> Vec<(String, Value)> {
+    env_values_from_slice(env.values(db))
+}
+
+fn env_values_from_slice(entries: &[(String, ExprInfo)]) -> Vec<(String, Value)> {
+    entries
+        .iter()
+        .map(|(k, v)| (k.clone(), v.value.clone()))
+        .collect()
+}
+
+fn allocate_mono_name(
+    base_sv: &str,
+    param_values: &[(String, Value)],
+    used_names: &mut HashSet<String>,
+) -> String {
+    let readable = build_readable_suffix(param_values);
+    let candidate = match readable {
+        Some(suffix) if base_sv.len() + 2 + suffix.len() <= 64 => {
+            format!("{base_sv}__{suffix}")
+        }
+        _ => {
+            let hash = hash_param_values(base_sv, param_values);
+            format!("{base_sv}__m_{hash:08x}")
+        }
+    };
+    if used_names.insert(candidate.clone()) {
+        return candidate;
+    }
+    let mut counter = 1u32;
+    loop {
+        let disambiguated = format!("{candidate}_{counter}");
+        if used_names.insert(disambiguated.clone()) {
+            return disambiguated;
+        }
+        counter += 1;
+    }
+}
+
+fn build_readable_suffix(param_values: &[(String, Value)]) -> Option<String> {
+    if param_values.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(param_values.len());
+    for (name, value) in param_values {
+        let Value::Bits(bits) = value else {
+            return None;
+        };
+        let int = bits.to_bigint(bits.signed)?;
+        let val_str = if int < BigInt::from(0) {
+            format!("n{}", -int)
+        } else {
+            int.to_string()
+        };
+        if val_str.len() > 16 {
+            return None;
+        }
+        parts.push(format!("{name}_{val_str}"));
+    }
+    Some(parts.join("__"))
+}
+
+fn hash_param_values(base: &str, param_values: &[(String, Value)]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&mut hash, base.as_bytes());
+    for (k, v) in param_values {
+        feed(&mut hash, b"|");
+        feed(&mut hash, k.as_bytes());
+        feed(&mut hash, b"=");
+        feed(&mut hash, format!("{v:?}").as_bytes());
+    }
+    hash
+}

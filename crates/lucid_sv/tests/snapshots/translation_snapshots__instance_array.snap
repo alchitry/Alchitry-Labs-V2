@@ -2,16 +2,36 @@
 source: crates/lucid_sv/tests/translation_snapshots.rs
 expression: "translate_fixture(\"instance_array\")"
 ---
-// ---- adder.sv ----
-module adder #(
-    parameter STEP = 1'd1
-) (
+// ---- adder__STEP_1.sv ----
+module adder__STEP_1 (
     input logic clk,
     input logic [(8)-1:0] value,
     output logic [(8)-1:0] next
 );
     always_comb begin
-        next = ((((8) > ($bits(STEP))) ? (8) : ($bits(STEP))) + 1)'((value + STEP));
+        next = 9'((value + 8'b00000001));
+    end
+endmodule
+
+// ---- adder__STEP_2.sv ----
+module adder__STEP_2 (
+    input logic clk,
+    input logic [(8)-1:0] value,
+    output logic [(8)-1:0] next
+);
+    always_comb begin
+        next = 9'((value + 8'b00000010));
+    end
+endmodule
+
+// ---- adder__STEP_3.sv ----
+module adder__STEP_3 (
+    input logic clk,
+    input logic [(8)-1:0] value,
+    output logic [(8)-1:0] next
+);
+    always_comb begin
+        next = 9'((value + 8'b00000011));
     end
 endmodule
 
@@ -22,21 +42,23 @@ module top (
     output logic [(24)-1:0] nexts,
     output logic [(8)-1:0] first
 );
-    localparam logic [2:0][7:0] _MP_adders_STEP = {8'b00000011, 8'b00000010, 8'b00000001};
     logic [(3 * 8)-1:0] M_adders_value;
     logic [(3 * 8)-1:0] M_adders_next;
-    genvar idx_0_adders;
-    generate
-        for (idx_0_adders = 0; idx_0_adders < 3; idx_0_adders = idx_0_adders + 1) begin: forLoop_idx_0_adders
-            adder #(
-                .STEP(_MP_adders_STEP[idx_0_adders])
-            ) adders (
-                .clk(clk),
-                .value(M_adders_value[(idx_0_adders) * (8) +: (8)]),
-                .next(M_adders_next[(idx_0_adders) * (8) +: (8)])
-            );
-        end
-    endgenerate
+    adder__STEP_1 adders_0 (
+        .clk(clk),
+        .value(M_adders_value[(0) * (8) +: (8)]),
+        .next(M_adders_next[(0) * (8) +: (8)])
+    );
+    adder__STEP_2 adders_1 (
+        .clk(clk),
+        .value(M_adders_value[(1) * (8) +: (8)]),
+        .next(M_adders_next[(1) * (8) +: (8)])
+    );
+    adder__STEP_3 adders_2 (
+        .clk(clk),
+        .value(M_adders_value[(2) * (8) +: (8)]),
+        .next(M_adders_next[(2) * (8) +: (8)])
+    );
     assign M_adders_value = values;
     always_comb begin
         nexts = M_adders_next;

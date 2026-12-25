@@ -1,23 +1,25 @@
-mod expr;
+pub(crate) mod expr;
 mod globals;
 mod instances;
 mod module;
 mod stmt;
 mod types;
+mod wrapper;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
-    Db, ModuleRef, ModuleTypes, Project, SourceFile, global_scope, module_types, parse_file,
-    project_index,
-    value::{StructType, Width},
+    Db, ModuleRef, ModuleTypes, ParamEnv, Project, SourceFile, global_scope, module_types,
+    module_types_in, parse_file, project_index,
+    value::{StructType, Value, Width},
 };
 use lucid_syntax::ast;
 use text_size::TextRange;
 
 use crate::{
     ModuleName, SvFile, TranslateOptions, Translation,
+    monomorphize::{self, ModuleTranslationKind},
     names::{legal_name, module_name, parameter_name},
 };
 
@@ -31,6 +33,7 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
 
 pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions) -> Translation {
     let index = project_index(db, project);
+    let plan = monomorphize::build_plan(db, project, options);
     let module_names = index
         .modules
         .iter()
@@ -54,7 +57,7 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         .collect::<HashMap<_, _>>();
     let mut result = Translation::default();
     let (global_file, global_struct_types, global_enum_widths, global_diagnostics) =
-        globals::translate_globals(db, project, &index.globals, &global_names, *options);
+        globals::translate_globals(db, project, &index.globals, &global_names, options);
     if let Some(global_file) = global_file {
         result.files.push(global_file);
     }
@@ -65,27 +68,25 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         project,
         modules: &index.modules,
         module_names,
+        module_kinds: &plan.kinds,
         global_names,
         struct_layouts,
         global_struct_types,
         global_enum_widths,
-        options: *options,
+        options: options.clone(),
     };
 
-    let extern_files = project.extern_files(db);
-    for (name, module_ref) in ctx.modules {
-        let ModuleRef::Lucid(module) = module_ref else {
+    for spec in &plan.specializations {
+        let source = spec.module_id.file(db);
+        let Some(ast_module) = find_ast_module(db, source, &spec.lucid_name) else {
+            // HLS modules will be lowered via `lucid_calyx` in Milestone 3.
             continue;
         };
-        let source = module.file(db);
-        // Header-only stubs describe modules implemented elsewhere (IP cores, Verilog).
-        if extern_files.contains(&source) {
-            continue;
-        }
-        let Some(ast_module) = find_ast_module(db, source, name) else {
-            continue;
+        let facts = if spec.monomorphized {
+            module_types_in(db, project, spec.module_id, spec.env)
+        } else {
+            module_types(db, project, spec.module_id)
         };
-        let facts = module_types(db, project, *module);
         let file_id = source.id(db);
         let param_names: HashSet<String> = ast_module
             .param_list()
@@ -140,31 +141,25 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
             &struct_types,
             &ctx.global_names,
         );
-        let sv_module = ctx
-            .module_names
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| module_name(name));
-        let mut state = ModuleState::new(file_id, sv_module, facts);
+        let mut state = ModuleState::new(file_id, spec.sv_name.clone(), facts);
+        state.monomorphized = spec.monomorphized;
         state.param_names = param_names;
         state.param_map = param_map;
+        state.param_values = spec.param_values.iter().cloned().collect();
+        state.child_specs = spec.child_specs.clone();
+        state.child_envs = spec.child_envs.clone();
         state.struct_types = struct_types;
         state.enum_widths = enum_widths;
         state.instance_types = instance_types;
         let mut translator = Translator { ctx: &ctx, state };
         let text = translator.module(&ast_module);
         result.diagnostics.extend(translator.state.diagnostics);
-        let sv_name = format!("{}.sv", module_name(name));
+        let sv_name = format!("{}.sv", spec.sv_name);
         let file_name = source.path(db).display().to_string();
         result.name_map.modules.push(ModuleName {
-            lucid_module: name.clone(),
+            lucid_module: spec.lucid_name.clone(),
             lucid_file: file_name,
-            sv_module: module_name(
-                &ast_module
-                    .name()
-                    .map(|name| name.text())
-                    .unwrap_or_default(),
-            ),
+            sv_module: spec.sv_name.clone(),
             sv_file: sv_name.clone(),
             signals: module_signals(facts),
         });
@@ -173,6 +168,25 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
             text,
         });
     }
+
+    for (lucid_name, spec_indices) in &plan.sv_wrappers {
+        let Some(first_idx) = spec_indices.first().copied() else {
+            continue;
+        };
+        let module_id = plan.specializations[first_idx].module_id;
+        let specs: Vec<_> = spec_indices
+            .iter()
+            .map(|&idx| &plan.specializations[idx])
+            .collect();
+        if let Some(wrapper_text) = wrapper::emit_sv_wrapper(&ctx, module_id, lucid_name, &specs) {
+            let wrapper_sv_name = module_name(lucid_name);
+            result.files.push(SvFile {
+                name: format!("{wrapper_sv_name}.sv"),
+                text: wrapper_text,
+            });
+        }
+    }
+
     result.files.sort_by(|left, right| {
         let left_globals = left.name == "lucid_globals.sv";
         let right_globals = right.name == "lucid_globals.sv";
@@ -188,6 +202,7 @@ pub(super) struct ProjectContext<'a> {
     pub(super) project: Project,
     pub(super) modules: &'a [(String, ModuleRef<'a>)],
     pub(super) module_names: HashMap<String, String>,
+    pub(super) module_kinds: &'a HashMap<String, ModuleTranslationKind>,
     pub(super) global_names: HashSet<String>,
     pub(super) struct_layouts: HashMap<u32, StructType>,
     pub(super) global_struct_types: HashMap<String, String>,
@@ -199,9 +214,16 @@ pub(super) struct ModuleState<'a> {
     pub(super) file_id: alchitry_diagnostics::FileId,
     pub(super) sv_module: String,
     pub(super) types: &'a ModuleTypes,
+    pub(super) monomorphized: bool,
     pub(super) param_names: HashSet<String>,
     /// Lucid parameter name to the SystemVerilog name used in this context.
     pub(super) param_map: HashMap<String, String>,
+    /// Concrete parameter values when `monomorphized` is true.
+    pub(super) param_values: HashMap<String, Value>,
+    /// Resolved target SV module names for monomorphized child instantiations: `(inst_start, elem_idx) -> sv_name`.
+    pub(super) child_specs: HashMap<(u32, usize), String>,
+    /// Resolved concrete `ParamEnv`s for monomorphized child instantiations: `(inst_start, elem_idx) -> env`.
+    pub(super) child_envs: HashMap<(u32, usize), ParamEnv<'a>>,
     pub(super) struct_types: HashMap<String, String>,
     pub(super) enum_widths: HashMap<String, u32>,
     pub(super) signal_widths: HashMap<String, Width>,
@@ -232,8 +254,12 @@ impl<'a> ModuleState<'a> {
             file_id,
             sv_module,
             types,
+            monomorphized: false,
             param_names: HashSet::new(),
             param_map: HashMap::new(),
+            param_values: HashMap::new(),
+            child_specs: HashMap::new(),
+            child_envs: HashMap::new(),
             struct_types: HashMap::new(),
             enum_widths: HashMap::new(),
             signal_widths: HashMap::new(),
@@ -301,7 +327,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
     }
 }
 
-pub(super) fn find_ast_module(db: &dyn Db, file: SourceFile, name: &str) -> Option<ast::Module> {
+pub(crate) fn find_ast_module(db: &dyn Db, file: SourceFile, name: &str) -> Option<ast::Module> {
     let parsed = parse_file(db, file);
     parsed.tree().items().find_map(|item| match item {
         ast::Item::Module(ast_module)
@@ -442,17 +468,48 @@ mod tests {
             translated.diagnostics
         );
         assert_eq!(translated.files.len(), 1);
-        assert!(translated.files[0].text.contains("module counter #("));
-        assert!(translated.files[0].text.contains("parameter WIDTH = "));
-        assert!(translated.files[0].text.contains("parameter DEPTH = "));
+        // Dependent parameter default (`DEPTH = WIDTH + 1`) triggers clean monomorphization.
+        assert!(translated.files[0].text.contains("module counter ("));
+        assert!(!translated.files[0].text.contains("$bits("));
         assert!(
-            translated.files[0].text.contains("$bits(WIDTH)"),
+            translated.files[0]
+                .text
+                .contains("input logic [(8)-1:0] data")
+        );
+        assert!(translated.files[0].text.contains("always_comb"));
+        assert!(
+            translated.files[0].text.contains("(next + 5'b01001)"),
             "{}",
             translated.files[0].text
         );
-        assert!(translated.files[0].text.contains("WIDTH + 1'd1"));
-        assert!(translated.files[0].text.contains("always_comb"));
-        assert!(translated.files[0].text.contains("(next + DEPTH)"));
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn keeps_trivial_parameterized_module_generic() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(5),
+            PathBuf::from("src/id_tag.luc"),
+            "module id_tag #(ID = 8h42, WIDTH = 8) (input clk, input data[WIDTH], output out[WIDTH], output tag[8]) {\n    dff q[WIDTH] (.clk(clk))\n    always {\n        q.d = data\n        out = q.q\n        tag = ID\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert_eq!(translated.files.len(), 1);
+        let text = &translated.files[0].text;
+        assert!(text.contains("module id_tag #("), "{text}");
+        assert!(text.contains("parameter ID = "), "{text}");
+        assert!(text.contains("parameter WIDTH = "), "{text}");
+        assert!(text.contains("input logic [(WIDTH)-1:0] data"), "{text}");
+        assert!(text.contains("tag = ID;"), "{text}");
         assert_sv_clean(&translated.files);
     }
 
@@ -535,8 +592,8 @@ mod tests {
             .unwrap();
         for expected in [
             "genvar idx_0_arrayed;",
-            "for (idx_0_arrayed = 0; idx_0_arrayed < COUNT; idx_0_arrayed = idx_0_arrayed + 1)",
-            "logic [(COUNT * 4)-1:0] M_arrayed_a;",
+            "for (idx_0_arrayed = 0; idx_0_arrayed < 4; idx_0_arrayed = idx_0_arrayed + 1)",
+            "logic [(4 * 4)-1:0] M_arrayed_a;",
             "assign M_arrayed_a = many;",
             ".a(M_arrayed_a[(idx_0_arrayed) * (4) +: (4)])",
             "assign outs = M_arrayed_out;",
@@ -818,14 +875,21 @@ mod tests {
         let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
         let build = translate(&db, project);
-        let simulation = translate_with(&db, project, &TranslateOptions { simulation: true });
+        let simulation = translate_with(
+            &db,
+            project,
+            &TranslateOptions {
+                simulation: true,
+                ..Default::default()
+            },
+        );
 
         assert!(build.files[0].text.contains("sim = 1'b0"));
         assert!(simulation.files[0].text.contains("sim = 1'b1"));
     }
 
     #[test]
-    fn reverse_uses_packed_array_shape_and_symbolic_dimensions() {
+    fn reverse_uses_packed_array_shape_and_concrete_dimensions() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -844,13 +908,14 @@ mod tests {
         );
         let text = &translated.files[0].text;
         assert!(text.contains("reversed = _R_reverse_0(data)"), "{text}");
-        assert!(text.contains("(COUNT) * (WIDTH)"), "{text}");
-        assert!(text.contains("i < (COUNT)"), "{text}");
+        assert!(text.contains("(3) * (8)"), "{text}");
+        assert!(text.contains("i < (3)"), "{text}");
         assert!(!text.contains("{<<"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
-    fn two_arg_width_uses_symbolic_dimension_size() {
+    fn two_arg_width_folds_in_monomorphized_module() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -868,12 +933,13 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("size = $unsigned("), "{text}");
+        assert!(text.contains("size = 2'b11;"), "{text}");
         assert!(!text.contains("$size(data"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
-    fn dynamic_signed_index_wraps_negative_offsets_with_symbolic_size() {
+    fn dynamic_signed_index_wraps_negative_offsets_with_concrete_size() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -891,8 +957,9 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("(COUNT) + ($signed(index))"), "{text}");
+        assert!(text.contains("(3) + ($signed(index))"), "{text}");
         assert!(!text.contains("$size(data"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
@@ -929,7 +996,8 @@ mod tests {
             .as_str();
         assert!(text.contains("$signed(index)"), "{text}");
         assert!(text.contains("(6) + 2) +: (4)]"), "{text}");
-        assert!(text.contains("logic [(COUNT * 6)-1:0] data"), "{text}");
+        assert!(text.contains("logic [(18)-1:0] data"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
@@ -969,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn nonconstant_cdiv_pow_and_fixed_point_lower_to_valid_sv() {
+    fn cdiv_pow_and_fixed_point_fold_in_monomorphized_module() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -986,11 +1054,13 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("% (D) != 0"), "{text}");
-        assert!(text.contains("< 0) == (($signed(D)) < 0)"), "{text}");
-        assert!(text.contains("** (D)"), "{text}");
-        assert!(text.contains("$rtoi($floor("), "{text}");
-        assert!(text.contains("$rtoi($ceil("), "{text}");
+        assert!(text.contains("u_cdiv = 3'b100;"), "{text}");
+        assert!(text.contains("s_cdiv = 2'sb01;"), "{text}");
+        assert!(text.contains("p = 6'b110001;"), "{text}");
+        assert!(text.contains("fp = 8'b00011000;"), "{text}");
+        assert!(text.contains("cfp = 8'b00010100;"), "{text}");
+        assert!(text.contains("ffp = 8'b00011100;"), "{text}");
+        assert!(!text.contains("$rtoi("), "{text}");
         assert_sv_clean(&translated.files);
     }
 
@@ -1161,10 +1231,15 @@ mod tests {
             "{}",
             top.text
         );
+        assert!(top.text.contains("leaf__A_4__B_5 grid ("), "{}", top.text);
         assert!(
-            top.text.contains("localparam _MP_grid_B =")
-                && top.text.contains("(_MP_grid_A + 1'd1)"),
+            top.text.contains("logic [(2 * 3 * 5)-1:0] M_grid_y;"),
             "{}",
+            top.text
+        );
+        assert!(
+            !top.text.contains("_MP_grid_"),
+            "monomorphized child should not emit _MP_ localparams:\n{}",
             top.text
         );
         assert!(
@@ -1174,6 +1249,100 @@ mod tests {
         );
         assert!(top.text.contains("M_grid_unused_out"), "{}", top.text);
         assert!(top.text.contains(".clk(clk)"), "{}", top.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn folds_constant_param_if_branches_in_monomorphized_module() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(98),
+            PathBuf::from("src/branch_fold.luc"),
+            "module mode_sel #(MODE = 0) (input a[8], output y[8]) {\n    always {\n        if (MODE == 0) {\n            y = a\n        } else if (MODE == 1) {\n            y = ~a\n        } else {\n            y = 8hFF\n        }\n    }\n}\nmodule top (input a[8], output y0[8], output y1[8]) {\n    mode_sel m0 (#MODE(0), .a(a), .y(y0))\n    mode_sel m1 (#MODE(1), .a(a), .y(y1))\n}\n".to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![source],
+            Vec::new(),
+            Vec::new(),
+            Some("top".to_owned()),
+        );
+
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let m0 = translated
+            .files
+            .iter()
+            .find(|f| f.name == "mode_sel__MODE_0.sv")
+            .expect("mode_sel__MODE_0.sv");
+        let m1 = translated
+            .files
+            .iter()
+            .find(|f| f.name == "mode_sel__MODE_1.sv")
+            .expect("mode_sel__MODE_1.sv");
+        assert!(m0.text.contains("y = a;"), "{}", m0.text);
+        assert!(!m0.text.contains("~a"), "{}", m0.text);
+        assert!(!m0.text.contains("if ("), "{}", m0.text);
+        assert!(m1.text.contains("y = 8'(~(a));"), "{}", m1.text);
+        assert!(!m1.text.contains("if ("), "{}", m1.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn emits_sv_dispatch_wrapper_for_external_sv_instantiations() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(99),
+            PathBuf::from("src/scale.luc"),
+            "module scale #(WIDTH = 4, DOUBLE = WIDTH * 2) (input x[WIDTH], output y[DOUBLE]) {\n    always {\n        y = x\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+        let options = TranslateOptions {
+            simulation: false,
+            external_instances: vec![
+                crate::ExternalLucidInstance {
+                    module: "scale".to_owned(),
+                    params: vec![(
+                        "WIDTH".to_owned(),
+                        Value::Bits(BitList::from_bigint(&BigInt::from(6), 3, false)),
+                    )],
+                },
+                crate::ExternalLucidInstance {
+                    module: "scale".to_owned(),
+                    params: vec![],
+                },
+            ],
+        };
+
+        let translated = translate_with(&db, project, &options);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let wrapper = translated
+            .files
+            .iter()
+            .find(|f| f.name == "scale.sv")
+            .expect("scale.sv dispatch wrapper");
+        assert!(wrapper.text.contains("module scale #("), "{}", wrapper.text);
+        assert!(wrapper.text.contains("generate"), "{}", wrapper.text);
+        assert!(
+            wrapper.text.contains("scale__WIDTH_6__DOUBLE_12 u_mono"),
+            "{}",
+            wrapper.text
+        );
+        assert!(
+            wrapper.text.contains("scale__WIDTH_4__DOUBLE_8 u_mono"),
+            "{}",
+            wrapper.text
+        );
         assert_sv_clean(&translated.files);
     }
 

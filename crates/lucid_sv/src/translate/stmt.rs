@@ -122,8 +122,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 output.push_str(&format!("{padding}{target} = {value};\n"));
             }
             ast::AlwaysStat::If(if_stat) => {
-                output.push_str(&padding);
-                self.if_stat(output, &if_stat, indent);
+                self.emit_if_stat(output, &if_stat, indent, false);
             }
             ast::AlwaysStat::Case(case) => {
                 let value = case
@@ -180,13 +179,74 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
     }
 
-    fn if_stat(&mut self, output: &mut String, if_stat: &ast::IfStat, indent: usize) {
+    fn emit_if_stat(
+        &mut self,
+        output: &mut String,
+        if_stat: &ast::IfStat,
+        indent: usize,
+        is_else_if: bool,
+    ) {
         let padding = "    ".repeat(indent);
+        if self.state.monomorphized
+            && let Some(cond) = if_stat.condition()
+            && !self.references_locals(&cond)
+            && let Some(info) = self.expression_info(&cond)
+            && info.info.constness.is_known()
+        {
+            match info.info.value.logical_truth() {
+                lucid_analysis::value::Bit::B1 => {
+                    if is_else_if {
+                        output.push_str(&format!("{padding}end else begin\n"));
+                        if let Some(block) = if_stat.then_block() {
+                            let scope = self.state.local_names.len();
+                            self.block(output, &block, indent + 1);
+                            self.state.local_names.truncate(scope);
+                        }
+                        output.push_str(&format!("{padding}end\n"));
+                    } else if let Some(block) = if_stat.then_block() {
+                        let scope = self.state.local_names.len();
+                        self.block(output, &block, indent);
+                        self.state.local_names.truncate(scope);
+                    }
+                    return;
+                }
+                lucid_analysis::value::Bit::B0 => {
+                    if let Some(otherwise) = if_stat.else_stat() {
+                        if let Some(next) = otherwise.if_stat() {
+                            self.emit_if_stat(output, &next, indent, is_else_if);
+                        } else if let Some(block) = otherwise.block() {
+                            if is_else_if {
+                                output.push_str(&format!("{padding}end else begin\n"));
+                                let scope = self.state.local_names.len();
+                                self.block(output, &block, indent + 1);
+                                self.state.local_names.truncate(scope);
+                                output.push_str(&format!("{padding}end\n"));
+                            } else {
+                                let scope = self.state.local_names.len();
+                                self.block(output, &block, indent);
+                                self.state.local_names.truncate(scope);
+                            }
+                        } else if is_else_if {
+                            output.push_str(&format!("{padding}end\n"));
+                        }
+                    } else if is_else_if {
+                        output.push_str(&format!("{padding}end\n"));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let condition = if_stat
             .condition()
             .map(|value| self.expression(&value))
             .unwrap_or_else(|| "1'bx".to_owned());
-        output.push_str(&format!("if ({condition}) begin\n"));
+        if is_else_if {
+            output.push_str(&format!("{padding}end else if ({condition}) begin\n"));
+        } else {
+            output.push_str(&format!("{padding}if ({condition}) begin\n"));
+        }
         if let Some(block) = if_stat.then_block() {
             let scope = self.state.local_names.len();
             self.block(output, &block, indent + 1);
@@ -194,13 +254,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
         if let Some(otherwise) = if_stat.else_stat() {
             if let Some(next) = otherwise.if_stat() {
-                output.push_str(&format!("{padding}end else "));
-                self.if_stat(output, &next, indent);
+                self.emit_if_stat(output, &next, indent, true);
             } else if let Some(block) = otherwise.block() {
                 output.push_str(&format!("{padding}end else begin\n"));
                 let scope = self.state.local_names.len();
                 self.block(output, &block, indent + 1);
                 self.state.local_names.truncate(scope);
+                output.push_str(&format!("{padding}end\n"));
+            } else {
                 output.push_str(&format!("{padding}end\n"));
             }
         } else {
@@ -221,7 +282,20 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         } else {
             None
         };
-        let count = self.expression(&expressions[usize::from(loop_name.is_some())]);
+        let count_expr = &expressions[usize::from(loop_name.is_some())];
+        if self.state.monomorphized
+            && !self.references_locals(count_expr)
+            && let Some(info) = self.expression_info(count_expr)
+            && info.info.constness.is_known()
+            && info
+                .info
+                .value
+                .integer()
+                .is_some_and(|val| val <= num_bigint::BigInt::from(0))
+        {
+            return;
+        }
+        let count = self.expression(count_expr);
         let start = expressions
             .get(2)
             .map(|value| format!("32'({})", self.expression(value)))

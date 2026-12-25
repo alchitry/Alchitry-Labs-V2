@@ -275,8 +275,10 @@ impl BoardBinding {
         let board = workspace.board();
 
         // Map Lucid top port names to SV names via simulation translation name_map when available.
-        let translation =
-            workspace.translate_with(&lucid_sv::TranslateOptions { simulation: true });
+        let translation = workspace.translate_with(&lucid_sv::TranslateOptions {
+            simulation: true,
+            ..Default::default()
+        });
         let mut sv_names = HashMap::<String, String>::new();
         let mut sv_top_module = top_module.clone();
         if let Some(module_map) = translation

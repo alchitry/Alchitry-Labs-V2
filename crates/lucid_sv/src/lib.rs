@@ -1,3 +1,4 @@
+mod monomorphize;
 mod names;
 mod translate;
 pub mod width;
@@ -5,15 +6,20 @@ pub mod width;
 use alchitry_diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 
+pub use monomorphize::{ExternalLucidInstance, ExternalSvCall, external_sv_instantiations};
 pub use translate::{translate, translate_with};
 
 pub fn sv_signal_name(lucid: &str) -> String {
     names::legal_name(lucid.to_owned())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TranslateOptions {
     pub simulation: bool,
+    /// Concrete Lucid module instantiations discovered inside SystemVerilog
+    /// sources or testbenches so monomorphized modules generate matching
+    /// specializations and dispatch wrappers without modifying SV code.
+    pub external_instances: Vec<ExternalLucidInstance>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
