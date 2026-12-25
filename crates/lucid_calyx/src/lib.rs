@@ -6,6 +6,8 @@
 //! external compiler binaries.
 
 mod compile;
+pub mod hir;
+mod lower;
 mod primitives;
 pub mod spike;
 mod verilog;
@@ -14,4 +16,5 @@ pub use compile::{
     CompileError, CompileOptions, CompiledHls, CompiledModule, TargetFamily, compile_calyx_source,
     compile_context,
 };
+pub use lower::{CompiledHlsProgram, compile_hls_module, compile_hls_program};
 pub use primitives::primitive_library_source;

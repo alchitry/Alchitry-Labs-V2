@@ -5112,6 +5112,7 @@ dependencies = [
  "alchitry_toolchain",
  "insta",
  "lucid_analysis",
+ "lucid_calyx",
  "lucid_syntax",
  "num-bigint 0.5.1",
  "num-traits",

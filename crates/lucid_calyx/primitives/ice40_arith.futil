@@ -57,4 +57,16 @@ extern "ice40_arith.sv" {
     @stable out_remainder: WIDTH,
     @done done: 1
   );
+
+  primitive std_sdiv_pipe<"state_share"=1>[WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out_quotient: WIDTH,
+    @stable out_remainder: WIDTH,
+    @done done: 1
+  );
 }

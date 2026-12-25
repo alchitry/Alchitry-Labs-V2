@@ -23,16 +23,23 @@ pub enum TargetFamily {
 #[derive(Clone, Debug, Default)]
 pub struct CompileOptions {
     pub target: TargetFamily,
+    /// Optional target clock period in nanoseconds (populated from `.acf` clock
+    /// constraints or `#[target_freq(...)]`, used by Milestone 4's timing-driven scheduler).
+    pub clock_period_ns: Option<f64>,
     /// When true, runs Calyx's full `"all"` optimization + static-promotion pipeline.
     /// When false, runs `"no-opt"` (useful for debugging lowering passes).
     pub optimize: bool,
+    /// When true (for example from `#[share(false)]`), disables Calyx's `cell-share` pass.
+    pub disable_sharing: bool,
 }
 
 impl CompileOptions {
     pub fn for_target(target: TargetFamily) -> Self {
         Self {
             target,
+            clock_period_ns: None,
             optimize: true,
+            disable_sharing: false,
         }
     }
 }
@@ -123,7 +130,12 @@ pub fn compile_context(
     } else {
         vec!["no-opt".to_owned()]
     };
-    pm.execute_plan(&mut ctx, &plan, &[], &[], false)
+    let disabled: Vec<String> = if options.disable_sharing {
+        vec!["cell-share".to_owned()]
+    } else {
+        Vec::new()
+    };
+    pm.execute_plan(&mut ctx, &plan, &disabled, &[], false)
         .map_err(|err| CompileError::Calyx(format!("{err:?}")))?;
 
     emit_verilog(&ctx, options.target)

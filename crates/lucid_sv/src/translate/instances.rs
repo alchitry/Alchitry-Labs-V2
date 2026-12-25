@@ -42,6 +42,7 @@ struct ChildPort {
 
 enum ChildModule<'a> {
     Lucid(ast::Module, &'a ModuleTypes, Option<ParamEnv<'a>>),
+    Hls(lucid_analysis::ModuleInterface),
     External(lucid_analysis::ModuleInterface),
 }
 
@@ -50,12 +51,26 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let (_, module_ref) = self.ctx.modules.iter().find(|(module, _)| module == name)?;
         match *module_ref {
             ModuleRef::Lucid(module) => {
-                let ast_module = find_ast_module(self.ctx.db, module.file(self.ctx.db), name)?;
-                let types = match mono_env {
-                    Some(env) => module_types_in(self.ctx.db, self.ctx.project, module, env),
-                    None => module_types(self.ctx.db, self.ctx.project, module),
-                };
-                Some(ChildModule::Lucid(ast_module, types, mono_env))
+                if let Some(ast_module) =
+                    find_ast_module(self.ctx.db, module.file(self.ctx.db), name)
+                {
+                    let types = match mono_env {
+                        Some(env) => module_types_in(self.ctx.db, self.ctx.project, module, env),
+                        None => module_types(self.ctx.db, self.ctx.project, module),
+                    };
+                    Some(ChildModule::Lucid(ast_module, types, mono_env))
+                } else {
+                    let env = mono_env.unwrap_or_else(|| {
+                        *lucid_analysis::default_env(self.ctx.db, self.ctx.project, module)
+                    });
+                    let interface = lucid_analysis::module_interface(
+                        self.ctx.db,
+                        self.ctx.project,
+                        *module_ref,
+                        env,
+                    );
+                    Some(ChildModule::Hls(interface.clone()))
+                }
             }
             ModuleRef::External(module) => {
                 Some(ChildModule::External(module.interface(self.ctx.db).clone()))
@@ -138,6 +153,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             .collect()
                     })
                     .unwrap_or_default(),
+                ChildModule::Hls(_) => Vec::new(),
                 ChildModule::External(interface) => interface
                     .params
                     .iter()
@@ -349,7 +365,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 }
             };
             let port_name = match &child {
-                ChildModule::Lucid(..) => signal_name(std::slice::from_ref(&port.name)),
+                ChildModule::Lucid(..) | ChildModule::Hls(_) => {
+                    signal_name(std::slice::from_ref(&port.name))
+                }
                 ChildModule::External(_) => port.name.clone(),
             };
             port_bindings.push((port_name, binding));
@@ -412,7 +430,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .unwrap_or_else(|| module_name(&module))
         } else {
             match &child {
-                ChildModule::Lucid(..) => self
+                ChildModule::Lucid(..) | ChildModule::Hls(_) => self
                     .ctx
                     .module_names
                     .get(&module)
@@ -552,6 +570,41 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     })
                     .collect()
             }
+            ChildModule::Hls(interface) => interface
+                .ports
+                .iter()
+                .map(|port| {
+                    let key = format!("{instance_name}.{}", port.name);
+                    let (base, dims) = if let Width::Struct(_) = &port.width
+                        && let Some(struct_type) = self.state.instance_types.get(&key)
+                    {
+                        (struct_type.clone(), Vec::new())
+                    } else if let Some(dims) = width_dimensions(&port.width) {
+                        (
+                            format!("logic{}", if port.signed { " signed" } else { "" }),
+                            dims,
+                        )
+                    } else {
+                        let bits =
+                            super::types::type_bit_count(&port.width, &self.ctx.struct_layouts);
+                        let dims = match bits {
+                            Some(b) if b > 1 => vec![format!("[{}:0]", b - 1)],
+                            _ => Vec::new(),
+                        };
+                        (
+                            format!("logic{}", if port.signed { " signed" } else { "" }),
+                            dims,
+                        )
+                    };
+                    ChildPort {
+                        name: port.name.clone(),
+                        direction: port.direction,
+                        base,
+                        dims,
+                        flat_width: None,
+                    }
+                })
+                .collect(),
             ChildModule::External(interface) => interface
                 .ports
                 .iter()

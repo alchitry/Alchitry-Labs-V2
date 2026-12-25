@@ -6,6 +6,7 @@ pub mod width;
 use alchitry_diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 
+pub use lucid_calyx::TargetFamily;
 pub use monomorphize::{ExternalLucidInstance, ExternalSvCall, external_sv_instantiations};
 pub use translate::{translate, translate_with};
 
@@ -13,13 +14,18 @@ pub fn sv_signal_name(lucid: &str) -> String {
     names::legal_name(lucid.to_owned())
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TranslateOptions {
     pub simulation: bool,
     /// Concrete Lucid module instantiations discovered inside SystemVerilog
     /// sources or testbenches so monomorphized modules generate matching
     /// specializations and dispatch wrappers without modifying SV code.
     pub external_instances: Vec<ExternalLucidInstance>,
+    /// Target FPGA family for HLS primitive selection (Artix-7 DSP multipliers
+    /// vs. iCE40 shift-add multipliers).
+    pub target_family: TargetFamily,
+    /// Optional project clock period in nanoseconds (from `.acf` clock constraints).
+    pub clock_period_ns: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

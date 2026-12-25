@@ -1,5 +1,6 @@
 pub(crate) mod expr;
 mod globals;
+mod hls;
 mod instances;
 mod module;
 mod stmt;
@@ -18,7 +19,7 @@ use lucid_syntax::ast;
 use text_size::TextRange;
 
 use crate::{
-    ModuleName, SvFile, TranslateOptions, Translation,
+    ModuleName, SignalName, SvFile, TranslateOptions, Translation,
     monomorphize::{self, ModuleTranslationKind},
     names::{legal_name, module_name, parameter_name},
 };
@@ -76,10 +77,39 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         options: options.clone(),
     };
 
+    let mut hls_ir_modules = Vec::new();
+    let mut hls_meta: HashMap<
+        String,
+        (
+            String,
+            String,
+            alchitry_diagnostics::FileId,
+            TextRange,
+            &ModuleTypes,
+        ),
+    > = HashMap::new();
+
     for spec in &plan.specializations {
         let source = spec.module_id.file(db);
         let Some(ast_module) = find_ast_module(db, source, &spec.lucid_name) else {
-            // HLS modules will be lowered via `lucid_calyx` in Milestone 3.
+            if let Some(ast_hls) = find_ast_hls_module(db, source, &spec.lucid_name) {
+                let facts = module_types_in(db, project, spec.module_id, spec.env);
+                let (ir, diags) = hls::lower_hls_specialization(&ctx, spec, &ast_hls, facts);
+                result.diagnostics.extend(diags);
+                if let Some(ir) = ir {
+                    hls_meta.insert(
+                        spec.sv_name.clone(),
+                        (
+                            spec.lucid_name.clone(),
+                            source.path(db).display().to_string(),
+                            source.id(db),
+                            ast_hls.syntax().text_range(),
+                            facts,
+                        ),
+                    );
+                    hls_ir_modules.push(ir);
+                }
+            }
             continue;
         };
         let facts = if spec.monomorphized {
@@ -169,6 +199,87 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         });
     }
 
+    if !hls_ir_modules.is_empty() {
+        let compile_opts = lucid_calyx::CompileOptions {
+            target: options.target_family,
+            clock_period_ns: options.clock_period_ns,
+            optimize: true,
+            disable_sharing: false,
+        };
+        let program = lucid_calyx::hir::HlsProgram {
+            modules: hls_ir_modules,
+        };
+        match lucid_calyx::compile_hls_program(&program, &compile_opts) {
+            Ok(compiled) => {
+                if !compiled.primitives_sv.is_empty() {
+                    result.files.push(SvFile {
+                        name: "alchitry_hls_primitives.sv".to_owned(),
+                        text: compiled.primitives_sv,
+                    });
+                }
+                for compiled_mod in compiled.modules {
+                    let sv_file = format!("{}.sv", compiled_mod.name);
+                    if let Some((lucid_module, lucid_file, _, _, facts)) =
+                        hls_meta.get(&compiled_mod.name)
+                    {
+                        let signals = compiled
+                            .signal_maps
+                            .get(&compiled_mod.name)
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .map(|(lucid_name, sv_name, kind)| {
+                                        let decl = facts
+                                            .declarations
+                                            .iter()
+                                            .find(|d| d.name == *lucid_name);
+                                        SignalName {
+                                            lucid_name: lucid_name.clone(),
+                                            sv_name: sv_name.clone(),
+                                            kind: kind.clone(),
+                                            start: decl.map_or(0, |d| d.start),
+                                            end: decl.map_or(0, |d| d.end),
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        result.name_map.modules.push(ModuleName {
+                            lucid_module: lucid_module.clone(),
+                            lucid_file: lucid_file.clone(),
+                            sv_module: compiled_mod.name.clone(),
+                            sv_file: sv_file.clone(),
+                            signals,
+                        });
+                    }
+                    result.files.push(SvFile {
+                        name: sv_file,
+                        text: compiled_mod.sv,
+                    });
+                }
+            }
+            Err(err) => {
+                let (file, range) = hls_meta
+                    .values()
+                    .next()
+                    .map(|(_, _, file, range, _)| (*file, *range))
+                    .unwrap_or_else(|| {
+                        (alchitry_diagnostics::FileId(0), TextRange::empty(0.into()))
+                    });
+                result.diagnostics.push(Diagnostic {
+                    origin: Origin::Translator,
+                    severity: Severity::Error,
+                    code: UNSUPPORTED,
+                    file,
+                    range,
+                    message: format!("HLS compilation failed: {err}"),
+                    labels: Vec::new(),
+                    notes: Vec::new(),
+                });
+            }
+        }
+    }
+
     for (lucid_name, spec_indices) in &plan.sv_wrappers {
         let Some(first_idx) = spec_indices.first().copied() else {
             continue;
@@ -188,10 +299,13 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
     }
 
     result.files.sort_by(|left, right| {
-        let left_globals = left.name == "lucid_globals.sv";
-        let right_globals = right.name == "lucid_globals.sv";
-        right_globals
-            .cmp(&left_globals)
+        let rank = |name: &str| match name {
+            "lucid_globals.sv" => 0u8,
+            "alchitry_hls_primitives.sv" => 1u8,
+            _ => 2u8,
+        };
+        rank(&left.name)
+            .cmp(&rank(&right.name))
             .then_with(|| left.name.cmp(&right.name))
     });
     result
@@ -339,6 +453,26 @@ pub(crate) fn find_ast_module(db: &dyn Db, file: SourceFile, name: &str) -> Opti
         }
         _ => None,
     })
+}
+
+pub(super) fn find_ast_hls_module(
+    db: &dyn Db,
+    source: SourceFile,
+    name: &str,
+) -> Option<ast::HlsModule> {
+    parse_file(db, source)
+        .tree()
+        .items()
+        .find_map(|item| match item {
+            ast::Item::HlsModule(ast_module)
+                if ast_module
+                    .name()
+                    .is_some_and(|module_name| module_name.text() == name) =>
+            {
+                Some(ast_module)
+            }
+            _ => None,
+        })
 }
 
 pub(super) fn resolve_struct_sv_type(
@@ -1318,6 +1452,7 @@ mod tests {
                     params: vec![],
                 },
             ],
+            ..Default::default()
         };
 
         let translated = translate_with(&db, project, &options);

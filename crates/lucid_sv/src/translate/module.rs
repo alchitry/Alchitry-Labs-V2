@@ -94,25 +94,47 @@ pub(super) fn instance_port_types<'db>(
         else {
             continue;
         };
-        let Some(child_module) = find_ast_module(db, child.file(db), &module_name) else {
-            continue;
-        };
-        let Some(ports) = child_module.port_list() else {
-            continue;
-        };
-        for port in ports.ports() {
-            let Some(name) = port.name().map(|name| name.text()) else {
+        if let Some(child_module) = find_ast_module(db, child.file(db), &module_name) {
+            let Some(ports) = child_module.port_list() else {
                 continue;
             };
-            let Some(struct_type) = port.width().and_then(|width| width.struct_type()) else {
+            for port in ports.ports() {
+                let Some(name) = port.name().map(|name| name.text()) else {
+                    continue;
+                };
+                let Some(struct_type) = port.width().and_then(|width| width.struct_type()) else {
+                    continue;
+                };
+                let Some(sv_type) =
+                    resolve_struct_sv_type(&struct_type, global_names, struct_types, None)
+                else {
+                    continue;
+                };
+                result.insert(format!("{instance_name}.{name}"), sv_type);
+            }
+        } else if let Some(hls_module) =
+            super::find_ast_hls_module(db, child.file(db), &module_name)
+        {
+            let Some(ports) = hls_module.port_list() else {
                 continue;
             };
-            let Some(sv_type) =
-                resolve_struct_sv_type(&struct_type, global_names, struct_types, None)
-            else {
-                continue;
-            };
-            result.insert(format!("{instance_name}.{name}"), sv_type);
+            for port in ports.ports() {
+                if port.is_mem() {
+                    continue;
+                }
+                let Some(name) = port.name().map(|name| name.text()) else {
+                    continue;
+                };
+                let Some(struct_type) = port.width().and_then(|width| width.struct_type()) else {
+                    continue;
+                };
+                let Some(sv_type) =
+                    resolve_struct_sv_type(&struct_type, global_names, struct_types, None)
+                else {
+                    continue;
+                };
+                result.insert(format!("{instance_name}.{name}"), sv_type);
+            }
         }
     }
     result

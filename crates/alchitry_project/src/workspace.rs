@@ -507,6 +507,30 @@ impl Workspace {
         self.translate_with(&lucid_sv::TranslateOptions::default())
     }
 
+    /// Returns the HLS target FPGA family derived from the workspace's board.
+    pub fn hls_target_family(&self) -> lucid_sv::TargetFamily {
+        match self.board.map(Board::family) {
+            Some(alchitry_boards::FpgaFamily::Ice40) => lucid_sv::TargetFamily::Ice40,
+            Some(alchitry_boards::FpgaFamily::Artix7) => lucid_sv::TargetFamily::Artix7,
+            None => lucid_sv::TargetFamily::Generic,
+        }
+    }
+
+    /// Returns the fastest clock period (in nanoseconds) declared in the
+    /// project's parsed `.acf` constraints, if available.
+    pub fn hls_clock_period_ns(&self) -> Option<f64> {
+        let max_hz = self
+            .constraint_cache
+            .as_ref()?
+            .set
+            .pins
+            .iter()
+            .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
+            .filter(|&hz| hz > 0)
+            .max()?;
+        Some(1_000_000_000.0 / (max_hz as f64))
+    }
+
     pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {
         self.translate_with_extra_sv(options, &[])
     }
@@ -521,13 +545,20 @@ impl Workspace {
         options: &lucid_sv::TranslateOptions,
         extra_sv_sources: &[(PathBuf, String)],
     ) -> lucid_sv::Translation {
+        let mut base_options = options.clone();
+        if base_options.target_family == lucid_sv::TargetFamily::Generic {
+            base_options.target_family = self.hls_target_family();
+        }
+        if base_options.clock_period_ns.is_none() {
+            base_options.clock_period_ns = self.hls_clock_period_ns();
+        }
         let mut sv_sources: Vec<SvSource> = self
             .files
             .values()
             .filter(|file| {
                 file.language == Language::SystemVerilog
                     && matches!(file.role, FileRole::Source | FileRole::Library)
-                    || (options.simulation
+                    || (base_options.simulation
                         && file.language == Language::SystemVerilog
                         && file.role == FileRole::Test)
             })
@@ -545,16 +576,16 @@ impl Workspace {
             });
         }
         if sv_sources.is_empty() {
-            return lucid_sv::translate_with(&self.db, self.project, options);
+            return lucid_sv::translate_with(&self.db, self.project, &base_options);
         }
 
         let sv_headers = self.sv_sources(Language::SystemVerilogHeader);
         let lucid_stubs = self.lucid_stub_specs();
         if lucid_stubs.is_empty() {
-            return lucid_sv::translate_with(&self.db, self.project, options);
+            return lucid_sv::translate_with(&self.db, self.project, &base_options);
         }
 
-        let mut resolved_options = options.clone();
+        let mut resolved_options = base_options.clone();
         let mut sv_root_overrides: Vec<sv_adapter::SvRootOverride> = Vec::new();
         let mut seen_root_overrides = HashSet::<(String, Vec<(String, String)>)>::new();
 
