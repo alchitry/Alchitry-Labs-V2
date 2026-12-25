@@ -1,0 +1,60 @@
+// Area-optimized multi-cycle arithmetic signatures for Lattice iCE40 (Alchitry Cu / Cu V2).
+// Implementations live in `ice40_arith.sv`.
+
+extern "ice40_arith.sv" {
+  primitive std_mult_pipe<"state_share"=1>[WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_smult_pipe<"state_share"=1>[WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_fp_mult_pipe<"state_share"=1>[WIDTH, INT_WIDTH, FRAC_WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_fp_smult_pipe<"state_share"=1>[WIDTH, INT_WIDTH, FRAC_WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_div_pipe<"state_share"=1>[WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out_quotient: WIDTH,
+    @stable out_remainder: WIDTH,
+    @done done: 1
+  );
+}

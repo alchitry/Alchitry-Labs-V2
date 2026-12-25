@@ -1,0 +1,60 @@
+// DSP48E1-friendly pipelined arithmetic signatures for Xilinx Artix-7 (Alchitry Au / Pt).
+// Implementations live in `artix7_arith.sv`.
+
+extern "artix7_arith.sv" {
+  primitive std_mult_pipe<"state_share"=1>[WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_smult_pipe<"state_share"=1>[WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_fp_mult_pipe<"state_share"=1>[WIDTH, INT_WIDTH, FRAC_WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_fp_smult_pipe<"state_share"=1>[WIDTH, INT_WIDTH, FRAC_WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out: WIDTH,
+    @done done: 1
+  );
+
+  primitive std_div_pipe<"state_share"=1>[WIDTH](
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: WIDTH,
+    @write_together(1) @data right: WIDTH
+  ) -> (
+    @stable out_quotient: WIDTH,
+    @stable out_remainder: WIDTH,
+    @done done: 1
+  );
+}

@@ -1,0 +1,18 @@
+[package]
+name = "lucid_calyx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Pinned just before calyxir/calyx#2645 (which bumped `strum` to 0.28 and
+# triggers a duplicate `EnumCount` import in `calyx-frontend/src/attribute.rs`
+# when Cargo unifies `strum/derive` from `gpui` across the workspace).
+calyx-frontend = { git = "https://github.com/calyxir/calyx", rev = "7d20e4fae8cda49c18e466b53c03ea7163a48403" }
+calyx-ir = { git = "https://github.com/calyxir/calyx", rev = "7d20e4fae8cda49c18e466b53c03ea7163a48403" }
+calyx-opt = { git = "https://github.com/calyxir/calyx", rev = "7d20e4fae8cda49c18e466b53c03ea7163a48403" }
+calyx-utils = { git = "https://github.com/calyxir/calyx", rev = "7d20e4fae8cda49c18e466b53c03ea7163a48403" }
+
+[dev-dependencies]
+alchitry_diagnostics = { path = "../alchitry_diagnostics" }
+sv_adapter = { path = "../sv_adapter" }
