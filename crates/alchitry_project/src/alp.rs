@@ -657,7 +657,8 @@ impl Workspace {
                     .items()
                     .find_map(|item| match item {
                         ast::Item::Module(module) => module.name().map(|name| name.text()),
-                        _ => None,
+                        ast::Item::HlsModule(module) => module.name().map(|name| name.text()),
+                        ast::Item::Global(_) => None,
                     })
             }
             Language::SystemVerilog | Language::SystemVerilogHeader => self
@@ -680,6 +681,13 @@ impl Workspace {
                         .items()
                         .find_map(|item| match item {
                             ast::Item::Module(module)
+                                if module
+                                    .name()
+                                    .is_some_and(|module_name| module_name.text() == name) =>
+                            {
+                                Some(name.to_owned())
+                            }
+                            ast::Item::HlsModule(module)
                                 if module
                                     .name()
                                     .is_some_and(|module_name| module_name.text() == name) =>

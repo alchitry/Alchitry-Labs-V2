@@ -149,26 +149,57 @@ impl Workspace {
                 Language::Lucid => {
                     let parsed = parse_file(&self.db, file.source);
                     for item in parsed.tree().items() {
-                        let ast::Item::Module(module) = item else {
-                            continue;
-                        };
-                        let Some(name_node) = module.name() else {
-                            continue;
-                        };
-                        let name = name_node.text();
-                        if name.is_empty() {
-                            continue;
+                        match item {
+                            ast::Item::Module(module) => {
+                                let Some(name_node) = module.name() else {
+                                    continue;
+                                };
+                                let name = name_node.text();
+                                if name.is_empty() {
+                                    continue;
+                                }
+                                let def = ModuleDef {
+                                    name,
+                                    definition: HierarchyLocation {
+                                        file: file.id,
+                                        range: name_node.syntax().text_range(),
+                                    },
+                                    origin,
+                                    instances: collect_lucid_module_instances(&module, file.id),
+                                };
+                                insert_module_def(&mut defs, def);
+                            }
+                            ast::Item::HlsModule(module) => {
+                                let Some(name_node) = module.name() else {
+                                    continue;
+                                };
+                                let name = name_node.text();
+                                if name.is_empty() {
+                                    continue;
+                                }
+                                let mut instances = Vec::new();
+                                if let Some(body) = module.body() {
+                                    for inst in body
+                                        .syntax()
+                                        .descendants()
+                                        .filter_map(ast::ModuleInst::cast)
+                                    {
+                                        push_lucid_instance(&inst, file.id, &mut instances);
+                                    }
+                                }
+                                let def = ModuleDef {
+                                    name,
+                                    definition: HierarchyLocation {
+                                        file: file.id,
+                                        range: name_node.syntax().text_range(),
+                                    },
+                                    origin,
+                                    instances,
+                                };
+                                insert_module_def(&mut defs, def);
+                            }
+                            ast::Item::Global(_) => {}
                         }
-                        let def = ModuleDef {
-                            name: name.clone(),
-                            definition: HierarchyLocation {
-                                file: file.id,
-                                range: name_node.syntax().text_range(),
-                            },
-                            origin,
-                            instances: collect_lucid_module_instances(&module, file.id),
-                        };
-                        insert_module_def(&mut defs, def);
                     }
                 }
                 Language::SystemVerilog => {

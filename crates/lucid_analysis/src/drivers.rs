@@ -117,6 +117,42 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                     );
                 }
             }
+            SignalKind::Var => {
+                if signal_reads.is_empty() && signal_writes.is_empty() {
+                    emit(
+                        db,
+                        file,
+                        range_of(signal),
+                        Severity::Warning,
+                        crate::codes::SIGNAL_NEVER_READ,
+                        format!("Variable '{}' is never used", signal.name),
+                        Vec::new(),
+                    );
+                } else if signal_reads.is_empty() {
+                    emit(
+                        db,
+                        file,
+                        range_of(signal),
+                        Severity::Warning,
+                        crate::codes::SIGNAL_NEVER_READ,
+                        format!("Variable '{}' is never read", signal.name),
+                        Vec::new(),
+                    );
+                }
+            }
+            SignalKind::Mem => {
+                if signal_reads.is_empty() && signal_writes.is_empty() {
+                    emit(
+                        db,
+                        file,
+                        range_of(signal),
+                        Severity::Warning,
+                        crate::codes::SIGNAL_NEVER_READ,
+                        format!("Memory '{}' is never accessed", signal.name),
+                        Vec::new(),
+                    );
+                }
+            }
             SignalKind::Const if signal_reads.is_empty() => emit(
                 db,
                 file,

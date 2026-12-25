@@ -60,8 +60,11 @@ struct ModuleMembers {
 
 struct ModuleRecord {
     file: FileId,
-    module: ast::Module,
+    syntax: lucid_syntax::SyntaxNode,
     name: String,
+    hls_kind: Option<ast::HlsKind>,
+    hls_backpressure: bool,
+    mem_ports: Vec<String>,
     params: HashMap<String, LucidSymbolKey>,
     ports: HashMap<String, LucidSymbolKey>,
     port_structs: HashMap<String, StructRef>,
@@ -69,10 +72,10 @@ struct ModuleRecord {
     local_structs: HashMap<String, StructRef>,
     struct_members: HashMap<String, StructMemberMap>,
     enum_variants: HashMap<String, HashMap<String, LucidSymbolKey>>,
-    repeat_vars: HashMap<TextRange, RepeatVariable>,
+    loop_vars: HashMap<TextRange, LoopVariable>,
 }
 
-struct RepeatVariable {
+struct LoopVariable {
     name: String,
     key: LucidSymbolKey,
     range: TextRange,
@@ -207,7 +210,12 @@ pub fn project_lucid_symbols(db: &dyn Db, project: Project) -> Vec<LucidSymbolOc
                         global,
                     });
                 }
-                ast::Item::HlsModule(_) => {}
+                ast::Item::HlsModule(module) => {
+                    if let Some(record) = hls_module_record(file_id, module, true, &mut occurrences)
+                    {
+                        modules.push(record);
+                    }
+                }
             }
         }
     }
@@ -225,7 +233,12 @@ pub fn project_lucid_symbols(db: &dyn Db, project: Project) -> Vec<LucidSymbolOc
                 ast::Item::Global(global) => {
                     index_global(&global, file_id, true, &mut globals, &mut occurrences);
                 }
-                ast::Item::HlsModule(_) => {}
+                ast::Item::HlsModule(module) => {
+                    if let Some(record) = hls_module_record(file_id, module, true, &mut occurrences)
+                    {
+                        external_modules.push(record);
+                    }
+                }
             }
         }
     }
@@ -276,7 +289,61 @@ fn module_record(
     emit_declarations: bool,
     occurrences: &mut Vec<LucidSymbolOccurrence>,
 ) -> Option<ModuleRecord> {
-    let (name, range) = name_info(&module.name()?)?;
+    let name_node = module.name()?;
+    let param_list = module.param_list();
+    let port_list = module.port_list();
+    build_module_record(
+        file,
+        module.syntax().clone(),
+        name_node,
+        None,
+        false,
+        param_list,
+        port_list,
+        emit_declarations,
+        occurrences,
+    )
+}
+
+fn hls_module_record(
+    file: FileId,
+    module: ast::HlsModule,
+    emit_declarations: bool,
+    occurrences: &mut Vec<LucidSymbolOccurrence>,
+) -> Option<ModuleRecord> {
+    let name_node = module.name()?;
+    let hls_kind = module.kind();
+    let backpressure = module
+        .attributes()
+        .any(|attr| attr.name().is_some_and(|n| n.text() == "backpressure"));
+    let param_list = module.param_list();
+    let port_list = module.port_list();
+    build_module_record(
+        file,
+        module.syntax().clone(),
+        name_node,
+        Some(hls_kind),
+        backpressure,
+        param_list,
+        port_list,
+        emit_declarations,
+        occurrences,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_module_record(
+    file: FileId,
+    syntax: lucid_syntax::SyntaxNode,
+    name_node: ast::Name,
+    hls_kind: Option<ast::HlsKind>,
+    hls_backpressure: bool,
+    param_list: Option<ast::ParamList>,
+    port_list: Option<ast::PortList>,
+    emit_declarations: bool,
+    occurrences: &mut Vec<LucidSymbolOccurrence>,
+) -> Option<ModuleRecord> {
+    let (name, range) = name_info(&name_node)?;
     if emit_declarations {
         push_occurrence(
             occurrences,
@@ -288,8 +355,11 @@ fn module_record(
     }
     let mut record = ModuleRecord {
         file,
-        module,
+        syntax,
         name,
+        hls_kind,
+        hls_backpressure,
+        mem_ports: Vec::new(),
         params: HashMap::new(),
         ports: HashMap::new(),
         port_structs: HashMap::new(),
@@ -297,10 +367,10 @@ fn module_record(
         local_structs: HashMap::new(),
         struct_members: HashMap::new(),
         enum_variants: HashMap::new(),
-        repeat_vars: HashMap::new(),
+        loop_vars: HashMap::new(),
     };
 
-    if let Some(params) = record.module.param_list() {
+    if let Some(params) = param_list {
         for param in params.params() {
             if let Some(name) = param.name()
                 && let Some((text, range)) = name_info(&name)
@@ -313,11 +383,14 @@ fn module_record(
             }
         }
     }
-    if let Some(ports) = record.module.port_list() {
+    if let Some(ports) = port_list {
         for port in ports.ports() {
             if let Some(name) = port.name()
                 && let Some((text, range)) = name_info(&name)
             {
+                if port.is_mem() {
+                    record.mem_ports.push(text.clone());
+                }
                 let key = LucidSymbolKey::Port(record.name.clone(), text.clone());
                 record
                     .ports
@@ -337,11 +410,53 @@ fn module_record(
         }
     }
 
-    let nodes: Vec<_> = record.module.syntax().descendants().collect();
+    let nodes: Vec<_> = record.syntax.descendants().collect();
     for node in &nodes {
         match node.kind() {
             SyntaxKind::SIG_DEC => {
                 if let Some(dec) = ast::SigDec::cast(node.clone()) {
+                    if let Some(name) = dec.name()
+                        && let Some((text, _)) = name_info(&name)
+                        && let Some(struct_ref) = dec
+                            .width()
+                            .and_then(|width| width.struct_type())
+                            .and_then(|struct_type| parse_struct_type_ref(&struct_type, None))
+                    {
+                        record.local_structs.entry(text).or_insert(struct_ref);
+                    }
+                    add_local(
+                        file,
+                        dec.name(),
+                        LocalKind::Other,
+                        &mut record,
+                        emit_declarations,
+                        occurrences,
+                    );
+                }
+            }
+            SyntaxKind::VAR_DEC => {
+                if let Some(dec) = ast::VarDec::cast(node.clone()) {
+                    if let Some(name) = dec.name()
+                        && let Some((text, _)) = name_info(&name)
+                        && let Some(struct_ref) = dec
+                            .width()
+                            .and_then(|width| width.struct_type())
+                            .and_then(|struct_type| parse_struct_type_ref(&struct_type, None))
+                    {
+                        record.local_structs.entry(text).or_insert(struct_ref);
+                    }
+                    add_local(
+                        file,
+                        dec.name(),
+                        LocalKind::Other,
+                        &mut record,
+                        emit_declarations,
+                        occurrences,
+                    );
+                }
+            }
+            SyntaxKind::MEM_DEC => {
+                if let Some(dec) = ast::MemDec::cast(node.clone()) {
                     if let Some(name) = dec.name()
                         && let Some((text, _)) = name_info(&name)
                         && let Some(struct_ref) = dec
@@ -488,7 +603,26 @@ fn module_record(
             }
             SyntaxKind::REPEAT_STAT => {
                 if let Some(repeat) = ast::RepeatStat::cast(node.clone()) {
-                    add_repeat_variable(file, &repeat, &mut record, emit_declarations, occurrences);
+                    add_loop_variable(
+                        file,
+                        repeat.syntax().text_range(),
+                        repeat.expressions().collect(),
+                        &mut record,
+                        emit_declarations,
+                        occurrences,
+                    );
+                }
+            }
+            SyntaxKind::FOR_STAT => {
+                if let Some(for_stat) = ast::ForStat::cast(node.clone()) {
+                    add_loop_variable(
+                        file,
+                        for_stat.syntax().text_range(),
+                        for_stat.expressions().collect(),
+                        &mut record,
+                        emit_declarations,
+                        occurrences,
+                    );
                 }
             }
             _ => {}
@@ -521,14 +655,14 @@ fn add_local(
     }
 }
 
-fn add_repeat_variable(
+fn add_loop_variable(
     file: FileId,
-    repeat: &ast::RepeatStat,
+    stmt_range: TextRange,
+    expressions: Vec<ast::Expr>,
     record: &mut ModuleRecord,
     emit_declarations: bool,
     occurrences: &mut Vec<LucidSymbolOccurrence>,
 ) {
-    let expressions: Vec<_> = repeat.expressions().collect();
     if expressions.len() < 2 {
         return;
     }
@@ -544,7 +678,7 @@ fn add_repeat_variable(
     let Some((text, range)) = name_info(&name) else {
         return;
     };
-    let variable = RepeatVariable {
+    let variable = LoopVariable {
         name: text,
         key: LucidSymbolKey::Local(file, range),
         range,
@@ -552,9 +686,7 @@ fn add_repeat_variable(
     if emit_declarations {
         push_occurrence(occurrences, file, range, variable.key.clone(), true);
     }
-    record
-        .repeat_vars
-        .insert(repeat.syntax().text_range(), variable);
+    record.loop_vars.insert(stmt_range, variable);
 }
 
 fn index_global(
@@ -652,20 +784,33 @@ fn collect_module_references(
     globals: &GlobalIndex,
     occurrences: &mut Vec<LucidSymbolOccurrence>,
 ) {
-    let repeat_declarations: HashSet<_> = record
-        .repeat_vars
+    let loop_declarations: HashSet<_> = record
+        .loop_vars
         .values()
         .map(|variable| variable.range)
         .collect();
-    for node in record.module.syntax().descendants() {
+    for node in record.syntax.descendants() {
         if let Some(signal) = ast::Signal::cast(node.clone()) {
             collect_signal_reference(
                 record,
                 &signal,
-                &repeat_declarations,
+                &loop_declarations,
                 module_members,
                 globals,
                 occurrences,
+            );
+        }
+        if let Some(call) = ast::CallExpr::cast(node.clone())
+            && let Some(name) = call.name()
+            && let Some((callee_text, callee_range)) = name_info(&name)
+            && let Some(local) = record.locals.get(&callee_text)
+        {
+            push_occurrence(
+                occurrences,
+                record.file,
+                callee_range,
+                local.key.clone(),
+                false,
             );
         }
         if let Some(struct_type) = ast::StructType::cast(node.clone()) {
@@ -718,7 +863,7 @@ fn collect_module_references(
 fn collect_signal_reference(
     record: &ModuleRecord,
     signal: &ast::Signal,
-    repeat_declarations: &HashSet<TextRange>,
+    loop_declarations: &HashSet<TextRange>,
     module_members: &HashMap<String, ModuleMembers>,
     globals: &GlobalIndex,
     occurrences: &mut Vec<LucidSymbolOccurrence>,
@@ -730,10 +875,10 @@ fn collect_signal_reference(
     let Some((first_text, first_range)) = name_info(first) else {
         return;
     };
-    if repeat_declarations.contains(&first_range) {
+    if loop_declarations.contains(&first_range) {
         return;
     }
-    if let Some(variable) = repeat_binding(signal, record)
+    if let Some(variable) = loop_var_binding(signal, record)
         && variable.name == first_text
     {
         push_occurrence(
@@ -860,19 +1005,19 @@ fn collect_signal_reference(
     }
 }
 
-fn repeat_binding<'a>(
+fn loop_var_binding<'a>(
     signal: &ast::Signal,
     record: &'a ModuleRecord,
-) -> Option<&'a RepeatVariable> {
+) -> Option<&'a LoopVariable> {
     let signal_range = signal.syntax().text_range();
     for ancestor in signal.syntax().ancestors() {
-        let Some(variable) = record.repeat_vars.get(&ancestor.text_range()) else {
+        let Some(variable) = record.loop_vars.get(&ancestor.text_range()) else {
             continue;
         };
-        let Some(repeat) = ast::RepeatStat::cast(ancestor) else {
-            continue;
-        };
-        let Some(block) = repeat.block() else {
+        let block = ast::RepeatStat::cast(ancestor.clone())
+            .and_then(|repeat| repeat.block())
+            .or_else(|| ast::ForStat::cast(ancestor).and_then(|for_stat| for_stat.block()));
+        let Some(block) = block else {
             continue;
         };
         if contains_range(block.syntax().text_range(), signal_range) {
@@ -1137,8 +1282,35 @@ fn collect_struct_const_member_references(
 }
 
 fn members(record: &ModuleRecord) -> ModuleMembers {
+    let mut ports: HashSet<String> = record.ports.keys().cloned().collect();
+    if let Some(kind) = record.hls_kind {
+        ports.insert("clk".to_owned());
+        ports.insert("rst".to_owned());
+        match kind {
+            ast::HlsKind::Module => {
+                ports.insert("start".to_owned());
+                ports.insert("done".to_owned());
+                ports.insert("busy".to_owned());
+            }
+            ast::HlsKind::Pipeline => {
+                ports.insert("in_valid".to_owned());
+                ports.insert("out_valid".to_owned());
+                if record.hls_backpressure {
+                    ports.insert("in_ready".to_owned());
+                    ports.insert("out_ready".to_owned());
+                }
+            }
+        }
+        for mem in &record.mem_ports {
+            ports.insert(format!("{mem}_addr"));
+            ports.insert(format!("{mem}_rdata"));
+            ports.insert(format!("{mem}_wdata"));
+            ports.insert(format!("{mem}_we"));
+            ports.insert(format!("{mem}_ce"));
+        }
+    }
     ModuleMembers {
-        ports: record.ports.keys().cloned().collect(),
+        ports,
         params: record.params.keys().cloned().collect(),
         port_structs: record.port_structs.clone(),
     }

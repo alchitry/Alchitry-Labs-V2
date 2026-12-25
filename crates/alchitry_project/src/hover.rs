@@ -590,6 +590,11 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
     for ancestor in token.parent_ancestors() {
         if let Some(port) = ast::PortDec::cast(ancestor.clone()) {
             let signed = if port.is_signed() { "signed " } else { "" };
+            let fixed = port
+                .fixed_type()
+                .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .unwrap_or_default();
+            let stream = if port.is_stream() { "stream " } else { "" };
             let dir = port
                 .direction()
                 .and_then(|direction| direction.token())
@@ -599,7 +604,7 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}{dir} {name}{width}"));
+            return Some(format!("{signed}{fixed}{stream}{dir} {name}{width}"));
         }
         if let Some(param) = ast::ParamDec::cast(ancestor.clone()) {
             let name = param.name()?.text();
@@ -615,12 +620,42 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
         }
         if let Some(sig) = ast::SigDec::cast(ancestor.clone()) {
             let signed = if sig.is_signed() { "signed " } else { "" };
+            let fixed = sig
+                .fixed_type()
+                .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .unwrap_or_default();
             let name = sig.name()?.text();
             let width = sig
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}sig {name}{width}"));
+            return Some(format!("{signed}{fixed}sig {name}{width}"));
+        }
+        if let Some(var_dec) = ast::VarDec::cast(ancestor.clone()) {
+            let signed = if var_dec.is_signed() { "signed " } else { "" };
+            let fixed = var_dec
+                .fixed_type()
+                .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .unwrap_or_default();
+            let name = var_dec.name()?.text();
+            let width = var_dec
+                .width()
+                .map(|width| format_lucid_width(&width))
+                .unwrap_or_default();
+            return Some(format!("{signed}{fixed}var {name}{width}"));
+        }
+        if let Some(mem_dec) = ast::MemDec::cast(ancestor.clone()) {
+            let signed = if mem_dec.is_signed() { "signed " } else { "" };
+            let fixed = mem_dec
+                .fixed_type()
+                .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .unwrap_or_default();
+            let name = mem_dec.name()?.text();
+            let width = mem_dec
+                .width()
+                .map(|width| format_lucid_width(&width))
+                .unwrap_or_default();
+            return Some(format!("{signed}{fixed}mem {name}{width}"));
         }
         if let Some(dff) = ast::DffDec::cast(ancestor.clone()) {
             let signed = if dff.is_signed() { "signed " } else { "" };
@@ -664,12 +699,16 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
         }
         if let Some(member) = ast::StructMember::cast(ancestor.clone()) {
             let signed = if member.is_signed() { "signed " } else { "" };
+            let fixed = member
+                .fixed_type()
+                .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .unwrap_or_default();
             let name = member.name()?.text();
             let width = member
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}{name}{width}"));
+            return Some(format!("{signed}{fixed}{name}{width}"));
         }
         if let Some(struct_dec) = ast::StructDec::cast(ancestor.clone()) {
             let name = struct_dec.name()?.text();
@@ -677,12 +716,16 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
                 .members()
                 .filter_map(|member| {
                     let signed = if member.is_signed() { "signed " } else { "" };
+                    let fixed = member
+                        .fixed_type()
+                        .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                        .unwrap_or_default();
                     let member_name = member.name()?.text();
                     let width = member
                         .width()
                         .map(|width| format_lucid_width(&width))
                         .unwrap_or_default();
-                    Some(format!("{signed}{member_name}{width}"))
+                    Some(format!("{signed}{fixed}{member_name}{width}"))
                 })
                 .collect::<Vec<_>>();
             return if members.is_empty() {
@@ -692,57 +735,26 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
             };
         }
         if let Some(module) = ast::Module::cast(ancestor.clone()) {
-            let name = module.name()?.text();
-            let params = module
-                .param_list()
-                .map(|list| {
-                    let items = list
-                        .params()
-                        .filter_map(|param| {
-                            let param_name = param.name()?.text();
-                            let default = param
-                                .default()
-                                .map(|default| format!(" {}", clean_lucid_node(default.syntax())))
-                                .unwrap_or_default();
-                            Some(format!("{param_name}{default}"))
-                        })
-                        .collect::<Vec<_>>();
-                    if items.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" #({})", items.join(", "))
-                    }
-                })
-                .unwrap_or_default();
-            let ports = module
-                .port_list()
-                .map(|list| {
-                    let items = list
-                        .ports()
-                        .filter_map(|port| {
-                            let signed = if port.is_signed() { "signed " } else { "" };
-                            let dir = port
-                                .direction()
-                                .and_then(|direction| direction.token())
-                                .map(|tok| tok.text().to_owned())?;
-                            let port_name = port.name()?.text();
-                            let width = port
-                                .width()
-                                .map(|width| format_lucid_width(&width))
-                                .unwrap_or_default();
-                            Some(format!("{signed}{dir} {port_name}{width}"))
-                        })
-                        .collect::<Vec<_>>();
-                    if items.is_empty() {
-                        " ()".to_owned()
-                    } else {
-                        format!(" ({})", items.join(", "))
-                    }
-                })
-                .unwrap_or_default();
-            return Some(format!("module {name}{params}{ports}"));
+            return format_lucid_module_header(
+                "module",
+                module.name(),
+                module.param_list(),
+                module.port_list(),
+            );
         }
-        if let Some(repeat) = ast::RepeatStat::cast(ancestor) {
+        if let Some(module) = ast::HlsModule::cast(ancestor.clone()) {
+            let prefix = match module.kind() {
+                ast::HlsKind::Module => "hls module",
+                ast::HlsKind::Pipeline => "hls pipeline",
+            };
+            return format_lucid_module_header(
+                prefix,
+                module.name(),
+                module.param_list(),
+                module.port_list(),
+            );
+        }
+        if let Some(repeat) = ast::RepeatStat::cast(ancestor.clone()) {
             let exprs = repeat
                 .expressions()
                 .map(|expr| clean_lucid_node(expr.syntax()))
@@ -750,8 +762,81 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
                 .collect::<Vec<_>>();
             return Some(format!("repeat ({})", exprs.join(", ")));
         }
+        if let Some(for_stat) = ast::ForStat::cast(ancestor) {
+            let exprs = for_stat
+                .expressions()
+                .map(|expr| clean_lucid_node(expr.syntax()))
+                .filter(|expr| !expr.is_empty())
+                .collect::<Vec<_>>();
+            let prefix = if for_stat.is_pipelined() {
+                "pipeline for"
+            } else {
+                "for"
+            };
+            return Some(format!("{prefix} ({})", exprs.join(", ")));
+        }
     }
     None
+}
+
+fn format_lucid_module_header(
+    prefix: &str,
+    name: Option<ast::Name>,
+    param_list: Option<ast::ParamList>,
+    port_list: Option<ast::PortList>,
+) -> Option<String> {
+    let name = name?.text();
+    let params = param_list
+        .map(|list| {
+            let items = list
+                .params()
+                .filter_map(|param| {
+                    let param_name = param.name()?.text();
+                    let default = param
+                        .default()
+                        .map(|default| format!(" {}", clean_lucid_node(default.syntax())))
+                        .unwrap_or_default();
+                    Some(format!("{param_name}{default}"))
+                })
+                .collect::<Vec<_>>();
+            if items.is_empty() {
+                String::new()
+            } else {
+                format!(" #({})", items.join(", "))
+            }
+        })
+        .unwrap_or_default();
+    let ports = port_list
+        .map(|list| {
+            let items = list
+                .ports()
+                .filter_map(|port| {
+                    let signed = if port.is_signed() { "signed " } else { "" };
+                    let fixed = port
+                        .fixed_type()
+                        .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                        .unwrap_or_default();
+                    let stream = if port.is_stream() { "stream " } else { "" };
+                    let dir = port
+                        .direction()
+                        .and_then(|direction| direction.token())
+                        .map(|tok| tok.text().to_owned())?;
+                    let port_name = port.name()?.text();
+                    let width = port
+                        .width()
+                        .map(|width| format_lucid_width(&width))
+                        .unwrap_or_default();
+                    Some(format!("{signed}{fixed}{stream}{dir} {port_name}{width}"))
+                })
+                .collect::<Vec<_>>();
+            if items.is_empty() {
+                " ()".to_owned()
+            } else {
+                format!(" ({})", items.join(", "))
+            }
+        })
+        .unwrap_or_default();
+    Some(format!("{prefix} {name}{params}{ports}"))
 }
 
 fn format_lucid_width(width: &ast::SignalWidth) -> String {

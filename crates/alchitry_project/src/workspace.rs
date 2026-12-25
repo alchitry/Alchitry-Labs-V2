@@ -354,11 +354,15 @@ impl Workspace {
                         lucid_syntax::ast::Item::Module(module)
                             if module.name().is_some_and(|name| name.text() == top) =>
                         {
-                            Some(module)
+                            module.port_list()
+                        }
+                        lucid_syntax::ast::Item::HlsModule(module)
+                            if module.name().is_some_and(|name| name.text() == top) =>
+                        {
+                            module.port_list()
                         }
                         _ => None,
                     })
-                    .and_then(|module| module.port_list())
                     .map(|ports| {
                         ports
                             .ports()

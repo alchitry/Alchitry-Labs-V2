@@ -42,60 +42,28 @@ pub fn project_index<'db>(db: &'db dyn Db, project: Project) -> ProjectIndex<'db
                     let Some(name) = module.name() else {
                         continue;
                     };
-                    let name_text = name.text();
-                    let range = name.syntax().text_range();
-                    let is_component = is_component_path(file.path(db));
-                    let is_example = is_example_path(file.path(db));
-                    if !is_lowercase_name(&name_text) {
-                        emit_name_case(
-                            db,
-                            file.id(db),
-                            range,
-                            MODULE_NAME_CASE,
-                            format!("Module name '{name_text}' must start with a lowercase letter"),
-                        );
-                    }
-                    if let Some(previous) = previous_modules.get(&name_text) {
-                        if previous.is_component && is_example {
-                            let module_id = ModuleId::new(db, file, name_text.clone());
-                            modules.insert(name_text.clone(), ModuleRef::Lucid(module_id));
-                            previous_modules.insert(
-                                name_text.clone(),
-                                PreviousDeclaration {
-                                    file: file.id(db),
-                                    range,
-                                    is_component,
-                                    is_example,
-                                },
-                            );
-                            continue;
-                        }
-                        if previous.is_example && is_component {
-                            continue;
-                        }
-                        emit_duplicate(
-                            db,
-                            file.id(db),
-                            range,
-                            DUPLICATE_MODULE,
-                            format!("Duplicate module '{name_text}'"),
-                            previous.clone(),
-                        );
-                        continue;
-                    }
-                    previous_modules.insert(
-                        name_text.clone(),
-                        PreviousDeclaration {
-                            file: file.id(db),
-                            range,
-                            is_component,
-                            is_example,
-                        },
+                    index_module_decl(
+                        db,
+                        file,
+                        name.text(),
+                        name.syntax().text_range(),
+                        &mut modules,
+                        &mut previous_modules,
                     );
-                    let module_id = ModuleId::new(db, file, name_text.clone());
-                    modules.insert(name_text.clone(), ModuleRef::Lucid(module_id));
                 }
-                ast::Item::HlsModule(_) => {}
+                ast::Item::HlsModule(module) => {
+                    let Some(name) = module.name() else {
+                        continue;
+                    };
+                    index_module_decl(
+                        db,
+                        file,
+                        name.text(),
+                        name.syntax().text_range(),
+                        &mut modules,
+                        &mut previous_modules,
+                    );
+                }
                 ast::Item::Global(global) => {
                     let Some(name) = global.name() else {
                         continue;
@@ -174,6 +142,66 @@ pub fn project_index<'db>(db: &'db dyn Db, project: Project) -> ProjectIndex<'db
     let mut globals: Vec<_> = globals.into_iter().collect();
     globals.sort_by(|left, right| left.0.cmp(&right.0));
     ProjectIndex { modules, globals }
+}
+
+fn index_module_decl<'db>(
+    db: &'db dyn Db,
+    file: crate::db::SourceFile,
+    name_text: String,
+    range: TextRange,
+    modules: &mut HashMap<String, ModuleRef<'db>>,
+    previous_modules: &mut HashMap<String, PreviousDeclaration>,
+) {
+    let is_component = is_component_path(file.path(db));
+    let is_example = is_example_path(file.path(db));
+    if !is_lowercase_name(&name_text) {
+        emit_name_case(
+            db,
+            file.id(db),
+            range,
+            MODULE_NAME_CASE,
+            format!("Module name '{name_text}' must start with a lowercase letter"),
+        );
+    }
+    if let Some(previous) = previous_modules.get(&name_text) {
+        if previous.is_component && is_example {
+            let module_id = ModuleId::new(db, file, name_text.clone());
+            modules.insert(name_text.clone(), ModuleRef::Lucid(module_id));
+            previous_modules.insert(
+                name_text,
+                PreviousDeclaration {
+                    file: file.id(db),
+                    range,
+                    is_component,
+                    is_example,
+                },
+            );
+            return;
+        }
+        if previous.is_example && is_component {
+            return;
+        }
+        emit_duplicate(
+            db,
+            file.id(db),
+            range,
+            DUPLICATE_MODULE,
+            format!("Duplicate module '{name_text}'"),
+            previous.clone(),
+        );
+        return;
+    }
+    previous_modules.insert(
+        name_text.clone(),
+        PreviousDeclaration {
+            file: file.id(db),
+            range,
+            is_component,
+            is_example,
+        },
+    );
+    let module_id = ModuleId::new(db, file, name_text.clone());
+    modules.insert(name_text, ModuleRef::Lucid(module_id));
 }
 
 impl<'db> ProjectIndex<'db> {

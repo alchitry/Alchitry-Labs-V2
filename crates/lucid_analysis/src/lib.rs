@@ -35,8 +35,8 @@ pub use global::{EnumInfo, GlobalScope, global_scope};
 pub use index::{ProjectIndex, project_index};
 pub use scope::Scope;
 pub use signature::{
-    ModuleSignature, ParamSignature, PortSignature, WidthExpr, default_env, module_interface,
-    module_signature,
+    FixedWidthExpr, HlsAttributes, HlsPortKind, HlsScalarType, ModuleKind, ModuleSignature,
+    ParamSignature, PortSignature, WidthExpr, default_env, module_interface, module_signature,
 };
 pub use symbols::{LucidSymbolKey, LucidSymbolOccurrence, project_lucid_symbols};
 pub use syntax::parse_file;

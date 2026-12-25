@@ -32,7 +32,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             ast::Expr::Literal(literal) => self.eval_literal(literal),
             ast::Expr::StructConst(struct_const) => self.eval_struct_const(struct_const),
             ast::Expr::FunctionCall(call) => self.eval_function(call),
-            ast::Expr::Call(_) => ExprInfo::poison(),
+            ast::Expr::Call(call) => call
+                .name()
+                .and_then(|name| self.scope.resolve_call(&name.text()))
+                .unwrap_or_else(ExprInfo::poison),
             ast::Expr::Group(group) => group
                 .expr()
                 .as_ref()

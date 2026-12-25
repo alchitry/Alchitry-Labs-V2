@@ -266,7 +266,12 @@ impl CheckContext<'_> {
                     }],
                 );
             }
-            let width = self.resolve_width(member.width());
+            let width = if let Some(ft) = member.fixed_type() {
+                self.resolve_fixed_and_width(Some(ft), member.width(), member.is_signed())
+                    .0
+            } else {
+                self.resolve_width(member.width())
+            };
             members.push(StructMember {
                 name: member_name,
                 width,
@@ -280,7 +285,7 @@ impl CheckContext<'_> {
         });
     }
 
-    fn check_declaration_name(&self, name: &str, range: TextRange, constant: bool) {
+    pub(crate) fn check_declaration_name(&self, name: &str, range: TextRange, constant: bool) {
         let valid = if constant {
             is_constant_name(name)
         } else {
@@ -301,7 +306,7 @@ impl CheckContext<'_> {
         }
     }
 
-    fn declare(&mut self, name: &str, range: TextRange, readonly: bool) {
+    pub(crate) fn declare(&mut self, name: &str, range: TextRange, readonly: bool) {
         if let Some(previous) = self
             .declarations
             .insert(name.to_owned(), super::Declaration { range })

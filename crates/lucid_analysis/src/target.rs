@@ -38,7 +38,7 @@ pub fn target_interface(
             let signature = module_signature(db, project, *module_id);
             let globals = project_globals(db, project, &index.globals);
             let parsed = crate::parse_file(db, module_id.file(db));
-            let ast_module = parsed
+            let param_list = parsed
                 .tree()
                 .items()
                 .into_iter()
@@ -48,13 +48,20 @@ pub fn target_interface(
                             .name()
                             .is_some_and(|name| name.text() == *module_id.name(db)) =>
                     {
-                        Some(module)
+                        module.param_list()
+                    }
+                    ast::Item::HlsModule(module)
+                        if module
+                            .name()
+                            .is_some_and(|name| name.text() == *module_id.name(db)) =>
+                    {
+                        module.param_list()
                     }
                     _ => None,
                 });
             let mut constraint_exprs = HashMap::new();
             let mut defaults = HashMap::new();
-            if let Some(param_list) = ast_module.and_then(|module| module.param_list()) {
+            if let Some(param_list) = param_list {
                 for parameter in param_list.params() {
                     let Some(name) = parameter.name().map(|name| name.text()) else {
                         continue;

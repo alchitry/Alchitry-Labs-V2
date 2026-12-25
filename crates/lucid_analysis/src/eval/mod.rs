@@ -51,6 +51,10 @@ pub trait EvalScope {
     fn struct_type(&self, _id: u32) -> Option<StructType> {
         None
     }
+
+    fn resolve_call(&self, _name: &str) -> Option<ExprInfo> {
+        None
+    }
 }
 
 pub struct Evaluator<'a, S: DiagnosticSink> {

@@ -11,7 +11,7 @@ use crate::db::{
     Db, Diagnostics, Direction, ModuleId, ModuleInterface, ModuleRef, ParamEnv, ParamInfo,
     PortInfo, Project,
 };
-use crate::eval::{EvalDiagnostic, EvalScope, evaluate};
+use crate::eval::{EvalDiagnostic, EvalScope, Evaluator, evaluate};
 use crate::global::{GlobalScope, global_scope};
 use crate::index::{ProjectIndex, project_index};
 use crate::names::{is_lowercase_name, is_parameter_name};
@@ -24,32 +24,126 @@ const DEFAULT_CONSTRAINT: &str = "L0109";
 #[salsa::tracked]
 pub fn module_header(db: &dyn Db, file: crate::db::SourceFile, name: String) -> String {
     let parsed = parse_file(db, file);
-    let Some(module) = parsed.tree().items().find_map(|item| match item {
-        ast::Item::Module(module)
-            if module
-                .name()
-                .is_some_and(|module_name| module_name.text() == name) =>
-        {
-            Some(module)
+    for item in parsed.tree().items() {
+        match item {
+            ast::Item::Module(module)
+                if module
+                    .name()
+                    .is_some_and(|module_name| module_name.text() == name) =>
+            {
+                let Some(body) = module.body() else {
+                    return String::new();
+                };
+                let module_range = module.syntax().text_range();
+                let body_start = u32::from(body.syntax().text_range().start())
+                    .saturating_sub(u32::from(module_range.start()))
+                    as usize;
+                return module
+                    .syntax()
+                    .text()
+                    .to_string()
+                    .get(..body_start)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+            }
+            ast::Item::HlsModule(module)
+                if module
+                    .name()
+                    .is_some_and(|module_name| module_name.text() == name) =>
+            {
+                let Some(body) = module.body() else {
+                    return String::new();
+                };
+                let module_range = module.syntax().text_range();
+                let body_start = u32::from(body.syntax().text_range().start())
+                    .saturating_sub(u32::from(module_range.start()))
+                    as usize;
+                return module
+                    .syntax()
+                    .text()
+                    .to_string()
+                    .get(..body_start)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+            }
+            _ => {}
         }
-        _ => None,
-    }) else {
-        return String::new();
-    };
-    let Some(body) = module.body() else {
-        return String::new();
-    };
-    let module_range = module.syntax().text_range();
-    let body_start = u32::from(body.syntax().text_range().start())
-        .saturating_sub(u32::from(module_range.start())) as usize;
-    module
-        .syntax()
-        .text()
-        .to_string()
-        .get(..body_start)
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
+    }
+    String::new()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ModuleKind {
+    Rtl,
+    HlsModule,
+    HlsPipeline,
+}
+
+impl ModuleKind {
+    pub const fn is_hls(self) -> bool {
+        matches!(self, Self::HlsModule | Self::HlsPipeline)
+    }
+}
+
+/// Extensible scalar numeric representation for HLS values.
+///
+/// Designed as a tagged enum so Milestone 6 (`Float { exp_bits, mant_bits }`)
+/// can be added without refactoring the analyzer or IR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum HlsScalarType {
+    Int {
+        width: u32,
+        signed: bool,
+    },
+    Fixed {
+        int_bits: u32,
+        frac_bits: u32,
+        signed: bool,
+    },
+}
+
+impl HlsScalarType {
+    pub const fn total_bits(self) -> u32 {
+        match self {
+            Self::Int { width, .. } => width,
+            Self::Fixed {
+                int_bits,
+                frac_bits,
+                ..
+            } => int_bits.saturating_add(frac_bits),
+        }
+    }
+
+    pub const fn is_signed(self) -> bool {
+        match self {
+            Self::Int { signed, .. } | Self::Fixed { signed, .. } => signed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum HlsPortKind {
+    Standard,
+    Stream,
+    Mem,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct FixedWidthExpr {
+    pub int_bits: String,
+    pub frac_bits: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct HlsAttributes {
+    pub backpressure: bool,
+    pub target_ii: Option<u32>,
+    pub target_freq_hz: Option<u64>,
+    /// Clock routing margin stored in basis points (e.g. `0.25` -> `2500`).
+    pub clock_margin_bps: Option<u32>,
+    pub share: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -65,6 +159,7 @@ pub struct ParamSignature {
 pub struct WidthExpr {
     pub struct_type: Option<Vec<String>>,
     pub dimensions: Vec<String>,
+    pub fixed: Option<FixedWidthExpr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -72,14 +167,48 @@ pub struct PortSignature {
     pub name: String,
     pub direction: Direction,
     pub signed: bool,
+    pub hls_kind: HlsPortKind,
     pub width: WidthExpr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct ModuleSignature {
     pub name: String,
+    pub kind: ModuleKind,
+    pub hls_attrs: HlsAttributes,
     pub params: Vec<ParamSignature>,
     pub ports: Vec<PortSignature>,
+}
+
+enum AnyModuleAst {
+    Rtl(ast::Module),
+    Hls(ast::HlsModule),
+}
+
+impl AnyModuleAst {
+    fn kind(&self) -> ModuleKind {
+        match self {
+            Self::Rtl(_) => ModuleKind::Rtl,
+            Self::Hls(hls) => match hls.kind() {
+                ast::HlsKind::Module => ModuleKind::HlsModule,
+                ast::HlsKind::Pipeline => ModuleKind::HlsPipeline,
+            },
+        }
+    }
+
+    fn param_list(&self) -> Option<ast::ParamList> {
+        match self {
+            Self::Rtl(m) => m.param_list(),
+            Self::Hls(m) => m.param_list(),
+        }
+    }
+
+    fn port_list(&self) -> Option<ast::PortList> {
+        match self {
+            Self::Rtl(m) => m.port_list(),
+            Self::Hls(m) => m.port_list(),
+        }
+    }
 }
 
 #[salsa::tracked]
@@ -92,11 +221,14 @@ pub fn module_signature<'db>(
     let header = module_header(db, file, module.name(db).clone());
     let parsed = parse(&format!("{} {{ }}", header.as_str()));
     let Some(ast_module) = parsed.tree().items().find_map(|item| match item {
-        ast::Item::Module(ast_module) => Some(ast_module),
-        _ => None,
+        ast::Item::Module(ast_module) => Some(AnyModuleAst::Rtl(ast_module)),
+        ast::Item::HlsModule(ast_module) => Some(AnyModuleAst::Hls(ast_module)),
+        ast::Item::Global(_) => None,
     }) else {
         return ModuleSignature {
             name: module.name(db).clone(),
+            kind: ModuleKind::Rtl,
+            hls_attrs: HlsAttributes::default(),
             params: Vec::new(),
             ports: Vec::new(),
         };
@@ -116,7 +248,14 @@ pub fn module_signature_diagnostics<'db>(db: &'db dyn Db, project: Project, modu
                 .name()
                 .is_some_and(|name| name.text() == *module.name(db)) =>
         {
-            Some(ast_module)
+            Some(AnyModuleAst::Rtl(ast_module))
+        }
+        ast::Item::HlsModule(ast_module)
+            if ast_module
+                .name()
+                .is_some_and(|name| name.text() == *module.name(db)) =>
+        {
+            Some(AnyModuleAst::Hls(ast_module))
         }
         _ => None,
     }) else {
@@ -131,10 +270,11 @@ fn build_module_signature(
     db: &dyn Db,
     file: crate::db::SourceFile,
     module_name: &str,
-    ast_module: &ast::Module,
+    ast_module: &AnyModuleAst,
     globals: &GlobalScope,
     emit_diagnostics: bool,
 ) -> ModuleSignature {
+    let kind = ast_module.kind();
     let mut params = Vec::new();
     let mut param_values = Vec::<(String, ExprInfo)>::new();
     let mut seen_params = HashMap::<String, TextRange>::new();
@@ -247,6 +387,24 @@ fn build_module_signature(
         }
     }
 
+    let hls_attrs = match ast_module {
+        AnyModuleAst::Hls(hls) => {
+            let scope = ModuleEvalScope {
+                params: &param_values,
+                globals,
+            };
+            parse_module_hls_attributes(
+                db,
+                file.id(db),
+                kind,
+                hls.attributes(),
+                &scope,
+                emit_diagnostics,
+            )
+        }
+        AnyModuleAst::Rtl(_) => HlsAttributes::default(),
+    };
+
     let mut ports = Vec::new();
     let mut seen_ports = HashMap::<String, TextRange>::new();
     if let Some(port_list) = ast_module.port_list() {
@@ -282,6 +440,13 @@ fn build_module_signature(
                     }],
                 );
             }
+            let hls_kind = if port.is_mem() {
+                HlsPortKind::Mem
+            } else if port.is_stream() {
+                HlsPortKind::Stream
+            } else {
+                HlsPortKind::Standard
+            };
             let direction = match port.direction().and_then(|direction| direction.token()) {
                 Some(token) if token.kind() == lucid_syntax::SyntaxKind::OUTPUT_KW => {
                     Direction::Output
@@ -291,26 +456,429 @@ fn build_module_signature(
                 }
                 _ => Direction::Input,
             };
-            let width = port
+            let fixed = port.fixed_type().and_then(|ft| {
+                Some(FixedWidthExpr {
+                    int_bits: ft.int_bits()?.syntax().text().to_string(),
+                    frac_bits: ft.frac_bits()?.syntax().text().to_string(),
+                })
+            });
+            let mut width = port
                 .width()
                 .map(|width| width_expr(&width))
                 .unwrap_or(WidthExpr {
                     struct_type: None,
                     dimensions: Vec::new(),
+                    fixed: None,
                 });
+            width.fixed = fixed;
+            if emit_diagnostics && hls_kind == HlsPortKind::Mem {
+                let has_element_type = width.fixed.is_some() || width.struct_type.is_some();
+                let min_dims = if has_element_type { 1 } else { 2 };
+                if width.dimensions.len() < min_dims {
+                    emit_header_diagnostic(
+                        db,
+                        file.id(db),
+                        range,
+                        codes::HLS_INVALID_MEM_PORT,
+                        if has_element_type {
+                            format!(
+                                "Memory port '{name_text}' must specify an entry count '[ENTRIES]'"
+                            )
+                        } else {
+                            format!(
+                                "Memory port '{name_text}' must specify both depth and element width '[ENTRIES][WIDTH]'"
+                            )
+                        },
+                        Vec::new(),
+                    );
+                }
+            }
             ports.push(PortSignature {
                 name: name_text,
                 direction,
                 signed: port.is_signed(),
+                hls_kind,
                 width,
             });
         }
     }
     ModuleSignature {
         name: module_name.to_owned(),
+        kind,
+        hls_attrs,
         params,
         ports,
     }
+}
+
+pub(crate) fn parse_module_hls_attributes(
+    db: &dyn Db,
+    file: alchitry_diagnostics::FileId,
+    kind: ModuleKind,
+    attrs: impl Iterator<Item = ast::Attribute>,
+    scope: &dyn EvalScope,
+    emit_diagnostics: bool,
+) -> HlsAttributes {
+    let mut parsed = HlsAttributes::default();
+    for attr in attrs {
+        let Some(name_node) = attr.name() else {
+            continue;
+        };
+        let name = name_node.text();
+        let range = attr.syntax().text_range();
+        let args: Vec<_> = attr.args().collect();
+        match name.as_str() {
+            "backpressure" => {
+                if emit_diagnostics && kind != ModuleKind::HlsPipeline {
+                    emit_header_diagnostic(
+                        db,
+                        file,
+                        range,
+                        codes::HLS_INVALID_ATTRIBUTE,
+                        "Attribute '#[backpressure]' is only valid on 'hls pipeline' modules"
+                            .to_owned(),
+                        Vec::new(),
+                    );
+                }
+                if emit_diagnostics && !args.is_empty() {
+                    emit_header_diagnostic(
+                        db,
+                        file,
+                        range,
+                        codes::HLS_INVALID_ATTRIBUTE,
+                        "Attribute '#[backpressure]' does not take arguments".to_owned(),
+                        Vec::new(),
+                    );
+                }
+                parsed.backpressure = true;
+            }
+            "ii" => {
+                if let Some(ii) =
+                    parse_positive_int_attr(db, file, range, "ii", &args, scope, emit_diagnostics)
+                {
+                    parsed.target_ii = Some(ii);
+                }
+            }
+            "pipeline" => {
+                for arg in &args {
+                    let key = arg.name().map(|n| n.text());
+                    match key.as_deref() {
+                        Some("ii") => {
+                            if let Some(val) = arg.value()
+                                && let Some(ii) = eval_positive_u32(&val, scope)
+                            {
+                                parsed.target_ii = Some(ii);
+                            } else if emit_diagnostics {
+                                emit_header_diagnostic(
+                                    db,
+                                    file,
+                                    arg.syntax().text_range(),
+                                    codes::HLS_INVALID_ATTRIBUTE,
+                                    "Attribute argument 'ii' must be a positive integer >= 1"
+                                        .to_owned(),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        Some("depth") => {
+                            if let Some(val) = arg.value()
+                                && eval_positive_u32(&val, scope).is_some()
+                            {
+                            } else if emit_diagnostics {
+                                emit_header_diagnostic(
+                                    db,
+                                    file,
+                                    arg.syntax().text_range(),
+                                    codes::HLS_INVALID_ATTRIBUTE,
+                                    "Attribute argument 'depth' must be a positive integer >= 1"
+                                        .to_owned(),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        _ if emit_diagnostics => {
+                            emit_header_diagnostic(
+                                db,
+                                file,
+                                arg.syntax().text_range(),
+                                codes::HLS_INVALID_ATTRIBUTE,
+                                format!(
+                                    "Unknown '#[pipeline(...)]' argument '{}'",
+                                    key.as_deref().unwrap_or("<positional>")
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "target_freq" => {
+                if let Some(hz) =
+                    parse_target_freq_attr(db, file, range, &args, scope, emit_diagnostics)
+                {
+                    parsed.target_freq_hz = Some(hz);
+                }
+            }
+            "clock_margin" => {
+                if let Some(bps) = parse_clock_margin_attr(db, file, range, &args, emit_diagnostics)
+                {
+                    parsed.clock_margin_bps = Some(bps);
+                }
+            }
+            "share" => {
+                if let Some(flag) =
+                    parse_bool_attr(db, file, range, "share", &args, scope, emit_diagnostics)
+                {
+                    parsed.share = Some(flag);
+                }
+            }
+            _ => {
+                if emit_diagnostics {
+                    emit_header_diagnostic(
+                        db,
+                        file,
+                        range,
+                        codes::HLS_INVALID_ATTRIBUTE,
+                        format!("Unknown HLS attribute '#[{name}]'"),
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+    }
+    parsed
+}
+
+pub(crate) fn eval_positive_u32(expr: &ast::Expr, scope: &dyn EvalScope) -> Option<u32> {
+    let mut diagnostics = Vec::new();
+    let result = Evaluator::new(scope, &mut diagnostics).evaluate(expr);
+    result
+        .constness
+        .is_known()
+        .then(|| result.value.integer())
+        .flatten()
+        .and_then(|v| v.to_u32())
+        .filter(|v| *v > 0)
+}
+
+pub(crate) fn parse_positive_int_attr(
+    db: &dyn Db,
+    file: alchitry_diagnostics::FileId,
+    range: TextRange,
+    name: &str,
+    args: &[ast::AttrArg],
+    scope: &dyn EvalScope,
+    emit_diagnostics: bool,
+) -> Option<u32> {
+    if args.len() != 1 || args[0].name().is_some() {
+        if emit_diagnostics {
+            emit_header_diagnostic(
+                db,
+                file,
+                range,
+                codes::HLS_INVALID_ATTRIBUTE,
+                format!("Attribute '#[{name}(...)]' expects a single positive integer argument"),
+                Vec::new(),
+            );
+        }
+        return None;
+    }
+    let value = args[0]
+        .value()
+        .and_then(|expr| eval_positive_u32(&expr, scope));
+    if value.is_none() && emit_diagnostics {
+        emit_header_diagnostic(
+            db,
+            file,
+            range,
+            codes::HLS_INVALID_ATTRIBUTE,
+            format!("Attribute '#[{name}(...)]' value must be a positive integer >= 1"),
+            Vec::new(),
+        );
+    }
+    value
+}
+
+fn parse_target_freq_attr(
+    db: &dyn Db,
+    file: alchitry_diagnostics::FileId,
+    range: TextRange,
+    args: &[ast::AttrArg],
+    scope: &dyn EvalScope,
+    emit_diagnostics: bool,
+) -> Option<u64> {
+    if args.len() != 1 || args[0].name().is_some() {
+        if emit_diagnostics {
+            emit_header_diagnostic(
+                db,
+                file,
+                range,
+                codes::HLS_INVALID_ATTRIBUTE,
+                "Attribute '#[target_freq(...)]' expects a frequency in Hz (e.g. 125_000_000) or string (e.g. \"125MHz\")".to_owned(),
+                Vec::new(),
+            );
+        }
+        return None;
+    }
+    let expr = args[0].value()?;
+    if let ast::Expr::Literal(lit) = &expr
+        && let Some(token) = lit.token()
+        && token.kind() == lucid_syntax::SyntaxKind::STRING
+    {
+        let raw = token.text().trim_matches('"').trim();
+        if let Some(hz) = parse_frequency_string(raw) {
+            return Some(hz);
+        }
+        if emit_diagnostics {
+            emit_header_diagnostic(
+                db,
+                file,
+                range,
+                codes::HLS_INVALID_ATTRIBUTE,
+                format!("Invalid frequency string '{raw}' in '#[target_freq(...)]'"),
+                Vec::new(),
+            );
+        }
+        return None;
+    }
+    let mut diagnostics = Vec::new();
+    let result = Evaluator::new(scope, &mut diagnostics).evaluate(&expr);
+    let hz = result
+        .constness
+        .is_known()
+        .then(|| result.value.integer())
+        .flatten()
+        .and_then(|v| v.to_u64())
+        .filter(|v| *v > 0);
+    if hz.is_none() && emit_diagnostics {
+        emit_header_diagnostic(
+            db,
+            file,
+            range,
+            codes::HLS_INVALID_ATTRIBUTE,
+            "Attribute '#[target_freq(...)]' must be a positive frequency".to_owned(),
+            Vec::new(),
+        );
+    }
+    hz
+}
+
+fn parse_frequency_string(raw: &str) -> Option<u64> {
+    let lower = raw.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(prefix) = lower.strip_suffix("ghz") {
+        (prefix.trim(), 1_000_000_000.0)
+    } else if let Some(prefix) = lower.strip_suffix("mhz") {
+        (prefix.trim(), 1_000_000.0)
+    } else if let Some(prefix) = lower.strip_suffix("khz") {
+        (prefix.trim(), 1_000.0)
+    } else {
+        let prefix = lower.strip_suffix("hz")?;
+        (prefix.trim(), 1.0)
+    };
+    let val: f64 = num_str.replace('_', "").parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let hz = (val * mult).round();
+    (hz >= 1.0 && hz <= u64::MAX as f64).then_some(hz as u64)
+}
+
+fn parse_clock_margin_attr(
+    db: &dyn Db,
+    file: alchitry_diagnostics::FileId,
+    range: TextRange,
+    args: &[ast::AttrArg],
+    emit_diagnostics: bool,
+) -> Option<u32> {
+    if args.len() != 1 || args[0].name().is_some() {
+        if emit_diagnostics {
+            emit_header_diagnostic(
+                db,
+                file,
+                range,
+                codes::HLS_INVALID_ATTRIBUTE,
+                "Attribute '#[clock_margin(...)]' expects a fraction between 0.0 and 1.0 (e.g. 0.25)"
+                    .to_owned(),
+                Vec::new(),
+            );
+        }
+        return None;
+    }
+    let raw = args[0].value()?.syntax().text().to_string();
+    let val = raw.trim().parse::<f64>().ok();
+    if let Some(margin) = val
+        && margin > 0.0
+        && margin < 1.0
+    {
+        return Some((margin * 10_000.0).round() as u32);
+    }
+    if emit_diagnostics {
+        emit_header_diagnostic(
+            db,
+            file,
+            range,
+            codes::HLS_INVALID_ATTRIBUTE,
+            "Attribute '#[clock_margin(...)]' must be strictly between 0.0 and 1.0".to_owned(),
+            Vec::new(),
+        );
+    }
+    None
+}
+
+pub(crate) fn parse_bool_attr(
+    db: &dyn Db,
+    file: alchitry_diagnostics::FileId,
+    range: TextRange,
+    name: &str,
+    args: &[ast::AttrArg],
+    scope: &dyn EvalScope,
+    emit_diagnostics: bool,
+) -> Option<bool> {
+    if args.len() != 1 || args[0].name().is_some() {
+        if emit_diagnostics {
+            emit_header_diagnostic(
+                db,
+                file,
+                range,
+                codes::HLS_INVALID_ATTRIBUTE,
+                format!(
+                    "Attribute '#[{name}(...)]' expects a single boolean argument ('true' or 'false')"
+                ),
+                Vec::new(),
+            );
+        }
+        return None;
+    }
+    let expr = args[0].value()?;
+    match expr.syntax().text().to_string().trim() {
+        "true" => return Some(true),
+        "false" => return Some(false),
+        _ => {}
+    }
+    let mut diagnostics = Vec::new();
+    let result = Evaluator::new(scope, &mut diagnostics).evaluate(&expr);
+    if result.constness.is_known()
+        && let Some(int) = result.value.integer()
+    {
+        if int.to_u32() == Some(0) {
+            return Some(false);
+        }
+        if int.to_u32() == Some(1) {
+            return Some(true);
+        }
+    }
+    if emit_diagnostics {
+        emit_header_diagnostic(
+            db,
+            file,
+            range,
+            codes::HLS_INVALID_ATTRIBUTE,
+            format!("Attribute '#[{name}(...)]' expects 'true', 'false', 0, or 1"),
+            Vec::new(),
+        );
+    }
+    None
 }
 
 #[salsa::tracked]
@@ -357,22 +925,124 @@ pub fn module_interface<'db>(
             has_constraint: param.has_constraint,
         })
         .collect();
-    let ports = signature
-        .ports
-        .iter()
-        .map(|port| PortInfo {
+    let mut ports = Vec::new();
+    if signature.kind.is_hls() {
+        let mut declared_names: std::collections::HashSet<String> =
+            signature.ports.iter().map(|p| p.name.clone()).collect();
+        let mut push_ctrl = |name: &str, direction: Direction| {
+            if declared_names.insert(name.to_owned()) {
+                ports.push(PortInfo {
+                    name: name.to_owned(),
+                    direction,
+                    signed: false,
+                    width: Width::Bits(1),
+                    sv_dims: None,
+                });
+            }
+        };
+        push_ctrl("clk", Direction::Input);
+        push_ctrl("rst", Direction::Input);
+        match signature.kind {
+            ModuleKind::HlsModule => {
+                push_ctrl("start", Direction::Input);
+                push_ctrl("done", Direction::Output);
+                push_ctrl("busy", Direction::Output);
+            }
+            ModuleKind::HlsPipeline => {
+                push_ctrl("in_valid", Direction::Input);
+                push_ctrl("out_valid", Direction::Output);
+                if signature.hls_attrs.backpressure {
+                    push_ctrl("in_ready", Direction::Output);
+                    push_ctrl("out_ready", Direction::Input);
+                }
+            }
+            ModuleKind::Rtl => {}
+        }
+    }
+    for port in &signature.ports {
+        if signature.kind.is_hls() && port.hls_kind == HlsPortKind::Mem {
+            expand_mem_port(&mut ports, port, env.values(db), &globals);
+            continue;
+        }
+        ports.push(PortInfo {
             name: port.name.clone(),
             direction: port.direction,
             signed: port.signed,
             width: resolve_width(&port.width, env.values(db), &globals),
             sv_dims: None,
-        })
-        .collect();
+        });
+    }
     ModuleInterface {
         name: signature.name.clone(),
         params,
         ports,
     }
+}
+
+fn expand_mem_port(
+    ports: &mut Vec<PortInfo>,
+    port: &PortSignature,
+    env: &[(String, ExprInfo)],
+    globals: &GlobalScope,
+) {
+    let addr_width = port
+        .width
+        .dimensions
+        .first()
+        .and_then(|depth| resolve_dimension(depth, env, globals))
+        .map(|entries| {
+            let bits = if entries <= 1 {
+                1
+            } else {
+                (u64::from(entries) - 1).ilog2() + 1
+            };
+            Width::Bits(bits)
+        })
+        .unwrap_or(Width::UnknownBits);
+
+    let elem_width_expr = WidthExpr {
+        struct_type: port.width.struct_type.clone(),
+        dimensions: port.width.dimensions.get(1..).unwrap_or_default().to_vec(),
+        fixed: port.width.fixed.clone(),
+    };
+    let elem_width = resolve_width(&elem_width_expr, env, globals);
+    let base = &port.name;
+
+    ports.push(PortInfo {
+        name: format!("{base}_addr"),
+        direction: Direction::Output,
+        signed: false,
+        width: addr_width,
+        sv_dims: None,
+    });
+    ports.push(PortInfo {
+        name: format!("{base}_rdata"),
+        direction: Direction::Input,
+        signed: port.signed,
+        width: elem_width.clone(),
+        sv_dims: None,
+    });
+    ports.push(PortInfo {
+        name: format!("{base}_wdata"),
+        direction: Direction::Output,
+        signed: port.signed,
+        width: elem_width,
+        sv_dims: None,
+    });
+    ports.push(PortInfo {
+        name: format!("{base}_we"),
+        direction: Direction::Output,
+        signed: false,
+        width: Width::Bits(1),
+        sv_dims: None,
+    });
+    ports.push(PortInfo {
+        name: format!("{base}_ce"),
+        direction: Direction::Output,
+        signed: false,
+        width: Width::Bits(1),
+        sv_dims: None,
+    });
 }
 
 fn width_expr(width: &ast::SignalWidth) -> WidthExpr {
@@ -385,6 +1055,7 @@ fn width_expr(width: &ast::SignalWidth) -> WidthExpr {
             .filter_map(|size| size.expr())
             .map(|expression| expression.syntax().text().to_string())
             .collect(),
+        fixed: None,
     }
 }
 
@@ -393,6 +1064,23 @@ fn resolve_width(
     env: &[(String, ExprInfo)],
     globals: &GlobalScope,
 ) -> Width {
+    if let Some(fixed) = &expression.fixed {
+        let int_bits = resolve_nonneg_dimension(&fixed.int_bits, env, globals);
+        let frac_bits = resolve_nonneg_dimension(&fixed.frac_bits, env, globals);
+        let mut width = match (int_bits, frac_bits) {
+            (Some(i), Some(f)) if i + f > 0 => Width::Bits(i + f),
+            _ => Width::UnknownBits,
+        };
+        for dimension in expression.dimensions.iter().rev() {
+            let size = resolve_dimension(dimension, env, globals);
+            width = match size {
+                Some(size) => Width::Array(size, Box::new(width)),
+                None => Width::UnknownArray(Box::new(width)),
+            };
+        }
+        return width;
+    }
+
     let is_struct = expression.struct_type.is_some();
     let mut width = match &expression.struct_type {
         Some(path) => globals
@@ -419,6 +1107,26 @@ fn resolve_width(
         };
     }
     width
+}
+
+fn resolve_nonneg_dimension(
+    source: &str,
+    env: &[(String, ExprInfo)],
+    globals: &GlobalScope,
+) -> Option<u32> {
+    let expression = parse_expression(source)?;
+    let scope = ModuleEvalScope {
+        params: env,
+        globals,
+    };
+    let mut diagnostics = Vec::new();
+    let result = evaluate(&expression, &scope, &mut diagnostics);
+    result
+        .constness
+        .is_known()
+        .then(|| result.value.integer())
+        .flatten()
+        .and_then(|value| value.to_u32())
 }
 
 fn resolve_dimension(

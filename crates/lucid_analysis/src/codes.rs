@@ -26,8 +26,11 @@ pub const INVALID_STATEMENT: &str = "L0304";
 pub const DUPLICATE_CASE_VALUE: &str = "L0310";
 pub const CASE_JUNK: &str = "L0311";
 pub const INVALID_REPEAT_VARIABLE: &str = "L0312";
+pub const UNKNOWN_MODULE: &str = "L0401";
 pub const MISSING_PARAMETER: &str = "L0402";
+pub const UNKNOWN_PARAMETER: &str = "L0403";
 pub const MISSING_PORT: &str = "L0406";
+pub const PARAMETER_CONSTRAINT: &str = "L0410";
 pub const MISSING_CLOCK: &str = "L0411";
 pub const INSTANTIATION_LOOP: &str = "L0415";
 pub const UNKNOWN_TOP: &str = "L0416";
@@ -47,6 +50,15 @@ pub const MULTIPLE_DRIVERS: &str = "L0512";
 pub const LATCH_IN_ALWAYS: &str = "L0513";
 pub const READ_BEFORE_WRITE: &str = "L0514";
 pub const PARTIAL_DRIVER: &str = "L0515";
+pub const HLS_PAR_WRITE_CONFLICT: &str = "L0601";
+pub const HLS_PAR_MEM_CONFLICT: &str = "L0602";
+pub const HLS_PAR_CALL_CONFLICT: &str = "L0603";
+pub const HLS_INVALID_ATTRIBUTE: &str = "L0604";
+pub const HLS_INVALID_FIXED_TYPE: &str = "L0605";
+pub const HLS_INVALID_CALL: &str = "L0606";
+pub const HLS_INVALID_MEM_PORT: &str = "L0607";
+pub const HLS_INVALID_FOR_LOOP: &str = "L0608";
+pub const HLS_RTL_INSTANCE_FORBIDDEN: &str = "L0609";
 
 pub fn syntax_error_code(message: &str) -> &'static str {
     if message.contains("not supported; use a Python testbench") {

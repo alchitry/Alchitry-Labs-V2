@@ -41,19 +41,23 @@ fn lucid_port_ranges(db: &dyn Db, module: ModuleRef<'_>) -> Vec<(String, FileId,
     };
     let file = module_id.file(db);
     let parsed = crate::parse_file(db, file);
-    let Some(module) = parsed.tree().items().find_map(|item| match item {
+    let Some(ports) = parsed.tree().items().find_map(|item| match item {
         ast::Item::Module(module)
             if module
                 .name()
                 .is_some_and(|name| name.text() == module_id.name(db).as_str()) =>
         {
-            Some(module)
+            module.port_list()
+        }
+        ast::Item::HlsModule(module)
+            if module
+                .name()
+                .is_some_and(|name| name.text() == module_id.name(db).as_str()) =>
+        {
+            module.port_list()
         }
         _ => None,
     }) else {
-        return Vec::new();
-    };
-    let Some(ports) = module.port_list() else {
         return Vec::new();
     };
     ports

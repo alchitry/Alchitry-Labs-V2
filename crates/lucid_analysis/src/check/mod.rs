@@ -1,5 +1,6 @@
 mod decls;
 mod dff;
+mod hls;
 mod instances;
 mod stmts;
 
@@ -20,7 +21,7 @@ use crate::eval::{EvalDiagnostic, EvalScope, Evaluator};
 use crate::global::GlobalScope;
 use crate::index::project_index;
 use crate::scope::Scope;
-use crate::signature::{module_interface, module_signature};
+use crate::signature::{HlsScalarType, ModuleKind, module_interface, module_signature};
 use crate::syntax::parse_file;
 use crate::value::{Constness, ExprInfo, StructType, Value, Width};
 
@@ -97,6 +98,8 @@ pub enum SignalKind {
     Output,
     InOut,
     Sig,
+    Var,
+    Mem,
     Const,
     DffD,
     DffQ,
@@ -131,6 +134,13 @@ pub(crate) struct Declaration {
     pub(crate) range: TextRange,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct HlsInstanceInfo {
+    pub(crate) module_name: String,
+    pub(crate) input_widths: Vec<(String, Width)>,
+    pub(crate) output_widths: Vec<(String, Width, bool)>,
+}
+
 pub(crate) struct CheckContext<'db> {
     pub(crate) db: &'db dyn Db,
     pub(crate) file: SourceFile,
@@ -143,6 +153,10 @@ pub(crate) struct CheckContext<'db> {
     pub(crate) declarations: HashMap<String, Declaration>,
     pub(crate) readonly: HashSet<String>,
     pub(crate) wired_instance_ports: HashSet<String>,
+    pub(crate) hls_kind: ModuleKind,
+    pub(crate) hls_scalar_types: HashMap<String, HlsScalarType>,
+    pub(crate) hls_mems: HashSet<String>,
+    pub(crate) hls_instances: HashMap<String, HlsInstanceInfo>,
     pub(crate) always_depth: usize,
     pub(crate) current_source: u32,
     pub(crate) next_source: u32,
@@ -200,6 +214,19 @@ fn check_module_inner<'db>(
         return (ModuleFacts::default(), ModuleTypes::default());
     }
     let parsed = parse_file(db, file);
+    if let Some(hls_module) = parsed.tree().items().find_map(|item| match item {
+        ast::Item::HlsModule(hls_module)
+            if hls_module
+                .name()
+                .is_some_and(|name| name.text() == *module.name(db)) =>
+        {
+            Some(hls_module)
+        }
+        _ => None,
+    }) {
+        return hls::check_hls_module(db, project, module, &hls_module, env, generic, record_types);
+    }
+
     let Some(ast_module) = parsed.tree().items().find_map(|item| match item {
         ast::Item::Module(ast_module)
             if ast_module
@@ -246,6 +273,10 @@ fn check_module_inner<'db>(
                 (names.len() >= 2).then(|| format!("{}.{}", names[0], names[1]))
             })
             .collect(),
+        hls_kind: ModuleKind::Rtl,
+        hls_scalar_types: HashMap::new(),
+        hls_mems: HashSet::new(),
+        hls_instances: HashMap::new(),
         always_depth: 0,
         current_source: 0,
         next_source: 1,
