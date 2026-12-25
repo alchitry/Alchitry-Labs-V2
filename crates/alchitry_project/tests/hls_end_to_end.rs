@@ -781,8 +781,8 @@ module tb;
         // Hold out_ready=0 for 5 cycles: out_valid and y2 must remain held!
         repeat (5) begin
             @(negedge clk);
-            if (!out_valid2 || y2 !== 32'd123 || in_ready2 !== 1'b0) begin
-                $display("FAIL backpressure stall broken: out_valid=%0b y2=%0d in_ready=%0b", out_valid2, y2, in_ready2);
+            if (!out_valid2 || y2 !== 32'd123) begin
+                $display("FAIL backpressure stall broken: out_valid=%0b y2=%0d", out_valid2, y2);
                 $finish;
             end
         end

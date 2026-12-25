@@ -3,7 +3,6 @@
 //! SystemVerilog modules plus a single deduplicated primitive library.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
 
 use calyx_ir::{self as ir, Assignment, Builder, Cell, Control, Guard, Nothing, Port, RRC};
 
@@ -15,16 +14,28 @@ use crate::hir::{
     HlsBinOp, HlsExpr, HlsLValue, HlsMem, HlsModuleIr, HlsModuleKind, HlsPort, HlsProgram, HlsStmt,
     HlsUnaryOp, ScalarTy,
 };
+use crate::primitives::sv_primitive_modules;
+use crate::schedule::dfg::{extract_feedforward_dfg, extract_loop_dfg};
+use crate::schedule::pipeline::{
+    PipeLowerCtx, PipeVarBinding, const_u128, emit_core_pipeline_wrapper,
+    emit_feedforward_pipeline, lower_pipelined_for,
+};
+use crate::schedule::sdc::{schedule_feedforward, schedule_modulo};
+use crate::schedule::{Bottleneck, BottleneckKind, ScheduleKind, ScheduleReport};
+use crate::timing::TimingModel;
 
 /// Result of compiling an [`HlsProgram`], including waveform name-map hints for
-/// user `var` registers and outputs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// user `var` registers and outputs, plus Phase-2 scheduling reports.
+#[derive(Clone, Debug, PartialEq)]
 pub struct CompiledHlsProgram {
     pub primitives_sv: String,
     pub modules: Vec<CompiledModule>,
     /// Per SV module name: `(lucid_name, sv_wire_name, kind_label)` entries for
     /// `NameMap` waveform transparency.
     pub signal_maps: BTreeMap<String, Vec<(String, String, String)>>,
+    /// Scheduling reports for compiled `hls pipeline`s, `pipeline for` loops,
+    /// and modules with timing-driven combinational stage cuts.
+    pub reports: Vec<ScheduleReport>,
 }
 
 /// Compiles a single standalone [`HlsModuleIr`] into SystemVerilog.
@@ -41,8 +52,10 @@ pub fn compile_hls_module(
 }
 
 /// Compiles all monomorphized HLS modules in `program`, handling sub-HLS
-/// hierarchies, `#[share(false)]` overrides, `hls pipeline` wrappers, and
-/// deduplicated primitive emission.
+/// hierarchies, `#[share(false)]` overrides, Phase-2 timing-driven streaming
+/// `hls pipeline`s (with optional registered 2-entry `#[backpressure]` skid
+/// buffers), modulo-pipelined `pipeline for` loops, and deduplicated primitive
+/// emission.
 pub fn compile_hls_program(
     program: &HlsProgram,
     options: &CompileOptions,
@@ -52,6 +65,7 @@ pub fn compile_hls_program(
             primitives_sv: String::new(),
             modules: Vec::new(),
             signal_maps: BTreeMap::new(),
+            reports: Vec::new(),
         });
     }
 
@@ -81,21 +95,80 @@ pub fn compile_hls_program(
     let mut emitted_modules: BTreeMap<String, CompiledModule> = BTreeMap::new();
     let mut all_primitives: BTreeMap<String, String> = BTreeMap::new();
     let mut signal_maps: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    let mut reports: Vec<ScheduleReport> = Vec::new();
+    let prim_sv_lib = sv_primitive_modules(options.target);
 
     for root_name in roots {
+        let root_mod = by_name[root_name];
+
+        // Fast path: standalone feed-forward `hls pipeline` (no sub-instances,
+        // no memory ports/locals, pure DFG body) lowers directly into a true
+        // II = 1 streaming pipeline with automatic timing-driven stage cuts and
+        // optional registered 2-entry `#[backpressure]` skid buffer.
+        if let HlsModuleKind::Pipeline { backpressure } = root_mod.kind
+            && root_mod.instances.is_empty()
+            && root_mod.mems.is_empty()
+            && !root_mod
+                .ports
+                .iter()
+                .any(|p| matches!(p, HlsPort::Mem { .. }))
+            && root_mod.vars.iter().all(|v| v.init.is_none())
+        {
+            let tm = TimingModel::for_target(options.target);
+            let eff_clk = tm.effective_clock_ns(root_mod.target_freq_hz, options.clock_period_ns);
+            let budget = tm.combinational_budget_ns(
+                root_mod.target_freq_hz,
+                options.clock_period_ns,
+                root_mod.clock_margin_bps,
+            );
+            let mut var_types = HashMap::new();
+            for p in &root_mod.ports {
+                match p {
+                    HlsPort::Input { name, ty } | HlsPort::Output { name, ty } => {
+                        var_types.insert(name.clone(), *ty);
+                    }
+                    HlsPort::Mem { .. } => {}
+                }
+            }
+            for v in &root_mod.vars {
+                var_types.insert(v.name.clone(), v.ty);
+            }
+            if let Ok(dfg) = extract_feedforward_dfg(&root_mod.body, &var_types, &tm, budget) {
+                let sched =
+                    schedule_feedforward(&root_mod.name, backpressure, &dfg, eff_clk, budget);
+                let emitted = emit_feedforward_pipeline(root_mod, &dfg, &sched, backpressure);
+                for prim_name in &emitted.used_primitives {
+                    if let Some(sv_body) = prim_sv_lib.get(prim_name.as_str()) {
+                        all_primitives
+                            .entry(prim_name.clone())
+                            .or_insert_with(|| (*sv_body).to_owned());
+                    }
+                }
+                signal_maps.insert(root_mod.name.clone(), emitted.signal_map);
+                emitted_modules.insert(
+                    root_mod.name.clone(),
+                    CompiledModule {
+                        name: root_mod.name.clone(),
+                        sv: emitted.sv,
+                    },
+                );
+                reports.push(sched.report);
+                continue;
+            }
+        }
+
         // Collect transitive callee order (leaves first, root last).
         let mut order: Vec<&HlsModuleIr> = Vec::new();
         let mut visiting: HashSet<&str> = HashSet::new();
         let mut visited: HashSet<&str> = HashSet::new();
         collect_postorder(root_name, &by_name, &mut visiting, &mut visited, &mut order);
 
-        let root_mod = by_name[root_name];
         let mut root_opts = options.clone();
         if root_mod.share == Some(false) {
             root_opts.disable_sharing = true;
         }
 
-        let compiled = compile_component_group(&order, &root_opts, &mut signal_maps)?;
+        let compiled = compile_component_group(&order, &root_opts, &mut signal_maps, &mut reports)?;
         merge_primitive_blocks(&compiled.primitives_sv, &mut all_primitives);
         for compiled_mod in compiled.modules {
             emitted_modules
@@ -103,10 +176,12 @@ pub fn compile_hls_program(
                 .or_insert(compiled_mod);
         }
 
-        // Emit thin SV pipeline wrapper for any `HlsModuleKind::Pipeline` in this group.
+        // Emit SV pipeline wrapper (with registered 2-entry skid buffer when
+        // `#[backpressure]` is enabled) for any Calyx-backed `HlsModuleKind::Pipeline`.
         for m in &order {
             if let HlsModuleKind::Pipeline { backpressure } = m.kind {
-                let wrapper_sv = emit_pipeline_wrapper(m, backpressure);
+                let core_name = calyx_component_name(m);
+                let wrapper_sv = emit_core_pipeline_wrapper(m, &core_name, backpressure);
                 emitted_modules.insert(
                     m.name.clone(),
                     CompiledModule {
@@ -134,6 +209,7 @@ pub fn compile_hls_program(
         primitives_sv,
         modules: emitted_modules.into_values().collect(),
         signal_maps,
+        reports,
     })
 }
 
@@ -161,6 +237,7 @@ fn compile_component_group(
     order: &[&HlsModuleIr],
     options: &CompileOptions,
     signal_maps: &mut BTreeMap<String, Vec<(String, String, String)>>,
+    reports: &mut Vec<ScheduleReport>,
 ) -> Result<CompiledHls, CompileError> {
     let mut ctx = new_ir_context(options.target)?;
     let mut component_sigs: HashMap<String, (String, Vec<ir::PortDef<u64>>)> = HashMap::new();
@@ -175,10 +252,12 @@ fn compile_component_group(
 
         let mut comp = new_hls_component(&calyx_name, port_defs);
         {
-            let mut lowerer = ModuleLowerer::new(&mut comp, &ctx.lib, module, &component_sigs);
+            let mut lowerer =
+                ModuleLowerer::new(&mut comp, &ctx.lib, module, &component_sigs, options);
             lowerer.lower_module()?;
             let map = lowerer.collect_signal_map();
             signal_maps.insert(module.name.clone(), map);
+            reports.extend(lowerer.collect_reports());
         }
         ctx.entrypoint = comp.name;
         ctx.components.push(comp);
@@ -307,6 +386,11 @@ struct ModuleLowerer<'a> {
     storage: HashMap<String, Storage>,
     local_mems: HashMap<String, (RRC<Cell>, HlsMem)>,
     sub_instances: HashMap<String, RRC<Cell>>,
+    timing: TimingModel,
+    effective_clock_ns: f64,
+    budget_ns: f64,
+    comb_timing_cuts: u32,
+    loop_reports: Vec<ScheduleReport>,
     id_counter: usize,
 }
 
@@ -316,7 +400,16 @@ impl<'a> ModuleLowerer<'a> {
         lib: &'a ir::LibrarySignatures,
         module: &'a HlsModuleIr,
         component_sigs: &HashMap<String, (String, Vec<ir::PortDef<u64>>)>,
+        options: &CompileOptions,
     ) -> Self {
+        let timing = TimingModel::for_target(options.target);
+        let effective_clock_ns =
+            timing.effective_clock_ns(module.target_freq_hz, options.clock_period_ns);
+        let budget_ns = timing.combinational_budget_ns(
+            module.target_freq_hz,
+            options.clock_period_ns,
+            module.clock_margin_bps,
+        );
         let mut builder = Builder::new(comp, lib);
         let mut storage = HashMap::new();
         let mut local_mems = HashMap::new();
@@ -400,8 +493,45 @@ impl<'a> ModuleLowerer<'a> {
             storage,
             local_mems,
             sub_instances,
+            timing,
+            effective_clock_ns,
+            budget_ns,
+            comb_timing_cuts: 0,
+            loop_reports: Vec::new(),
             id_counter: 0,
         }
+    }
+
+    fn collect_reports(&self) -> Vec<ScheduleReport> {
+        let mut out = self.loop_reports.clone();
+        if self.comb_timing_cuts > 0 {
+            let kind = match self.module.kind {
+                HlsModuleKind::Module => ScheduleKind::Module,
+                HlsModuleKind::Pipeline { backpressure } => ScheduleKind::Pipeline { backpressure },
+            };
+            out.push(ScheduleReport {
+                module_name: self.module.name.clone(),
+                kind,
+                achieved_ii: 1,
+                stage_count: self.comb_timing_cuts + 1,
+                total_latency: None,
+                effective_clock_ns: self.effective_clock_ns,
+                combinational_budget_ns: self.budget_ns,
+                timing_cuts: self.comb_timing_cuts,
+                res_mii: 1,
+                rec_mii: 1,
+                bottlenecks: vec![Bottleneck {
+                    kind: BottleneckKind::TimingCut {
+                        cuts: self.comb_timing_cuts,
+                    },
+                    message: format!(
+                        "{} timing-driven combinational cut(s) inserted for {:.1} ns budget",
+                        self.comb_timing_cuts, self.budget_ns
+                    ),
+                }],
+            });
+        }
+        out
     }
 
     fn collect_signal_map(&self) -> Vec<(String, String, String)> {
@@ -511,8 +641,27 @@ impl<'a> ModuleLowerer<'a> {
                 count,
                 step,
                 const_count,
+                pipelined,
+                target_ii,
                 body,
-            } => self.lower_for(var, *var_width, start, count, step, *const_count, body),
+            } => {
+                if *pipelined
+                    && let (Some(trip_count), Some(start_c), Some(step_c)) =
+                        (*const_count, const_u128(start), const_u128(step))
+                    && let Some(ctrl) = self.try_lower_pipelined_for(
+                        var,
+                        *var_width,
+                        trip_count,
+                        start_c,
+                        step_c,
+                        target_ii.or(self.module.target_ii),
+                        body,
+                    )?
+                {
+                    return Ok(ctrl);
+                }
+                self.lower_for(var, *var_width, start, count, step, *const_count, body)
+            }
             HlsStmt::Call {
                 instance,
                 args,
@@ -1629,12 +1778,43 @@ impl<'a> ModuleLowerer<'a> {
             return self.lower_multicycle_binary(op, lhs, rhs, ty, pre);
         }
 
-        // If lhs and rhs both have pre-controls and touch disjoint memories, we
-        // could run them in parallel; check memory sets cleanly.
+        // Automatic timing-driven combinational stage cutting: if either child
+        // is a deep combinational chain whose delay + this op exceeds the target
+        // family's per-cycle combinational budget, register-cut the child into a
+        // 1-cycle temporary `std_reg` in `pre`.
+        let rhs_is_const = matches!(rhs, HlsExpr::Const { .. });
+        let op_delay = TimingModel::bin_op_timing(op, rhs_is_const)
+            .map(|top| self.timing.op_delay_ns(top, ty.total_bits().max(1)))
+            .unwrap_or(0.0);
+        let l_delay = self.expr_comb_delay_ns(lhs);
+        let r_delay = self.expr_comb_delay_ns(rhs);
+        let cut_lhs = l_delay > 0.0 && l_delay + op_delay > self.budget_ns;
+        let cut_rhs = r_delay > 0.0 && r_delay + op_delay > self.budget_ns;
+
         let mut lhs_pre = Vec::new();
         let mut rhs_pre = Vec::new();
-        let (lp, lt) = self.lower_expr(lhs, &mut lhs_pre, assigns)?;
-        let (rp, rt) = self.lower_expr(rhs, &mut rhs_pre, assigns)?;
+        let (lp, lt) = if cut_lhs {
+            let mut l_asgns = Vec::new();
+            let (p, t) = self.lower_expr(lhs, &mut lhs_pre, &mut l_asgns)?;
+            let tmp = self.alloc_temp_reg(t.total_bits().max(1));
+            let grp = self.write_reg_group(&tmp, p, l_asgns, "tcut_l");
+            lhs_pre.push(Control::enable(grp));
+            self.comb_timing_cuts += 1;
+            (tmp.borrow().get("out"), t)
+        } else {
+            self.lower_expr(lhs, &mut lhs_pre, assigns)?
+        };
+        let (rp, rt) = if cut_rhs {
+            let mut r_asgns = Vec::new();
+            let (p, t) = self.lower_expr(rhs, &mut rhs_pre, &mut r_asgns)?;
+            let tmp = self.alloc_temp_reg(t.total_bits().max(1));
+            let grp = self.write_reg_group(&tmp, p, r_asgns, "tcut_r");
+            rhs_pre.push(Control::enable(grp));
+            self.comb_timing_cuts += 1;
+            (tmp.borrow().get("out"), t)
+        } else {
+            self.lower_expr(rhs, &mut rhs_pre, assigns)?
+        };
 
         if !lhs_pre.is_empty() && !rhs_pre.is_empty() && expr_mems_disjoint(lhs, rhs) {
             pre.push(Control::par(vec![
@@ -2291,6 +2471,151 @@ fn expr_mems_disjoint(a: &HlsExpr, b: &HlsExpr) -> bool {
     ma.is_disjoint(&mb) && ca.is_disjoint(&cb)
 }
 
+impl<'a> ModuleLowerer<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_pipelined_for(
+        &mut self,
+        var: &str,
+        var_width: u32,
+        trip_count: u64,
+        start_const: u128,
+        step_const: u128,
+        requested_ii: Option<u32>,
+        body: &[HlsStmt],
+    ) -> Result<Option<Control>, CompileError> {
+        let mut var_types = HashMap::new();
+        let mut pipe_vars = HashMap::new();
+        for (name, st) in &self.storage {
+            match st {
+                Storage::InputPort { name: pn, ty } => {
+                    var_types.insert(name.clone(), *ty);
+                    pipe_vars.insert(name.clone(), PipeVarBinding::InputPort { name: pn.clone() });
+                }
+                Storage::Reg { cell, ty, .. } => {
+                    var_types.insert(name.clone(), *ty);
+                    pipe_vars.insert(
+                        name.clone(),
+                        PipeVarBinding::Reg {
+                            cell: cell.clone(),
+                            ty: *ty,
+                        },
+                    );
+                }
+            }
+        }
+        let Ok(dfg) = extract_loop_dfg(
+            var,
+            var_width,
+            body,
+            &var_types,
+            &self.timing,
+            self.budget_ns,
+        ) else {
+            return Ok(None);
+        };
+        let Some(sched) = schedule_modulo(
+            &self.module.name,
+            var,
+            &dfg,
+            Some(trip_count),
+            requested_ii,
+            self.effective_clock_ns,
+            self.budget_ns,
+        ) else {
+            return Ok(None);
+        };
+
+        let local_mem_cells: HashMap<String, RRC<Cell>> = self
+            .local_mems
+            .iter()
+            .map(|(k, (c, _))| (k.clone(), c.clone()))
+            .collect();
+        let mut pctx = PipeLowerCtx {
+            builder: &mut self.builder,
+            id_counter: &mut self.id_counter,
+            vars: &pipe_vars,
+            local_mems: &local_mem_cells,
+        };
+        let ctrl = lower_pipelined_for(
+            &mut pctx,
+            &dfg,
+            &sched,
+            var_width,
+            trip_count,
+            start_const,
+            step_const,
+        )?;
+        self.loop_reports.push(sched.report);
+        Ok(Some(ctrl))
+    }
+
+    /// Estimates residual combinational delay (ns) of `expr` after any internal
+    /// timing cuts, used to decide whether a parent combinational op needs a
+    /// register cut to meet `self.budget_ns`.
+    fn expr_comb_delay_ns(&self, expr: &HlsExpr) -> f64 {
+        match expr {
+            // Constants, registers, and multi-cycle hoisted ops start a fresh cycle.
+            HlsExpr::Const { .. }
+            | HlsExpr::Var { .. }
+            | HlsExpr::MemRead { .. }
+            | HlsExpr::Call { .. } => 0.0,
+            HlsExpr::Slice { expr, .. } | HlsExpr::Cast { expr, .. } => {
+                self.expr_comb_delay_ns(expr)
+            }
+            HlsExpr::DynSlice { expr, offset, .. } => {
+                let d_in = self
+                    .expr_comb_delay_ns(expr)
+                    .max(self.expr_comb_delay_ns(offset));
+                d_in + self
+                    .timing
+                    .op_delay_ns(crate::timing::TimingOp::DynShift, expr.ty().total_bits())
+            }
+            HlsExpr::Concat { parts, .. } => parts
+                .iter()
+                .map(|p| self.expr_comb_delay_ns(p))
+                .fold(0.0f64, f64::max),
+            HlsExpr::Unary { op, expr, ty } => {
+                let d_in = self.expr_comb_delay_ns(expr);
+                let top = TimingModel::unary_op_timing(*op);
+                d_in + self.timing.op_delay_ns(top, ty.total_bits())
+            }
+            HlsExpr::Binary { op, lhs, rhs, ty } => {
+                if matches!(op, HlsBinOp::Mul | HlsBinOp::Div | HlsBinOp::Mod) {
+                    return 0.0;
+                }
+                let rhs_is_const = matches!(rhs.as_ref(), HlsExpr::Const { .. });
+                let op_d = TimingModel::bin_op_timing(*op, rhs_is_const)
+                    .map(|top| self.timing.op_delay_ns(top, ty.total_bits().max(1)))
+                    .unwrap_or(0.0);
+                let ld = self.expr_comb_delay_ns(lhs);
+                let rd = self.expr_comb_delay_ns(rhs);
+                let eff_l = if ld > 0.0 && ld + op_d > self.budget_ns {
+                    0.0
+                } else {
+                    ld
+                };
+                let eff_r = if rd > 0.0 && rd + op_d > self.budget_ns {
+                    0.0
+                } else {
+                    rd
+                };
+                eff_l.max(eff_r) + op_d
+            }
+            HlsExpr::Ternary {
+                cond, tru, fal, ty, ..
+            } => {
+                let d_in = self
+                    .expr_comb_delay_ns(cond)
+                    .max(self.expr_comb_delay_ns(tru))
+                    .max(self.expr_comb_delay_ns(fal));
+                d_in + self
+                    .timing
+                    .op_delay_ns(crate::timing::TimingOp::Mux, ty.total_bits())
+            }
+        }
+    }
+}
+
 fn merge_primitive_blocks(primitives_sv: &str, out: &mut BTreeMap<String, String>) {
     let mut offset = 0;
     while let Some(rel_start) = primitives_sv[offset..].find("module ") {
@@ -2312,188 +2637,6 @@ fn merge_primitive_blocks(primitives_sv: &str, out: &mut BTreeMap<String, String
             .or_insert_with(|| primitives_sv[start..end].to_owned());
         offset = end;
     }
-}
-
-/// Emits the Phase-1 streaming handshake wrapper around `{name}__core` for an
-/// `hls pipeline` (with optional `#[backpressure]` output holding registers).
-fn emit_pipeline_wrapper(module: &HlsModuleIr, backpressure: bool) -> String {
-    let core_name = calyx_component_name(module);
-    let mut port_decls: Vec<(String, String, String)> = vec![
-        ("input".to_owned(), "logic".to_owned(), "clk".to_owned()),
-        ("input".to_owned(), "logic".to_owned(), "rst".to_owned()),
-        (
-            "input".to_owned(),
-            "logic".to_owned(),
-            "in_valid".to_owned(),
-        ),
-        (
-            "output".to_owned(),
-            "logic".to_owned(),
-            "out_valid".to_owned(),
-        ),
-    ];
-    if backpressure {
-        port_decls.push((
-            "output".to_owned(),
-            "logic".to_owned(),
-            "in_ready".to_owned(),
-        ));
-        port_decls.push((
-            "input".to_owned(),
-            "logic".to_owned(),
-            "out_ready".to_owned(),
-        ));
-    }
-
-    let mut data_outputs: Vec<(String, u32)> = Vec::new();
-    let mut pass_ports: Vec<String> = Vec::new();
-    for port in &module.ports {
-        match port {
-            HlsPort::Input { name, ty } => {
-                let w = ty.total_bits().max(1);
-                let ty_s = if w == 1 {
-                    "logic".to_owned()
-                } else {
-                    format!("logic [{}:0]", w - 1)
-                };
-                port_decls.push(("input".to_owned(), ty_s, name.clone()));
-                pass_ports.push(name.clone());
-            }
-            HlsPort::Output { name, ty } => {
-                let w = ty.total_bits().max(1);
-                let ty_s = if w == 1 {
-                    "logic".to_owned()
-                } else {
-                    format!("logic [{}:0]", w - 1)
-                };
-                port_decls.push(("output".to_owned(), ty_s, name.clone()));
-                data_outputs.push((name.clone(), w));
-            }
-            HlsPort::Mem {
-                name,
-                addr_width,
-                elem_ty,
-                ..
-            } => {
-                let aw = (*addr_width).max(1);
-                let ew = elem_ty.total_bits().max(1);
-                let a_ty = if aw == 1 {
-                    "logic".to_owned()
-                } else {
-                    format!("logic [{}:0]", aw - 1)
-                };
-                let e_ty = if ew == 1 {
-                    "logic".to_owned()
-                } else {
-                    format!("logic [{}:0]", ew - 1)
-                };
-                for (dir, ty_s, pname) in [
-                    ("output", a_ty, format!("{name}_addr")),
-                    ("input", e_ty.clone(), format!("{name}_rdata")),
-                    ("output", e_ty, format!("{name}_wdata")),
-                    ("output", "logic".to_owned(), format!("{name}_we")),
-                    ("output", "logic".to_owned(), format!("{name}_ce")),
-                ] {
-                    port_decls.push((dir.to_owned(), ty_s, pname.clone()));
-                    pass_ports.push(pname);
-                }
-            }
-        }
-    }
-
-    let mut out = String::new();
-    writeln!(out, "module {} (", module.name).unwrap();
-    for (idx, (dir, ty_s, name)) in port_decls.iter().enumerate() {
-        let comma = if idx + 1 < port_decls.len() { "," } else { "" };
-        writeln!(out, "  {dir} {ty_s} {name}{comma}").unwrap();
-    }
-    writeln!(out, ");").unwrap();
-
-    if !backpressure {
-        writeln!(out, "  {core_name} u_core (").unwrap();
-        let mut conns: Vec<(String, String)> = vec![
-            ("clk".to_owned(), "clk".to_owned()),
-            ("rst".to_owned(), "rst".to_owned()),
-            ("start".to_owned(), "in_valid".to_owned()),
-            ("done".to_owned(), "out_valid".to_owned()),
-            ("busy".to_owned(), String::new()),
-        ];
-        for p in &pass_ports {
-            conns.push((p.clone(), p.clone()));
-        }
-        for (p, _) in &data_outputs {
-            conns.push((p.clone(), p.clone()));
-        }
-        for (idx, (port, wire)) in conns.iter().enumerate() {
-            let comma = if idx + 1 < conns.len() { "," } else { "" };
-            writeln!(out, "    .{port}({wire}){comma}").unwrap();
-        }
-        writeln!(out, "  );").unwrap();
-    } else {
-        writeln!(out, "  logic _core_start;").unwrap();
-        writeln!(out, "  logic _core_done;").unwrap();
-        writeln!(out, "  logic _core_busy;").unwrap();
-        writeln!(out, "  logic _hold_valid;").unwrap();
-        for (name, w) in &data_outputs {
-            if *w == 1 {
-                writeln!(out, "  logic _core_{name};").unwrap();
-                writeln!(out, "  logic _hold_{name};").unwrap();
-            } else {
-                writeln!(out, "  logic [{}:0] _core_{name};", w - 1).unwrap();
-                writeln!(out, "  logic [{}:0] _hold_{name};", w - 1).unwrap();
-            }
-        }
-        writeln!(out, "  assign in_ready = !_core_busy && !_hold_valid;").unwrap();
-        writeln!(out, "  assign _core_start = in_valid && in_ready;").unwrap();
-        writeln!(out, "  assign out_valid = _core_done || _hold_valid;").unwrap();
-        for (name, _) in &data_outputs {
-            writeln!(
-                out,
-                "  assign {name} = _hold_valid ? _hold_{name} : _core_{name};"
-            )
-            .unwrap();
-        }
-        writeln!(out, "  always_ff @(posedge clk) begin").unwrap();
-        writeln!(out, "    if (rst) begin").unwrap();
-        writeln!(out, "      _hold_valid <= 1'b0;").unwrap();
-        for (name, _) in &data_outputs {
-            writeln!(out, "      _hold_{name} <= '0;").unwrap();
-        }
-        writeln!(out, "    end else if (_hold_valid) begin").unwrap();
-        writeln!(out, "      if (out_ready) begin").unwrap();
-        writeln!(out, "        _hold_valid <= 1'b0;").unwrap();
-        writeln!(out, "      end").unwrap();
-        writeln!(out, "    end else if (_core_done && !out_ready) begin").unwrap();
-        writeln!(out, "      _hold_valid <= 1'b1;").unwrap();
-        for (name, _) in &data_outputs {
-            writeln!(out, "      _hold_{name} <= _core_{name};").unwrap();
-        }
-        writeln!(out, "    end").unwrap();
-        writeln!(out, "  end").unwrap();
-
-        writeln!(out, "  {core_name} u_core (").unwrap();
-        let mut conns: Vec<(String, String)> = vec![
-            ("clk".to_owned(), "clk".to_owned()),
-            ("rst".to_owned(), "rst".to_owned()),
-            ("start".to_owned(), "_core_start".to_owned()),
-            ("done".to_owned(), "_core_done".to_owned()),
-            ("busy".to_owned(), "_core_busy".to_owned()),
-        ];
-        for p in &pass_ports {
-            conns.push((p.clone(), p.clone()));
-        }
-        for (p, _) in &data_outputs {
-            conns.push((p.clone(), format!("_core_{p}")));
-        }
-        for (idx, (port, wire)) in conns.iter().enumerate() {
-            let comma = if idx + 1 < conns.len() { "," } else { "" };
-            writeln!(out, "    .{port}({wire}){comma}").unwrap();
-        }
-        writeln!(out, "  );").unwrap();
-    }
-
-    writeln!(out, "endmodule").unwrap();
-    out
 }
 
 fn next_id(counter: &mut usize) -> usize {

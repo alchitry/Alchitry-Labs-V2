@@ -9,7 +9,9 @@ mod compile;
 pub mod hir;
 mod lower;
 mod primitives;
+pub mod schedule;
 pub mod spike;
+pub mod timing;
 mod verilog;
 
 pub use compile::{
@@ -18,3 +20,5 @@ pub use compile::{
 };
 pub use lower::{CompiledHlsProgram, compile_hls_module, compile_hls_program};
 pub use primitives::primitive_library_source;
+pub use schedule::{Bottleneck, BottleneckKind, ScheduleKind, ScheduleReport};
+pub use timing::TimingModel;

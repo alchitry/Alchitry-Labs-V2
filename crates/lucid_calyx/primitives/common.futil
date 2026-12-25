@@ -63,4 +63,25 @@ extern "common.sv" {
     @stable read_data: WIDTH,
     @done(1) done: 1
   );
+
+  /// Fully pipelined II=1 unsigned and signed multipliers (STAGES >= 1 cycle latency)
+  primitive alchitry_pipe_mult[WIDTH, STAGES](
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: WIDTH,
+    @data right: WIDTH
+  ) -> (
+    out: WIDTH
+  );
+
+  primitive alchitry_pipe_smult[WIDTH, STAGES](
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: WIDTH,
+    @data right: WIDTH
+  ) -> (
+    out: WIDTH
+  );
 }

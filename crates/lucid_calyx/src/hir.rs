@@ -154,6 +154,12 @@ pub struct HlsModuleIr {
     pub kind: HlsModuleKind,
     /// Optional `#[share(bool)]` override.
     pub share: Option<bool>,
+    /// Optional `#[ii(N)]` / `#[pipeline(ii = N)]` target initiation interval.
+    pub target_ii: Option<u32>,
+    /// Optional `#[target_freq(...)]` target clock frequency in Hz.
+    pub target_freq_hz: Option<u64>,
+    /// Optional `#[clock_margin(...)]` safety margin in basis points (`0..10_000`).
+    pub clock_margin_bps: Option<u32>,
     pub ports: Vec<HlsPort>,
     pub vars: Vec<HlsVar>,
     pub mems: Vec<HlsMem>,
@@ -209,6 +215,10 @@ pub enum HlsStmt {
         count: HlsExpr,
         step: HlsExpr,
         const_count: Option<u64>,
+        /// True for `pipeline for (...)` loops targeting Phase-2 modulo pipelining.
+        pipelined: bool,
+        /// Optional `#[ii(N)]` / `#[pipeline(ii = N)]` loop attribute.
+        target_ii: Option<u32>,
         body: Vec<HlsStmt>,
     },
     /// Statement-level sub-HLS invocation (optionally storing single return value).

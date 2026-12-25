@@ -257,6 +257,7 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
                         text: compiled_mod.sv,
                     });
                 }
+                result.hls_reports = compiled.reports;
             }
             Err(err) => {
                 let (file, range) = hls_meta

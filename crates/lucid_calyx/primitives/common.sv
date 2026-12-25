@@ -445,3 +445,125 @@ module seq_mem_d1 #(
     end
   end
 endmodule
+
+module alchitry_pipe_mult #(
+  parameter WIDTH = 32,
+  parameter STAGES = 3
+) (
+  input logic clk,
+  input logic reset,
+  input logic en,
+  input logic [WIDTH-1:0] left,
+  input logic [WIDTH-1:0] right,
+  output logic [WIDTH-1:0] out
+);
+  generate
+    if (STAGES <= 1) begin : gen_s1
+      always_ff @(posedge clk) begin
+        if (reset) begin
+          out <= {WIDTH{1'b0}};
+        end else if (en) begin
+          out <= left * right;
+        end
+      end
+    end else if (STAGES == 2) begin : gen_s2
+      logic [WIDTH-1:0] a_reg;
+      logic [WIDTH-1:0] b_reg;
+      always_ff @(posedge clk) begin
+        if (reset) begin
+          a_reg <= {WIDTH{1'b0}};
+          b_reg <= {WIDTH{1'b0}};
+          out <= {WIDTH{1'b0}};
+        end else if (en) begin
+          a_reg <= left;
+          b_reg <= right;
+          out <= a_reg * b_reg;
+        end
+      end
+    end else begin : gen_sn
+      logic [WIDTH-1:0] a_reg;
+      logic [WIDTH-1:0] b_reg;
+      logic [WIDTH-1:0] pipe [0:STAGES-3];
+      integer k;
+      always_ff @(posedge clk) begin
+        if (reset) begin
+          a_reg <= {WIDTH{1'b0}};
+          b_reg <= {WIDTH{1'b0}};
+          for (k = 0; k <= STAGES - 3; k = k + 1) begin
+            pipe[k] <= {WIDTH{1'b0}};
+          end
+          out <= {WIDTH{1'b0}};
+        end else if (en) begin
+          a_reg <= left;
+          b_reg <= right;
+          pipe[0] <= a_reg * b_reg;
+          for (k = 1; k <= STAGES - 3; k = k + 1) begin
+            pipe[k] <= pipe[k - 1];
+          end
+          out <= pipe[STAGES - 3];
+        end
+      end
+    end
+  endgenerate
+endmodule
+
+module alchitry_pipe_smult #(
+  parameter WIDTH = 32,
+  parameter STAGES = 3
+) (
+  input logic clk,
+  input logic reset,
+  input logic en,
+  input logic [WIDTH-1:0] left,
+  input logic [WIDTH-1:0] right,
+  output logic [WIDTH-1:0] out
+);
+  generate
+    if (STAGES <= 1) begin : gen_s1
+      always_ff @(posedge clk) begin
+        if (reset) begin
+          out <= {WIDTH{1'b0}};
+        end else if (en) begin
+          out <= $signed(left) * $signed(right);
+        end
+      end
+    end else if (STAGES == 2) begin : gen_s2
+      logic signed [WIDTH-1:0] a_reg;
+      logic signed [WIDTH-1:0] b_reg;
+      always_ff @(posedge clk) begin
+        if (reset) begin
+          a_reg <= {WIDTH{1'b0}};
+          b_reg <= {WIDTH{1'b0}};
+          out <= {WIDTH{1'b0}};
+        end else if (en) begin
+          a_reg <= $signed(left);
+          b_reg <= $signed(right);
+          out <= a_reg * b_reg;
+        end
+      end
+    end else begin : gen_sn
+      logic signed [WIDTH-1:0] a_reg;
+      logic signed [WIDTH-1:0] b_reg;
+      logic signed [WIDTH-1:0] pipe [0:STAGES-3];
+      integer k;
+      always_ff @(posedge clk) begin
+        if (reset) begin
+          a_reg <= {WIDTH{1'b0}};
+          b_reg <= {WIDTH{1'b0}};
+          for (k = 0; k <= STAGES - 3; k = k + 1) begin
+            pipe[k] <= {WIDTH{1'b0}};
+          end
+          out <= {WIDTH{1'b0}};
+        end else if (en) begin
+          a_reg <= $signed(left);
+          b_reg <= $signed(right);
+          pipe[0] <= a_reg * b_reg;
+          for (k = 1; k <= STAGES - 3; k = k + 1) begin
+            pipe[k] <= pipe[k - 1];
+          end
+          out <= pipe[STAGES - 3];
+        end
+      end
+    end
+  endgenerate
+endmodule

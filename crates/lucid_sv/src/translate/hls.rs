@@ -172,6 +172,9 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             name: self.spec.sv_name.clone(),
             kind,
             share: sig.hls_attrs.share,
+            target_ii: sig.hls_attrs.target_ii,
+            target_freq_hz: sig.hls_attrs.target_freq_hz,
+            clock_margin_bps: sig.hls_attrs.clock_margin_bps,
             ports: std::mem::take(&mut self.ports),
             vars: std::mem::take(&mut self.vars),
             mems: std::mem::take(&mut self.mems),
@@ -1203,6 +1206,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         }
         self.scopes.pop();
 
+        let target_ii = self.extract_loop_ii(for_stat.attributes());
+
         out.push(HlsStmt::For {
             var: hir_var,
             var_width,
@@ -1210,8 +1215,48 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             count: count_hir,
             step: step_hir,
             const_count,
+            pipelined: for_stat.is_pipelined(),
+            target_ii,
             body,
         });
+    }
+
+    fn extract_loop_ii(&self, attrs: impl Iterator<Item = ast::Attribute>) -> Option<u32> {
+        let mut target_ii = None;
+        for attr in attrs {
+            let Some(name_node) = attr.name() else {
+                continue;
+            };
+            let name = name_node.text();
+            match name.as_str() {
+                "ii" => {
+                    if let Some(arg) = attr.args().next()
+                        && let Some(val) = arg.value()
+                        && let Some(v) = self
+                            .eval_const_i128(&val)
+                            .and_then(|n| u32::try_from(n).ok())
+                        && v >= 1
+                    {
+                        target_ii = Some(v);
+                    }
+                }
+                "pipeline" => {
+                    for arg in attr.args() {
+                        if arg.name().is_some_and(|n| n.text() == "ii")
+                            && let Some(val) = arg.value()
+                            && let Some(v) = self
+                                .eval_const_i128(&val)
+                                .and_then(|n| u32::try_from(n).ok())
+                            && v >= 1
+                        {
+                            target_ii = Some(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        target_ii
     }
 
     fn lower_repeat(&mut self, repeat_stat: &ast::RepeatStat, out: &mut Vec<HlsStmt>) {
