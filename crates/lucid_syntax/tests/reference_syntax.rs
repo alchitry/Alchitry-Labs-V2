@@ -23,7 +23,7 @@ fn modules_parameters_and_ports_follow_reference_forms() {
         .items()
         .find_map(|item| match item {
             ast::Item::Module(module) => Some(module),
-            ast::Item::Global(_) => None,
+            ast::Item::Global(_) | ast::Item::HlsModule(_) => None,
         })
         .unwrap();
     assert_eq!(module.param_list().unwrap().params().count(), 3);
@@ -164,7 +164,7 @@ fn duplication_and_reduction_precedence_match_grammar() {
         .items()
         .find_map(|item| match item {
             ast::Item::Module(module) => Some(module),
-            ast::Item::Global(_) => None,
+            ast::Item::Global(_) | ast::Item::HlsModule(_) => None,
         })
         .unwrap();
     let consts: Vec<_> = module

@@ -153,13 +153,42 @@ fn emit_prim_inline(prim: &ir::Primitive, out: &mut String) -> Result<(), Compil
 fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) -> String {
     let mut out = String::new();
 
+    let has_start_done = {
+        let sig = comp.signature.borrow();
+        let has_clk = sig
+            .ports
+            .iter()
+            .any(|p| p.borrow().attributes.has(ir::BoolAttr::Clk));
+        let has_rst = sig
+            .ports
+            .iter()
+            .any(|p| p.borrow().attributes.has(ir::BoolAttr::Reset));
+        let has_go = sig.ports.iter().any(|p| {
+            let p = p.borrow();
+            p.attributes.has(ir::NumAttr::Go) && p.name == "go"
+        });
+        let has_done = sig
+            .ports
+            .iter()
+            .any(|p| p.borrow().attributes.has(ir::NumAttr::Done));
+        has_clk && has_rst && has_go && has_done
+    };
+
     for fsm in comp.fsms.iter() {
-        emit_fsm_module(fsm, comp.name, &mut out);
+        emit_fsm_module(fsm, comp.name, has_start_done, &mut out);
     }
+    let emit_busy_port = has_start_done
+        && !comp
+            .signature
+            .borrow()
+            .ports
+            .iter()
+            .any(|p| p.borrow().name == "busy");
 
     writeln!(out, "module {} (", comp.name).unwrap();
     {
         let sig = comp.signature.borrow();
+        let total_ports = sig.ports.len() + usize::from(emit_busy_port);
         for (idx, port_ref) in sig.ports.iter().enumerate() {
             let port = port_ref.borrow();
             // Inside a Calyx component, signature port directions are reversed:
@@ -170,7 +199,7 @@ fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) 
                 ir::Direction::Inout => "inout",
             };
             let port_name = component_port_sv_name(&port);
-            let comma = if idx + 1 < sig.ports.len() { "," } else { "" };
+            let comma = if idx + 1 < total_ports { "," } else { "" };
             if port.width == 1 {
                 writeln!(out, "  {dir} logic {port_name}{comma}").unwrap();
             } else {
@@ -182,8 +211,29 @@ fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) 
                 .unwrap();
             }
         }
+        if emit_busy_port {
+            writeln!(out, "  output logic busy").unwrap();
+        }
     }
     writeln!(out, ");").unwrap();
+
+    if has_start_done {
+        writeln!(out, "  logic _hls_running;").unwrap();
+        writeln!(out, "  logic _hls_go;").unwrap();
+        writeln!(out, "  assign _hls_go = (start || _hls_running) && !done;").unwrap();
+        if emit_busy_port {
+            writeln!(out, "  assign busy = _hls_running;").unwrap();
+        }
+        writeln!(out, "  always_ff @(posedge clk) begin").unwrap();
+        writeln!(out, "    if (rst) begin").unwrap();
+        writeln!(out, "      _hls_running <= 1'b0;").unwrap();
+        writeln!(out, "    end else if (done) begin").unwrap();
+        writeln!(out, "      _hls_running <= 1'b0;").unwrap();
+        writeln!(out, "    end else if (start) begin").unwrap();
+        writeln!(out, "      _hls_running <= 1'b1;").unwrap();
+        writeln!(out, "    end").unwrap();
+        writeln!(out, "  end").unwrap();
+    }
 
     // Declare cell port wires (prefixed with `_c_` so they can never collide with
     // component port names such as `a_in` vs cell `a` port `in`).
@@ -244,13 +294,21 @@ fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) 
                 writeln!(out, "  );").unwrap();
             }
             ir::CellType::Component { name } => {
+                let child_has_busy = !cell.ports.iter().any(|p| p.borrow().name == "busy")
+                    && cell.ports.iter().any(|p| {
+                        p.borrow().attributes.has(ir::NumAttr::Go) && p.borrow().name == "go"
+                    });
                 writeln!(out, "  {name} {} (", cell.name()).unwrap();
+                let total_conns = cell.ports.len() + usize::from(child_has_busy);
                 for (idx, port_ref) in cell.ports.iter().enumerate() {
                     let port = port_ref.borrow();
-                    let comma = if idx + 1 < cell.ports.len() { "," } else { "" };
+                    let comma = if idx + 1 < total_conns { "," } else { "" };
                     let port_name = component_port_sv_name(&port);
                     let wire = cell_wire(cell.name().as_ref(), port.name.as_ref());
                     writeln!(out, "    .{port_name}({wire}){comma}").unwrap();
+                }
+                if child_has_busy {
+                    writeln!(out, "    .busy()").unwrap();
                 }
                 writeln!(out, "  );").unwrap();
             }
@@ -260,7 +318,7 @@ fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) 
 
     // Instantiate any explicit Calyx FSM modules.
     for fsm in comp.fsms.iter() {
-        emit_fsm_instance(fsm, comp.name, &mut out);
+        emit_fsm_instance(fsm, comp.name, has_start_done, &mut out);
     }
 
     // Gather continuous assignments deterministically keyed by canonical destination.
@@ -286,25 +344,27 @@ fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) 
             guard_wire(idx)
         )
         .unwrap();
-        emit_flat_guard(guard, &mut out);
+        emit_flat_guard(guard, has_start_done, &mut out);
         writeln!(out, ";").unwrap();
     }
 
     // Emit destination assignments.
     for (dst, asgns) in grouped.values() {
-        emit_assignment_flat(dst, asgns, &mut out);
+        emit_assignment_flat(dst, asgns, has_start_done, &mut out);
     }
 
     writeln!(out, "endmodule").unwrap();
     out
 }
 
-/// Maps Calyx's component-level `@go` control input port to Lucid HLS's public
-/// `start` port name at SystemVerilog emission time (keeping internal Calyx
-/// passes on `go`).
+/// Maps Calyx's component-level `@go` and `@reset` control input ports to
+/// Lucid HLS's public `start` and `rst` port names at SystemVerilog emission
+/// time (keeping internal Calyx passes on `go` / `reset`).
 fn component_port_sv_name(port: &ir::Port) -> &str {
     if port.attributes.has(ir::NumAttr::Go) && port.name == "go" {
         "start"
+    } else if port.attributes.has(ir::BoolAttr::Reset) && port.name == "reset" {
+        "rst"
     } else {
         port.name.as_ref()
     }
@@ -318,7 +378,7 @@ fn guard_wire(idx: GuardRef) -> String {
     format!("_g{}", idx.index())
 }
 
-fn port_expr(port_ref: &RRC<ir::Port>) -> String {
+fn port_expr(port_ref: &RRC<ir::Port>, use_hls_go: bool) -> String {
     let port = port_ref.borrow();
     match &port.parent {
         ir::PortParent::Cell(cell_weak) => {
@@ -326,7 +386,13 @@ fn port_expr(port_ref: &RRC<ir::Port>) -> String {
             let cell = cell_rc.borrow();
             match cell.prototype {
                 ir::CellType::Constant { val, width } => format!("{width}'d{val}"),
-                ir::CellType::ThisComponent => component_port_sv_name(&port).to_owned(),
+                ir::CellType::ThisComponent => {
+                    if use_hls_go && port.attributes.has(ir::NumAttr::Go) && port.name == "go" {
+                        "_hls_go".to_owned()
+                    } else {
+                        component_port_sv_name(&port).to_owned()
+                    }
+                }
                 _ => cell_wire(cell.name().as_ref(), port.name.as_ref()),
             }
         }
@@ -356,7 +422,7 @@ fn is_data_port(port_ref: &RRC<ir::Port>) -> bool {
     false
 }
 
-fn emit_flat_guard(guard: &FlatGuard, out: &mut String) {
+fn emit_flat_guard(guard: &FlatGuard, use_hls_go: bool, out: &mut String) {
     match guard {
         FlatGuard::Or(l, r) => write!(out, "{} | {}", guard_wire(*l), guard_wire(*r)).unwrap(),
         FlatGuard::And(l, r) => write!(out, "{} & {}", guard_wire(*l), guard_wire(*r)).unwrap(),
@@ -370,9 +436,15 @@ fn emit_flat_guard(guard: &FlatGuard, out: &mut String) {
                 ir::PortComp::Geq => ">=",
                 ir::PortComp::Leq => "<=",
             };
-            write!(out, "{} {op_str} {}", port_expr(l), port_expr(r)).unwrap();
+            write!(
+                out,
+                "{} {op_str} {}",
+                port_expr(l, use_hls_go),
+                port_expr(r, use_hls_go)
+            )
+            .unwrap();
         }
-        FlatGuard::Port(p) => write!(out, "{}", port_expr(p)).unwrap(),
+        FlatGuard::Port(p) => write!(out, "{}", port_expr(p, use_hls_go)).unwrap(),
         FlatGuard::True => write!(out, "1'b1").unwrap(),
     }
 }
@@ -380,19 +452,20 @@ fn emit_flat_guard(guard: &FlatGuard, out: &mut String) {
 fn emit_assignment_flat(
     dst: &RRC<ir::Port>,
     assignments: &[(RRC<ir::Port>, GuardRef)],
+    use_hls_go: bool,
     out: &mut String,
 ) {
-    let dst_name = port_expr(dst);
+    let dst_name = port_expr(dst, use_hls_go);
     let data = is_data_port(dst);
 
     if assignments.len() == 1 {
         let (src, guard) = &assignments[0];
         if data {
-            writeln!(out, "  assign {dst_name} = {};", port_expr(src)).unwrap();
+            writeln!(out, "  assign {dst_name} = {};", port_expr(src, use_hls_go)).unwrap();
             return;
         }
         if guard.is_true() {
-            writeln!(out, "  assign {dst_name} = {};", port_expr(src)).unwrap();
+            writeln!(out, "  assign {dst_name} = {};", port_expr(src, use_hls_go)).unwrap();
             return;
         }
         if src.borrow().is_constant(1, 1) {
@@ -403,24 +476,30 @@ fn emit_assignment_flat(
 
     writeln!(out, "  assign {dst_name} =").unwrap();
     for (src, guard) in assignments {
-        writeln!(out, "    {} ? {} :", guard_wire(*guard), port_expr(src)).unwrap();
+        writeln!(
+            out,
+            "    {} ? {} :",
+            guard_wire(*guard),
+            port_expr(src, use_hls_go)
+        )
+        .unwrap();
     }
     writeln!(out, "    {}'d0;", dst.borrow().width).unwrap();
 }
 
-fn emit_unflattened_guard(guard: &Guard<ir::Nothing>) -> String {
+fn emit_unflattened_guard(guard: &Guard<ir::Nothing>, use_hls_go: bool) -> String {
     match guard {
         Guard::Or(l, r) => format!(
             "({} | {})",
-            emit_unflattened_guard(l),
-            emit_unflattened_guard(r)
+            emit_unflattened_guard(l, use_hls_go),
+            emit_unflattened_guard(r, use_hls_go)
         ),
         Guard::And(l, r) => format!(
             "({} & {})",
-            emit_unflattened_guard(l),
-            emit_unflattened_guard(r)
+            emit_unflattened_guard(l, use_hls_go),
+            emit_unflattened_guard(r, use_hls_go)
         ),
-        Guard::Not(inner) => format!("(~{})", emit_unflattened_guard(inner)),
+        Guard::Not(inner) => format!("(~{})", emit_unflattened_guard(inner, use_hls_go)),
         Guard::CompOp(op, l, r) => {
             let op_str = match op {
                 ir::PortComp::Eq => "==",
@@ -430,15 +509,19 @@ fn emit_unflattened_guard(guard: &Guard<ir::Nothing>) -> String {
                 ir::PortComp::Geq => ">=",
                 ir::PortComp::Leq => "<=",
             };
-            format!("({} {op_str} {})", port_expr(l), port_expr(r))
+            format!(
+                "({} {op_str} {})",
+                port_expr(l, use_hls_go),
+                port_expr(r, use_hls_go)
+            )
         }
-        Guard::Port(p) => port_expr(p),
+        Guard::Port(p) => port_expr(p, use_hls_go),
         Guard::True => "1'b1".to_owned(),
         Guard::Info(_) => "1'b1".to_owned(),
     }
 }
 
-fn emit_fsm_module(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
+fn emit_fsm_module(fsm: &RRC<ir::FSM>, comp_name: ir::Id, use_hls_go: bool, out: &mut String) {
     let fsm_b = fsm.borrow();
     let num_states = fsm_b.assignments.len();
     let reg_w = bits_needed_for(num_states as u64).max(1);
@@ -452,7 +535,7 @@ fn emit_fsm_module(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
         if let ir::Transition::Conditional(conds) = trans {
             for (guard, _) in conds {
                 for p in guard.all_ports() {
-                    used_ports.insert(port_expr(&p), p.borrow().width);
+                    used_ports.insert(port_expr(&p, use_hls_go), p.borrow().width);
                 }
             }
         }
@@ -499,7 +582,7 @@ fn emit_fsm_module(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
                         writeln!(
                             out,
                             "        if ({}) state_next = S{ns};",
-                            emit_unflattened_guard(g)
+                            emit_unflattened_guard(g, use_hls_go)
                         )
                         .unwrap();
                     } else if i + 1 == conds.len() {
@@ -508,7 +591,7 @@ fn emit_fsm_module(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
                         writeln!(
                             out,
                             "        else if ({}) state_next = S{ns};",
-                            emit_unflattened_guard(g)
+                            emit_unflattened_guard(g, use_hls_go)
                         )
                         .unwrap();
                     }
@@ -523,7 +606,7 @@ fn emit_fsm_module(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
     writeln!(out, "endmodule\n").unwrap();
 }
 
-fn emit_fsm_instance(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
+fn emit_fsm_instance(fsm: &RRC<ir::FSM>, comp_name: ir::Id, use_hls_go: bool, out: &mut String) {
     let fsm_b = fsm.borrow();
     let num_states = fsm_b.assignments.len();
     let fsm_name = fsm_b.name();
@@ -537,7 +620,7 @@ fn emit_fsm_instance(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
         if let ir::Transition::Conditional(conds) = trans {
             for (guard, _) in conds {
                 for p in guard.all_ports() {
-                    used_ports.insert(port_expr(&p));
+                    used_ports.insert(port_expr(&p, use_hls_go));
                 }
             }
         }
@@ -545,7 +628,7 @@ fn emit_fsm_instance(fsm: &RRC<ir::FSM>, comp_name: ir::Id, out: &mut String) {
 
     writeln!(out, "  {fsm_name}_{comp_name}_def {fsm_name} (").unwrap();
     writeln!(out, "    .clk(clk),").unwrap();
-    writeln!(out, "    .reset(reset),").unwrap();
+    writeln!(out, "    .reset(rst),").unwrap();
     for port in &used_ports {
         writeln!(out, "    .{port}({port}),").unwrap();
     }

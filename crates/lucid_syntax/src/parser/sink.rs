@@ -51,6 +51,7 @@ pub(crate) fn finish(
                             text,
                             &mut token_index,
                             &mut text_offset,
+                            None,
                         );
                     }
                 }
@@ -68,6 +69,29 @@ pub(crate) fn finish(
                         text,
                         &mut token_index,
                         &mut text_offset,
+                        None,
+                    );
+                }
+            }
+            Event::TokenRemap(index, remap_kind) => {
+                while token_index < index {
+                    push_token(
+                        &mut builder,
+                        tokens,
+                        text,
+                        &mut token_index,
+                        &mut text_offset,
+                        None,
+                    );
+                }
+                if token_index == index {
+                    push_token(
+                        &mut builder,
+                        tokens,
+                        text,
+                        &mut token_index,
+                        &mut text_offset,
+                        Some(remap_kind),
                     );
                 }
             }
@@ -80,6 +104,7 @@ pub(crate) fn finish(
                             text,
                             &mut token_index,
                             &mut text_offset,
+                            None,
                         );
                     }
                 }
@@ -100,11 +125,15 @@ fn push_token(
     text: &str,
     token_index: &mut usize,
     text_offset: &mut usize,
+    remap: Option<SyntaxKind>,
 ) {
     let token = tokens[*token_index];
     let len = u32::from(token.len) as usize;
     let end = *text_offset + len;
-    builder.token(to_raw(token.kind), &text[*text_offset..end]);
+    builder.token(
+        to_raw(remap.unwrap_or(token.kind)),
+        &text[*text_offset..end],
+    );
     *text_offset = end;
     *token_index += 1;
 }

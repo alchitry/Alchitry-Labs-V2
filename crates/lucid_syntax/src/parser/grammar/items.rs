@@ -5,9 +5,9 @@ use crate::{
     parser::{Parser, TokenSet},
 };
 
-use super::{expr::expr as parse_expr, stats, stats::module_body, types};
+use super::{expr::expr as parse_expr, hls, stats, stats::module_body, types};
 
-const ITEM_RECOVERY: TokenSet = TokenSet::new(&[
+pub(crate) const ITEM_RECOVERY: TokenSet = TokenSet::new(&[
     SyntaxKind::GLOBAL_KW,
     SyntaxKind::MODULE_KW,
     SyntaxKind::TESTBENCH_KW,
@@ -26,6 +26,8 @@ pub fn source(parser: &mut Parser<'_>) {
             SyntaxKind::GLOBAL_KW => global(parser),
             SyntaxKind::MODULE_KW => module(parser),
             SyntaxKind::TESTBENCH_KW => unsupported_testbench(parser),
+            SyntaxKind::HASH if hls::at_attribute(parser) => hls::hls_module(parser),
+            SyntaxKind::TYPE_ID if parser.at_contextual_kw("hls") => hls::hls_module(parser),
             SyntaxKind::NEWLINE => {
                 parser.bump();
             }
@@ -93,7 +95,7 @@ pub fn module(parser: &mut Parser<'_>) {
     marker.complete(parser, SyntaxKind::MODULE);
 }
 
-fn param_list(parser: &mut Parser<'_>) {
+pub(crate) fn param_list(parser: &mut Parser<'_>) {
     let marker = parser.start();
     parser.expect(SyntaxKind::HASH_PAREN);
     parser.eat_nls();

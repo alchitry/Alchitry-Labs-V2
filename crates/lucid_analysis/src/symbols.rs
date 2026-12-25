@@ -207,6 +207,7 @@ pub fn project_lucid_symbols(db: &dyn Db, project: Project) -> Vec<LucidSymbolOc
                         global,
                     });
                 }
+                ast::Item::HlsModule(_) => {}
             }
         }
     }
@@ -224,6 +225,7 @@ pub fn project_lucid_symbols(db: &dyn Db, project: Project) -> Vec<LucidSymbolOc
                 ast::Item::Global(global) => {
                     index_global(&global, file_id, true, &mut globals, &mut occurrences);
                 }
+                ast::Item::HlsModule(_) => {}
             }
         }
     }

@@ -75,6 +75,10 @@ fn assert_sv_adapter_clean(compiled: &CompiledHls, expected_top: &str, expected_
         !port_names.contains(&"go"),
         "expected Calyx internal `go` port to be emitted as `start` on `{expected_top}`, found {port_names:?}"
     );
+    assert!(
+        !port_names.contains(&"reset"),
+        "expected Calyx internal `reset` port to be emitted as `rst` on `{expected_top}`, found {port_names:?}"
+    );
     for expected in expected_ports {
         assert!(
             port_names.contains(expected),
@@ -132,7 +136,9 @@ fn spike_kernels_compile_and_parse_with_sv_adapter() {
         assert_sv_adapter_clean(
             &gcd,
             "gcd",
-            &["clk", "reset", "start", "done", "a_in", "b_in", "result"],
+            &[
+                "clk", "rst", "start", "done", "busy", "a_in", "b_in", "result",
+            ],
         );
         // Calyx's cell-share pass should collapse the two mutually exclusive
         // subtractors (`sub_a` and `sub_b`) into a single shared `std_sub`.
@@ -148,9 +154,10 @@ fn spike_kernels_compile_and_parse_with_sv_adapter() {
             "dot_product",
             &[
                 "clk",
-                "reset",
+                "rst",
                 "start",
                 "done",
+                "busy",
                 "load_en",
                 "load_addr",
                 "load_a",
@@ -168,7 +175,9 @@ fn spike_kernels_compile_and_parse_with_sv_adapter() {
         assert_sv_adapter_clean(
             &fmac,
             "fixed_mac",
-            &["clk", "reset", "start", "done", "x0", "c0", "x1", "c1", "y"],
+            &[
+                "clk", "rst", "start", "done", "busy", "x0", "c0", "x1", "c1", "y",
+            ],
         );
         assert!(fmac.primitives_sv.contains("module std_fp_smult_pipe"));
         assert!(fmac.primitives_sv.contains("module std_fp_sadd"));
@@ -233,41 +242,83 @@ component main(x: 8) -> (y: 8) {
     assert_sv_adapter_clean(
         &compiled,
         "main",
-        &["clk", "reset", "start", "done", "x", "y"],
+        &["clk", "rst", "start", "done", "busy", "x", "y"],
     );
     assert_sv_adapter_clean(
         &compiled,
         "add_one",
-        &["clk", "reset", "start", "done", "x", "y"],
+        &["clk", "rst", "start", "done", "busy", "x", "y"],
     );
 
     let tb = r#"
 `timescale 1ns/1ps
 module tb;
   logic clk = 0;
-  logic reset = 1;
+  logic rst = 1;
   logic start = 0;
   logic done;
+  logic busy;
   logic [7:0] x, y;
 
   always #5 clk = ~clk;
 
-  main dut (.clk(clk), .reset(reset), .start(start), .done(done), .x(x), .y(y));
+  main dut (.clk(clk), .rst(rst), .start(start), .done(done), .busy(busy), .x(x), .y(y));
 
   initial begin
-    repeat (3) @(posedge clk);
-    reset = 0;
-    @(posedge clk);
+    repeat (3) @(negedge clk);
+    rst = 0;
+    @(negedge clk);
+    if (busy !== 1'b0) begin
+      $display("FAIL expected idle busy=0 before start");
+      $finish;
+    end
+    // 1-cycle start pulse
     x = 8'd41;
     start = 1;
-    @(posedge clk);
-    while (!done) @(posedge clk);
+    @(negedge clk);
+    start = 0;
+    begin
+      int cycles;
+      cycles = 0;
+      while (!done && cycles < 500) begin
+        @(negedge clk);
+        cycles++;
+      end
+      if (!done) begin
+        $display("FAIL timeout on first multi-component pulse");
+        $finish;
+      end
+    end
     if (y !== 8'd42) begin
       $display("FAIL expected 42, got %0d", y);
       $finish;
     end
+    @(negedge clk);
+    if (busy !== 1'b0) begin
+      $display("FAIL expected busy=0 after completion");
+      $finish;
+    end
+    // Back-to-back second 1-cycle pulse to verify child component resets cleanly
+    x = 8'd99;
+    start = 1;
+    @(negedge clk);
     start = 0;
-    @(posedge clk);
+    begin
+      int cycles;
+      cycles = 0;
+      while (!done && cycles < 500) begin
+        @(negedge clk);
+        cycles++;
+      end
+      if (!done) begin
+        $display("FAIL timeout on second multi-component pulse");
+        $finish;
+      end
+    end
+    if (y !== 8'd100) begin
+      $display("FAIL expected 100, got %0d", y);
+      $finish;
+    end
     $display("PASS");
     $finish;
   end
@@ -282,57 +333,101 @@ fn simulate_gcd_end_to_end() {
 `timescale 1ns/1ps
 module tb;
   logic clk = 0;
-  logic reset = 1;
+  logic rst = 1;
   logic start = 0;
   logic done;
+  logic busy;
   logic [15:0] a_in, b_in, result;
 
   always #5 clk = ~clk;
 
   gcd dut (
     .clk(clk),
-    .reset(reset),
+    .rst(rst),
     .start(start),
     .done(done),
+    .busy(busy),
     .a_in(a_in),
     .b_in(b_in),
     .result(result)
   );
 
-  task automatic run_case(input [15:0] a, input [15:0] b, input [15:0] expected);
+  // 1-cycle start pulse (Lucid idiomatic usage)
+  task automatic run_pulse(input [15:0] a, input [15:0] b, input [15:0] expected);
     int cycles;
+    bit saw_busy;
     begin
+      if (busy !== 1'b0) begin
+        $display("FAIL gcd busy=1 before start");
+        $finish;
+      end
       a_in = a;
       b_in = b;
       start = 1;
       cycles = 0;
-      @(posedge clk);
+      saw_busy = 0;
+      @(negedge clk);
+      start = 0;
       while (!done && cycles < 5000) begin
-        @(posedge clk);
+        if (busy) saw_busy = 1;
+        @(negedge clk);
         cycles++;
       end
       if (!done) begin
         $display("FAIL timeout on gcd(%0d, %0d)", a, b);
         $finish;
       end
+      if (!saw_busy) begin
+        $display("FAIL busy never asserted during gcd(%0d, %0d)", a, b);
+        $finish;
+      end
       if (result !== expected) begin
         $display("FAIL gcd(%0d, %0d) = %0d, expected %0d", a, b, result, expected);
         $finish;
       end
+      @(negedge clk);
+      if (busy !== 1'b0) begin
+        $display("FAIL gcd busy remained high after done");
+        $finish;
+      end
+    end
+  endtask
+
+  // Level-held start until done (also supported)
+  task automatic run_level(input [15:0] a, input [15:0] b, input [15:0] expected);
+    int cycles;
+    begin
+      a_in = a;
+      b_in = b;
+      start = 1;
+      cycles = 0;
+      @(negedge clk);
+      while (!done && cycles < 5000) begin
+        @(negedge clk);
+        cycles++;
+      end
+      if (!done) begin
+        $display("FAIL timeout on level gcd(%0d, %0d)", a, b);
+        $finish;
+      end
+      if (result !== expected) begin
+        $display("FAIL level gcd(%0d, %0d) = %0d, expected %0d", a, b, result, expected);
+        $finish;
+      end
       start = 0;
-      @(posedge clk);
+      @(negedge clk);
     end
   endtask
 
   initial begin
-    repeat (3) @(posedge clk);
-    reset = 0;
-    @(posedge clk);
-    run_case(16'd48, 16'd18, 16'd6);
-    run_case(16'd1071, 16'd462, 16'd21);
-    run_case(16'd17, 16'd13, 16'd1);
-    run_case(16'd100, 16'd100, 16'd100);
-    run_case(16'd65535, 16'd255, 16'd255);
+    repeat (3) @(negedge clk);
+    rst = 0;
+    @(negedge clk);
+    run_pulse(16'd48, 16'd18, 16'd6);
+    run_pulse(16'd1071, 16'd462, 16'd21);
+    run_pulse(16'd17, 16'd13, 16'd1);
+    run_pulse(16'd100, 16'd100, 16'd100);
+    run_level(16'd65535, 16'd255, 16'd255);
     $display("PASS");
     $finish;
   end
@@ -351,9 +446,10 @@ fn simulate_dot_product_ice40_and_artix7() {
 `timescale 1ns/1ps
 module tb;
   logic clk = 0;
-  logic reset = 1;
+  logic rst = 1;
   logic start = 0;
   logic done;
+  logic busy;
   logic load_en = 0;
   logic [5:0] load_addr = 0;
   logic [15:0] load_a = 0;
@@ -365,9 +461,10 @@ module tb;
 
   dot_product dut (
     .clk(clk),
-    .reset(reset),
+    .rst(rst),
     .start(start),
     .done(done),
+    .busy(busy),
     .load_en(load_en),
     .load_addr(load_addr),
     .load_a(load_a),
@@ -376,22 +473,22 @@ module tb;
     .result(result)
   );
 
-  task automatic run_go();
+  task automatic run_start_pulse();
     int cycles;
     begin
       start = 1;
       cycles = 0;
-      @(posedge clk);
+      @(negedge clk);
+      start = 0;
       while (!done && cycles < 5000) begin
-        @(posedge clk);
+        @(negedge clk);
         cycles++;
       end
       if (!done) begin
         $display("FAIL timeout");
         $finish;
       end
-      start = 0;
-      @(posedge clk);
+      @(negedge clk);
     end
   endtask
 
@@ -401,15 +498,15 @@ module tb;
       load_addr = idx;
       load_a = a;
       load_b = b;
-      run_go();
+      run_start_pulse();
       load_en = 0;
     end
   endtask
 
   initial begin
-    repeat (3) @(posedge clk);
-    reset = 0;
-    @(posedge clk);
+    repeat (3) @(negedge clk);
+    rst = 0;
+    @(negedge clk);
 
     // a = [3, 5, 7, 11, 13, 17, 19, 23]
     // b = [2, 4, 6,  8, 10, 12, 14, 16]
@@ -426,14 +523,14 @@ module tb;
 
     load_en = 0;
     len = 7'd8;
-    run_go();
+    run_start_pulse();
     if (result !== 32'd1124) begin
       $display("FAIL dot(8) = %0d, expected 1124", result);
       $finish;
     end
 
     len = 7'd4;
-    run_go();
+    run_start_pulse();
     if (result !== 32'd156) begin
       $display("FAIL dot(4) = %0d, expected 156", result);
       $finish;
@@ -457,18 +554,20 @@ fn simulate_signed_q8_8_fixed_mac_ice40_and_artix7() {
 `timescale 1ns/1ps
 module tb;
   logic clk = 0;
-  logic reset = 1;
+  logic rst = 1;
   logic start = 0;
   logic done;
+  logic busy;
   logic [15:0] x0, c0, x1, c1, y;
 
   always #5 clk = ~clk;
 
   fixed_mac dut (
     .clk(clk),
-    .reset(reset),
+    .rst(rst),
     .start(start),
     .done(done),
+    .busy(busy),
     .x0(x0),
     .c0(c0),
     .x1(x1),
@@ -491,9 +590,10 @@ module tb;
       c1 = ic1;
       start = 1;
       cycles = 0;
-      @(posedge clk);
+      @(negedge clk);
+      start = 0;
       while (!done && cycles < 5000) begin
-        @(posedge clk);
+        @(negedge clk);
         cycles++;
       end
       if (!done) begin
@@ -504,15 +604,14 @@ module tb;
         $display("FAIL fixed_mac got 0x%04h (%0d), expected 0x%04h (%0d)", y, $signed(y), expected, expected);
         $finish;
       end
-      start = 0;
-      @(posedge clk);
+      @(negedge clk);
     end
   endtask
 
   initial begin
-    repeat (3) @(posedge clk);
-    reset = 0;
-    @(posedge clk);
+    repeat (3) @(negedge clk);
+    rst = 0;
+    @(negedge clk);
     // Q8.8: 1.0 == 16'sh0100 (256)
     // Case 1: 1.5 * 2.25 + (-0.5) * 4.0 = 3.375 - 2.0 = 1.375 (0x0160)
     run_case(16'sh0180, 16'sh0240, -16'sh0080, 16'sh0400, 16'sh0160);

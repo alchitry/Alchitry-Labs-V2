@@ -200,12 +200,16 @@ fn struct_member(parser: &mut Parser<'_>) {
     if parser.eat(SyntaxKind::SIGNED_KW) {
         parser.eat_nls();
     }
+    if types::fixed_type_follows(parser) {
+        types::fixed_type(parser);
+        parser.eat_nls();
+    }
     types::name(parser);
     types::signal_width(parser);
     marker.complete(parser, SyntaxKind::STRUCT_MEMBER);
 }
 
-fn module_inst(parser: &mut Parser<'_>) {
+pub(crate) fn module_inst(parser: &mut Parser<'_>) {
     let marker = parser.start();
     types::name(parser);
     parser.eat_nls();

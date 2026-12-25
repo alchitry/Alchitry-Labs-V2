@@ -89,7 +89,7 @@ pub fn format(text: &str) -> String {
 
 fn indentation_ranges(node: &SyntaxNode, ranges: &mut Vec<ByteRange>, line_starts: &[usize]) {
     match node.kind() {
-        K::MODULE_BODY => push_excluding_ends(node, ranges),
+        K::MODULE_BODY | K::HLS_BODY => push_excluding_ends(node, ranges),
         K::GLOBAL => push_between(node, K::L_BRACE, K::R_BRACE, ranges),
         K::ASSIGN_BLOCK | K::ENUM_DEC | K::STRUCT_DEC => {
             push_between(node, K::L_BRACE, K::R_BRACE, ranges)
@@ -102,9 +102,17 @@ fn indentation_ranges(node: &SyntaxNode, ranges: &mut Vec<ByteRange>, line_start
         | K::PARAM_CON
         | K::INST_CONS
         | K::FUNCTION_CALL
+        | K::CALL_EXPR
         | K::GROUP_EXPR
         | K::IF_STAT
-        | K::REPEAT_STAT => push_between(node, K::L_PAREN, K::R_PAREN, ranges),
+        | K::REPEAT_STAT
+        | K::WHILE_STAT
+        | K::FOR_STAT => push_between(node, K::L_PAREN, K::R_PAREN, ranges),
+        K::ATTRIBUTE => {
+            push_between(node, K::L_BRACKET, K::R_BRACKET, ranges);
+            push_between(node, K::L_PAREN, K::R_PAREN, ranges);
+        }
+        K::FIXED_TYPE => push_between(node, K::LT, K::GT, ranges),
         K::ARRAY_SIZE | K::ARRAY_INDEX => push_between(node, K::L_BRACKET, K::R_BRACKET, ranges),
         K::STRUCT_TYPE
         | K::BIT_SELECTOR_CONST

@@ -31,6 +31,12 @@ pub fn expr(parser: &mut Parser<'_>) -> CompletedMarker {
     expr_bp(parser, 0)
 }
 
+/// Parses an expression stopping before comparison operators (`<`, `>`, `<=`, `>=`, `==`, `!=`),
+/// used inside angle-bracketed type syntax like `fixed<INT, FRAC>`.
+pub(crate) fn expr_no_compare(parser: &mut Parser<'_>) -> CompletedMarker {
+    expr_bp(parser, BP_COMPARE + 1)
+}
+
 fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
     let mut lhs = prefix(parser);
     while let Some(operator) = parser.nth_skip_nls(0) {
@@ -104,11 +110,18 @@ fn prefix(parser: &mut Parser<'_>) -> CompletedMarker {
             expr_bp(parser, BP_REDUCTION);
             marker.complete(parser, SyntaxKind::PREFIX_EXPR)
         }
-        Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => signal(parser),
+        Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
+            if parser.nth(1) == Some(SyntaxKind::L_PAREN) {
+                call_expr(parser)
+            } else {
+                signal(parser)
+            }
+        }
         Some(
             SyntaxKind::HEX
             | SyntaxKind::BIN
             | SyntaxKind::DEC
+            | SyntaxKind::REAL
             | SyntaxKind::INT
             | SyntaxKind::STRING,
         ) => literal(parser),
@@ -233,6 +246,15 @@ pub(crate) fn function(parser: &mut Parser<'_>) -> CompletedMarker {
     }
     parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
     marker.complete(parser, SyntaxKind::FUNCTION_CALL)
+}
+
+pub(crate) fn call_expr(parser: &mut Parser<'_>) -> CompletedMarker {
+    let marker = parser.start();
+    super::types::name(parser);
+    parser.expect(SyntaxKind::L_PAREN);
+    parse_expr_list(parser, SyntaxKind::R_PAREN);
+    parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
+    marker.complete(parser, SyntaxKind::CALL_EXPR)
 }
 
 fn struct_const(parser: &mut Parser<'_>) -> CompletedMarker {

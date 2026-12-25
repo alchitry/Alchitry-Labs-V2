@@ -57,8 +57,28 @@
       "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
     },
     "keywords": {
-      "name": "keyword.control.lucid",
-      "match": "\\b(?:global|module|input|output|inout|signed|sig|dff|const|enum|struct|fun|always|if|else|case|default|repeat)(?:\\b|(?=x\\{))"
+      "patterns": [
+        {
+          "name": "keyword.control.hls.lucid",
+          "match": "\\bhls\\s+(?:module|pipeline)\\b"
+        },
+        {
+          "name": "keyword.control.hls.lucid",
+          "match": "\\bpipeline\\s+for\\b"
+        },
+        {
+          "name": "storage.type.fixed.lucid",
+          "match": "\\bfixed(?=\\s*<)"
+        },
+        {
+          "name": "storage.modifier.stream.lucid",
+          "match": "\\bstream(?=\\s+(?:input|output)\\b)"
+        },
+        {
+          "name": "keyword.control.lucid",
+          "match": "\\b(?:global|module|input|output|inout|signed|sig|dff|var|mem|const|enum|struct|fun|always|if|else|case|default|repeat|while|for|par)(?:\\b|(?=x\\{))"
+        }
+      ]
     },
     "numbers": {
       "patterns": [

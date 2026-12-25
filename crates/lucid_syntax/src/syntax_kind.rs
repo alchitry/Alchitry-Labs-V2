@@ -28,6 +28,15 @@ pub enum SyntaxKind {
     CASE_KW,
     DEFAULT_KW,
     REPEAT_KW,
+    HLS_KW,
+    PIPELINE_KW,
+    VAR_KW,
+    MEM_KW,
+    WHILE_KW,
+    FOR_KW,
+    PAR_KW,
+    FIXED_KW,
+    STREAM_KW,
     HASH_PAREN,
     HASH,
     C_OPEN,
@@ -85,6 +94,10 @@ pub enum SyntaxKind {
     SOURCE_FILE,
     GLOBAL,
     MODULE,
+    HLS_MODULE,
+    ATTRIBUTE,
+    ATTR_ARG,
+    FIXED_TYPE,
     PARAM_LIST,
     PARAM_DEC,
     PARAM_DEFAULT,
@@ -98,8 +111,11 @@ pub enum SyntaxKind {
     STRUCT_CONST,
     STRUCT_MEMBER_CONST,
     MODULE_BODY,
+    HLS_BODY,
     CONST_DEC,
     SIG_DEC,
+    VAR_DEC,
+    MEM_DEC,
     DFF_DEC,
     ENUM_DEC,
     MODULE_INST,
@@ -120,7 +136,11 @@ pub enum SyntaxKind {
     IF_STAT,
     ELSE_STAT,
     REPEAT_STAT,
+    WHILE_STAT,
+    FOR_STAT,
+    PAR_STAT,
     FUNCTION_STAT,
+    CALL_STAT,
     SIGNAL,
     BIT_SELECTION,
     ARRAY_INDEX,
@@ -128,6 +148,7 @@ pub enum SyntaxKind {
     BIT_SELECTOR_FIX_WIDTH,
     NAME,
     FUNCTION_CALL,
+    CALL_EXPR,
     LITERAL,
     GROUP_EXPR,
     CONCAT_EXPR,
@@ -172,6 +193,15 @@ impl SyntaxKind {
             Self::CASE_KW => "'case'",
             Self::DEFAULT_KW => "'default'",
             Self::REPEAT_KW => "'repeat'",
+            Self::HLS_KW => "'hls'",
+            Self::PIPELINE_KW => "'pipeline'",
+            Self::VAR_KW => "'var'",
+            Self::MEM_KW => "'mem'",
+            Self::WHILE_KW => "'while'",
+            Self::FOR_KW => "'for'",
+            Self::PAR_KW => "'par'",
+            Self::FIXED_KW => "'fixed'",
+            Self::STREAM_KW => "'stream'",
             Self::HASH_PAREN => "'#('",
             Self::HASH => "'#'",
             Self::C_OPEN => "'c{'",
@@ -278,6 +308,15 @@ macro_rules! T {
     [case] => { $crate::syntax_kind::SyntaxKind::CASE_KW };
     [default] => { $crate::syntax_kind::SyntaxKind::DEFAULT_KW };
     [repeat] => { $crate::syntax_kind::SyntaxKind::REPEAT_KW };
+    [hls] => { $crate::syntax_kind::SyntaxKind::HLS_KW };
+    [pipeline] => { $crate::syntax_kind::SyntaxKind::PIPELINE_KW };
+    [var] => { $crate::syntax_kind::SyntaxKind::VAR_KW };
+    [mem] => { $crate::syntax_kind::SyntaxKind::MEM_KW };
+    [while] => { $crate::syntax_kind::SyntaxKind::WHILE_KW };
+    [for] => { $crate::syntax_kind::SyntaxKind::FOR_KW };
+    [par] => { $crate::syntax_kind::SyntaxKind::PAR_KW };
+    [fixed] => { $crate::syntax_kind::SyntaxKind::FIXED_KW };
+    [stream] => { $crate::syntax_kind::SyntaxKind::STREAM_KW };
     [hash_paren] => { $crate::syntax_kind::SyntaxKind::HASH_PAREN };
     [#] => { $crate::syntax_kind::SyntaxKind::HASH };
     [c_open] => { $crate::syntax_kind::SyntaxKind::C_OPEN };

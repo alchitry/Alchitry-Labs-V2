@@ -7,6 +7,7 @@ pub(crate) enum Event {
     },
     Finish,
     Token(usize),
+    TokenRemap(usize, SyntaxKind),
     Error(SyntaxError),
     Tombstone,
 }

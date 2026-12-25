@@ -19,7 +19,7 @@ fn module_from(source: &str) -> Module {
         .items()
         .find_map(|item| match item {
             Item::Module(module) => Some(module),
-            Item::Global(_) => None,
+            Item::Global(_) | Item::HlsModule(_) => None,
         })
         .expect("module fixture should contain a module")
 }

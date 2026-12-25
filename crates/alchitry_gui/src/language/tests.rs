@@ -173,6 +173,59 @@ fn lucid_uses_labs_declaration_and_value_categories() {
 }
 
 #[test]
+fn lucid_highlights_hls_keywords_contextually_without_affecting_rtl_names() {
+    let hls_text = "#[backpressure]\nhls pipeline fir (signed fixed<8, 8> stream input x, mem c[4]) {\n    var acc[16] = 0\n    pipeline for (i, 4) {\n        par { acc = acc + c[i] }\n    }\n    while (acc > 0) { acc = acc - 1 }\n}\n";
+    let hls_tokens = lucid_tokens(hls_text);
+    assert_ranges_cover_text(hls_text, hls_tokens.clone());
+    let hls_kind_at = |offset: usize| {
+        hls_tokens
+            .iter()
+            .find(|(range, _)| range.start == offset)
+            .map(|(_, kind)| *kind)
+    };
+    assert_eq!(hls_kind_at(hls_text.find("hls").unwrap()), Some("module"));
+    let first_pipeline = hls_text.find("pipeline").unwrap();
+    assert_eq!(hls_kind_at(first_pipeline), Some("module"));
+    assert_eq!(hls_kind_at(hls_text.find("fixed").unwrap()), Some("signed"));
+    assert_eq!(
+        hls_kind_at(hls_text.find("stream").unwrap()),
+        Some("declaration")
+    );
+    assert_eq!(
+        hls_kind_at(hls_text.find("mem").unwrap()),
+        Some("declaration")
+    );
+    assert_eq!(
+        hls_kind_at(hls_text.find("var").unwrap()),
+        Some("declaration")
+    );
+    let second_pipeline =
+        hls_text[first_pipeline + 1..].find("pipeline").unwrap() + first_pipeline + 1;
+    assert_eq!(hls_kind_at(second_pipeline), Some("keyword"));
+    assert_eq!(hls_kind_at(hls_text.find("for").unwrap()), Some("keyword"));
+    assert_eq!(hls_kind_at(hls_text.find("par").unwrap()), Some("keyword"));
+    assert_eq!(
+        hls_kind_at(hls_text.find("while").unwrap()),
+        Some("keyword")
+    );
+
+    let rtl_text =
+        "module pipeline (input clk) { sig var; sig mem; pipeline u_pipe(.clk(clk)); }\n";
+    let rtl_tokens = lucid_tokens(rtl_text);
+    let rtl_kind_for = |word: &str| {
+        let start = rtl_text.find(word).unwrap();
+        rtl_tokens
+            .iter()
+            .find(|(range, _)| range.start == start)
+            .map(|(_, kind)| *kind)
+    };
+    assert_eq!(rtl_kind_for("module"), Some("module"));
+    assert_eq!(rtl_kind_for("pipeline"), None);
+    assert_eq!(rtl_kind_for("var"), None);
+    assert_eq!(rtl_kind_for("mem"), None);
+}
+
+#[test]
 fn acf_keeps_port_names_unhighlighted() {
     let text = "STANDARD(LVCMOS33), SIDE(TOP) { pin clk CLOCK FREQUENCY(100MHz); }";
     let tokens = acf_tokens(text);

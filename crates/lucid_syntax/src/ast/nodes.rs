@@ -5,6 +5,10 @@ use super::{AstNode, support};
 ast_node!(SourceFile, SOURCE_FILE);
 ast_node!(Global, GLOBAL);
 ast_node!(Module, MODULE);
+ast_node!(HlsModule, HLS_MODULE);
+ast_node!(Attribute, ATTRIBUTE);
+ast_node!(AttrArg, ATTR_ARG);
+ast_node!(FixedType, FIXED_TYPE);
 ast_node!(ParamList, PARAM_LIST);
 ast_node!(ParamDec, PARAM_DEC);
 ast_node!(ParamDefault, PARAM_DEFAULT);
@@ -18,8 +22,11 @@ ast_node!(StructType, STRUCT_TYPE);
 ast_node!(StructConst, STRUCT_CONST);
 ast_node!(StructMemberConst, STRUCT_MEMBER_CONST);
 ast_node!(ModuleBody, MODULE_BODY);
+ast_node!(HlsBody, HLS_BODY);
 ast_node!(ConstDec, CONST_DEC);
 ast_node!(SigDec, SIG_DEC);
+ast_node!(VarDec, VAR_DEC);
+ast_node!(MemDec, MEM_DEC);
 ast_node!(DffDec, DFF_DEC);
 ast_node!(EnumDec, ENUM_DEC);
 ast_node!(ModuleInst, MODULE_INST);
@@ -40,7 +47,11 @@ ast_node!(CaseJunk, CASE_JUNK);
 ast_node!(IfStat, IF_STAT);
 ast_node!(ElseStat, ELSE_STAT);
 ast_node!(RepeatStat, REPEAT_STAT);
+ast_node!(WhileStat, WHILE_STAT);
+ast_node!(ForStat, FOR_STAT);
+ast_node!(ParStat, PAR_STAT);
 ast_node!(FunctionStat, FUNCTION_STAT);
+ast_node!(CallStat, CALL_STAT);
 ast_node!(Signal, SIGNAL);
 ast_node!(BitSelection, BIT_SELECTION);
 ast_node!(ArrayIndex, ARRAY_INDEX);
@@ -48,6 +59,7 @@ ast_node!(BitSelectorConst, BIT_SELECTOR_CONST);
 ast_node!(BitSelectorFixWidth, BIT_SELECTOR_FIX_WIDTH);
 ast_node!(Name, NAME);
 ast_node!(FunctionCall, FUNCTION_CALL);
+ast_node!(CallExpr, CALL_EXPR);
 ast_node!(Literal, LITERAL);
 ast_node!(GroupExpr, GROUP_EXPR);
 ast_node!(ConcatExpr, CONCAT_EXPR);
@@ -58,9 +70,16 @@ ast_node!(BinExpr, BIN_EXPR);
 ast_node!(TernaryExpr, TERNARY_EXPR);
 ast_node!(ErrorNode, ERROR);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HlsKind {
+    Module,
+    Pipeline,
+}
+
 ast_enum!(Item {
     Global(Global, GLOBAL),
     Module(Module, MODULE),
+    HlsModule(HlsModule, HLS_MODULE),
 });
 
 ast_enum!(GlobalStat {
@@ -89,6 +108,26 @@ ast_enum!(AlwaysStat {
     Sig(SigDec, SIG_DEC),
 });
 
+ast_enum!(HlsStat {
+    Const(ConstDec, CONST_DEC),
+    Enum(EnumDec, ENUM_DEC),
+    Struct(StructDec, STRUCT_DEC),
+    Sig(SigDec, SIG_DEC),
+    Var(VarDec, VAR_DEC),
+    Mem(MemDec, MEM_DEC),
+    ModuleInst(ModuleInst, MODULE_INST),
+    Assign(AssignStat, ASSIGN_STAT),
+    Call(CallStat, CALL_STAT),
+    Function(FunctionStat, FUNCTION_STAT),
+    If(IfStat, IF_STAT),
+    Case(CaseStat, CASE_STAT),
+    Repeat(RepeatStat, REPEAT_STAT),
+    While(WhileStat, WHILE_STAT),
+    For(ForStat, FOR_STAT),
+    Par(ParStat, PAR_STAT),
+    Block(Block, BLOCK),
+});
+
 ast_enum!(Connection {
     Sig(SigCon, SIG_CON),
     Param(ParamCon, PARAM_CON),
@@ -99,6 +138,7 @@ ast_enum!(Expr {
     Literal(Literal, LITERAL),
     StructConst(StructConst, STRUCT_CONST),
     FunctionCall(FunctionCall, FUNCTION_CALL),
+    Call(CallExpr, CALL_EXPR),
     Group(GroupExpr, GROUP_EXPR),
     Concat(ConcatExpr, CONCAT_EXPR),
     Dup(DupExpr, DUP_EXPR),
@@ -159,6 +199,70 @@ impl Module {
     }
 }
 
+impl HlsModule {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
+    pub fn kind(&self) -> HlsKind {
+        if self.is_pipeline() {
+            HlsKind::Pipeline
+        } else {
+            HlsKind::Module
+        }
+    }
+
+    pub fn is_pipeline(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::PIPELINE_KW).is_some()
+    }
+
+    pub fn name(&self) -> Option<Name> {
+        support::child(self.syntax())
+    }
+
+    pub fn param_list(&self) -> Option<ParamList> {
+        support::child(self.syntax())
+    }
+
+    pub fn port_list(&self) -> Option<PortList> {
+        support::child(self.syntax())
+    }
+
+    pub fn body(&self) -> Option<HlsBody> {
+        support::child(self.syntax())
+    }
+}
+
+impl Attribute {
+    pub fn name(&self) -> Option<Name> {
+        support::child(self.syntax())
+    }
+
+    pub fn args(&self) -> impl Iterator<Item = AttrArg> + '_ {
+        support::children(self.syntax())
+    }
+}
+
+impl AttrArg {
+    pub fn name(&self) -> Option<Name> {
+        support::child(self.syntax())
+    }
+
+    pub fn value(&self) -> Option<Expr> {
+        support::child_enum(self.syntax(), Expr::cast)
+    }
+}
+
+impl FixedType {
+    pub fn int_bits(&self) -> Option<Expr> {
+        support::children_enum(self.syntax(), Expr::cast).next()
+    }
+
+    pub fn frac_bits(&self) -> Option<Expr> {
+        support::children_enum(self.syntax(), Expr::cast).nth(1)
+    }
+}
+
 impl ParamList {
     pub fn params(&self) -> impl Iterator<Item = ParamDec> + '_ {
         support::children(self.syntax())
@@ -202,6 +306,18 @@ impl PortDec {
         support::token(self.syntax(), SyntaxKind::SIGNED_KW).is_some()
     }
 
+    pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
+    }
+
+    pub fn is_stream(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::STREAM_KW).is_some()
+    }
+
+    pub fn is_mem(&self) -> bool {
+        self.direction().is_some_and(|dir| dir.is_mem())
+    }
+
     pub fn direction(&self) -> Option<PortDirection> {
         support::child(self.syntax())
     }
@@ -220,9 +336,16 @@ impl PortDirection {
         support::tokens(self.syntax()).find(|token| {
             matches!(
                 token.kind(),
-                SyntaxKind::INPUT_KW | SyntaxKind::OUTPUT_KW | SyntaxKind::INOUT_KW
+                SyntaxKind::INPUT_KW
+                    | SyntaxKind::OUTPUT_KW
+                    | SyntaxKind::INOUT_KW
+                    | SyntaxKind::MEM_KW
             )
         })
+    }
+
+    pub fn is_mem(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::MEM_KW).is_some()
     }
 }
 
@@ -274,6 +397,12 @@ impl ModuleBody {
     }
 }
 
+impl HlsBody {
+    pub fn stats(&self) -> impl Iterator<Item = HlsStat> + '_ {
+        support::children_enum(self.syntax(), HlsStat::cast)
+    }
+}
+
 impl ConstDec {
     pub fn name(&self) -> Option<Name> {
         support::child(self.syntax())
@@ -287,6 +416,54 @@ impl ConstDec {
 impl SigDec {
     pub fn is_signed(&self) -> bool {
         support::token(self.syntax(), SyntaxKind::SIGNED_KW).is_some()
+    }
+
+    pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
+    }
+
+    pub fn name(&self) -> Option<Name> {
+        support::child(self.syntax())
+    }
+
+    pub fn width(&self) -> Option<SignalWidth> {
+        support::child(self.syntax())
+    }
+
+    pub fn init(&self) -> Option<Expr> {
+        support::child_enum(self.syntax(), Expr::cast)
+    }
+}
+
+impl VarDec {
+    pub fn is_signed(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::SIGNED_KW).is_some()
+    }
+
+    pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
+    }
+
+    pub fn name(&self) -> Option<Name> {
+        support::child(self.syntax())
+    }
+
+    pub fn width(&self) -> Option<SignalWidth> {
+        support::child(self.syntax())
+    }
+
+    pub fn init(&self) -> Option<Expr> {
+        support::child_enum(self.syntax(), Expr::cast)
+    }
+}
+
+impl MemDec {
+    pub fn is_signed(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::SIGNED_KW).is_some()
+    }
+
+    pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
     }
 
     pub fn name(&self) -> Option<Name> {
@@ -423,6 +600,10 @@ impl StructMember {
         support::token(self.syntax(), SyntaxKind::SIGNED_KW).is_some()
     }
 
+    pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<Name> {
         support::child(self.syntax())
     }
@@ -441,6 +622,10 @@ impl AlwaysBlock {
 impl Block {
     pub fn statements(&self) -> impl Iterator<Item = AlwaysStat> + '_ {
         support::children_enum(self.syntax(), AlwaysStat::cast)
+    }
+
+    pub fn hls_statements(&self) -> impl Iterator<Item = HlsStat> + '_ {
+        support::children_enum(self.syntax(), HlsStat::cast)
     }
 }
 
@@ -483,6 +668,10 @@ impl CaseBlock {
         support::children_enum(self.syntax(), AlwaysStat::cast)
     }
 
+    pub fn hls_statements(&self) -> impl Iterator<Item = HlsStat> + '_ {
+        support::children_enum(self.syntax(), HlsStat::cast)
+    }
+
     pub fn junk(&self) -> Option<CaseJunk> {
         support::child(self.syntax())
     }
@@ -522,8 +711,52 @@ impl RepeatStat {
     }
 }
 
+impl WhileStat {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
+    pub fn condition(&self) -> Option<Expr> {
+        support::child_enum(self.syntax(), Expr::cast)
+    }
+
+    pub fn block(&self) -> Option<Block> {
+        support::child(self.syntax())
+    }
+}
+
+impl ForStat {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
+    pub fn is_pipelined(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::PIPELINE_KW).is_some()
+    }
+
+    pub fn expressions(&self) -> impl Iterator<Item = Expr> + '_ {
+        support::children_enum(self.syntax(), Expr::cast)
+    }
+
+    pub fn block(&self) -> Option<Block> {
+        support::child(self.syntax())
+    }
+}
+
+impl ParStat {
+    pub fn block(&self) -> Option<Block> {
+        support::child(self.syntax())
+    }
+}
+
 impl FunctionStat {
     pub fn call(&self) -> Option<FunctionCall> {
+        support::child(self.syntax())
+    }
+}
+
+impl CallStat {
+    pub fn call(&self) -> Option<CallExpr> {
         support::child(self.syntax())
     }
 }
@@ -584,6 +817,16 @@ impl BitSelectorFixWidth {
 impl FunctionCall {
     pub fn function_id(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SyntaxKind::FUNCTION_ID)
+    }
+
+    pub fn args(&self) -> impl Iterator<Item = Expr> + '_ {
+        support::children_enum(self.syntax(), Expr::cast)
+    }
+}
+
+impl CallExpr {
+    pub fn name(&self) -> Option<Name> {
+        support::child(self.syntax())
     }
 
     pub fn args(&self) -> impl Iterator<Item = Expr> + '_ {

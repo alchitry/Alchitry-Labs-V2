@@ -75,7 +75,7 @@ fn parse_lucid_signature(source: &str) -> Option<ModuleSignature> {
     let tree = parsed.tree();
     let module = tree.items().find_map(|item| match item {
         ast::Item::Module(module) => Some(module),
-        ast::Item::Global(_) => None,
+        ast::Item::Global(_) | ast::Item::HlsModule(_) => None,
     })?;
     let module_name = module.name()?.text();
     if module_name.is_empty() {

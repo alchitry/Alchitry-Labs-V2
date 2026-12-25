@@ -889,6 +889,11 @@ fn translate_preview_for_file(
                     declared_modules.push(name.text());
                 }
             }
+            lucid_syntax::ast::Item::HlsModule(module) => {
+                if let Some(name) = module.name() {
+                    declared_modules.push(name.text());
+                }
+            }
             lucid_syntax::ast::Item::Global(_) => {
                 has_globals = true;
             }

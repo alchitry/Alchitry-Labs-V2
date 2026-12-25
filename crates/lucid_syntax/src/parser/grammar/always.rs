@@ -67,7 +67,7 @@ fn always_stat(parser: &mut Parser<'_>) {
     }
 }
 
-fn assign_stat(parser: &mut Parser<'_>) {
+pub(crate) fn assign_stat(parser: &mut Parser<'_>) {
     let marker = parser.start();
     expr::signal(parser);
     if parser.at_skip_nls(SyntaxKind::EQ) {
@@ -80,7 +80,7 @@ fn assign_stat(parser: &mut Parser<'_>) {
     marker.complete(parser, SyntaxKind::ASSIGN_STAT);
 }
 
-fn function_stat(parser: &mut Parser<'_>) {
+pub(crate) fn function_stat(parser: &mut Parser<'_>) {
     let marker = parser.start();
     expr::function(parser);
     stats::semi(parser);
@@ -208,7 +208,7 @@ fn case_block(parser: &mut Parser<'_>) {
     marker.complete(parser, SyntaxKind::CASE_BLOCK);
 }
 
-fn case_label_follows(parser: &Parser<'_>) -> bool {
+pub(crate) fn case_label_follows(parser: &Parser<'_>) -> bool {
     let mut lookahead = parser.lookahead().peekable();
     let Some(first) = lookahead.next() else {
         return false;
@@ -341,7 +341,7 @@ fn continues_expression_after_newline(previous: SyntaxKind, next: SyntaxKind) ->
     ) || previous == SyntaxKind::FUNCTION_ID && next == SyntaxKind::L_PAREN
 }
 
-fn case_junk_follows(parser: &Parser<'_>) -> bool {
+pub(crate) fn case_junk_follows(parser: &Parser<'_>) -> bool {
     let Some(text) = parser.nth_text(0) else {
         return false;
     };
@@ -354,7 +354,7 @@ fn case_junk_follows(parser: &Parser<'_>) -> bool {
         && (character.is_alphanumeric() || character == '$')
 }
 
-fn assignment_follows(parser: &Parser<'_>) -> bool {
+pub(crate) fn assignment_follows(parser: &Parser<'_>) -> bool {
     let mut nesting = Vec::new();
     for kind in parser.lookahead() {
         if nesting.is_empty() {
@@ -387,7 +387,7 @@ fn assignment_follows(parser: &Parser<'_>) -> bool {
     false
 }
 
-fn case_junk(parser: &mut Parser<'_>) {
+pub(crate) fn case_junk(parser: &mut Parser<'_>) {
     let marker = parser.start();
     parser.bump();
     parser.eat_nls();

@@ -314,6 +314,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     result
                 }
             }
+            ast::Expr::Call(_) => "0".to_owned(),
             ast::Expr::StructConst(struct_const) => {
                 let values = struct_const
                     .members()

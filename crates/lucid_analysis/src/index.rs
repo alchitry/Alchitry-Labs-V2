@@ -95,6 +95,7 @@ pub fn project_index<'db>(db: &'db dyn Db, project: Project) -> ProjectIndex<'db
                     let module_id = ModuleId::new(db, file, name_text.clone());
                     modules.insert(name_text.clone(), ModuleRef::Lucid(module_id));
                 }
+                ast::Item::HlsModule(_) => {}
                 ast::Item::Global(global) => {
                     let Some(name) = global.name() else {
                         continue;
