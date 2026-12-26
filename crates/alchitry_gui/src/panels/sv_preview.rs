@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
 
 use alchitry_diagnostics::FileId;
 use alchitry_project::Language;
@@ -11,7 +11,10 @@ use gpui_kit::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Editor, EditorState, TabSize, default_context_menu},
+        input::{
+            Editor, EditorState, Input, InputEvent, InputState, TabSize, default_context_menu,
+        },
+        tooltip::Tooltip,
     },
     *,
 };
@@ -19,7 +22,7 @@ use gpui_kit::{
 use crate::{
     language::highlighter_factory,
     panels::editor::{code_editor_style, code_gutter_style, minimal_text_edit},
-    services::analysis::{SvPreviewDiagnostic, SvPreviewModule, SvPreviewOutput},
+    services::analysis::{SvPreviewDiagnostic, SvPreviewModule, SvPreviewOutput, SvPreviewParam},
     ui::{
         EditorChrome, EditorSearchBar, SmoothEditorScroll, SmoothScrollEditor,
         fading_tab_close_button, tab_close_button,
@@ -38,6 +41,13 @@ pub(crate) enum SvPreviewStatus {
     Error,
 }
 
+pub(crate) struct SvPreviewParamEntry {
+    pub(crate) meta: SvPreviewParam,
+    pub(crate) input: Entity<InputState>,
+    pub(crate) user_modified: bool,
+    _subscription: Subscription,
+}
+
 pub(crate) struct SvPreviewPanel {
     pub(crate) shared: SharedWorkspace,
     pub(crate) source_file: Option<FileId>,
@@ -48,13 +58,17 @@ pub(crate) struct SvPreviewPanel {
     pub(crate) status: SvPreviewStatus,
     pub(crate) modules: Vec<SvPreviewModule>,
     pub(crate) selected_module: Option<String>,
+    pub(crate) param_entries: HashMap<String, Vec<SvPreviewParamEntry>>,
+    last_good_text: HashMap<String, String>,
     pub(crate) diagnostics: Vec<SvPreviewDiagnostic>,
     pub(crate) error_message: Option<String>,
     pub(crate) copied_feedback: bool,
     copied_reset_task: Option<Task<()>>,
     request_id: u64,
     dependency_epoch: u64,
-    last_requested_key: Option<(u64, FileId, u64, u64)>,
+    param_epoch: u64,
+    syncing_param_inputs: bool,
+    last_requested_key: Option<(u64, FileId, u64, u64, u64)>,
     translation_task: Option<Task<()>>,
     shell: WeakEntity<WorkspaceShell>,
     tab_group: Option<WeakEntity<TabGroup>>,
@@ -175,12 +189,16 @@ impl SvPreviewPanel {
             status: SvPreviewStatus::Idle,
             modules: Vec::new(),
             selected_module: None,
+            param_entries: HashMap::new(),
+            last_good_text: HashMap::new(),
             diagnostics: Vec::new(),
             error_message: None,
             copied_feedback: false,
             copied_reset_task: None,
             request_id: 0,
             dependency_epoch: 0,
+            param_epoch: 0,
+            syncing_param_inputs: false,
             last_requested_key: None,
             translation_task: None,
             shell,
@@ -221,7 +239,14 @@ impl SvPreviewPanel {
     }
 
     pub(crate) fn displayed_sv_text(&self) -> Option<&str> {
-        self.active_module().map(|module| module.text.as_str())
+        let module = self.active_module()?;
+        if module.param_errors.is_empty() {
+            (!module.text.is_empty()).then_some(module.text.as_str())
+        } else {
+            self.last_good_text
+                .get(&module.lucid_name)
+                .map(String::as_str)
+        }
     }
 
     pub(crate) fn set_source_file(
@@ -237,6 +262,9 @@ impl SvPreviewPanel {
         self.source_file = file;
         self.modules.clear();
         self.selected_module = None;
+        self.param_entries.clear();
+        self.last_good_text.clear();
+        self.param_epoch = 0;
         self.diagnostics.clear();
         self.error_message = None;
         self.copied_feedback = false;
@@ -335,8 +363,23 @@ impl SvPreviewPanel {
         let same_module = self
             .active_module()
             .is_some_and(|current| current.lucid_name == module.lucid_name);
-        self.selected_module = Some(module.lucid_name);
-        self.apply_editor_text(&module.text, same_module, window, cx);
+        self.selected_module = Some(module.lucid_name.clone());
+        if !module.param_errors.is_empty() {
+            self.status = SvPreviewStatus::Error;
+            self.error_message = Some(module.param_errors.join("\n"));
+            let fallback = self
+                .last_good_text
+                .get(&module.lucid_name)
+                .cloned()
+                .unwrap_or_default();
+            self.apply_editor_text(&fallback, same_module, window, cx);
+        } else {
+            if self.diagnostics.is_empty() {
+                self.status = SvPreviewStatus::UpToDate;
+                self.error_message = None;
+            }
+            self.apply_editor_text(&module.text, same_module, window, cx);
+        }
         cx.notify();
     }
 
@@ -417,19 +460,28 @@ impl SvPreviewPanel {
         }
 
         let generation = self.shared.generation.get();
-        let key = (generation, file, revision, self.dependency_epoch);
+        let key = (
+            generation,
+            file,
+            revision,
+            self.dependency_epoch,
+            self.param_epoch,
+        );
         if self.last_requested_key == Some(key) {
             return;
         }
         self.last_requested_key = Some(key);
 
+        let param_overrides = self.collect_param_overrides(cx);
         let receiver = {
             let session_ref = self.shared.session.borrow();
             let Some(session) = session_ref.as_ref() else {
                 self.status = SvPreviewStatus::Idle;
                 return;
             };
-            session.analysis.translate_preview(file, revision)
+            session
+                .analysis
+                .translate_preview(file, revision, param_overrides)
         };
 
         self.request_id = self.request_id.wrapping_add(1);
@@ -445,6 +497,149 @@ impl SvPreviewPanel {
                 panel.apply_translation_result(request_id, generation, file, result, window, cx);
             });
         }));
+    }
+
+    pub(crate) fn active_param_entries(&self) -> Option<&[SvPreviewParamEntry]> {
+        let active_name = &self.active_module()?.lucid_name;
+        let entries = self.param_entries.get(active_name)?;
+        (!entries.is_empty()).then_some(entries.as_slice())
+    }
+
+    fn collect_param_overrides(&self, cx: &App) -> HashMap<String, Vec<(String, String)>> {
+        let mut overrides = HashMap::new();
+        for (module_name, entries) in &self.param_entries {
+            let mut pairs = Vec::new();
+            for entry in entries {
+                if entry.user_modified {
+                    pairs.push((
+                        entry.meta.name.clone(),
+                        entry.input.read(cx).value().to_string(),
+                    ));
+                }
+            }
+            if !pairs.is_empty() {
+                overrides.insert(module_name.clone(), pairs);
+            }
+        }
+        overrides
+    }
+
+    fn sync_param_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.syncing_param_inputs = true;
+        let mut previous_by_module = std::mem::take(&mut self.param_entries);
+        let mut next_entries = HashMap::new();
+
+        for module in &self.modules {
+            if module.inlined_params.is_empty() {
+                continue;
+            }
+            let mut existing_by_name: HashMap<String, SvPreviewParamEntry> = previous_by_module
+                .remove(&module.lucid_name)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| (entry.meta.name.clone(), entry))
+                .collect();
+
+            let mut entries = Vec::with_capacity(module.inlined_params.len());
+            for param in &module.inlined_params {
+                if let Some(mut entry) = existing_by_name.remove(&param.name) {
+                    entry.meta = param.clone();
+                    if !entry.user_modified {
+                        let target = param.default_expr.as_deref().unwrap_or("");
+                        if entry.input.read(cx).value().as_str() != target {
+                            entry.input.update(cx, |state, cx| {
+                                state.set_value(target.to_owned(), window, cx);
+                            });
+                        }
+                    }
+                    entries.push(entry);
+                } else {
+                    let placeholder = param
+                        .default_expr
+                        .clone()
+                        .unwrap_or_else(|| "value".to_owned());
+                    let initial = param.default_expr.clone().unwrap_or_default();
+                    let input = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx).placeholder(placeholder);
+                        if !initial.is_empty() {
+                            state.set_value(initial, window, cx);
+                        }
+                        state
+                    });
+                    let module_name = module.lucid_name.clone();
+                    let param_name = param.name.clone();
+                    let subscription = cx.subscribe_in(
+                        &input,
+                        window,
+                        move |this, input, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                this.on_param_input_changed(
+                                    &module_name,
+                                    &param_name,
+                                    input,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    );
+                    entries.push(SvPreviewParamEntry {
+                        meta: param.clone(),
+                        input,
+                        user_modified: false,
+                        _subscription: subscription,
+                    });
+                }
+            }
+            next_entries.insert(module.lucid_name.clone(), entries);
+        }
+
+        self.param_entries = next_entries;
+        self.syncing_param_inputs = false;
+    }
+
+    fn on_param_input_changed(
+        &mut self,
+        module_name: &str,
+        param_name: &str,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.syncing_param_inputs {
+            return;
+        }
+        let value = input.read(cx).value().to_string();
+        if let Some(entries) = self.param_entries.get_mut(module_name)
+            && let Some(entry) = entries.iter_mut().find(|e| e.meta.name == param_name)
+        {
+            let default_value = entry.meta.default_expr.as_deref().unwrap_or("");
+            entry.user_modified = value.trim() != default_value.trim();
+        }
+        self.param_epoch = self.param_epoch.wrapping_add(1);
+        self.ensure_translation_current(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_active_params(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_name) = self.active_module().map(|module| module.lucid_name.clone()) else {
+            return;
+        };
+        let Some(entries) = self.param_entries.get_mut(&active_name) else {
+            return;
+        };
+        self.syncing_param_inputs = true;
+        for entry in entries {
+            let target = entry.meta.default_expr.clone().unwrap_or_default();
+            entry.input.update(cx, |state, cx| {
+                state.set_value(target, window, cx);
+            });
+            entry.user_modified = false;
+        }
+        self.syncing_param_inputs = false;
+        self.param_epoch = self.param_epoch.wrapping_add(1);
+        self.ensure_translation_current(window, cx);
+        cx.notify();
     }
 
     fn apply_translation_result(
@@ -472,10 +667,15 @@ impl SvPreviewPanel {
                 } else {
                     let had_content = !self.modules.is_empty();
                     let previous_selected = self.selected_module.clone();
+                    for module in &output.modules {
+                        if module.param_errors.is_empty() && !module.text.is_empty() {
+                            self.last_good_text
+                                .insert(module.lucid_name.clone(), module.text.clone());
+                        }
+                    }
                     self.modules = output.modules;
                     self.diagnostics.clear();
-                    self.error_message = None;
-                    self.status = SvPreviewStatus::UpToDate;
+                    self.sync_param_entries(window, cx);
 
                     let next_selected = previous_selected
                         .filter(|name| self.modules.iter().any(|module| &module.lucid_name == name))
@@ -483,11 +683,28 @@ impl SvPreviewPanel {
                     let same_module = had_content && next_selected == self.selected_module;
                     self.selected_module = next_selected;
 
-                    let next_text = self
-                        .active_module()
-                        .map(|module| module.text.clone())
-                        .unwrap_or_default();
-                    self.apply_editor_text(&next_text, same_module, window, cx);
+                    if let Some(active) = self.active_module().cloned() {
+                        if !active.param_errors.is_empty() {
+                            self.status = SvPreviewStatus::Error;
+                            self.error_message = Some(active.param_errors.join("\n"));
+                            if !same_module {
+                                let fallback = self
+                                    .last_good_text
+                                    .get(&active.lucid_name)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                self.apply_editor_text(&fallback, false, window, cx);
+                            }
+                        } else {
+                            self.status = SvPreviewStatus::UpToDate;
+                            self.error_message = None;
+                            self.apply_editor_text(&active.text, same_module, window, cx);
+                        }
+                    } else {
+                        self.status = SvPreviewStatus::UpToDate;
+                        self.error_message = None;
+                        self.apply_editor_text("", false, window, cx);
+                    }
                 }
             }
             Err(error) => {
@@ -719,6 +936,120 @@ impl SvPreviewPanel {
             .into_any_element()
     }
 
+    fn render_param_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let entries = self.active_param_entries()?;
+        let theme = cx.theme().clone();
+        let mono_font_family = theme.mono_font_family.clone();
+        let any_modified = entries.iter().any(|entry| entry.user_modified);
+
+        let fields: Vec<AnyElement> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let assign_op = if entry.meta.test_only { "~" } else { "=" };
+                let mut detail_parts = Vec::new();
+                if let Some(default_expr) = &entry.meta.default_expr {
+                    if entry.meta.test_only {
+                        detail_parts.push(format!("test value: {default_expr}"));
+                    } else {
+                        detail_parts.push(format!("default: {default_expr}"));
+                    }
+                } else {
+                    detail_parts.push("required parameter".to_owned());
+                }
+                if let Some(constraint) = &entry.meta.constraint {
+                    detail_parts.push(format!("constraint: {constraint}"));
+                }
+                let tooltip_text = detail_parts.join(" · ");
+                let label_color = if entry.user_modified {
+                    theme.primary
+                } else {
+                    theme.foreground
+                };
+
+                div()
+                    .id(("sv-preview-param-field", index))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(("sv-preview-param-label", index))
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .font_family(mono_font_family.clone())
+                            .text_xs()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_text.clone()).build(window, cx)
+                            })
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(label_color)
+                                    .child(entry.meta.name.clone()),
+                            )
+                            .child(div().text_color(theme.muted_foreground).child(assign_op)),
+                    )
+                    .child(
+                        div()
+                            .id(("sv-preview-param-input", index))
+                            .test_support()
+                            .w(px(88.))
+                            .font_family(mono_font_family.clone())
+                            .child(Input::new(&entry.input).xsmall()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let reset_button = any_modified.then(|| {
+            Button::new("sv-preview-params-reset")
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(theme.muted.alpha(0.45))
+                        .foreground(theme.muted_foreground)
+                        .hover(theme.muted)
+                        .hover_foreground(theme.foreground)
+                        .active(theme.border),
+                )
+                .xsmall()
+                .label("Reset")
+                .tooltip("Reset preview parameters to module default/test values")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.reset_active_params(window, cx);
+                }))
+        });
+
+        Some(
+            div()
+                .id("sv-preview-param-bar")
+                .test_support()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.tab_bar)
+                .font_family(theme.font_family.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child("Parameters:"),
+                )
+                .children(fields)
+                .children(reset_button)
+                .into_any_element(),
+        )
+    }
+
     fn render_error_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.status != SvPreviewStatus::Error
             && self.diagnostics.is_empty()
@@ -752,7 +1083,11 @@ impl SvPreviewPanel {
             ));
         }
         if let Some(error) = &self.error_message {
-            lines.push(error.clone());
+            for line in error.lines() {
+                if !line.trim().is_empty() {
+                    lines.push(line.to_owned());
+                }
+            }
         }
 
         Some(
@@ -803,6 +1138,7 @@ impl Render for SvPreviewPanel {
         let line_wrap = self.shared.editor_line_wrap.clone();
 
         let header = self.render_header(cx);
+        let param_bar = self.render_param_bar(cx);
         let error_banner = self.render_error_banner(cx);
 
         let content: AnyElement = if self.displayed_sv_text().is_some() {
@@ -882,6 +1218,7 @@ impl Render for SvPreviewPanel {
                     .update(cx, |bar, cx| bar.open(false, window, cx));
             }))
             .child(header)
+            .children(param_bar)
             .children(error_banner)
             .child(self.search_bar.clone())
             .child(content)

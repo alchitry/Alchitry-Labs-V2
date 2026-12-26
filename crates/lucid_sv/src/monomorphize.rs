@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+use alchitry_diagnostics::Severity;
 use lucid_analysis::{
-    Db, ModuleId, ModuleRef, ParamEnv, Project, Scope, check_module, default_env,
+    Db, ModuleId, ModuleRef, ParamEnv, Project, Scope, SourceFile, check_module, default_env,
     eval::evaluate,
     global_scope, module_signature, module_types, parse_file, project_index,
-    value::{Constness, ExprInfo, Value, Width},
+    value::{Bit, Constness, ExprInfo, Value, Width},
 };
 use lucid_syntax::ast;
 use num_bigint::BigInt;
 
 use crate::{
-    TranslateOptions,
+    PreviewParam, TranslateOptions,
     names::module_name,
     translate::{expr::constant_literal, find_ast_module},
 };
@@ -486,6 +487,507 @@ pub(crate) fn build_plan<'db>(
         sv_wrappers,
         external_sv_calls,
     }
+}
+
+pub(crate) struct PreviewPlanEntry {
+    pub(crate) lucid_name: String,
+    pub(crate) monomorphized: bool,
+    pub(crate) inlined_params: Vec<PreviewParam>,
+    pub(crate) param_errors: Vec<String>,
+    pub(crate) root_spec_idx: Option<usize>,
+}
+
+pub(crate) struct PreviewPlan<'db> {
+    pub(crate) plan: MonomorphizationPlan<'db>,
+    pub(crate) entries: Vec<PreviewPlanEntry>,
+    pub(crate) has_globals: bool,
+}
+
+/// Builds a detached monomorphization plan rooted strictly at the Lucid modules
+/// declared in `file`, ignoring `project.top` and external SV callers.
+///
+/// Modules classified as `Generic` or `Single` keep their generic SV parameters
+/// and have an empty `inlined_params` list. Modules classified as `Monomorphized`
+/// expose their parameters in `inlined_params`, auto-evaluating default (`=`) and
+/// test (`~`) values while applying any user-supplied preview `param_overrides`.
+pub(crate) fn build_preview_plan<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    file: SourceFile,
+    param_overrides: &HashMap<String, Vec<(String, String)>>,
+) -> PreviewPlan<'db> {
+    let index = project_index(db, project);
+    let extern_files = project.extern_files(db);
+    let globals = index
+        .globals
+        .first()
+        .map(|(_, global)| global_scope(db, project, *global).clone())
+        .unwrap_or_default();
+
+    let parsed_target = parse_file(db, file);
+    let mut declared_modules = Vec::<String>::new();
+    let mut seen_declared = HashSet::<String>::new();
+    let mut has_globals = false;
+    for item in parsed_target.tree().items() {
+        match item {
+            ast::Item::Module(module) => {
+                if let Some(name) = module.name() {
+                    let text = name.text();
+                    if seen_declared.insert(text.clone()) {
+                        declared_modules.push(text);
+                    }
+                }
+            }
+            ast::Item::HlsModule(module) => {
+                if let Some(name) = module.name() {
+                    let text = name.text();
+                    if seen_declared.insert(text.clone()) {
+                        declared_modules.push(text);
+                    }
+                }
+            }
+            ast::Item::Global(_) => {
+                has_globals = true;
+            }
+        }
+    }
+
+    let mut all_lucid_modules = BTreeMap::<String, ModuleId<'db>>::new();
+    for (name, module_ref) in &index.modules {
+        if let ModuleRef::Lucid(module_id) = *module_ref
+            && !extern_files.contains(&module_id.file(db))
+        {
+            all_lucid_modules.insert(name.clone(), module_id);
+        }
+    }
+
+    let mut outgoing = HashMap::<String, Vec<String>>::new();
+    for (name, &module_id) in &all_lucid_modules {
+        let parsed = parse_file(db, module_id.file(db));
+        let mut children = Vec::new();
+        for inst in parsed
+            .syntax_node()
+            .descendants()
+            .filter_map(ast::ModuleInst::cast)
+        {
+            if let Some(target) = inst.module_name().map(|n| n.text())
+                && target != *name
+            {
+                children.push(target);
+            }
+        }
+        outgoing.insert(name.clone(), children);
+    }
+
+    let mut reachable = HashSet::<String>::new();
+    let mut work = VecDeque::<String>::new();
+    for name in &declared_modules {
+        if all_lucid_modules.contains_key(name) && reachable.insert(name.clone()) {
+            work.push_back(name.clone());
+        }
+    }
+    while let Some(cur) = work.pop_front() {
+        if let Some(children) = outgoing.get(&cur) {
+            for child in children {
+                if all_lucid_modules.contains_key(child) && reachable.insert(child.clone()) {
+                    work.push_back(child.clone());
+                }
+            }
+        }
+    }
+    let lucid_modules: BTreeMap<String, ModuleId<'db>> = all_lucid_modules
+        .into_iter()
+        .filter(|(name, _)| reachable.contains(name))
+        .collect();
+
+    let kinds = classify_modules(db, project, &lucid_modules, &[]);
+
+    type SpecKey = (String, Vec<(String, Value)>);
+    type SpecQueueItem<'a> = (String, ModuleId<'a>, ParamEnv<'a>, Vec<(String, Value)>);
+    let mut queue = VecDeque::<SpecQueueItem<'db>>::new();
+    let mut seen_specs = HashMap::<SpecKey, usize>::new();
+    let mut raw_specs = Vec::<RawSpec<'db>>::new();
+    let mut root_indices = HashSet::<usize>::new();
+
+    let enqueue = |name: &str,
+                   module_id: ModuleId<'db>,
+                   env: ParamEnv<'db>,
+                   param_values: Vec<(String, Value)>,
+                   seen_specs: &mut HashMap<SpecKey, usize>,
+                   raw_specs: &mut Vec<RawSpec<'db>>,
+                   queue: &mut VecDeque<SpecQueueItem<'db>>|
+     -> usize {
+        let key = (name.to_owned(), param_values.clone());
+        if let Some(&idx) = seen_specs.get(&key) {
+            return idx;
+        }
+        let idx = raw_specs.len();
+        seen_specs.insert(key, idx);
+        raw_specs.push(RawSpec {
+            module_id,
+            lucid_name: name.to_owned(),
+            env,
+            param_values: param_values.clone(),
+            child_specs: HashMap::new(),
+            child_envs: HashMap::new(),
+        });
+        queue.push_back((name.to_owned(), module_id, env, param_values));
+        idx
+    };
+
+    let mut entries = Vec::with_capacity(declared_modules.len());
+    for mod_name in &declared_modules {
+        let Some(&module_id) = lucid_modules.get(mod_name) else {
+            continue;
+        };
+        let kind = kinds
+            .get(mod_name)
+            .copied()
+            .unwrap_or(ModuleTranslationKind::Single);
+        let monomorphized = kind == ModuleTranslationKind::Monomorphized;
+        let sig = module_signature(db, project, module_id);
+        let inlined_params: Vec<PreviewParam> = if monomorphized && !sig.params.is_empty() {
+            sig.params
+                .iter()
+                .map(|p| PreviewParam {
+                    name: p.name.clone(),
+                    default_expr: p.default_expr.clone(),
+                    test_only: p.test_only,
+                    constraint: p.constraint.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if monomorphized && !sig.params.is_empty() {
+            let overrides = param_overrides
+                .get(mod_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let (env, values, param_errors) =
+                resolve_preview_env(db, project, module_id, mod_name, overrides, &globals);
+            let root_spec_idx = if param_errors.is_empty() {
+                let idx = enqueue(
+                    mod_name,
+                    module_id,
+                    env,
+                    values,
+                    &mut seen_specs,
+                    &mut raw_specs,
+                    &mut queue,
+                );
+                root_indices.insert(idx);
+                Some(idx)
+            } else {
+                None
+            };
+            entries.push(PreviewPlanEntry {
+                lucid_name: mod_name.clone(),
+                monomorphized,
+                inlined_params,
+                param_errors,
+                root_spec_idx,
+            });
+        } else {
+            let def_env = *default_env(db, project, module_id);
+            let def_vals = env_values(db, def_env);
+            let idx = enqueue(
+                mod_name,
+                module_id,
+                def_env,
+                def_vals,
+                &mut seen_specs,
+                &mut raw_specs,
+                &mut queue,
+            );
+            root_indices.insert(idx);
+            entries.push(PreviewPlanEntry {
+                lucid_name: mod_name.clone(),
+                monomorphized,
+                inlined_params,
+                param_errors: Vec::new(),
+                root_spec_idx: Some(idx),
+            });
+        }
+    }
+
+    // BFS over concrete Lucid elaborations to discover child specializations
+    // needed by the previewed modules.
+    while let Some((parent_name, parent_id, parent_env, parent_values)) = queue.pop_front() {
+        let parent_key = (parent_name.clone(), parent_values);
+        let parent_idx = seen_specs[&parent_key];
+        let facts = check_module(db, project, parent_id, parent_env);
+
+        for inst in &facts.instances {
+            let Some(ModuleRef::Lucid(child_id)) = index.module(&inst.module_name) else {
+                continue;
+            };
+            if extern_files.contains(&child_id.file(db)) {
+                continue;
+            }
+            let child_kind = kinds
+                .get(&inst.module_name)
+                .copied()
+                .unwrap_or(ModuleTranslationKind::Single);
+            let elem_envs = if inst.instance_params.is_empty() {
+                vec![inst.params.clone()]
+            } else {
+                inst.instance_params.clone()
+            };
+            for (elem_idx, elem_values) in elem_envs.into_iter().enumerate() {
+                let concrete_env = ParamEnv::new(db, elem_values.clone());
+                if child_kind == ModuleTranslationKind::Monomorphized {
+                    let values = env_values_from_slice(&elem_values);
+                    let child_spec_idx = enqueue(
+                        &inst.module_name,
+                        child_id,
+                        concrete_env,
+                        values,
+                        &mut seen_specs,
+                        &mut raw_specs,
+                        &mut queue,
+                    );
+                    raw_specs[parent_idx]
+                        .child_specs
+                        .insert((inst.start, elem_idx), child_spec_idx);
+                    raw_specs[parent_idx]
+                        .child_envs
+                        .insert((inst.start, elem_idx), concrete_env);
+                } else {
+                    let def_env = *default_env(db, project, child_id);
+                    let def_vals = env_values(db, def_env);
+                    enqueue(
+                        &inst.module_name,
+                        child_id,
+                        def_env,
+                        def_vals,
+                        &mut seen_specs,
+                        &mut raw_specs,
+                        &mut queue,
+                    );
+                }
+            }
+        }
+    }
+
+    // Assign clean base names to preview roots and collision-free specialized names
+    // to any distinct child specializations.
+    let mut used_names = HashSet::<String>::new();
+    for (name, _) in &index.modules {
+        used_names.insert(module_name(name));
+    }
+    let mut assigned_names = vec![String::new(); raw_specs.len()];
+    for (idx, spec) in raw_specs.iter().enumerate() {
+        let kind = kinds
+            .get(&spec.lucid_name)
+            .copied()
+            .unwrap_or(ModuleTranslationKind::Single);
+        let base_sv = module_name(&spec.lucid_name);
+        let sv_name = if kind != ModuleTranslationKind::Monomorphized || root_indices.contains(&idx)
+        {
+            base_sv
+        } else {
+            allocate_mono_name(&base_sv, &spec.param_values, &mut used_names)
+        };
+        assigned_names[idx] = sv_name;
+    }
+
+    let mut specializations = Vec::with_capacity(raw_specs.len());
+    for (idx, raw) in raw_specs.into_iter().enumerate() {
+        let kind = kinds
+            .get(&raw.lucid_name)
+            .copied()
+            .unwrap_or(ModuleTranslationKind::Single);
+        let child_specs = raw
+            .child_specs
+            .into_iter()
+            .map(|(key, child_idx)| (key, assigned_names[child_idx].clone()))
+            .collect();
+        specializations.push(Specialization {
+            module_id: raw.module_id,
+            lucid_name: raw.lucid_name,
+            sv_name: assigned_names[idx].clone(),
+            env: raw.env,
+            param_values: raw.param_values,
+            monomorphized: kind == ModuleTranslationKind::Monomorphized,
+            child_specs,
+            child_envs: raw.child_envs,
+        });
+    }
+
+    PreviewPlan {
+        plan: MonomorphizationPlan {
+            kinds,
+            specializations,
+            sv_wrappers: BTreeMap::new(),
+            external_sv_calls: Vec::new(),
+        },
+        entries,
+        has_globals,
+    }
+}
+
+fn parse_preview_param_expr(raw: &str) -> Result<ast::Expr, String> {
+    let snippet = format!("module preview_param () {{\n    const P = {raw}\n}}\n");
+    let parsed = lucid_syntax::parse(&snippet);
+    if let Some(err) = parsed.errors().first() {
+        return Err(err.message.clone());
+    }
+    let body = parsed
+        .tree()
+        .items()
+        .find_map(|item| match item {
+            ast::Item::Module(m) => m.body(),
+            _ => None,
+        })
+        .ok_or_else(|| "expected a constant expression".to_owned())?;
+    let mut stats = body.stats();
+    let expr = match stats.next() {
+        Some(ast::Stat::Const(c)) => c.value(),
+        _ => None,
+    };
+    if stats.next().is_some() {
+        return Err("expected a single constant expression".to_owned());
+    }
+    expr.ok_or_else(|| "expected a constant expression".to_owned())
+}
+
+fn resolve_preview_env<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module_id: ModuleId<'db>,
+    module_name: &str,
+    overrides: &[(String, String)],
+    globals: &lucid_analysis::GlobalScope,
+) -> (ParamEnv<'db>, Vec<(String, Value)>, Vec<String>) {
+    let sig = module_signature(db, project, module_id);
+    let parsed = parse_file(db, module_id.file(db));
+    let param_list = parsed.tree().items().find_map(|item| match item {
+        ast::Item::Module(m) if m.name().is_some_and(|n| n.text() == module_name) => m.param_list(),
+        ast::Item::HlsModule(m) if m.name().is_some_and(|n| n.text() == module_name) => {
+            m.param_list()
+        }
+        _ => None,
+    });
+
+    let override_map: HashMap<&str, &str> = overrides
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.trim()))
+        .collect();
+    let mut scope = Scope::new(globals.clone());
+    let mut env_entries = Vec::with_capacity(sig.params.len());
+    let mut values = Vec::with_capacity(sig.params.len());
+    let mut errors = Vec::new();
+
+    for param in &sig.params {
+        let param_ast = param_list.as_ref().and_then(|list| {
+            list.params()
+                .find(|p| p.name().is_some_and(|n| n.text() == param.name))
+        });
+
+        let user_text = override_map
+            .get(param.name.as_str())
+            .copied()
+            .filter(|text| !text.is_empty());
+
+        let mut param_valid = true;
+        let info = if let Some(raw_text) = user_text {
+            match parse_preview_param_expr(raw_text) {
+                Ok(expr) => {
+                    let mut diags = Vec::new();
+                    let evaluated = evaluate(&expr, &scope, &mut diags);
+                    if let Some(diag) = diags.iter().find(|d| d.severity == Severity::Error) {
+                        errors.push(format!("Parameter '{}': {}", param.name, diag.message));
+                        param_valid = false;
+                        ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+                    } else if evaluated.is_poisoned()
+                        || !evaluated.constness.is_known()
+                        || evaluated.width().is_unknown()
+                    {
+                        errors.push(format!(
+                            "Parameter '{}': must evaluate to a constant value",
+                            param.name
+                        ));
+                        param_valid = false;
+                        ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+                    } else {
+                        evaluated
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("Parameter '{}': {err}", param.name));
+                    param_valid = false;
+                    ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+                }
+            }
+        } else if let Some(default_expr) = param_ast
+            .as_ref()
+            .and_then(|p| p.default())
+            .and_then(|d| d.expr())
+        {
+            let mut diags = Vec::new();
+            let evaluated = evaluate(&default_expr, &scope, &mut diags);
+            if evaluated.is_poisoned()
+                || !evaluated.constness.is_known()
+                || evaluated.width().is_unknown()
+            {
+                if let Some(default) = &param.default
+                    && default.constness.is_known()
+                    && !default.width().is_unknown()
+                {
+                    default.clone()
+                } else {
+                    errors.push(format!(
+                        "Parameter '{}': default value could not be evaluated",
+                        param.name
+                    ));
+                    param_valid = false;
+                    ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+                }
+            } else {
+                evaluated
+            }
+        } else if let Some(default) = &param.default
+            && default.constness.is_known()
+            && !default.width().is_unknown()
+        {
+            default.clone()
+        } else {
+            errors.push(format!(
+                "Parameter '{}' requires a value to preview this monomorphized module",
+                param.name
+            ));
+            param_valid = false;
+            ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+        };
+
+        scope.add_param(param.name.clone(), info.clone());
+
+        if param_valid
+            && let Some(constraint_expr) = param_ast
+                .as_ref()
+                .and_then(|p| p.constraint())
+                .and_then(|c| c.expr())
+        {
+            let mut diags = Vec::new();
+            let constraint_result = evaluate(&constraint_expr, &scope, &mut diags);
+            if constraint_result.constness.is_known()
+                && constraint_result.value.logical_truth() == Bit::B0
+            {
+                let constraint_text = param.constraint.as_deref().unwrap_or("constraint");
+                errors.push(format!(
+                    "Parameter '{}' does not satisfy constraint '{constraint_text}'",
+                    param.name
+                ));
+            }
+        }
+
+        values.push((param.name.clone(), info.value.clone()));
+        env_entries.push((param.name.clone(), info));
+    }
+
+    (ParamEnv::new(db, env_entries), values, errors)
 }
 
 struct RawSpec<'db> {

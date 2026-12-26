@@ -62,11 +62,22 @@ pub(crate) struct DefinitionTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SvPreviewParam {
+    pub name: String,
+    pub default_expr: Option<String>,
+    pub test_only: bool,
+    pub constraint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SvPreviewModule {
     pub lucid_name: String,
     pub sv_name: String,
     pub sv_file_name: String,
     pub text: String,
+    pub monomorphized: bool,
+    pub inlined_params: Vec<SvPreviewParam>,
+    pub param_errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +196,7 @@ enum AnalysisRequest {
     TranslatePreview {
         file: FileId,
         revision: u64,
+        param_overrides: HashMap<String, Vec<(String, String)>>,
         reply: async_channel::Sender<Result<SvPreviewOutput, String>>,
     },
 }
@@ -531,6 +543,7 @@ impl AnalysisController {
         &self,
         file: FileId,
         revision: u64,
+        param_overrides: HashMap<String, Vec<(String, String)>>,
     ) -> async_channel::Receiver<Result<SvPreviewOutput, String>> {
         let (reply, receiver) = async_channel::bounded(1);
         let _ = self
@@ -538,6 +551,7 @@ impl AnalysisController {
             .send_blocking(AnalysisRequest::TranslatePreview {
                 file,
                 revision,
+                param_overrides,
                 reply,
             });
         receiver
@@ -844,12 +858,14 @@ impl WorkerState {
             AnalysisRequest::TranslatePreview {
                 file,
                 revision,
+                param_overrides,
                 reply,
             } => {
                 if self.revisions.get(&file).copied().unwrap_or_default() != revision {
                     return;
                 }
-                let result = translate_preview_for_file(&mut self.workspace, file);
+                let result =
+                    translate_preview_for_file(&mut self.workspace, file, &param_overrides);
                 let _ = reply.try_send(result);
             }
         }
@@ -869,17 +885,13 @@ fn preview_diagnostic(diagnostic: &Diagnostic, line_index: &LineIndex) -> SvPrev
 fn translate_preview_for_file(
     workspace: &mut Workspace,
     file: FileId,
+    param_overrides: &HashMap<String, Vec<(String, String)>>,
 ) -> Result<SvPreviewOutput, String> {
-    let (target_path, target_text, language, role) = {
+    let (target_text, language, role) = {
         let Some(target) = workspace.file(file) else {
             return Err("File not found in workspace.".to_owned());
         };
-        (
-            target.path.display().to_string(),
-            target.text.clone(),
-            target.language,
-            target.role,
-        )
+        (target.text.clone(), target.language, target.role)
     };
     if language != Language::Lucid {
         return Err("SystemVerilog preview is only available for Lucid (.luc) files.".to_owned());
@@ -914,28 +926,9 @@ fn translate_preview_for_file(
         });
     }
 
-    let parsed = lucid_syntax::parse(&target_text);
-    let mut declared_modules = Vec::new();
-    let mut has_globals = false;
-    for item in parsed.tree().items() {
-        match item {
-            lucid_syntax::ast::Item::Module(module) => {
-                if let Some(name) = module.name() {
-                    declared_modules.push(name.text());
-                }
-            }
-            lucid_syntax::ast::Item::HlsModule(module) => {
-                if let Some(name) = module.name() {
-                    declared_modules.push(name.text());
-                }
-            }
-            lucid_syntax::ast::Item::Global(_) => {
-                has_globals = true;
-            }
-        }
-    }
-
-    let translation = workspace.translate();
+    let Some(translation) = workspace.translate_file_preview(file, param_overrides) else {
+        return Err("File not found in workspace.".to_owned());
+    };
     let translation_errors: Vec<SvPreviewDiagnostic> = translation
         .diagnostics
         .iter()
@@ -949,43 +942,28 @@ fn translate_preview_for_file(
         });
     }
 
-    let sv_files_by_name: HashMap<&str, &str> = translation
-        .files
-        .iter()
-        .map(|sv_file| (sv_file.name.as_str(), sv_file.text.as_str()))
-        .collect();
-
-    let mut modules: Vec<SvPreviewModule> = translation
-        .name_map
+    let modules = translation
         .modules
-        .iter()
-        .filter(|entry| entry.lucid_file == target_path)
-        .filter_map(|entry| {
-            let text = sv_files_by_name.get(entry.sv_file.as_str())?;
-            Some(SvPreviewModule {
-                lucid_name: entry.lucid_module.clone(),
-                sv_name: entry.sv_module.clone(),
-                sv_file_name: entry.sv_file.clone(),
-                text: (*text).to_owned(),
-            })
+        .into_iter()
+        .map(|module| SvPreviewModule {
+            lucid_name: module.lucid_name,
+            sv_name: module.sv_name,
+            sv_file_name: module.sv_file_name,
+            text: module.text,
+            monomorphized: module.monomorphized,
+            inlined_params: module
+                .inlined_params
+                .into_iter()
+                .map(|param| SvPreviewParam {
+                    name: param.name,
+                    default_expr: param.default_expr,
+                    test_only: param.test_only,
+                    constraint: param.constraint,
+                })
+                .collect(),
+            param_errors: module.param_errors,
         })
         .collect();
-
-    modules.sort_by_key(|module| {
-        declared_modules
-            .iter()
-            .position(|name| name == &module.lucid_name)
-            .unwrap_or(usize::MAX)
-    });
-
-    if has_globals && let Some(text) = sv_files_by_name.get("lucid_globals.sv") {
-        modules.push(SvPreviewModule {
-            lucid_name: "lucid_globals".to_owned(),
-            sv_name: "lucid_globals".to_owned(),
-            sv_file_name: "lucid_globals.sv".to_owned(),
-            text: (*text).to_owned(),
-        });
-    }
 
     Ok(SvPreviewOutput {
         modules,
@@ -1105,7 +1083,7 @@ fn collect_references(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::HashMap, path::PathBuf};
 
     use alchitry_project::{FileRole, Workspace};
     use text_size::TextSize;
@@ -1325,7 +1303,7 @@ mod tests {
         let controller = AnalysisController::new(workspace, [file], Vec::new(), None);
 
         let preview = controller
-            .translate_preview(file, 0)
+            .translate_preview(file, 0, HashMap::new())
             .recv_blocking()
             .unwrap()
             .unwrap();
@@ -1354,13 +1332,13 @@ mod tests {
         // Stale revision 0 should be dropped.
         assert!(
             controller
-                .translate_preview(file, 0)
+                .translate_preview(file, 0, HashMap::new())
                 .recv_blocking()
                 .is_err()
         );
 
         let preview = controller
-            .translate_preview(file, 1)
+            .translate_preview(file, 1, HashMap::new())
             .recv_blocking()
             .unwrap()
             .unwrap();
@@ -1396,7 +1374,7 @@ module first_mod (input x, output y) {
         let controller = AnalysisController::new(workspace, [file], Vec::new(), None);
 
         let preview = controller
-            .translate_preview(file, 0)
+            .translate_preview(file, 0, HashMap::new())
             .recv_blocking()
             .unwrap()
             .unwrap();
@@ -1430,7 +1408,7 @@ module first_mod (input x, output y) {
         let controller = AnalysisController::new(workspace, [bad_lucid, sv_file], Vec::new(), None);
 
         let preview = controller
-            .translate_preview(bad_lucid, 0)
+            .translate_preview(bad_lucid, 0, HashMap::new())
             .recv_blocking()
             .unwrap()
             .unwrap();
@@ -1439,7 +1417,7 @@ module first_mod (input x, output y) {
         assert_eq!(preview.diagnostics[0].line, 3);
 
         let non_lucid = controller
-            .translate_preview(sv_file, 0)
+            .translate_preview(sv_file, 0, HashMap::new())
             .recv_blocking()
             .unwrap();
         assert!(non_lucid.is_err());

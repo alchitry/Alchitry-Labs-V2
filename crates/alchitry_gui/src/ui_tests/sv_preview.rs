@@ -538,3 +538,197 @@ module beta (input x, output y) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn sv_preview_param_toolbar_for_monomorphized_modules_only_and_live_updates(
+    cx: &mut TestAppContext,
+) {
+    let top_src = "\
+module alchitry_top (input clk, output led) {
+    always { led = clk }
+}
+";
+    let generic_src = "\
+module generic_reg #(
+    WIDTH = 8
+) (
+    input d[WIDTH],
+    output q[WIDTH]
+) {
+    always { q = d }
+}
+";
+    let mono_src = "\
+module mono_pad #(
+    WIDTH ~ 4 : WIDTH > 0,
+    EXTRA = 2
+) (
+    input a[WIDTH],
+    output y[WIDTH + EXTRA]
+) {
+    always { y = c{EXTRAx{1b0}, a} }
+}
+";
+
+    let (_dir, window_handle, shell, ids) = open_custom_lucid_project(
+        cx,
+        &[
+            ("source/alchitry_top.luc", top_src, true),
+            ("source/generic_reg.luc", generic_src, false),
+            ("source/mono_pad.luc", mono_src, false),
+        ],
+    );
+    let generic_id = ids[1].1;
+    let mono_id = ids[2].1;
+
+    let sv_panel = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_file(generic_id, window, cx);
+            });
+            let sv_panel = shell
+                .update(cx, |shell, cx| shell.open_sv_preview(window, cx))
+                .unwrap();
+            window.render_frame(cx);
+            sv_panel
+        })
+        .unwrap();
+
+    // Generic module: detached preview works, stays generic, and omits the parameter toolbar.
+    wait_until(cx, window_handle, Duration::from_secs(5), |cx| {
+        sv_panel.read(cx).status == SvPreviewStatus::UpToDate
+            && sv_panel.read(cx).source_file == Some(generic_id)
+    });
+    let generic_sv = sv_panel_text(&sv_panel, cx);
+    assert!(
+        generic_sv.contains("parameter WIDTH ="),
+        "expected generic parameter in SV:\n{generic_sv}"
+    );
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sv-preview-param-bar").is_none(),
+            "generic modules should not show the inlined parameter toolbar"
+        );
+    })
+    .unwrap();
+
+    // Monomorphized module: toolbar appears auto-populated with test (~) and default (=) values.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_file(mono_id, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    wait_until(cx, window_handle, Duration::from_secs(5), |cx| {
+        sv_panel.read(cx).status == SvPreviewStatus::UpToDate
+            && sv_panel.read(cx).source_file == Some(mono_id)
+    });
+
+    let initial_mono_sv = sv_panel_text(&sv_panel, cx);
+    assert!(
+        initial_mono_sv.contains("module mono_pad")
+            && initial_mono_sv.contains("[(4)-1:0] a")
+            && initial_mono_sv.contains("[(6)-1:0] y"),
+        "expected default/test-specialized SV for mono_pad, got:\n{initial_mono_sv}"
+    );
+
+    let width_input = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("sv-preview-param-bar").is_some(),
+                "monomorphized module should render the parameter toolbar"
+            );
+            assert!(
+                window.try_find("sv-preview-params-reset").is_none(),
+                "reset button should stay hidden until a parameter is edited"
+            );
+            let entries = sv_panel.read(cx).active_param_entries().unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].meta.name, "WIDTH");
+            assert!(entries[0].meta.test_only);
+            assert_eq!(entries[0].input.read(cx).value().as_str(), "4");
+            assert_eq!(entries[1].meta.name, "EXTRA");
+            assert!(!entries[1].meta.test_only);
+            assert_eq!(entries[1].input.read(cx).value().as_str(), "2");
+            entries[0].input.clone()
+        })
+        .unwrap();
+
+    // Edit WIDTH to 8 in the toolbar and verify live SV update + Reset button visibility.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        width_input.update(cx, |state, cx| {
+            state.set_value("8".to_owned(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    wait_until(cx, window_handle, Duration::from_secs(5), |cx| {
+        let panel = sv_panel.read(cx);
+        let text = panel.editor.read(cx).value();
+        panel.status == SvPreviewStatus::UpToDate
+            && text.contains("[(8)-1:0] a")
+            && text.contains("[(10)-1:0] y")
+    });
+    let sv_width_8 = sv_panel_text(&sv_panel, cx);
+    assert!(
+        sv_width_8.contains("[(8)-1:0] a") && sv_width_8.contains("[(10)-1:0] y"),
+        "expected SV to update for WIDTH = 8, got:\n{sv_width_8}"
+    );
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sv-preview-params-reset").is_some());
+    })
+    .unwrap();
+
+    // Violate constraint (WIDTH = 0) and confirm non-destructive error banner preserves last good SV.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        width_input.update(cx, |state, cx| {
+            state.set_value("0".to_owned(), window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    wait_until(cx, window_handle, Duration::from_secs(5), |cx| {
+        sv_panel.read(cx).status == SvPreviewStatus::Error
+    });
+    assert_eq!(sv_panel_text(&sv_panel, cx), sv_width_8);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sv-preview-error-banner").is_some());
+        assert!(
+            sv_panel
+                .read(cx)
+                .error_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("WIDTH > 0"))
+        );
+
+        // Clicking Reset restores default/test values and clears the error banner.
+        window.click("sv-preview-params-reset", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    wait_until(cx, window_handle, Duration::from_secs(5), |cx| {
+        let panel = sv_panel.read(cx);
+        let text = panel.editor.read(cx).value();
+        panel.status == SvPreviewStatus::UpToDate
+            && text.contains("[(4)-1:0] a")
+            && text.contains("[(6)-1:0] y")
+    });
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sv-preview-error-banner").is_none());
+        assert!(window.try_find("sv-preview-params-reset").is_none());
+        assert_eq!(width_input.read(cx).value().as_str(), "4");
+    })
+    .unwrap();
+}

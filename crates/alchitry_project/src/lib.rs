@@ -24,6 +24,7 @@ pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hierarchy::{DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode};
 pub use hls_schedule::{WorkspaceInlayHint, format_schedule_markdown};
 pub use hover::{HoverDeclaration, WorkspaceHover};
+pub use lucid_sv::{PreviewModule, PreviewParam, PreviewTranslation};
 pub use outline::{OutlineItem, OutlineKind, extract_file_outline};
 pub use project_ops::{
     CONSTRAINT_DIR, CORES_DIR, ImportConflictPolicy, ImportFileCategory, ImportFileKind,

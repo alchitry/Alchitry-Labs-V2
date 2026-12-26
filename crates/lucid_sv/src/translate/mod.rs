@@ -19,8 +19,9 @@ use lucid_syntax::ast;
 use text_size::TextRange;
 
 use crate::{
-    ModuleName, SignalName, SvFile, TranslateOptions, Translation,
-    monomorphize::{self, ModuleTranslationKind},
+    ModuleName, PreviewModule, PreviewTranslation, SignalName, SvFile, TranslateOptions,
+    Translation,
+    monomorphize::{self, ModuleTranslationKind, MonomorphizationPlan},
     names::{legal_name, module_name, parameter_name},
 };
 
@@ -33,8 +34,90 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
 }
 
 pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions) -> Translation {
-    let index = project_index(db, project);
     let plan = monomorphize::build_plan(db, project, options);
+    translate_with_plan(db, project, options, &plan)
+}
+
+/// Translates the Lucid modules (and globals) declared in `file` as a detached
+/// live preview independent of `project.top` and external SV callers, applying
+/// any user-supplied parameter overrides for monomorphized modules.
+pub fn translate_file_preview(
+    db: &dyn Db,
+    project: Project,
+    file: SourceFile,
+    param_overrides: &HashMap<String, Vec<(String, String)>>,
+    options: &TranslateOptions,
+) -> PreviewTranslation {
+    let preview = monomorphize::build_preview_plan(db, project, file, param_overrides);
+    let translation = translate_with_plan(db, project, options, &preview.plan);
+
+    let sv_files_by_name: HashMap<&str, &str> = translation
+        .files
+        .iter()
+        .map(|sv_file| (sv_file.name.as_str(), sv_file.text.as_str()))
+        .collect();
+
+    let mut modules = Vec::with_capacity(preview.entries.len() + usize::from(preview.has_globals));
+    for entry in preview.entries {
+        if let Some(spec_idx) = entry.root_spec_idx {
+            let spec = &preview.plan.specializations[spec_idx];
+            let sv_file_name = format!("{}.sv", spec.sv_name);
+            let text = sv_files_by_name
+                .get(sv_file_name.as_str())
+                .copied()
+                .unwrap_or_default()
+                .to_owned();
+            modules.push(PreviewModule {
+                lucid_name: entry.lucid_name,
+                sv_name: spec.sv_name.clone(),
+                sv_file_name,
+                text,
+                monomorphized: entry.monomorphized,
+                inlined_params: entry.inlined_params,
+                param_errors: Vec::new(),
+            });
+        } else {
+            let sv_name = module_name(&entry.lucid_name);
+            let sv_file_name = format!("{sv_name}.sv");
+            modules.push(PreviewModule {
+                lucid_name: entry.lucid_name,
+                sv_name,
+                sv_file_name,
+                text: String::new(),
+                monomorphized: entry.monomorphized,
+                inlined_params: entry.inlined_params,
+                param_errors: entry.param_errors,
+            });
+        }
+    }
+
+    if preview.has_globals
+        && let Some(text) = sv_files_by_name.get("lucid_globals.sv")
+    {
+        modules.push(PreviewModule {
+            lucid_name: "lucid_globals".to_owned(),
+            sv_name: "lucid_globals".to_owned(),
+            sv_file_name: "lucid_globals.sv".to_owned(),
+            text: (*text).to_owned(),
+            monomorphized: false,
+            inlined_params: Vec::new(),
+            param_errors: Vec::new(),
+        });
+    }
+
+    PreviewTranslation {
+        modules,
+        diagnostics: translation.diagnostics,
+    }
+}
+
+fn translate_with_plan(
+    db: &dyn Db,
+    project: Project,
+    options: &TranslateOptions,
+    plan: &MonomorphizationPlan<'_>,
+) -> Translation {
+    let index = project_index(db, project);
     let module_names = index
         .modules
         .iter()
@@ -546,7 +629,7 @@ pub(super) fn enum_bit_width(variants: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::HashMap, path::PathBuf};
 
     use alchitry_diagnostics::{FileId, Severity};
     use lucid_analysis::{
@@ -1601,5 +1684,176 @@ mod tests {
         // Repeat loop variable is not constant-folded away
         assert!(sv.text.contains("acc = R_i;"), "{}", sv.text);
         assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn detached_file_preview_exposes_only_monomorphized_params_and_applies_overrides() {
+        let db = AnalysisDatabase::default();
+        let top = SourceFile::new(
+            &db,
+            FileId(201),
+            PathBuf::from("src/alchitry_top.luc"),
+            "module alchitry_top (input clk, output led) {\n    always { led = clk }\n}\n"
+                .to_owned(),
+        );
+        let generic_file = SourceFile::new(
+            &db,
+            FileId(202),
+            PathBuf::from("src/generic_reg.luc"),
+            "module generic_reg #(WIDTH = 8) (input d[WIDTH], output q[WIDTH]) {\n    always { q = d }\n}\n"
+                .to_owned(),
+        );
+        let mono_file = SourceFile::new(
+            &db,
+            FileId(203),
+            PathBuf::from("src/mono_pad.luc"),
+            "module mono_pad #(WIDTH ~ 4 : WIDTH > 0, EXTRA = 2) (input a[WIDTH], output y[WIDTH + EXTRA]) {\n    always { y = c{EXTRAx{1b0}, a} }\n}\n"
+                .to_owned(),
+        );
+        let req_file = SourceFile::new(
+            &db,
+            FileId(204),
+            PathBuf::from("src/req_mono.luc"),
+            "module req_mono #(N : N > 0) (input a[N], output y[N + 1]) {\n    always { y = c{1b0, a} }\n}\n"
+                .to_owned(),
+        );
+        let hls_file = SourceFile::new(
+            &db,
+            FileId(205),
+            PathBuf::from("src/hls_scale.luc"),
+            "hls module hls_scale #(WIDTH = 8) (input x[WIDTH], output y[WIDTH]) {\n    y = x + 1\n}\n"
+                .to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![top, generic_file, mono_file, req_file, hls_file],
+            Vec::new(),
+            Vec::new(),
+            Some("alchitry_top".to_owned()),
+        );
+        let opts = TranslateOptions::default();
+
+        // Generic module stays generic and exposes no inlined params, even when uninstantiated by top.
+        let generic_preview =
+            super::translate_file_preview(&db, project, generic_file, &HashMap::new(), &opts);
+        assert!(generic_preview.diagnostics.is_empty());
+        assert_eq!(generic_preview.modules.len(), 1);
+        let g = &generic_preview.modules[0];
+        assert_eq!(g.lucid_name, "generic_reg");
+        assert!(!g.monomorphized);
+        assert!(g.inlined_params.is_empty());
+        assert!(g.text.contains("parameter WIDTH ="), "{}", g.text);
+
+        // Monomorphized module auto-uses test (~) and default (=) values with clean base module name.
+        let mono_preview =
+            super::translate_file_preview(&db, project, mono_file, &HashMap::new(), &opts);
+        assert!(mono_preview.diagnostics.is_empty());
+        assert_eq!(mono_preview.modules.len(), 1);
+        let m = &mono_preview.modules[0];
+        assert_eq!(m.lucid_name, "mono_pad");
+        assert_eq!(m.sv_name, "mono_pad");
+        assert!(m.monomorphized);
+        assert!(m.param_errors.is_empty());
+        assert_eq!(m.inlined_params.len(), 2);
+        assert_eq!(m.inlined_params[0].name, "WIDTH");
+        assert_eq!(m.inlined_params[0].default_expr.as_deref(), Some("4"));
+        assert!(m.inlined_params[0].test_only);
+        assert_eq!(m.inlined_params[0].constraint.as_deref(), Some("WIDTH > 0"));
+        assert_eq!(m.inlined_params[1].name, "EXTRA");
+        assert_eq!(m.inlined_params[1].default_expr.as_deref(), Some("2"));
+        assert!(!m.inlined_params[1].test_only);
+        assert!(m.text.contains("module mono_pad"), "{}", m.text);
+        assert!(m.text.contains("[(4)-1:0] a"), "{}", m.text);
+        assert!(m.text.contains("[(6)-1:0] y"), "{}", m.text);
+
+        // Overriding WIDTH = 8 updates specialized widths cleanly.
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "mono_pad".to_owned(),
+            vec![("WIDTH".to_owned(), "8".to_owned())],
+        );
+        let mono_override =
+            super::translate_file_preview(&db, project, mono_file, &overrides, &opts);
+        let m8 = &mono_override.modules[0];
+        assert!(m8.param_errors.is_empty(), "{:?}", m8.param_errors);
+        assert!(m8.text.contains("[(8)-1:0] a"), "{}", m8.text);
+        assert!(m8.text.contains("[(10)-1:0] y"), "{}", m8.text);
+
+        // Constraint violation reports a parameter error while keeping inlined_params populated.
+        let mut bad_constraint = HashMap::new();
+        bad_constraint.insert(
+            "mono_pad".to_owned(),
+            vec![("WIDTH".to_owned(), "0".to_owned())],
+        );
+        let mono_bad =
+            super::translate_file_preview(&db, project, mono_file, &bad_constraint, &opts);
+        assert_eq!(mono_bad.modules[0].inlined_params.len(), 2);
+        assert!(
+            mono_bad.modules[0]
+                .param_errors
+                .iter()
+                .any(|e| e.contains("WIDTH > 0")),
+            "{:?}",
+            mono_bad.modules[0].param_errors
+        );
+
+        // Required parameter without default/test value prompts for a value, then succeeds once set.
+        let req_empty =
+            super::translate_file_preview(&db, project, req_file, &HashMap::new(), &opts);
+        assert_eq!(req_empty.modules[0].inlined_params.len(), 1);
+        assert!(
+            req_empty.modules[0].inlined_params[0]
+                .default_expr
+                .is_none()
+        );
+        assert!(!req_empty.modules[0].param_errors.is_empty());
+
+        let mut req_set = HashMap::new();
+        req_set.insert(
+            "req_mono".to_owned(),
+            vec![("N".to_owned(), "6".to_owned())],
+        );
+        let req_ok = super::translate_file_preview(&db, project, req_file, &req_set, &opts);
+        assert!(req_ok.modules[0].param_errors.is_empty());
+        assert!(
+            req_ok.modules[0].text.contains("[(6)-1:0] a"),
+            "{}",
+            req_ok.modules[0].text
+        );
+        assert!(
+            req_ok.modules[0].text.contains("[(7)-1:0] y"),
+            "{}",
+            req_ok.modules[0].text
+        );
+
+        // Parameterized HLS module exposes its inlined parameter and re-translates on override.
+        let hls_default =
+            super::translate_file_preview(&db, project, hls_file, &HashMap::new(), &opts);
+        assert!(
+            hls_default.diagnostics.is_empty(),
+            "{:?}",
+            hls_default.diagnostics
+        );
+        assert_eq!(hls_default.modules.len(), 1);
+        assert!(hls_default.modules[0].monomorphized);
+        assert_eq!(hls_default.modules[0].inlined_params.len(), 1);
+        assert!(
+            hls_default.modules[0].text.contains("[7:0] x"),
+            "{}",
+            hls_default.modules[0].text
+        );
+
+        let mut hls_override = HashMap::new();
+        hls_override.insert(
+            "hls_scale".to_owned(),
+            vec![("WIDTH".to_owned(), "16".to_owned())],
+        );
+        let hls_16 = super::translate_file_preview(&db, project, hls_file, &hls_override, &opts);
+        assert!(hls_16.modules[0].param_errors.is_empty());
+        assert!(
+            hls_16.modules[0].text.contains("[15:0] x"),
+            "{}",
+            hls_16.modules[0].text
+        );
     }
 }

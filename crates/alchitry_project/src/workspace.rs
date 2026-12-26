@@ -544,6 +544,32 @@ impl Workspace {
         self.translate_with_extra_sv(options, &[])
     }
 
+    /// Translates the Lucid modules (and globals) declared in `file` as a
+    /// detached preview independent of `top` and external SV callers, applying
+    /// any user-entered parameter overrides for monomorphized modules.
+    pub fn translate_file_preview(
+        &self,
+        file: FileId,
+        param_overrides: &HashMap<String, Vec<(String, String)>>,
+    ) -> Option<lucid_sv::PreviewTranslation> {
+        let entry = self.file(file)?;
+        if entry.language != Language::Lucid {
+            return None;
+        }
+        let options = lucid_sv::TranslateOptions {
+            target_family: self.hls_target_family(),
+            clock_period_ns: self.hls_clock_period_ns(),
+            ..lucid_sv::TranslateOptions::default()
+        };
+        Some(lucid_sv::translate_file_preview(
+            &self.db,
+            self.project,
+            entry.source,
+            param_overrides,
+            &options,
+        ))
+    }
+
     /// Translates the Lucid project to SystemVerilog, automatically discovering
     /// concrete instantiations of Lucid modules inside project SystemVerilog
     /// sources (and testbenches when `options.simulation` is true, plus any
