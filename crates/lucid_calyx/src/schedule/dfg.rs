@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::hir::{HlsBinOp, HlsExpr, HlsLValue, HlsStmt, HlsUnaryOp, ScalarTy};
+use crate::hir::{FloatFormat, HlsBinOp, HlsExpr, HlsLValue, HlsStmt, HlsUnaryOp, ScalarTy};
 use crate::schedule::{Bottleneck, BottleneckKind};
 use crate::timing::{TimingModel, TimingOp};
 
@@ -71,22 +71,39 @@ pub enum NodeOp {
     },
     /// Concatenation `{parts[0], ..., parts[n-1]}` (MSB-first).
     Concat { parts: Vec<NodeId> },
-    /// Type / width / signedness / fixed-point alignment cast.
+    /// Type / width / signedness / fixed-point / floating-point conversion cast.
     Cast { expr: NodeId },
     /// Combinational unary op.
     Unary { op: HlsUnaryOp, expr: NodeId },
-    /// Combinational binary op (excludes `*`, `/`, `%`).
+    /// Combinational binary op (excludes `*`, `/`, `%`, and FP add/sub/mul).
     Binary {
         op: HlsBinOp,
         lhs: NodeId,
         rhs: NodeId,
     },
-    /// Fully pipelined `II = 1` multiplier (`alchitry_pipe_mult` / `smult`).
+    /// Fully pipelined `II = 1` integer/fixed-point multiplier (`alchitry_pipe_mult` / `smult`).
     PipeMul {
         lhs: NodeId,
         rhs: NodeId,
         stages: u32,
     },
+    /// Fully pipelined `II = 1` floating-point add/sub/mult (`alchitry_pipe_{f32,f16,bf16}_{add,sub,mult}`).
+    PipeFp {
+        op: HlsBinOp,
+        fmt: FloatFormat,
+        lhs: NodeId,
+        rhs: NodeId,
+        stages: u32,
+    },
+    /// Combinational floating-point comparison (`std_{f32,f16,bf16}_{eq,neq,lt,le,gt,ge}`).
+    FpCmp {
+        op: HlsBinOp,
+        fmt: FloatFormat,
+        lhs: NodeId,
+        rhs: NodeId,
+    },
+    /// Combinational floating-point negation (`std_{f32,f16,bf16}_neg`).
+    FpNeg { fmt: FloatFormat, expr: NodeId },
     /// 2:1 multiplexer (`cond ? tru : fal`).
     Mux {
         cond: NodeId,
@@ -678,10 +695,19 @@ impl DfgBuilder<'_> {
     }
 
     fn maybe_cast(&mut self, id: NodeId, dst_ty: ScalarTy) -> NodeId {
-        if self.nodes[id].ty == dst_ty {
+        let src_ty = self.nodes[id].ty;
+        if src_ty == dst_ty {
             return id;
         }
-        let cast_id = self.add_node(NodeOp::Cast { expr: id }, dst_ty, 0, 0.0, None);
+        let delay = if src_ty.is_float() || dst_ty.is_float() {
+            self.timing.op_delay_ns(
+                TimingOp::FpCast,
+                src_ty.total_bits().max(dst_ty.total_bits()),
+            )
+        } else {
+            0.0
+        };
+        let cast_id = self.add_node(NodeOp::Cast { expr: id }, dst_ty, 0, delay, None);
         self.add_edge(id, cast_id, self.nodes[id].latency, 0, true);
         if let Some(&aff) = self.affine_map.get(&id) {
             self.affine_map.insert(cast_id, aff);
@@ -693,7 +719,9 @@ impl DfgBuilder<'_> {
         match expr {
             HlsExpr::Const { value, ty } => {
                 let id = self.add_node(NodeOp::Const(*value), *ty, 0, 0.0, None);
-                if let Ok(off) = i64::try_from(*value) {
+                if !ty.is_float()
+                    && let Ok(off) = i64::try_from(*value)
+                {
                     self.affine_map.insert(
                         id,
                         AffineIndex {
@@ -811,7 +839,26 @@ impl DfgBuilder<'_> {
                 expr: inner,
                 ty,
             } => {
+                if *op == HlsUnaryOp::Sqrt {
+                    return Err(ExtractReject::UnsupportedOp("iterative sqrt in pipeline"));
+                }
                 let inner_id = self.lower_expr(inner)?;
+                if *op == HlsUnaryOp::Neg
+                    && let Some(fmt) = ty.float_format()
+                {
+                    let id = self.add_node(
+                        NodeOp::FpNeg {
+                            fmt,
+                            expr: inner_id,
+                        },
+                        *ty,
+                        0,
+                        self.timing.op_delay_ns(TimingOp::Bitwise, 1),
+                        None,
+                    );
+                    self.add_edge(inner_id, id, self.nodes[inner_id].latency, 0, true);
+                    return Ok(id);
+                }
                 let top = TimingModel::unary_op_timing(*op);
                 let delay = self.timing.op_delay_ns(top, ty.total_bits());
                 let id = self.add_node(
@@ -846,6 +893,57 @@ impl DfgBuilder<'_> {
                 }
                 let l_id = self.lower_expr(lhs)?;
                 let r_id = self.lower_expr(rhs)?;
+                if let Some(fmt) = ty.float_format()
+                    && matches!(op, HlsBinOp::Add | HlsBinOp::Sub | HlsBinOp::Mul)
+                {
+                    let stages = 3u32;
+                    let id = self.add_node(
+                        NodeOp::PipeFp {
+                            op: *op,
+                            fmt,
+                            lhs: l_id,
+                            rhs: r_id,
+                            stages,
+                        },
+                        *ty,
+                        stages,
+                        self.timing
+                            .op_delay_ns(TimingOp::PipeFpOut, ty.total_bits()),
+                        None,
+                    );
+                    self.add_edge(l_id, id, self.nodes[l_id].latency, 0, true);
+                    self.add_edge(r_id, id, self.nodes[r_id].latency, 0, true);
+                    return Ok(id);
+                }
+                if matches!(
+                    op,
+                    HlsBinOp::Eq
+                        | HlsBinOp::Neq
+                        | HlsBinOp::Lt
+                        | HlsBinOp::Le
+                        | HlsBinOp::Gt
+                        | HlsBinOp::Ge
+                ) && let Some(fmt) = self.nodes[l_id]
+                    .ty
+                    .float_format()
+                    .or_else(|| self.nodes[r_id].ty.float_format())
+                {
+                    let id = self.add_node(
+                        NodeOp::FpCmp {
+                            op: *op,
+                            fmt,
+                            lhs: l_id,
+                            rhs: r_id,
+                        },
+                        *ty,
+                        0,
+                        self.timing.op_delay_ns(TimingOp::FpCmp, fmt.total_bits()),
+                        None,
+                    );
+                    self.add_edge(l_id, id, self.nodes[l_id].latency, 0, true);
+                    self.add_edge(r_id, id, self.nodes[r_id].latency, 0, true);
+                    return Ok(id);
+                }
                 if *op == HlsBinOp::Mul {
                     let stages = self
                         .timing

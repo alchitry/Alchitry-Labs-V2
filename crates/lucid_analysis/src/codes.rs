@@ -59,6 +59,8 @@ pub const HLS_INVALID_CALL: &str = "L0606";
 pub const HLS_INVALID_MEM_PORT: &str = "L0607";
 pub const HLS_INVALID_FOR_LOOP: &str = "L0608";
 pub const HLS_RTL_INSTANCE_FORBIDDEN: &str = "L0609";
+pub const HLS_FLOAT_TYPE_MISMATCH: &str = "L0610";
+pub const HLS_INVALID_FLOAT_OP: &str = "L0611";
 
 pub fn syntax_error_code(message: &str) -> &'static str {
     if message.contains("not supported; use a Python testbench") {

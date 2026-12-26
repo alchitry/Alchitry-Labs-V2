@@ -59,8 +59,19 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         }
         let mut args = Vec::with_capacity(expressions.len());
         for expression in &expressions {
-            if matches!(name, "fixed_point" | "c_fixed_point" | "f_fixed_point")
-                && let Some(real) = real_literal(expression)
+            if matches!(
+                name,
+                "fixed_point"
+                    | "c_fixed_point"
+                    | "f_fixed_point"
+                    | "to_float"
+                    | "to_float16"
+                    | "to_bfloat"
+                    | "to_int"
+                    | "to_signed"
+                    | "to_fixed"
+                    | "sqrt"
+            ) && let Some(real) = real_literal(expression)
             {
                 args.push(FunctionArg::Real(real));
             } else {
@@ -83,6 +94,8 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
             "width" => Constness::Known,
             "is_sim" => Constness::Fixed,
+            "to_float" | "to_float16" | "to_bfloat" | "to_int" | "to_signed" | "to_fixed"
+            | "sqrt" => Constness::Dynamic,
             _ => input_constness,
         };
         let range = call.syntax().text_range();
@@ -99,6 +112,37 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             "width" => self.width(&args, &expressions, range, constness),
             "fixed_point" | "c_fixed_point" | "f_fixed_point" => {
                 self.fixed_point(name, &args, &expressions, range, constness)
+            }
+            "to_float" => crate::check::undefined_info(Width::Bits(32), true, Constness::Dynamic),
+            "to_float16" | "to_bfloat" => {
+                crate::check::undefined_info(Width::Bits(16), true, Constness::Dynamic)
+            }
+            "to_int" | "to_signed" => {
+                let signed = name == "to_signed";
+                let bits = if args.len() == 2 {
+                    self.positive_arg(&args[1], expressions[1].syntax().text_range())
+                        .unwrap_or(32)
+                } else {
+                    32
+                };
+                crate::check::undefined_info(Width::Bits(bits), signed, Constness::Dynamic)
+            }
+            "to_fixed" => {
+                let int_bits = self
+                    .nonneg_arg(&args[1], expressions[1].syntax().text_range())
+                    .unwrap_or(0);
+                let frac_bits = self
+                    .nonneg_arg(&args[2], expressions[2].syntax().text_range())
+                    .unwrap_or(0);
+                let total = int_bits.saturating_add(frac_bits).max(1);
+                crate::check::undefined_info(Width::Bits(total), true, Constness::Dynamic)
+            }
+            "sqrt" => {
+                let width = match &args[0] {
+                    FunctionArg::Value(info) => info.value.width(),
+                    FunctionArg::Real(_) => Width::Bits(32),
+                };
+                crate::check::undefined_info(width, true, Constness::Dynamic)
             }
             "is_sim" => ExprInfo::new(
                 Value::Bits(BitList::from_bigint(&BigInt::zero(), 1, false)),
@@ -759,6 +803,34 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
         }
     }
+
+    fn positive_arg(&mut self, arg: &FunctionArg, range: rowan::TextRange) -> Option<u32> {
+        let value = self.constant_arg(arg, range)?;
+        let bits = value.to_u32().filter(|&v| v > 0);
+        if bits.is_none() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "Width argument must be a positive constant integer",
+            );
+        }
+        bits
+    }
+
+    fn nonneg_arg(&mut self, arg: &FunctionArg, range: rowan::TextRange) -> Option<u32> {
+        let value = self.constant_arg(arg, range)?;
+        let bits = value.to_u32();
+        if bits.is_none() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "Width argument must be a non-negative constant integer",
+            );
+        }
+        bits
+    }
 }
 
 fn is_builtin(name: &str) -> bool {
@@ -777,17 +849,25 @@ fn is_builtin(name: &str) -> bool {
             | "fixed_point"
             | "c_fixed_point"
             | "f_fixed_point"
+            | "to_float"
+            | "to_float16"
+            | "to_bfloat"
+            | "to_int"
+            | "to_signed"
+            | "to_fixed"
+            | "sqrt"
             | "is_sim"
     )
 }
 
 fn valid_arg_count(name: &str, count: usize) -> bool {
     match name {
-        "clog2" | "reverse" | "flatten" | "signed" | "unsigned" => count == 1,
+        "clog2" | "reverse" | "flatten" | "signed" | "unsigned" | "to_float" | "to_float16"
+        | "to_bfloat" | "sqrt" => count == 1,
         "pow" | "cdiv" | "resize" => count == 2,
         "build" => count >= 2,
-        "width" => count == 1 || count == 2,
-        "fixed_point" | "c_fixed_point" | "f_fixed_point" => count == 3,
+        "width" | "to_int" | "to_signed" => count == 1 || count == 2,
+        "fixed_point" | "c_fixed_point" | "f_fixed_point" | "to_fixed" => count == 3,
         "is_sim" | "tick" | "silent_tick" => count == 0,
         "assert" => count == 1,
         "print" => true,

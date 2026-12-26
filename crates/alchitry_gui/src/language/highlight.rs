@@ -184,7 +184,11 @@ pub(super) fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> 
                 | Kind::CONST_KW
                 | Kind::ENUM_KW
                 | Kind::STRUCT_KW => Some("declaration"),
-                Kind::SIGNED_KW | Kind::FIXED_KW => Some("signed"),
+                Kind::SIGNED_KW
+                | Kind::FIXED_KW
+                | Kind::FLOAT32_KW
+                | Kind::FLOAT16_KW
+                | Kind::BFLOAT16_KW => Some("signed"),
                 Kind::FUN_KW
                 | Kind::TEST_KW
                 | Kind::ALWAYS_KW

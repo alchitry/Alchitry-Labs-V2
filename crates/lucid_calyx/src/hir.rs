@@ -25,7 +25,105 @@ pub enum HlsModuleKind {
     Pipeline { backpressure: bool },
 }
 
-/// Fixed-width scalar numeric representation (extensible for Milestone 6 floats).
+/// IEEE-754 / brain floating-point scalar format supported by Alchitry HLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatFormat {
+    /// IEEE-754 binary32 (1 sign, 8 exponent, 23 mantissa = 32 bits).
+    Float32,
+    /// IEEE-754 binary16 (1 sign, 5 exponent, 10 mantissa = 16 bits).
+    Float16,
+    /// Brain float16 (1 sign, 8 exponent, 7 mantissa = 16 bits).
+    BFloat16,
+}
+
+impl FloatFormat {
+    pub const fn from_exp_mant(exp_bits: u8, mant_bits: u8) -> Option<Self> {
+        match (exp_bits, mant_bits) {
+            (8, 23) => Some(Self::Float32),
+            (5, 10) => Some(Self::Float16),
+            (8, 7) => Some(Self::BFloat16),
+            _ => None,
+        }
+    }
+
+    pub const fn total_bits(self) -> u32 {
+        match self {
+            Self::Float32 => 32,
+            Self::Float16 | Self::BFloat16 => 16,
+        }
+    }
+
+    pub const fn exp_bits(self) -> u8 {
+        match self {
+            Self::Float32 | Self::BFloat16 => 8,
+            Self::Float16 => 5,
+        }
+    }
+
+    pub const fn mant_bits(self) -> u8 {
+        match self {
+            Self::Float32 => 23,
+            Self::Float16 => 10,
+            Self::BFloat16 => 7,
+        }
+    }
+
+    pub const fn prim_prefix(self) -> &'static str {
+        match self {
+            Self::Float32 => "f32",
+            Self::Float16 => "f16",
+            Self::BFloat16 => "bf16",
+        }
+    }
+
+    /// Encodes a compile-time `f64` literal into this format's bit pattern
+    /// using FTZ (flush-to-zero subnormals) and RNE (round-to-nearest-even).
+    pub fn from_f64_bits(self, v: f64) -> u128 {
+        let exp_w = u32::from(self.exp_bits());
+        let mant_w = u32::from(self.mant_bits());
+        let exp_max = (1u32 << exp_w) - 1;
+        let bias = ((1u32 << (exp_w - 1)) - 1) as i32;
+        if v.is_nan() {
+            let qnan = (u128::from(exp_max) << mant_w) | (1u128 << (mant_w - 1));
+            return qnan;
+        }
+        let bits = v.to_bits();
+        let sign = u128::from(bits >> 63);
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & 0x000f_ffff_ffff_ffff;
+        if exp == 0x7ff {
+            return (sign << (exp_w + mant_w)) | (u128::from(exp_max) << mant_w);
+        }
+        if exp == 0 {
+            return sign << (exp_w + mant_w);
+        }
+        let unbiased = exp - 1023;
+        let mut out_exp = unbiased + bias;
+        let drop = 52 - mant_w;
+        let frac_hi = (frac >> drop) as u32;
+        let guard = (frac >> (drop - 1)) & 1;
+        let sticky = u64::from((frac & ((1u64 << (drop - 1)) - 1)) != 0);
+        let round_up = u32::from(guard == 1 && (sticky == 1 || (frac_hi & 1) == 1));
+        let mut mant = (1u32 << mant_w) | frac_hi;
+        mant += round_up;
+        if (mant >> (mant_w + 1)) != 0 {
+            mant >>= 1;
+            out_exp += 1;
+        }
+        if out_exp >= exp_max as i32 {
+            return (sign << (exp_w + mant_w)) | (u128::from(exp_max) << mant_w);
+        }
+        if out_exp <= 0 {
+            return sign << (exp_w + mant_w);
+        }
+        let frac_mask = (1u32 << mant_w) - 1;
+        (sign << (exp_w + mant_w))
+            | (u128::from(out_exp as u32) << mant_w)
+            | u128::from(mant & frac_mask)
+    }
+}
+
+/// Fixed-width scalar numeric representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarTy {
     Int {
@@ -37,6 +135,7 @@ pub enum ScalarTy {
         frac_bits: u32,
         signed: bool,
     },
+    Float(FloatFormat),
 }
 
 impl ScalarTy {
@@ -62,6 +161,18 @@ impl ScalarTy {
         }
     }
 
+    pub const fn float32() -> Self {
+        Self::Float(FloatFormat::Float32)
+    }
+
+    pub const fn float16() -> Self {
+        Self::Float(FloatFormat::Float16)
+    }
+
+    pub const fn bfloat16() -> Self {
+        Self::Float(FloatFormat::BFloat16)
+    }
+
     pub const fn total_bits(self) -> u32 {
         match self {
             Self::Int { width, .. } => width,
@@ -70,18 +181,20 @@ impl ScalarTy {
                 frac_bits,
                 ..
             } => int_bits.saturating_add(frac_bits),
+            Self::Float(fmt) => fmt.total_bits(),
         }
     }
 
     pub const fn is_signed(self) -> bool {
         match self {
             Self::Int { signed, .. } | Self::Fixed { signed, .. } => signed,
+            Self::Float(_) => true,
         }
     }
 
     pub const fn frac_bits(self) -> u32 {
         match self {
-            Self::Int { .. } => 0,
+            Self::Int { .. } | Self::Float(_) => 0,
             Self::Fixed { frac_bits, .. } => frac_bits,
         }
     }
@@ -90,11 +203,23 @@ impl ScalarTy {
         match self {
             Self::Int { width, .. } => width,
             Self::Fixed { int_bits, .. } => int_bits,
+            Self::Float(fmt) => fmt.total_bits(),
         }
     }
 
     pub const fn is_fixed(self) -> bool {
         matches!(self, Self::Fixed { .. })
+    }
+
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
+    pub const fn float_format(self) -> Option<FloatFormat> {
+        match self {
+            Self::Float(fmt) => Some(fmt),
+            _ => None,
+        }
     }
 }
 
@@ -237,6 +362,7 @@ pub enum HlsUnaryOp {
     ReduceAnd,
     ReduceOr,
     ReduceXor,
+    Sqrt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

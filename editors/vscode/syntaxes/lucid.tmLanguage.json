@@ -71,6 +71,10 @@
           "match": "\\bfixed(?=\\s*<)"
         },
         {
+          "name": "storage.type.float.lucid",
+          "match": "\\b(?:float32|float16|bfloat16)(?=\\s+(?:input|output|inout|stream|var|sig|mem|[a-zA-Z_]))"
+        },
+        {
           "name": "storage.modifier.stream.lucid",
           "match": "\\bstream(?=\\s+(?:input|output)\\b)"
         },

@@ -137,8 +137,8 @@ pub(crate) struct Declaration {
 #[derive(Clone, Debug)]
 pub(crate) struct HlsInstanceInfo {
     pub(crate) module_name: String,
-    pub(crate) input_widths: Vec<(String, Width)>,
-    pub(crate) output_widths: Vec<(String, Width, bool)>,
+    pub(crate) input_widths: Vec<(String, Width, Option<HlsScalarType>)>,
+    pub(crate) output_widths: Vec<(String, Width, bool, Option<HlsScalarType>)>,
 }
 
 pub(crate) struct CheckContext<'db> {

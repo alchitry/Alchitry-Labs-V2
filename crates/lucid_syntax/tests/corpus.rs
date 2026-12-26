@@ -49,7 +49,7 @@ fn testbench_files() -> Vec<PathBuf> {
 #[test]
 fn vendored_non_testbench_corpus_parses_losslessly() {
     let files = library_files();
-    assert_eq!(files.len(), 102, "vendored corpus file count changed");
+    assert_eq!(files.len(), 107, "vendored corpus file count changed");
     let mut failures = Vec::new();
     for file in files {
         let input = fs::read_to_string(&file).unwrap();

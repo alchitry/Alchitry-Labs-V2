@@ -266,16 +266,21 @@ impl CheckContext<'_> {
                     }],
                 );
             }
-            let width = if let Some(ft) = member.fixed_type() {
-                self.resolve_fixed_and_width(Some(ft), member.width(), member.is_signed())
-                    .0
+            let width = if member.fixed_type().is_some() || member.float_type().is_some() {
+                self.resolve_numeric_and_width(
+                    member.fixed_type(),
+                    member.float_type(),
+                    member.width(),
+                    member.is_signed(),
+                )
+                .0
             } else {
                 self.resolve_width(member.width())
             };
             members.push(StructMember {
                 name: member_name,
                 width,
-                signed: member.is_signed(),
+                signed: member.is_signed() || member.float_type().is_some(),
             });
         }
         self.scope.add_struct(StructType {

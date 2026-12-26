@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use calyx_ir::{Assignment, Builder, Cell, Control, Guard, Nothing, Port, RRC};
 
 use crate::compile::CompileError;
-use crate::hir::{HlsBinOp, HlsExpr, HlsModuleIr, HlsPort, HlsUnaryOp, ScalarTy};
+use crate::hir::{FloatFormat, HlsBinOp, HlsExpr, HlsModuleIr, HlsPort, HlsUnaryOp, ScalarTy};
 use crate::schedule::dfg::{LoopDfg, NodeId, NodeOp};
 use crate::schedule::sdc::ScheduledDfg;
 
@@ -292,15 +292,28 @@ pub fn emit_feedforward_pipeline(
                 );
                 let src_ty = dfg.nodes[*expr].ty;
                 writeln!(decls, "  {ty_s} {wire};").unwrap();
-                let expr_sv = sv_cast_expr_safe(
-                    &format!("_c{id}"),
-                    &src,
-                    src_ty,
-                    node.ty,
-                    &mut decls,
-                    &mut assigns,
-                );
-                writeln!(assigns, "  assign {wire} = {expr_sv};").unwrap();
+                if src_ty.is_float() || node.ty.is_float() {
+                    emit_sv_fp_cast(
+                        id,
+                        &src,
+                        src_ty,
+                        node.ty,
+                        &wire,
+                        &mut instances,
+                        &mut assigns,
+                        &mut used_primitives,
+                    );
+                } else {
+                    let expr_sv = sv_cast_expr_safe(
+                        &format!("_c{id}"),
+                        &src,
+                        src_ty,
+                        node.ty,
+                        &mut decls,
+                        &mut assigns,
+                    );
+                    writeln!(assigns, "  assign {wire} = {expr_sv};").unwrap();
+                }
                 prod_expr[id] = wire;
             }
             NodeOp::Unary { op, expr } => {
@@ -322,8 +335,94 @@ pub fn emit_feedforward_pipeline(
                     HlsUnaryOp::ReduceAnd => format!("&({src})"),
                     HlsUnaryOp::ReduceOr => format!("|({src})"),
                     HlsUnaryOp::ReduceXor => format!("^({src})"),
+                    HlsUnaryOp::Sqrt => unreachable!("sqrt rejected in DFG"),
                 };
                 writeln!(assigns, "  assign {wire} = {rhs};").unwrap();
+                prod_expr[id] = wire;
+            }
+            NodeOp::FpNeg { fmt, expr } => {
+                let src = get_at(
+                    *expr,
+                    st,
+                    &prod_expr,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut decls,
+                    &mut seq_reset,
+                    &mut seq_step,
+                );
+                let prim = format!("std_{}_neg", fmt.prim_prefix());
+                used_primitives.insert(prim.clone());
+                writeln!(decls, "  {ty_s} {wire};").unwrap();
+                writeln!(
+                    instances,
+                    "  {prim} u_fneg_{id} (\n    .in({src}),\n    .out({wire})\n  );"
+                )
+                .unwrap();
+                prod_expr[id] = wire;
+            }
+            NodeOp::FpCmp { op, fmt, lhs, rhs } => {
+                let l_src = get_at(
+                    *lhs,
+                    st,
+                    &prod_expr,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut decls,
+                    &mut seq_reset,
+                    &mut seq_step,
+                );
+                let r_src = get_at(
+                    *rhs,
+                    st,
+                    &prod_expr,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut decls,
+                    &mut seq_reset,
+                    &mut seq_step,
+                );
+                let prim = fp_cmp_prim(*fmt, *op);
+                used_primitives.insert(prim.clone());
+                writeln!(decls, "  {ty_s} {wire};").unwrap();
+                writeln!(
+                    instances,
+                    "  {prim} u_fcmp_{id} (\n    .left({l_src}),\n    .right({r_src}),\n    .out({wire})\n  );"
+                )
+                .unwrap();
+                prod_expr[id] = wire;
+            }
+            NodeOp::PipeFp {
+                op, fmt, lhs, rhs, ..
+            } => {
+                let l_src = get_at(
+                    *lhs,
+                    st,
+                    &prod_expr,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut decls,
+                    &mut seq_reset,
+                    &mut seq_step,
+                );
+                let r_src = get_at(
+                    *rhs,
+                    st,
+                    &prod_expr,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut decls,
+                    &mut seq_reset,
+                    &mut seq_step,
+                );
+                let prim = fp_pipe_prim(*fmt, *op);
+                used_primitives.insert(prim.clone());
+                writeln!(decls, "  {ty_s} {wire};").unwrap();
+                writeln!(
+                    instances,
+                    "  {prim} u_pfp_{id} (\n    .clk(clk),\n    .reset(rst),\n    .en(_pipe_en),\n    .left({l_src}),\n    .right({r_src}),\n    .out({wire})\n  );"
+                )
+                .unwrap();
                 prod_expr[id] = wire;
             }
             NodeOp::Binary { op, lhs, rhs } => {
@@ -1595,6 +1694,125 @@ pub(crate) fn lower_pipelined_for(
                 )?;
                 prod_port[id] = Some(out_p);
             }
+            NodeOp::FpNeg { fmt, expr } => {
+                let src_p = pipe_val_at(
+                    ctx.builder,
+                    ctx.id_counter,
+                    dfg,
+                    &prod_port,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut assigns,
+                    *expr,
+                    st,
+                    &one_1,
+                )?;
+                let prim = format!("std_{}_neg", fmt.prim_prefix());
+                let cell = ctx.builder.add_primitive(
+                    format!("pf_fneg_{}", next_id(ctx.id_counter)),
+                    prim.as_str(),
+                    &[],
+                );
+                assigns.push(ctx.builder.build_assignment(
+                    cell.borrow().get("in"),
+                    src_p,
+                    Guard::True,
+                ));
+                prod_port[id] = Some(cell.borrow().get("out"));
+            }
+            NodeOp::FpCmp { op, fmt, lhs, rhs } => {
+                let lp = pipe_val_at(
+                    ctx.builder,
+                    ctx.id_counter,
+                    dfg,
+                    &prod_port,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut assigns,
+                    *lhs,
+                    st,
+                    &one_1,
+                )?;
+                let rp = pipe_val_at(
+                    ctx.builder,
+                    ctx.id_counter,
+                    dfg,
+                    &prod_port,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut assigns,
+                    *rhs,
+                    st,
+                    &one_1,
+                )?;
+                let prim = fp_cmp_prim(*fmt, *op);
+                let cell = ctx.builder.add_primitive(
+                    format!("pf_fcmp_{}", next_id(ctx.id_counter)),
+                    prim.as_str(),
+                    &[],
+                );
+                assigns.push(ctx.builder.build_assignment(
+                    cell.borrow().get("left"),
+                    lp,
+                    Guard::True,
+                ));
+                assigns.push(ctx.builder.build_assignment(
+                    cell.borrow().get("right"),
+                    rp,
+                    Guard::True,
+                ));
+                prod_port[id] = Some(cell.borrow().get("out"));
+            }
+            NodeOp::PipeFp {
+                op, fmt, lhs, rhs, ..
+            } => {
+                let lp = pipe_val_at(
+                    ctx.builder,
+                    ctx.id_counter,
+                    dfg,
+                    &prod_port,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut assigns,
+                    *lhs,
+                    st,
+                    &one_1,
+                )?;
+                let rp = pipe_val_at(
+                    ctx.builder,
+                    ctx.id_counter,
+                    dfg,
+                    &prod_port,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut assigns,
+                    *rhs,
+                    st,
+                    &one_1,
+                )?;
+                let prim = fp_pipe_prim(*fmt, *op);
+                let cell = ctx.builder.add_primitive(
+                    format!("pf_fp_{}", next_id(ctx.id_counter)),
+                    prim.as_str(),
+                    &[],
+                );
+                assigns.push(ctx.builder.build_assignment(
+                    cell.borrow().get("en"),
+                    one_1.clone(),
+                    Guard::True,
+                ));
+                assigns.push(ctx.builder.build_assignment(
+                    cell.borrow().get("left"),
+                    lp,
+                    Guard::True,
+                ));
+                assigns.push(ctx.builder.build_assignment(
+                    cell.borrow().get("right"),
+                    rp,
+                    Guard::True,
+                ));
+                prod_port[id] = Some(cell.borrow().get("out"));
+            }
             NodeOp::PipeMul {
                 lhs,
                 rhs,
@@ -1979,6 +2197,51 @@ fn emit_calyx_cast(
     dst_ty: ScalarTy,
     assigns: &mut Vec<Assignment<Nothing>>,
 ) -> RRC<Port> {
+    if src_ty == dst_ty {
+        return port;
+    }
+    match (src_ty, dst_ty) {
+        (ScalarTy::Float(s), ScalarTy::Float(d)) => {
+            let prim = format!("std_{}_to_{}", s.prim_prefix(), d.prim_prefix());
+            let cell = builder.add_primitive(
+                format!("pf_fcast_{}", next_id(id_counter)),
+                prim.as_str(),
+                &[],
+            );
+            assigns.push(builder.build_assignment(cell.borrow().get("in"), port, Guard::True));
+            return cell.borrow().get("out");
+        }
+        (ScalarTy::Int { .. } | ScalarTy::Fixed { .. }, ScalarTy::Float(d)) => {
+            let prim = format!("std_int_to_{}", d.prim_prefix());
+            let cell = builder.add_primitive(
+                format!("pf_i2f_{}", next_id(id_counter)),
+                prim.as_str(),
+                &[
+                    u64::from(src_ty.total_bits().max(1)),
+                    u64::from(src_ty.is_signed()),
+                    u64::from(src_ty.frac_bits()),
+                ],
+            );
+            assigns.push(builder.build_assignment(cell.borrow().get("in"), port, Guard::True));
+            return cell.borrow().get("out");
+        }
+        (ScalarTy::Float(s), ScalarTy::Int { .. } | ScalarTy::Fixed { .. }) => {
+            let prim = format!("std_{}_to_int", s.prim_prefix());
+            let cell = builder.add_primitive(
+                format!("pf_f2i_{}", next_id(id_counter)),
+                prim.as_str(),
+                &[
+                    u64::from(dst_ty.total_bits().max(1)),
+                    u64::from(dst_ty.is_signed()),
+                    u64::from(dst_ty.frac_bits()),
+                ],
+            );
+            assigns.push(builder.build_assignment(cell.borrow().get("in"), port, Guard::True));
+            return cell.borrow().get("out");
+        }
+        _ => {}
+    }
+
     let mut cur_p = port;
     let mut cur_w = src_ty.total_bits().max(1);
     let dst_w = dst_ty.total_bits().max(1);
@@ -2145,6 +2408,7 @@ fn emit_calyx_unary(
             assigns.push(builder.build_assignment(xr.borrow().get("in"), port, Guard::True));
             xr.borrow().get("out")
         }
+        HlsUnaryOp::Sqrt => unreachable!("sqrt rejected in DFG"),
     };
     let raw_w = match op {
         HlsUnaryOp::BitNot => in_w,
@@ -2569,6 +2833,83 @@ fn sv_binop_expr_safe(
                     assigns,
                 )
             }
+        }
+    }
+}
+
+fn fp_pipe_prim(fmt: FloatFormat, op: HlsBinOp) -> String {
+    let suffix = match op {
+        HlsBinOp::Add => "add",
+        HlsBinOp::Sub => "sub",
+        HlsBinOp::Mul => "mult",
+        _ => unreachable!("non-pipelined fp op {op:?}"),
+    };
+    format!("alchitry_pipe_{}_{suffix}", fmt.prim_prefix())
+}
+
+fn fp_cmp_prim(fmt: FloatFormat, op: HlsBinOp) -> String {
+    let suffix = match op {
+        HlsBinOp::Eq => "eq",
+        HlsBinOp::Neq => "neq",
+        HlsBinOp::Lt => "lt",
+        HlsBinOp::Le => "le",
+        HlsBinOp::Gt => "gt",
+        HlsBinOp::Ge => "ge",
+        _ => unreachable!("non-compare fp op {op:?}"),
+    };
+    format!("std_{}_{suffix}", fmt.prim_prefix())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sv_fp_cast(
+    id: usize,
+    src: &str,
+    src_ty: ScalarTy,
+    dst_ty: ScalarTy,
+    wire: &str,
+    instances: &mut String,
+    assigns: &mut String,
+    used_primitives: &mut BTreeSet<String>,
+) {
+    match (src_ty, dst_ty) {
+        (ScalarTy::Float(s), ScalarTy::Float(d)) if s == d => {
+            writeln!(assigns, "  assign {wire} = {src};").unwrap();
+        }
+        (ScalarTy::Float(s), ScalarTy::Float(d)) => {
+            let prim = format!("std_{}_to_{}", s.prim_prefix(), d.prim_prefix());
+            used_primitives.insert(prim.clone());
+            writeln!(
+                instances,
+                "  {prim} u_fcast_{id} (\n    .in({src}),\n    .out({wire})\n  );"
+            )
+            .unwrap();
+        }
+        (ScalarTy::Int { .. } | ScalarTy::Fixed { .. }, ScalarTy::Float(d)) => {
+            let prim = format!("std_int_to_{}", d.prim_prefix());
+            used_primitives.insert(prim.clone());
+            let in_w = src_ty.total_bits().max(1);
+            let is_signed = u32::from(src_ty.is_signed());
+            let frac = src_ty.frac_bits();
+            writeln!(
+                instances,
+                "  {prim} #(.IN_W({in_w}), .IS_SIGNED({is_signed}), .FRAC_BITS({frac})) u_i2f_{id} (\n    .in({src}),\n    .out({wire})\n  );"
+            )
+            .unwrap();
+        }
+        (ScalarTy::Float(s), ScalarTy::Int { .. } | ScalarTy::Fixed { .. }) => {
+            let prim = format!("std_{}_to_int", s.prim_prefix());
+            used_primitives.insert(prim.clone());
+            let out_w = dst_ty.total_bits().max(1);
+            let is_signed = u32::from(dst_ty.is_signed());
+            let frac = dst_ty.frac_bits();
+            writeln!(
+                instances,
+                "  {prim} #(.OUT_W({out_w}), .IS_SIGNED({is_signed}), .FRAC_BITS({frac})) u_f2i_{id} (\n    .in({src}),\n    .out({wire})\n  );"
+            )
+            .unwrap();
+        }
+        _ => {
+            writeln!(assigns, "  assign {wire} = {src};").unwrap();
         }
     }
 }

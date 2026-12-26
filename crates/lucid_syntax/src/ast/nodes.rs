@@ -9,6 +9,7 @@ ast_node!(HlsModule, HLS_MODULE);
 ast_node!(Attribute, ATTRIBUTE);
 ast_node!(AttrArg, ATTR_ARG);
 ast_node!(FixedType, FIXED_TYPE);
+ast_node!(FloatType, FLOAT_TYPE);
 ast_node!(ParamList, PARAM_LIST);
 ast_node!(ParamDec, PARAM_DEC);
 ast_node!(ParamDefault, PARAM_DEFAULT);
@@ -263,6 +264,59 @@ impl FixedType {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatKind {
+    Float32,
+    Float16,
+    BFloat16,
+}
+
+impl FloatKind {
+    pub const fn width(self) -> u32 {
+        match self {
+            Self::Float32 => 32,
+            Self::Float16 | Self::BFloat16 => 16,
+        }
+    }
+
+    pub const fn exp_bits(self) -> u8 {
+        match self {
+            Self::Float32 | Self::BFloat16 => 8,
+            Self::Float16 => 5,
+        }
+    }
+
+    pub const fn mant_bits(self) -> u8 {
+        match self {
+            Self::Float32 => 23,
+            Self::Float16 => 10,
+            Self::BFloat16 => 7,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Float32 => "float32",
+            Self::Float16 => "float16",
+            Self::BFloat16 => "bfloat16",
+        }
+    }
+}
+
+impl FloatType {
+    pub fn kind(&self) -> Option<FloatKind> {
+        if support::token(self.syntax(), SyntaxKind::FLOAT32_KW).is_some() {
+            Some(FloatKind::Float32)
+        } else if support::token(self.syntax(), SyntaxKind::FLOAT16_KW).is_some() {
+            Some(FloatKind::Float16)
+        } else if support::token(self.syntax(), SyntaxKind::BFLOAT16_KW).is_some() {
+            Some(FloatKind::BFloat16)
+        } else {
+            None
+        }
+    }
+}
+
 impl ParamList {
     pub fn params(&self) -> impl Iterator<Item = ParamDec> + '_ {
         support::children(self.syntax())
@@ -307,6 +361,10 @@ impl PortDec {
     }
 
     pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
+    }
+
+    pub fn float_type(&self) -> Option<FloatType> {
         support::child(self.syntax())
     }
 
@@ -422,6 +480,10 @@ impl SigDec {
         support::child(self.syntax())
     }
 
+    pub fn float_type(&self) -> Option<FloatType> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<Name> {
         support::child(self.syntax())
     }
@@ -444,6 +506,10 @@ impl VarDec {
         support::child(self.syntax())
     }
 
+    pub fn float_type(&self) -> Option<FloatType> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<Name> {
         support::child(self.syntax())
     }
@@ -463,6 +529,10 @@ impl MemDec {
     }
 
     pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
+    }
+
+    pub fn float_type(&self) -> Option<FloatType> {
         support::child(self.syntax())
     }
 
@@ -601,6 +671,10 @@ impl StructMember {
     }
 
     pub fn fixed_type(&self) -> Option<FixedType> {
+        support::child(self.syntax())
+    }
+
+    pub fn float_type(&self) -> Option<FloatType> {
         support::child(self.syntax())
     }
 

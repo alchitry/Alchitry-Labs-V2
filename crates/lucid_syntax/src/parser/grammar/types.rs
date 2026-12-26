@@ -134,3 +134,51 @@ pub(crate) fn fixed_type(parser: &mut Parser<'_>) {
     parser.expect(SyntaxKind::GT);
     marker.complete(parser, SyntaxKind::FIXED_TYPE);
 }
+
+/// Returns the remapped [`SyntaxKind`] if the current token is a floating-point
+/// type qualifier (`float32`, `float16`, or `bfloat16`).
+pub(crate) fn float_type_kw(parser: &Parser<'_>) -> Option<SyntaxKind> {
+    if parser.at_contextual_kw("float32") {
+        Some(SyntaxKind::FLOAT32_KW)
+    } else if parser.at_contextual_kw("float16") {
+        Some(SyntaxKind::FLOAT16_KW)
+    } else if parser.at_contextual_kw("bfloat16") {
+        Some(SyntaxKind::BFLOAT16_KW)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the upcoming tokens look like `float32`/`float16`/`bfloat16`
+/// qualifying a port (`input`/`output`/`inout`/`stream`/`mem`) or HLS declaration
+/// (`var`/`sig`/`mem`).
+pub(crate) fn float_type_follows(parser: &Parser<'_>) -> bool {
+    if float_type_kw(parser).is_none() {
+        return false;
+    }
+    matches!(
+        parser.nth_skip_nls(1),
+        Some(
+            SyntaxKind::INPUT_KW
+                | SyntaxKind::OUTPUT_KW
+                | SyntaxKind::INOUT_KW
+                | SyntaxKind::SIG_KW
+        )
+    ) || parser.nth_skip_nls_is_contextual_kw(1, "var")
+        || parser.nth_skip_nls_is_contextual_kw(1, "mem")
+        || parser.nth_skip_nls_is_contextual_kw(1, "stream")
+}
+
+/// Returns `true` when `float32`/`float16`/`bfloat16` qualifies a struct member
+/// name (followed by another `TYPE_ID` member identifier).
+pub(crate) fn float_type_follows_in_struct(parser: &Parser<'_>) -> bool {
+    float_type_kw(parser).is_some() && parser.nth_skip_nls(1) == Some(SyntaxKind::TYPE_ID)
+}
+
+pub(crate) fn float_type(parser: &mut Parser<'_>) {
+    let marker = parser.start();
+    if let Some(kw) = float_type_kw(parser) {
+        parser.bump_remap(kw);
+    }
+    marker.complete(parser, SyntaxKind::FLOAT_TYPE);
+}

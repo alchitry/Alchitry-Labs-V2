@@ -291,6 +291,48 @@ const LUCID_FUNCTIONS: &[FunctionInfo] = &[
         arguments: "real — a real number; width and fractional — constant values.",
     },
     FunctionInfo {
+        name: "$to_float",
+        signature: "$to_float(expr)",
+        description: "Converts an integer, fixed-point, float16, or bfloat16 value to IEEE-754 float32 inside an HLS module.",
+        arguments: "expr — an integer, fixed-point, or floating-point value.",
+    },
+    FunctionInfo {
+        name: "$to_float16",
+        signature: "$to_float16(expr)",
+        description: "Converts an integer, fixed-point, float32, or bfloat16 value to IEEE-754 float16 (binary16) inside an HLS module.",
+        arguments: "expr — an integer, fixed-point, or floating-point value.",
+    },
+    FunctionInfo {
+        name: "$to_bfloat",
+        signature: "$to_bfloat(expr)",
+        description: "Converts an integer, fixed-point, float32, or float16 value to bfloat16 inside an HLS module.",
+        arguments: "expr — an integer, fixed-point, or floating-point value.",
+    },
+    FunctionInfo {
+        name: "$to_int",
+        signature: "$to_int(expr[, width])",
+        description: "Converts a floating-point value (float32, float16, or bfloat16) to an unsigned integer of `width` bits (default 32) by truncation toward zero.",
+        arguments: "expr — a floating-point value; width — optional constant bit width.",
+    },
+    FunctionInfo {
+        name: "$to_signed",
+        signature: "$to_signed(expr[, width])",
+        description: "Converts a floating-point value (float32, float16, or bfloat16) to a signed integer of `width` bits (default 32) by truncation toward zero.",
+        arguments: "expr — a floating-point value; width — optional constant bit width.",
+    },
+    FunctionInfo {
+        name: "$to_fixed",
+        signature: "$to_fixed(expr, int_bits, frac_bits)",
+        description: "Converts a floating-point value (float32, float16, or bfloat16) to a signed fixed<int_bits, frac_bits> value.",
+        arguments: "expr — a floating-point value; int_bits and frac_bits — constant bit widths.",
+    },
+    FunctionInfo {
+        name: "$sqrt",
+        signature: "$sqrt(expr)",
+        description: "Computes the IEEE-754 square root of a float32, float16, or bfloat16 value inside an HLS module.",
+        arguments: "expr — a floating-point value.",
+    },
+    FunctionInfo {
         name: "$is_sim",
         signature: "$is_sim()",
         description: "Returns 1 during interactive simulation and 0 otherwise.",
@@ -600,9 +642,13 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
     for ancestor in token.parent_ancestors() {
         if let Some(port) = ast::PortDec::cast(ancestor.clone()) {
             let signed = if port.is_signed() { "signed " } else { "" };
-            let fixed = port
+            let num_ty = port
                 .fixed_type()
                 .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .or_else(|| {
+                    port.float_type()
+                        .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                })
                 .unwrap_or_default();
             let stream = if port.is_stream() { "stream " } else { "" };
             let dir = port
@@ -614,7 +660,7 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}{fixed}{stream}{dir} {name}{width}"));
+            return Some(format!("{signed}{num_ty}{stream}{dir} {name}{width}"));
         }
         if let Some(param) = ast::ParamDec::cast(ancestor.clone()) {
             let name = param.name()?.text();
@@ -630,42 +676,56 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
         }
         if let Some(sig) = ast::SigDec::cast(ancestor.clone()) {
             let signed = if sig.is_signed() { "signed " } else { "" };
-            let fixed = sig
+            let num_ty = sig
                 .fixed_type()
                 .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .or_else(|| {
+                    sig.float_type()
+                        .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                })
                 .unwrap_or_default();
             let name = sig.name()?.text();
             let width = sig
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}{fixed}sig {name}{width}"));
+            return Some(format!("{signed}{num_ty}sig {name}{width}"));
         }
         if let Some(var_dec) = ast::VarDec::cast(ancestor.clone()) {
             let signed = if var_dec.is_signed() { "signed " } else { "" };
-            let fixed = var_dec
+            let num_ty = var_dec
                 .fixed_type()
                 .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .or_else(|| {
+                    var_dec
+                        .float_type()
+                        .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                })
                 .unwrap_or_default();
             let name = var_dec.name()?.text();
             let width = var_dec
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}{fixed}var {name}{width}"));
+            return Some(format!("{signed}{num_ty}var {name}{width}"));
         }
         if let Some(mem_dec) = ast::MemDec::cast(ancestor.clone()) {
             let signed = if mem_dec.is_signed() { "signed " } else { "" };
-            let fixed = mem_dec
+            let num_ty = mem_dec
                 .fixed_type()
                 .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .or_else(|| {
+                    mem_dec
+                        .float_type()
+                        .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                })
                 .unwrap_or_default();
             let name = mem_dec.name()?.text();
             let width = mem_dec
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}{fixed}mem {name}{width}"));
+            return Some(format!("{signed}{num_ty}mem {name}{width}"));
         }
         if let Some(dff) = ast::DffDec::cast(ancestor.clone()) {
             let signed = if dff.is_signed() { "signed " } else { "" };

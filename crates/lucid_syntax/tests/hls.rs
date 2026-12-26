@@ -403,3 +403,74 @@ module top (
         "gcd"
     );
 }
+
+#[test]
+fn parses_and_formats_float32_float16_and_bfloat16_qualifiers() {
+    let source = r#"hls module fp_demo (
+    float32 input a,
+    float16 input b,
+    bfloat16 input c,
+    float32 mem buf[16],
+    float32 output y
+) {
+    struct Vec3 {
+        float32 x,
+        float16 y,
+        bfloat16 z
+    }
+    float32 var acc = 0.0
+    float16 sig h = b
+    bfloat16 mem lut[8]
+    acc = a + $to_float(h) + $to_float(c)
+    y = $sqrt(acc)
+}
+module compat (
+    input float32,
+    input float16,
+    output bfloat16
+) {
+    sig x
+    always {
+        x = float32 ^ float16
+        bfloat16 = x
+    }
+}
+"#;
+    let parsed = valid(source);
+    let items: Vec<_> = parsed.tree().items().collect();
+    assert_eq!(items.len(), 2);
+
+    let Item::HlsModule(fp_mod) = &items[0] else {
+        panic!("expected HlsModule");
+    };
+    let ports: Vec<_> = fp_mod.port_list().unwrap().ports().collect();
+    assert_eq!(
+        ports[0].float_type().and_then(|f| f.kind()),
+        Some(ast::FloatKind::Float32)
+    );
+    assert_eq!(
+        ports[1].float_type().and_then(|f| f.kind()),
+        Some(ast::FloatKind::Float16)
+    );
+    assert_eq!(
+        ports[2].float_type().and_then(|f| f.kind()),
+        Some(ast::FloatKind::BFloat16)
+    );
+    assert_eq!(
+        ports[3].float_type().and_then(|f| f.kind()),
+        Some(ast::FloatKind::Float32)
+    );
+    assert_eq!(
+        ports[4].float_type().and_then(|f| f.kind()),
+        Some(ast::FloatKind::Float32)
+    );
+
+    // Formatting must be idempotent and preserve float qualifiers.
+    let formatted_once = lucid_syntax::format::format(source);
+    let formatted_twice = lucid_syntax::format::format(&formatted_once);
+    assert_eq!(formatted_once, formatted_twice);
+    assert!(formatted_once.contains("float32 input a"));
+    assert!(formatted_once.contains("float16 input b"));
+    assert!(formatted_once.contains("bfloat16 input c"));
+    assert!(formatted_once.contains("float32 var acc = 0.0"));
+}

@@ -41,6 +41,12 @@ pub enum TimingOp {
     MemAddrSetup,
     /// Pipelined multiplier output stage delay (after final pipeline register).
     PipeMultOut,
+    /// Combinational IEEE-754 / bfloat16 comparison.
+    FpCmp,
+    /// Combinational float <-> float / int / fixed-point conversion.
+    FpCast,
+    /// Pipelined floating-point unit output stage delay (after final stage register).
+    PipeFpOut,
 }
 
 /// Family-specific timing parameters for Alchitry Cu (iCE40), Au (Artix-7), and
@@ -188,7 +194,11 @@ impl TimingModel {
             TimingOp::RegOverhead => self.reg_overhead_ns,
             TimingOp::MemReadOut => self.bram_clk_to_q_ns,
             TimingOp::MemAddrSetup => self.bram_addr_setup_ns,
-            TimingOp::PipeMultOut => self.reg_overhead_ns + self.lut_ns * 0.5,
+            TimingOp::PipeMultOut | TimingOp::PipeFpOut => self.reg_overhead_ns + self.lut_ns * 0.5,
+            TimingOp::FpCmp => self.carry_base_ns + self.carry_per_bit_ns * w + self.lut_ns,
+            TimingOp::FpCast => {
+                self.carry_base_ns + self.lut_ns * 3.0 + self.carry_per_bit_ns * w * 0.5
+            }
         }
     }
 
@@ -261,6 +271,7 @@ impl TimingModel {
             | HlsUnaryOp::ReduceOr
             | HlsUnaryOp::ReduceXor => TimingOp::Reduce,
             HlsUnaryOp::Neg => TimingOp::AddSub,
+            HlsUnaryOp::Sqrt => TimingOp::PipeFpOut,
         }
     }
 }

@@ -66,17 +66,19 @@ fn emit_used_primitives(
     writeln!(out).unwrap();
 
     let sv_modules = sv_primitive_modules(target);
+    let mut expanded_used = used.clone();
+    crate::primitives::expand_sv_primitive_deps(&sv_modules, &mut expanded_used);
 
     // Collect Calyx's built-in inline primitives (e.g. std_reg, std_add, std_const).
     let mut inlines: BTreeMap<String, &ir::Primitive> = BTreeMap::new();
     for (prim, _) in lib.prim_inlines() {
         let name = prim.name.to_string();
-        if used.contains(&name) {
+        if expanded_used.contains(&name) {
             inlines.insert(name, prim);
         }
     }
 
-    for name in used {
+    for name in &expanded_used {
         if let Some(module_sv) = sv_modules.get(name) {
             writeln!(out, "{module_sv}\n").unwrap();
             continue;

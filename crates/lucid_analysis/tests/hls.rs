@@ -825,3 +825,157 @@ fn editing_hls_module_body_does_not_reexecute_module_signature() {
         "module_signature should not re-execute on HLS body edit: {executed:#?}"
     );
 }
+
+#[test]
+fn hls_float32_float16_and_bfloat16_valid_operations_and_casts() {
+    let src = r#"
+hls module float_ops (
+    float32 input a,
+    float32 input b,
+    float16 input h,
+    bfloat16 input bf,
+    signed input n[16],
+    signed fixed<8, 8> input fx,
+    float32 mem buf[16],
+    float32 output f_out,
+    float16 output h_out,
+    bfloat16 output bf_out,
+    signed output i_out[32],
+    output u_out[16],
+    signed fixed<8, 8> output fx_out
+) {
+    float32 var acc = 0.0
+    float16 var h_tmp = -1.5
+    bfloat16 var bf_tmp = 2.25
+
+    acc = a * b + 1.5 - (-a) / (b + 0.5)
+    acc = $sqrt(acc)
+    acc = acc + buf[0]
+    buf[1] = acc
+
+    h_tmp = h * h_tmp + $to_float16(acc)
+    bf_tmp = bf + bf_tmp + $to_bfloat(n) + $to_bfloat(fx)
+
+    if (acc > 0.0 && h_tmp != 0.0) {
+        f_out = acc + $to_float(h_tmp) + $to_float(bf_tmp)
+    } else {
+        f_out = 0.0
+    }
+
+    h_out = $sqrt(h_tmp)
+    bf_out = $sqrt(bf_tmp)
+    i_out = $to_signed(f_out)
+    u_out = $to_int(h_out, 16)
+    fx_out = $to_fixed(f_out, 8, 8)
+}
+
+module rtl_caller (
+    input clk,
+    input rst,
+    input start,
+    input a[32],
+    input b[32],
+    input h[16],
+    input bf[16],
+    signed input n[16],
+    signed input fx[16],
+    output f_out[32],
+    output h_out[16],
+    output bf_out[16],
+    output i_out[32],
+    output u_out[16],
+    output fx_out[16],
+    output done
+) {
+    float_ops u (.clk(clk), .rst(rst))
+    always {
+        u.start = start
+        u.a = a
+        u.b = b
+        u.h = h
+        u.bf = bf
+        u.n = n
+        u.fx = fx
+        u.buf_rdata = 32d0
+        f_out = u.f_out
+        h_out = u.h_out
+        bf_out = u.bf_out
+        i_out = u.i_out
+        u_out = u.u_out
+        fx_out = u.fx_out
+        done = u.done
+    }
+}
+"#;
+    let diags = check_sources(&[("float_ops.luc", src)], None);
+    assert!(
+        error_codes(&diags).is_empty(),
+        "expected zero errors for valid float32/float16/bfloat16 HLS module, got: {diags:#?}"
+    );
+}
+
+#[test]
+fn hls_float_type_mismatch_and_invalid_ops_diagnostics() {
+    let src = r#"
+hls module bad_floats (
+    float32 input f32,
+    float16 input f16,
+    bfloat16 input bf16,
+    input n[32],
+    float32 output out_f,
+    output out_i[32]
+) {
+    // L0610: mixing float32 and integer
+    out_f = f32 + n
+
+    // L0610: mixing float32 and float16
+    out_f = f32 + f16
+
+    // L0610: mixing float16 and bfloat16
+    float16 var h = f16 + bf16
+
+    // L0610: assigning float to integer without cast
+    out_i = f32
+
+    // L0610: assigning integer to float without cast
+    out_f = n
+
+    // L0610: float used directly as if condition
+    if (f32) {
+        out_f = 1.0
+    }
+
+    // L0611: bitwise operator on float
+    out_f = f32 & 32hffff0000
+
+    // L0611: shift operator on float
+    out_f = f32 << 1
+
+    // L0611: bitwise invert on float
+    out_f = ~f32
+
+    // L0611: $sqrt on integer
+    out_i = $sqrt(n)
+
+    // L0611: $to_int on integer
+    out_i = $to_int(n)
+}
+"#;
+    let diags = check_sources(&[("bad_floats.luc", src)], None);
+    let l0610_count = diags
+        .iter()
+        .filter(|d| d.code == codes::HLS_FLOAT_TYPE_MISMATCH)
+        .count();
+    let l0611_count = diags
+        .iter()
+        .filter(|d| d.code == codes::HLS_INVALID_FLOAT_OP)
+        .count();
+    assert!(
+        l0610_count >= 6,
+        "expected at least 6 L0610 diagnostics, got {l0610_count}: {diags:#?}"
+    );
+    assert!(
+        l0611_count >= 4,
+        "expected at least 4 L0611 diagnostics, got {l0611_count}: {diags:#?}"
+    );
+}

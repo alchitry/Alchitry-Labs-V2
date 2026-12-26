@@ -7,8 +7,8 @@ use lucid_analysis::{
     value::{Bit, StructType, Value, Width},
 };
 use lucid_calyx::hir::{
-    HlsBinOp, HlsExpr, HlsLValue, HlsMem, HlsModuleIr, HlsModuleKind, HlsPort, HlsStmt,
-    HlsSubInstance, HlsUnaryOp, HlsVar, ScalarTy,
+    FloatFormat, HlsBinOp, HlsExpr, HlsLValue, HlsMem, HlsModuleIr, HlsModuleKind, HlsPort,
+    HlsStmt, HlsSubInstance, HlsUnaryOp, HlsVar, ScalarTy,
 };
 use lucid_syntax::{SyntaxKind, ast};
 use num_bigint::BigInt;
@@ -192,12 +192,13 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 continue;
             };
             let lucid_name = name_node.text();
-            let signed = port.is_signed();
+            let signed = port.is_signed() || port.float_type().is_some();
 
             if port.is_mem() {
                 let (entries, addr_width, elem_ty, elem_width) = self.resolve_mem_shape(
                     &lucid_name,
                     port.fixed_type(),
+                    port.float_type(),
                     port.width(),
                     signed,
                     port.syntax().text_range(),
@@ -228,6 +229,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 &lucid_name,
                 name_node.syntax().text_range(),
                 port.fixed_type(),
+                port.float_type(),
                 port.width(),
                 signed,
             );
@@ -383,9 +385,38 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         name: &str,
         name_range: TextRange,
         fixed: Option<ast::FixedType>,
+        float: Option<ast::FloatType>,
         width_ast: Option<ast::SignalWidth>,
         signed: bool,
     ) -> (ScalarTy, Width) {
+        if let Some(ft) = float
+            && let Some(kind) = ft.kind()
+        {
+            let fmt = float_format_from_ast(kind);
+            let total = fmt.total_bits();
+            let mut full_width = Width::Bits(total);
+            if let Some(w) = width_ast {
+                let dims: Vec<u32> = w
+                    .array_sizes()
+                    .filter_map(|s| s.expr())
+                    .filter_map(|e| self.eval_const_i128(&e).and_then(|v| u32::try_from(v).ok()))
+                    .collect();
+                for d in dims.iter().rev() {
+                    full_width = Width::Array(*d, Box::new(full_width));
+                }
+            }
+            let bits = type_bit_count(&full_width, &self.struct_layouts).unwrap_or(total);
+            let scalar = if matches!(full_width, Width::Bits(_)) {
+                ScalarTy::Float(fmt)
+            } else {
+                ScalarTy::Int {
+                    width: bits.max(1),
+                    signed: false,
+                }
+            };
+            return (scalar, full_width);
+        }
+
         if let Some(ft) = fixed
             && let Some((ty, total)) = self.resolve_fixed_ty(&ft, signed)
         {
@@ -463,6 +494,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         &mut self,
         name: &str,
         fixed: Option<ast::FixedType>,
+        float: Option<ast::FloatType>,
         width_ast: Option<ast::SignalWidth>,
         signed: bool,
         range: TextRange,
@@ -483,6 +515,24 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         } else {
             (entries - 1).ilog2() + 1
         };
+
+        if let Some(ft) = float
+            && let Some(kind) = ft.kind()
+        {
+            let fmt = float_format_from_ast(kind);
+            let total = fmt.total_bits();
+            let mut elem_width = Width::Bits(total);
+            for d in dims.iter().skip(1).rev() {
+                elem_width = Width::Array(*d, Box::new(elem_width));
+            }
+            let elem_ty = if dims.len() <= 1 {
+                ScalarTy::Float(fmt)
+            } else {
+                let bits = type_bit_count(&elem_width, &self.struct_layouts).unwrap_or(total);
+                ScalarTy::uint(bits.max(1))
+            };
+            return (entries, addr_width, elem_ty, elem_width);
+        }
 
         if let Some(ft) = fixed
             && let Some((ty, total)) = self.resolve_fixed_ty(&ft, signed)
@@ -584,8 +634,9 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 self.lower_var_or_sig(
                     var_dec.name(),
                     var_dec.fixed_type(),
+                    var_dec.float_type(),
                     var_dec.width(),
-                    var_dec.is_signed(),
+                    var_dec.is_signed() || var_dec.float_type().is_some(),
                     var_dec.init(),
                     out,
                 );
@@ -594,8 +645,9 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 self.lower_var_or_sig(
                     sig_dec.name(),
                     sig_dec.fixed_type(),
+                    sig_dec.float_type(),
                     sig_dec.width(),
-                    sig_dec.is_signed(),
+                    sig_dec.is_signed() || sig_dec.float_type().is_some(),
                     sig_dec.init(),
                     out,
                 );
@@ -653,10 +705,12 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         self.scopes.pop();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_var_or_sig(
         &mut self,
         name_opt: Option<ast::Name>,
         fixed: Option<ast::FixedType>,
+        float: Option<ast::FloatType>,
         width_ast: Option<ast::SignalWidth>,
         signed: bool,
         init: Option<ast::Expr>,
@@ -670,6 +724,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             &lucid_name,
             name_node.syntax().text_range(),
             fixed,
+            float,
             width_ast,
             signed,
         );
@@ -707,10 +762,11 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             return;
         };
         let lucid_name = name_node.text();
-        let signed = mem_dec.is_signed();
+        let signed = mem_dec.is_signed() || mem_dec.float_type().is_some();
         let (entries, addr_width, elem_ty, elem_width) = self.resolve_mem_shape(
             &lucid_name,
             mem_dec.fixed_type(),
+            mem_dec.float_type(),
             mem_dec.width(),
             signed,
             mem_dec.syntax().text_range(),
@@ -861,7 +917,11 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             let bits = type_bit_count(&resolved_width, &self.struct_layouts)
                 .unwrap_or(1)
                 .max(1);
-            let ty = if let Some(fixed_expr) = &port.width.fixed {
+            let ty = if let Some((exp_b, mant_b)) = port.width.float
+                && let Some(fmt) = FloatFormat::from_exp_mant(exp_b, mant_b)
+            {
+                ScalarTy::Float(fmt)
+            } else if let Some(fixed_expr) = &port.width.fixed {
                 let int_b = self
                     .eval_param_expr_str(&fixed_expr.int_bits, child_env)
                     .unwrap_or(0);
@@ -1720,6 +1780,23 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         expr: &ast::Expr,
         expected: Option<ScalarTy>,
     ) -> Option<HlsExpr> {
+        if let Some(ty @ ScalarTy::Float(fmt)) = expected {
+            if let Some(real_val) = extract_real_literal(expr) {
+                return Some(HlsExpr::Const {
+                    value: fmt.from_f64_bits(real_val),
+                    ty,
+                });
+            }
+            match expr {
+                ast::Expr::Group(g) => return self.lower_expr_for_ty(&g.expr()?, expected),
+                ast::Expr::Bin(bin) => return self.lower_bin_expr(bin, expr, expected),
+                ast::Expr::Ternary(tern) => return self.lower_ternary_expr(tern, expected),
+                ast::Expr::FunctionCall(fc) => {
+                    return self.lower_function_call(fc, expr, expected);
+                }
+                _ => {}
+            }
+        }
         if let Some(
             ty @ ScalarTy::Fixed {
                 int_bits,
@@ -1798,7 +1875,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             }
             ast::Expr::Signal(sig) => self.lower_signal_expr(sig),
             ast::Expr::Call(call) => self.lower_call_expr(call),
-            ast::Expr::FunctionCall(fc) => self.lower_function_call(fc, expr),
+            ast::Expr::FunctionCall(fc) => self.lower_function_call(fc, expr, None),
             ast::Expr::Concat(concat) => {
                 let mut parts = Vec::new();
                 let mut total_w = 0u32;
@@ -1848,8 +1925,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             }
             ast::Expr::StructConst(sc) => self.lower_struct_const(sc),
             ast::Expr::Prefix(prefix) => self.lower_prefix_expr(prefix),
-            ast::Expr::Bin(bin) => self.lower_bin_expr(bin, expr),
-            ast::Expr::Ternary(tern) => self.lower_ternary_expr(tern),
+            ast::Expr::Bin(bin) => self.lower_bin_expr(bin, expr, None),
+            ast::Expr::Ternary(tern) => self.lower_ternary_expr(tern, None),
         }
     }
 
@@ -2215,6 +2292,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         &mut self,
         fc: &ast::FunctionCall,
         outer_expr: &ast::Expr,
+        expected: Option<ScalarTy>,
     ) -> Option<HlsExpr> {
         let raw_fn = fc.function_id()?.text().to_owned();
         let name = raw_fn.strip_prefix('$').unwrap_or(&raw_fn);
@@ -2230,6 +2308,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                         frac_bits,
                         ..
                     } => ScalarTy::fixed(int_bits, frac_bits, true),
+                    ScalarTy::Float(fmt) => ScalarTy::Float(fmt),
                 };
                 Some(HlsExpr::Cast {
                     expr: Box::new(inner),
@@ -2245,8 +2324,113 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                         frac_bits,
                         ..
                     } => ScalarTy::fixed(int_bits, frac_bits, false),
+                    ScalarTy::Float(fmt) => ScalarTy::Float(fmt),
                 };
                 Some(HlsExpr::Cast {
+                    expr: Box::new(inner),
+                    ty,
+                })
+            }
+            "to_float" | "to_float16" | "to_bfloat" => {
+                let fmt = match name {
+                    "to_float" => FloatFormat::Float32,
+                    "to_float16" => FloatFormat::Float16,
+                    "to_bfloat" => FloatFormat::BFloat16,
+                    _ => unreachable!(),
+                };
+                let dst_ty = ScalarTy::Float(fmt);
+                let arg0 = args.first()?;
+                if let Some(real_val) = extract_real_literal(arg0) {
+                    return Some(HlsExpr::Const {
+                        value: fmt.from_f64_bits(real_val),
+                        ty: dst_ty,
+                    });
+                }
+                let inner = self.lower_expr(arg0)?;
+                if inner.ty() == dst_ty {
+                    Some(inner)
+                } else {
+                    Some(HlsExpr::Cast {
+                        expr: Box::new(inner),
+                        ty: dst_ty,
+                    })
+                }
+            }
+            "to_int" | "to_signed" => {
+                let signed = name == "to_signed";
+                let width = if let Some(w_expr) = args.get(1) {
+                    let Some(w) = self
+                        .eval_const_i128(w_expr)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&w| w > 0)
+                    else {
+                        self.unsupported(
+                            fc.syntax().text_range(),
+                            format!("`${name}` width must be a positive constant"),
+                        );
+                        return None;
+                    };
+                    w
+                } else {
+                    32
+                };
+                let arg0 = args.first()?;
+                let inner = self.lower_expr_for_ty(arg0, Some(ScalarTy::float32()))?;
+                Some(HlsExpr::Cast {
+                    expr: Box::new(inner),
+                    ty: ScalarTy::Int { width, signed },
+                })
+            }
+            "to_fixed" => {
+                let Some(int_bits) = args
+                    .get(1)
+                    .and_then(|e| self.eval_const_i128(e))
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    self.unsupported(
+                        fc.syntax().text_range(),
+                        "`$to_fixed` int_bits must be a non-negative constant",
+                    );
+                    return None;
+                };
+                let Some(frac_bits) = args
+                    .get(2)
+                    .and_then(|e| self.eval_const_i128(e))
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    self.unsupported(
+                        fc.syntax().text_range(),
+                        "`$to_fixed` frac_bits must be a non-negative constant",
+                    );
+                    return None;
+                };
+                if int_bits.saturating_add(frac_bits) == 0 {
+                    self.unsupported(
+                        fc.syntax().text_range(),
+                        "`$to_fixed` total width must be greater than zero",
+                    );
+                    return None;
+                }
+                let arg0 = args.first()?;
+                let inner = self.lower_expr_for_ty(arg0, Some(ScalarTy::float32()))?;
+                Some(HlsExpr::Cast {
+                    expr: Box::new(inner),
+                    ty: ScalarTy::fixed(int_bits, frac_bits, true),
+                })
+            }
+            "sqrt" => {
+                let arg0 = args.first()?;
+                let default_expected = expected
+                    .filter(|t| t.is_float())
+                    .or(Some(ScalarTy::float32()));
+                let inner = if extract_real_literal(arg0).is_some() {
+                    self.lower_expr_for_ty(arg0, default_expected)?
+                } else {
+                    self.lower_expr_for_ty(arg0, expected.filter(|t| t.is_float()))?
+                };
+                let ty = inner.ty();
+                Some(HlsExpr::Unary {
+                    op: HlsUnaryOp::Sqrt,
                     expr: Box::new(inner),
                     ty,
                 })
@@ -2394,6 +2578,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                         ..
                     } => ScalarTy::fixed(int_bits, frac_bits, true),
                     ScalarTy::Int { width, .. } => ScalarTy::sint(width.max(1)),
+                    ScalarTy::Float(fmt) => ScalarTy::Float(fmt),
                 };
                 (HlsUnaryOp::Neg, res_ty)
             }
@@ -2408,10 +2593,30 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         })
     }
 
-    fn lower_bin_expr(&mut self, bin: &ast::BinExpr, outer_expr: &ast::Expr) -> Option<HlsExpr> {
+    fn lower_bin_expr(
+        &mut self,
+        bin: &ast::BinExpr,
+        outer_expr: &ast::Expr,
+        expected: Option<ScalarTy>,
+    ) -> Option<HlsExpr> {
         let op = bin.op()?;
-        let lhs = self.lower_expr(&bin.lhs()?)?;
-        let rhs = self.lower_expr(&bin.rhs()?)?;
+        let lhs_ast = bin.lhs()?;
+        let rhs_ast = bin.rhs()?;
+        let lhs_is_real = extract_real_literal(&lhs_ast).is_some();
+        let rhs_is_real = extract_real_literal(&rhs_ast).is_some();
+        let (lhs, rhs) = if lhs_is_real && !rhs_is_real {
+            let rhs = self.lower_expr_for_ty(&rhs_ast, expected)?;
+            let lhs = self.lower_expr_for_ty(&lhs_ast, Some(rhs.ty()))?;
+            (lhs, rhs)
+        } else if rhs_is_real && !lhs_is_real {
+            let lhs = self.lower_expr_for_ty(&lhs_ast, expected)?;
+            let rhs = self.lower_expr_for_ty(&rhs_ast, Some(lhs.ty()))?;
+            (lhs, rhs)
+        } else {
+            let lhs = self.lower_expr_for_ty(&lhs_ast, expected)?;
+            let rhs = self.lower_expr_for_ty(&rhs_ast, expected)?;
+            (lhs, rhs)
+        };
         let lt = lhs.ty();
         let rt = rhs.ty();
 
@@ -2445,6 +2650,15 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             | HlsBinOp::Ge
             | HlsBinOp::LogAnd
             | HlsBinOp::LogOr => ScalarTy::uint(1),
+            HlsBinOp::Add | HlsBinOp::Sub | HlsBinOp::Mul | HlsBinOp::Div
+                if lt.is_float() || rt.is_float() =>
+            {
+                let fmt = lt
+                    .float_format()
+                    .or_else(|| rt.float_format())
+                    .unwrap_or(FloatFormat::Float32);
+                ScalarTy::Float(fmt)
+            }
             HlsBinOp::Add | HlsBinOp::Sub if lt.is_fixed() || rt.is_fixed() => {
                 let int_bits = lt.int_bits().max(rt.int_bits()).saturating_add(1);
                 let frac_bits = lt.frac_bits().max(rt.frac_bits());
@@ -2499,13 +2713,34 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         })
     }
 
-    fn lower_ternary_expr(&mut self, tern: &ast::TernaryExpr) -> Option<HlsExpr> {
+    fn lower_ternary_expr(
+        &mut self,
+        tern: &ast::TernaryExpr,
+        expected: Option<ScalarTy>,
+    ) -> Option<HlsExpr> {
         let cond = self.lower_expr(&tern.condition()?)?;
-        let tru = self.lower_expr(&tern.then_expr()?)?;
-        let fal = self.lower_expr(&tern.else_expr()?)?;
+        let tru_ast = tern.then_expr()?;
+        let fal_ast = tern.else_expr()?;
+        let tru_is_real = extract_real_literal(&tru_ast).is_some();
+        let fal_is_real = extract_real_literal(&fal_ast).is_some();
+        let (tru, fal) = if tru_is_real && !fal_is_real {
+            let fal = self.lower_expr_for_ty(&fal_ast, expected)?;
+            let tru = self.lower_expr_for_ty(&tru_ast, Some(fal.ty()))?;
+            (tru, fal)
+        } else if fal_is_real && !tru_is_real {
+            let tru = self.lower_expr_for_ty(&tru_ast, expected)?;
+            let fal = self.lower_expr_for_ty(&fal_ast, Some(tru.ty()))?;
+            (tru, fal)
+        } else {
+            let tru = self.lower_expr_for_ty(&tru_ast, expected)?;
+            let fal = self.lower_expr_for_ty(&fal_ast, expected)?;
+            (tru, fal)
+        };
         let tt = tru.ty();
         let ft = fal.ty();
-        let ty = if tt.is_fixed() || ft.is_fixed() {
+        let ty = if let Some(fmt) = tt.float_format().or_else(|| ft.float_format()) {
+            ScalarTy::Float(fmt)
+        } else if tt.is_fixed() || ft.is_fixed() {
             ScalarTy::fixed(
                 tt.int_bits().max(ft.int_bits()),
                 tt.frac_bits().max(ft.frac_bits()),
@@ -2523,6 +2758,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             fal: Box::new(fal),
             ty,
         })
+    }
+}
+
+const fn float_format_from_ast(kind: ast::FloatKind) -> FloatFormat {
+    match kind {
+        ast::FloatKind::Float32 => FloatFormat::Float32,
+        ast::FloatKind::Float16 => FloatFormat::Float16,
+        ast::FloatKind::BFloat16 => FloatFormat::BFloat16,
     }
 }
 

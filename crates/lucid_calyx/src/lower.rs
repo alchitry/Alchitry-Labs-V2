@@ -137,7 +137,9 @@ pub fn compile_hls_program(
                 let sched =
                     schedule_feedforward(&root_mod.name, backpressure, &dfg, eff_clk, budget);
                 let emitted = emit_feedforward_pipeline(root_mod, &dfg, &sched, backpressure);
-                for prim_name in &emitted.used_primitives {
+                let mut expanded_prims = emitted.used_primitives.clone();
+                crate::primitives::expand_sv_primitive_deps(&prim_sv_lib, &mut expanded_prims);
+                for prim_name in &expanded_prims {
                     if let Some(sv_body) = prim_sv_lib.get(prim_name.as_str()) {
                         all_primitives
                             .entry(prim_name.clone())
@@ -1647,6 +1649,61 @@ impl<'a> ModuleLowerer<'a> {
                 expr: inner,
                 ty,
             } => {
+                if *op == HlsUnaryOp::Sqrt
+                    && let Some(fmt) = ty.float_format()
+                {
+                    let mut in_pre = Vec::new();
+                    let mut in_asgns = Vec::new();
+                    let (ip, it) = self.lower_expr(inner, &mut in_pre, &mut in_asgns)?;
+                    let ip_cast = self.emit_cast(ip, it, *ty, &mut in_asgns);
+                    let op_w = ty.total_bits().max(1);
+                    let in_reg = self.alloc_temp_reg(op_w);
+                    let in_grp = self.write_reg_group(&in_reg, ip_cast, in_asgns, "sqrt_in");
+                    in_pre.push(Control::enable(in_grp));
+                    pre.push(flatten_seq(in_pre));
+
+                    let prim = format!("std_{}_sqrt", fmt.prim_prefix());
+                    let unit = self.builder.add_primitive(
+                        format!("fsqrt_{}", next_id(&mut self.id_counter)),
+                        prim.as_str(),
+                        &[],
+                    );
+                    let one = self.const_port(1, 1);
+                    let run_grp = self
+                        .builder
+                        .add_group(format!("fsqrt_run_{}", next_id(&mut self.id_counter)));
+                    let a_in = self.builder.build_assignment(
+                        unit.borrow().get("in"),
+                        in_reg.borrow().get("out"),
+                        Guard::True,
+                    );
+                    let a_go = self.builder.build_assignment(
+                        unit.borrow().get("go"),
+                        one,
+                        !Guard::port(unit.borrow().get("done")),
+                    );
+                    let a_done = self.builder.build_assignment(
+                        run_grp.borrow().get("done"),
+                        unit.borrow().get("done"),
+                        Guard::True,
+                    );
+                    run_grp
+                        .borrow_mut()
+                        .assignments
+                        .extend([a_in, a_go, a_done]);
+
+                    let out_reg = self.alloc_temp_reg(op_w);
+                    let cap_grp = self.write_reg_group(
+                        &out_reg,
+                        unit.borrow().get("out"),
+                        Vec::new(),
+                        "sqrt_cap",
+                    );
+                    pre.push(Control::enable(run_grp));
+                    pre.push(Control::enable(cap_grp));
+                    return Ok((out_reg.borrow().get("out"), *ty));
+                }
+
                 let (p, inner_ty) = self.lower_expr(inner, pre, assigns)?;
                 let in_w = inner_ty.total_bits().max(1);
                 let out_p = match op {
@@ -1683,25 +1740,41 @@ impl<'a> ModuleLowerer<'a> {
                         eq.borrow().get("out")
                     }
                     HlsUnaryOp::Neg => {
-                        let out_w = ty.total_bits().max(1);
-                        let wide = self.emit_cast(p, inner_ty, *ty, assigns);
-                        let sub = self.builder.add_primitive(
-                            format!("neg_{}", next_id(&mut self.id_counter)),
-                            "std_sub",
-                            &[u64::from(out_w)],
-                        );
-                        let zero = self.const_port(0, out_w);
-                        assigns.push(self.builder.build_assignment(
-                            sub.borrow().get("left"),
-                            zero,
-                            Guard::True,
-                        ));
-                        assigns.push(self.builder.build_assignment(
-                            sub.borrow().get("right"),
-                            wide,
-                            Guard::True,
-                        ));
-                        sub.borrow().get("out")
+                        if let Some(fmt) = ty.float_format() {
+                            let cast_p = self.emit_cast(p, inner_ty, *ty, assigns);
+                            let prim = format!("std_{}_neg", fmt.prim_prefix());
+                            let cell = self.builder.add_primitive(
+                                format!("fneg_{}", next_id(&mut self.id_counter)),
+                                prim.as_str(),
+                                &[],
+                            );
+                            assigns.push(self.builder.build_assignment(
+                                cell.borrow().get("in"),
+                                cast_p,
+                                Guard::True,
+                            ));
+                            cell.borrow().get("out")
+                        } else {
+                            let out_w = ty.total_bits().max(1);
+                            let wide = self.emit_cast(p, inner_ty, *ty, assigns);
+                            let sub = self.builder.add_primitive(
+                                format!("neg_{}", next_id(&mut self.id_counter)),
+                                "std_sub",
+                                &[u64::from(out_w)],
+                            );
+                            let zero = self.const_port(0, out_w);
+                            assigns.push(self.builder.build_assignment(
+                                sub.borrow().get("left"),
+                                zero,
+                                Guard::True,
+                            ));
+                            assigns.push(self.builder.build_assignment(
+                                sub.borrow().get("right"),
+                                wide,
+                                Guard::True,
+                            ));
+                            sub.borrow().get("out")
+                        }
                     }
                     HlsUnaryOp::ReduceOr => self.emit_bool(p, inner_ty, assigns),
                     HlsUnaryOp::ReduceAnd => {
@@ -1740,6 +1813,11 @@ impl<'a> ModuleLowerer<'a> {
                             Guard::True,
                         ));
                         cell.borrow().get("out")
+                    }
+                    HlsUnaryOp::Sqrt => {
+                        return Err(CompileError::Emit(
+                            "$sqrt requires a floating-point operand".to_owned(),
+                        ));
                     }
                 };
                 Ok((out_p, *ty))
@@ -1806,9 +1884,12 @@ impl<'a> ModuleLowerer<'a> {
         pre: &mut Vec<Control>,
         assigns: &mut Vec<Assignment<Nothing>>,
     ) -> Result<(RRC<Port>, ScalarTy), CompileError> {
-        // Multi-cycle ops (`*`, `/`, `%`) hoist their operands and execute in a
-        // dedicated sequential group, latching the result into a temp register.
-        if matches!(op, HlsBinOp::Mul | HlsBinOp::Div | HlsBinOp::Mod) {
+        // Multi-cycle ops (`*`, `/`, `%`, and float `+`, `-`, `*`, `/`) hoist their
+        // operands and execute in a dedicated sequential group, latching the result
+        // into a temp register.
+        if matches!(op, HlsBinOp::Mul | HlsBinOp::Div | HlsBinOp::Mod)
+            || (ty.is_float() && matches!(op, HlsBinOp::Add | HlsBinOp::Sub))
+        {
             return self.lower_multicycle_binary(op, lhs, rhs, ty, pre);
         }
 
@@ -1895,28 +1976,46 @@ impl<'a> ModuleLowerer<'a> {
                 let cmp_ty = common_numeric_ty(lt, rt);
                 let lc = self.emit_cast(lp, lt, cmp_ty, assigns);
                 let rc = self.emit_cast(rp, rt, cmp_ty, assigns);
-                let w = u64::from(cmp_ty.total_bits().max(1));
-                let signed = cmp_ty.is_signed();
-                let prim = match (op, signed) {
-                    (HlsBinOp::Eq, true) => "std_seq",
-                    (HlsBinOp::Eq, false) => "std_eq",
-                    (HlsBinOp::Neq, true) => "std_sneq",
-                    (HlsBinOp::Neq, false) => "std_neq",
-                    (HlsBinOp::Lt, true) => "std_slt",
-                    (HlsBinOp::Lt, false) => "std_lt",
-                    (HlsBinOp::Le, true) => "std_sle",
-                    (HlsBinOp::Le, false) => "std_le",
-                    (HlsBinOp::Gt, true) => "std_sgt",
-                    (HlsBinOp::Gt, false) => "std_gt",
-                    (HlsBinOp::Ge, true) => "std_sge",
-                    (HlsBinOp::Ge, false) => "std_ge",
-                    _ => unreachable!(),
+                let cell = if let Some(fmt) = cmp_ty.float_format() {
+                    let suffix = match op {
+                        HlsBinOp::Eq => "eq",
+                        HlsBinOp::Neq => "neq",
+                        HlsBinOp::Lt => "lt",
+                        HlsBinOp::Le => "le",
+                        HlsBinOp::Gt => "gt",
+                        HlsBinOp::Ge => "ge",
+                        _ => unreachable!(),
+                    };
+                    let prim = format!("std_{}_{suffix}", fmt.prim_prefix());
+                    self.builder.add_primitive(
+                        format!("fcmp_{}", next_id(&mut self.id_counter)),
+                        prim.as_str(),
+                        &[],
+                    )
+                } else {
+                    let w = u64::from(cmp_ty.total_bits().max(1));
+                    let signed = cmp_ty.is_signed();
+                    let prim = match (op, signed) {
+                        (HlsBinOp::Eq, true) => "std_seq",
+                        (HlsBinOp::Eq, false) => "std_eq",
+                        (HlsBinOp::Neq, true) => "std_sneq",
+                        (HlsBinOp::Neq, false) => "std_neq",
+                        (HlsBinOp::Lt, true) => "std_slt",
+                        (HlsBinOp::Lt, false) => "std_lt",
+                        (HlsBinOp::Le, true) => "std_sle",
+                        (HlsBinOp::Le, false) => "std_le",
+                        (HlsBinOp::Gt, true) => "std_sgt",
+                        (HlsBinOp::Gt, false) => "std_gt",
+                        (HlsBinOp::Ge, true) => "std_sge",
+                        (HlsBinOp::Ge, false) => "std_ge",
+                        _ => unreachable!(),
+                    };
+                    self.builder.add_primitive(
+                        format!("cmp_{}", next_id(&mut self.id_counter)),
+                        prim,
+                        &[w],
+                    )
                 };
-                let cell = self.builder.add_primitive(
-                    format!("cmp_{}", next_id(&mut self.id_counter)),
-                    prim,
-                    &[w],
-                );
                 assigns.push(self.builder.build_assignment(
                     cell.borrow().get("left"),
                     lc,
@@ -1967,6 +2066,7 @@ impl<'a> ModuleLowerer<'a> {
                             &[w],
                         )
                     }
+                    ScalarTy::Float(_) => unreachable!("float add/sub handled in multicycle path"),
                 };
                 assigns.push(self.builder.build_assignment(
                     cell.borrow().get("left"),
@@ -2090,64 +2190,84 @@ impl<'a> ModuleLowerer<'a> {
             ));
         }
 
-        let (unit, out_port_name) = match op {
-            HlsBinOp::Mul => match ty {
-                ScalarTy::Fixed {
-                    int_bits,
-                    frac_bits,
-                    signed,
-                } => {
-                    let prim = if signed {
-                        "std_fp_smult_pipe"
+        let (unit, out_port_name) = if let Some(fmt) = ty.float_format() {
+            let suffix = match op {
+                HlsBinOp::Add => "add",
+                HlsBinOp::Sub => "sub",
+                HlsBinOp::Mul => "mult",
+                HlsBinOp::Div => "div",
+                _ => unreachable!("unsupported multicycle float op {op:?}"),
+            };
+            let prim = format!("std_{}_{suffix}", fmt.prim_prefix());
+            (
+                self.builder.add_primitive(
+                    format!("fp_{suffix}_{}", next_id(&mut self.id_counter)),
+                    prim.as_str(),
+                    &[],
+                ),
+                "out",
+            )
+        } else {
+            match op {
+                HlsBinOp::Mul => match ty {
+                    ScalarTy::Fixed {
+                        int_bits,
+                        frac_bits,
+                        signed,
+                    } => {
+                        let prim = if signed {
+                            "std_fp_smult_pipe"
+                        } else {
+                            "std_fp_mult_pipe"
+                        };
+                        (
+                            self.builder.add_primitive(
+                                format!("fpmul_{}", next_id(&mut self.id_counter)),
+                                prim,
+                                &[u64::from(op_w), u64::from(int_bits), u64::from(frac_bits)],
+                            ),
+                            "out",
+                        )
+                    }
+                    ScalarTy::Int { signed, .. } => {
+                        let prim = if signed {
+                            "std_smult_pipe"
+                        } else {
+                            "std_mult_pipe"
+                        };
+                        (
+                            self.builder.add_primitive(
+                                format!("mul_{}", next_id(&mut self.id_counter)),
+                                prim,
+                                &[u64::from(op_w)],
+                            ),
+                            "out",
+                        )
+                    }
+                    ScalarTy::Float(_) => unreachable!(),
+                },
+                HlsBinOp::Div | HlsBinOp::Mod => {
+                    let prim = if ty.is_signed() {
+                        "std_sdiv_pipe"
                     } else {
-                        "std_fp_mult_pipe"
+                        "std_div_pipe"
+                    };
+                    let port = if op == HlsBinOp::Div {
+                        "out_quotient"
+                    } else {
+                        "out_remainder"
                     };
                     (
                         self.builder.add_primitive(
-                            format!("fpmul_{}", next_id(&mut self.id_counter)),
-                            prim,
-                            &[u64::from(op_w), u64::from(int_bits), u64::from(frac_bits)],
-                        ),
-                        "out",
-                    )
-                }
-                ScalarTy::Int { signed, .. } => {
-                    let prim = if signed {
-                        "std_smult_pipe"
-                    } else {
-                        "std_mult_pipe"
-                    };
-                    (
-                        self.builder.add_primitive(
-                            format!("mul_{}", next_id(&mut self.id_counter)),
+                            format!("div_{}", next_id(&mut self.id_counter)),
                             prim,
                             &[u64::from(op_w)],
                         ),
-                        "out",
+                        port,
                     )
                 }
-            },
-            HlsBinOp::Div | HlsBinOp::Mod => {
-                let prim = if ty.is_signed() {
-                    "std_sdiv_pipe"
-                } else {
-                    "std_div_pipe"
-                };
-                let port = if op == HlsBinOp::Div {
-                    "out_quotient"
-                } else {
-                    "out_remainder"
-                };
-                (
-                    self.builder.add_primitive(
-                        format!("div_{}", next_id(&mut self.id_counter)),
-                        prim,
-                        &[u64::from(op_w)],
-                    ),
-                    port,
-                )
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         };
 
         let one = self.const_port(1, 1);
@@ -2199,6 +2319,63 @@ impl<'a> ModuleLowerer<'a> {
         dst_ty: ScalarTy,
         assigns: &mut Vec<Assignment<Nothing>>,
     ) -> RRC<Port> {
+        if src_ty == dst_ty {
+            return port;
+        }
+        match (src_ty, dst_ty) {
+            (ScalarTy::Float(s), ScalarTy::Float(d)) => {
+                let prim = format!("std_{}_to_{}", s.prim_prefix(), d.prim_prefix());
+                let cell = self.builder.add_primitive(
+                    format!("fcast_{}", next_id(&mut self.id_counter)),
+                    prim.as_str(),
+                    &[],
+                );
+                assigns.push(self.builder.build_assignment(
+                    cell.borrow().get("in"),
+                    port,
+                    Guard::True,
+                ));
+                return cell.borrow().get("out");
+            }
+            (ScalarTy::Int { .. } | ScalarTy::Fixed { .. }, ScalarTy::Float(d)) => {
+                let prim = format!("std_int_to_{}", d.prim_prefix());
+                let cell = self.builder.add_primitive(
+                    format!("i2f_{}", next_id(&mut self.id_counter)),
+                    prim.as_str(),
+                    &[
+                        u64::from(src_ty.total_bits().max(1)),
+                        u64::from(src_ty.is_signed()),
+                        u64::from(src_ty.frac_bits()),
+                    ],
+                );
+                assigns.push(self.builder.build_assignment(
+                    cell.borrow().get("in"),
+                    port,
+                    Guard::True,
+                ));
+                return cell.borrow().get("out");
+            }
+            (ScalarTy::Float(s), ScalarTy::Int { .. } | ScalarTy::Fixed { .. }) => {
+                let prim = format!("std_{}_to_int", s.prim_prefix());
+                let cell = self.builder.add_primitive(
+                    format!("f2i_{}", next_id(&mut self.id_counter)),
+                    prim.as_str(),
+                    &[
+                        u64::from(dst_ty.total_bits().max(1)),
+                        u64::from(dst_ty.is_signed()),
+                        u64::from(dst_ty.frac_bits()),
+                    ],
+                );
+                assigns.push(self.builder.build_assignment(
+                    cell.borrow().get("in"),
+                    port,
+                    Guard::True,
+                ));
+                return cell.borrow().get("out");
+            }
+            _ => {}
+        }
+
         let mut cur_p = port;
         let mut cur_w = src_ty.total_bits().max(1);
         let dst_w = dst_ty.total_bits().max(1);
@@ -2431,6 +2608,9 @@ fn flatten_seq(items: Vec<Control>) -> Control {
 }
 
 fn common_numeric_ty(a: ScalarTy, b: ScalarTy) -> ScalarTy {
+    if let Some(fmt) = a.float_format().or_else(|| b.float_format()) {
+        return ScalarTy::Float(fmt);
+    }
     let signed = a.is_signed() && b.is_signed();
     if a.is_fixed() || b.is_fixed() {
         let int_bits = a.int_bits().max(b.int_bits());
@@ -2593,8 +2773,17 @@ impl<'a> ModuleLowerer<'a> {
             | HlsExpr::Var { .. }
             | HlsExpr::MemRead { .. }
             | HlsExpr::Call { .. } => 0.0,
-            HlsExpr::Slice { expr, .. } | HlsExpr::Cast { expr, .. } => {
-                self.expr_comb_delay_ns(expr)
+            HlsExpr::Slice { expr, .. } => self.expr_comb_delay_ns(expr),
+            HlsExpr::Cast { expr, ty } => {
+                let d_in = self.expr_comb_delay_ns(expr);
+                if expr.ty().is_float() || ty.is_float() {
+                    d_in + self.timing.op_delay_ns(
+                        crate::timing::TimingOp::FpCast,
+                        expr.ty().total_bits().max(ty.total_bits()),
+                    )
+                } else {
+                    d_in
+                }
             }
             HlsExpr::DynSlice { expr, offset, .. } => {
                 let d_in = self
@@ -2609,18 +2798,34 @@ impl<'a> ModuleLowerer<'a> {
                 .map(|p| self.expr_comb_delay_ns(p))
                 .fold(0.0f64, f64::max),
             HlsExpr::Unary { op, expr, ty } => {
+                if *op == HlsUnaryOp::Sqrt {
+                    return 0.0;
+                }
                 let d_in = self.expr_comb_delay_ns(expr);
-                let top = TimingModel::unary_op_timing(*op);
+                let top = if *op == HlsUnaryOp::Neg && ty.is_float() {
+                    crate::timing::TimingOp::Bitwise
+                } else {
+                    TimingModel::unary_op_timing(*op)
+                };
                 d_in + self.timing.op_delay_ns(top, ty.total_bits())
             }
             HlsExpr::Binary { op, lhs, rhs, ty } => {
-                if matches!(op, HlsBinOp::Mul | HlsBinOp::Div | HlsBinOp::Mod) {
+                if matches!(op, HlsBinOp::Mul | HlsBinOp::Div | HlsBinOp::Mod)
+                    || (ty.is_float() && matches!(op, HlsBinOp::Add | HlsBinOp::Sub))
+                {
                     return 0.0;
                 }
                 let rhs_is_const = matches!(rhs.as_ref(), HlsExpr::Const { .. });
-                let op_d = TimingModel::bin_op_timing(*op, rhs_is_const)
-                    .map(|top| self.timing.op_delay_ns(top, ty.total_bits().max(1)))
-                    .unwrap_or(0.0);
+                let op_d = if lhs.ty().is_float() || rhs.ty().is_float() {
+                    self.timing.op_delay_ns(
+                        crate::timing::TimingOp::FpCmp,
+                        lhs.ty().total_bits().max(rhs.ty().total_bits()),
+                    )
+                } else {
+                    TimingModel::bin_op_timing(*op, rhs_is_const)
+                        .map(|top| self.timing.op_delay_ns(top, ty.total_bits().max(1)))
+                        .unwrap_or(0.0)
+                };
                 let ld = self.expr_comb_delay_ns(lhs);
                 let rd = self.expr_comb_delay_ns(rhs);
                 let eff_l = if ld > 0.0 && ld + op_d > self.budget_ns {

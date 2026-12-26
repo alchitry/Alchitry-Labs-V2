@@ -307,14 +307,15 @@ pub fn lucid_completions(
     } else if context == Context::HlsStart {
         completions.extend(keywords(&[
             "var", "mem", "sig", "const", "enum", "struct", "if", "else", "case", "while", "for",
-            "pipeline", "par", "repeat", "fixed", "signed",
+            "pipeline", "par", "repeat", "fixed", "float32", "float16", "bfloat16", "signed",
         ]));
     }
     if context == Context::Write && line_is_statement_start(text, prefix.start) {
         if hls_module.is_some() {
             completions.extend(keywords(&[
                 "var", "mem", "sig", "const", "enum", "struct", "if", "else", "case", "while",
-                "for", "pipeline", "par", "repeat", "fixed", "signed",
+                "for", "pipeline", "par", "repeat", "fixed", "float32", "float16", "bfloat16",
+                "signed",
             ]));
         } else if node
             .ancestors()

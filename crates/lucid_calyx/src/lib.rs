@@ -19,6 +19,6 @@ pub use compile::{
     compile_context,
 };
 pub use lower::{CompiledHlsProgram, compile_hls_module, compile_hls_program};
-pub use primitives::primitive_library_source;
+pub use primitives::{float_primitives_sv, primitive_library_source};
 pub use schedule::{Bottleneck, BottleneckKind, ScheduleKind, ScheduleReport};
 pub use timing::TimingModel;

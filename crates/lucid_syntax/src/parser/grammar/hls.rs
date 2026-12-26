@@ -134,6 +134,9 @@ fn hls_port_dec(parser: &mut Parser<'_>) {
     if types::fixed_type_follows(parser) {
         types::fixed_type(parser);
         parser.eat_nls();
+    } else if types::float_type_follows(parser) {
+        types::float_type(parser);
+        parser.eat_nls();
     }
     if parser.at_contextual_kw("stream")
         && matches!(
@@ -240,7 +243,11 @@ fn hls_stat(parser: &mut Parser<'_>) {
         Some(SyntaxKind::REPEAT_KW) => hls_repeat_stat(parser),
         Some(SyntaxKind::L_BRACE) => hls_block(parser),
         Some(SyntaxKind::FUNCTION_ID) => always::function_stat(parser),
-        Some(SyntaxKind::TYPE_ID) if types::fixed_type_follows(parser) => qualified_decl(parser),
+        Some(SyntaxKind::TYPE_ID)
+            if types::fixed_type_follows(parser) || types::float_type_follows(parser) =>
+        {
+            qualified_decl(parser)
+        }
         Some(SyntaxKind::TYPE_ID) if parser.at_contextual_kw("var") => var_dec(parser),
         Some(SyntaxKind::TYPE_ID) if parser.at_contextual_kw("mem") => mem_dec(parser),
         Some(SyntaxKind::TYPE_ID)
@@ -313,8 +320,9 @@ enum DeclKind {
     Mem,
 }
 
-/// Peeks past optional `signed` and optional `fixed<INT, FRAC>` qualifiers to
-/// determine whether the declaration is `sig`, `var`, or `mem`.
+/// Peeks past optional `signed` and optional `fixed<INT, FRAC>` / `float32` /
+/// `float16` / `bfloat16` qualifiers to determine whether the declaration is
+/// `sig`, `var`, or `mem`.
 fn peek_decl_kind(parser: &Parser<'_>) -> DeclKind {
     let mut index = 0usize;
     if parser.nth_skip_nls(index) == Some(SyntaxKind::SIGNED_KW) {
@@ -344,6 +352,11 @@ fn peek_decl_kind(parser: &Parser<'_>) -> DeclKind {
                 _ => {}
             }
         }
+    } else if parser.nth_skip_nls_is_contextual_kw(index, "float32")
+        || parser.nth_skip_nls_is_contextual_kw(index, "float16")
+        || parser.nth_skip_nls_is_contextual_kw(index, "bfloat16")
+    {
+        index += 1;
     }
     if parser.nth_skip_nls_is_contextual_kw(index, "var") {
         DeclKind::Var
@@ -370,6 +383,9 @@ fn hls_sig_dec(parser: &mut Parser<'_>) {
     if types::fixed_type_follows(parser) {
         types::fixed_type(parser);
         parser.eat_nls();
+    } else if types::float_type_follows(parser) {
+        types::float_type(parser);
+        parser.eat_nls();
     }
     parser.expect(SyntaxKind::SIG_KW);
     parser.eat_nls();
@@ -393,6 +409,9 @@ fn var_dec(parser: &mut Parser<'_>) {
     if types::fixed_type_follows(parser) {
         types::fixed_type(parser);
         parser.eat_nls();
+    } else if types::float_type_follows(parser) {
+        types::float_type(parser);
+        parser.eat_nls();
     }
     parser.expect_contextual_kw("var", SyntaxKind::VAR_KW);
     parser.eat_nls();
@@ -415,6 +434,9 @@ fn mem_dec(parser: &mut Parser<'_>) {
     }
     if types::fixed_type_follows(parser) {
         types::fixed_type(parser);
+        parser.eat_nls();
+    } else if types::float_type_follows(parser) {
+        types::float_type(parser);
         parser.eat_nls();
     }
     parser.expect_contextual_kw("mem", SyntaxKind::MEM_KW);
@@ -633,6 +655,7 @@ fn starts_hls_keyword_stat(parser: &Parser<'_>) -> bool {
             )
         )
         || types::fixed_type_follows(parser)
+        || types::float_type_follows(parser)
         || parser.at_contextual_kw("var")
         || parser.at_contextual_kw("mem")
         || (parser.at_contextual_kw("par") && parser.nth_skip_nls(1) == Some(SyntaxKind::L_BRACE))

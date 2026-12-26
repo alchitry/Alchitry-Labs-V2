@@ -203,6 +203,9 @@ fn struct_member(parser: &mut Parser<'_>) {
     if types::fixed_type_follows(parser) {
         types::fixed_type(parser);
         parser.eat_nls();
+    } else if types::float_type_follows_in_struct(parser) {
+        types::float_type(parser);
+        parser.eat_nls();
     }
     types::name(parser);
     types::signal_width(parser);

@@ -102,9 +102,33 @@ pub enum HlsScalarType {
         frac_bits: u32,
         signed: bool,
     },
+    Float {
+        exp_bits: u8,
+        mant_bits: u8,
+    },
 }
 
 impl HlsScalarType {
+    pub const FLOAT32: Self = Self::Float {
+        exp_bits: 8,
+        mant_bits: 23,
+    };
+    pub const FLOAT16: Self = Self::Float {
+        exp_bits: 5,
+        mant_bits: 10,
+    };
+    pub const BFLOAT16: Self = Self::Float {
+        exp_bits: 8,
+        mant_bits: 7,
+    };
+
+    pub const fn from_float_kind(kind: ast::FloatKind) -> Self {
+        Self::Float {
+            exp_bits: kind.exp_bits(),
+            mant_bits: kind.mant_bits(),
+        }
+    }
+
     pub const fn total_bits(self) -> u32 {
         match self {
             Self::Int { width, .. } => width,
@@ -113,12 +137,39 @@ impl HlsScalarType {
                 frac_bits,
                 ..
             } => int_bits.saturating_add(frac_bits),
+            Self::Float {
+                exp_bits,
+                mant_bits,
+            } => 1 + (exp_bits as u32) + (mant_bits as u32),
         }
     }
 
     pub const fn is_signed(self) -> bool {
         match self {
             Self::Int { signed, .. } | Self::Fixed { signed, .. } => signed,
+            Self::Float { .. } => true,
+        }
+    }
+
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::Float { .. })
+    }
+
+    pub const fn float_name(self) -> Option<&'static str> {
+        match self {
+            Self::Float {
+                exp_bits: 8,
+                mant_bits: 23,
+            } => Some("float32"),
+            Self::Float {
+                exp_bits: 5,
+                mant_bits: 10,
+            } => Some("float16"),
+            Self::Float {
+                exp_bits: 8,
+                mant_bits: 7,
+            } => Some("bfloat16"),
+            _ => None,
         }
     }
 }
@@ -161,6 +212,7 @@ pub struct WidthExpr {
     pub struct_type: Option<Vec<String>>,
     pub dimensions: Vec<String>,
     pub fixed: Option<FixedWidthExpr>,
+    pub float: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -468,6 +520,10 @@ fn build_module_signature(
                     frac_bits: ft.frac_bits()?.syntax().text().to_string(),
                 })
             });
+            let float = port
+                .float_type()
+                .and_then(|ft| ft.kind())
+                .map(|kind| (kind.exp_bits(), kind.mant_bits()));
             let mut width = port
                 .width()
                 .map(|width| width_expr(&width))
@@ -475,10 +531,13 @@ fn build_module_signature(
                     struct_type: None,
                     dimensions: Vec::new(),
                     fixed: None,
+                    float: None,
                 });
             width.fixed = fixed;
+            width.float = float;
             if emit_diagnostics && hls_kind == HlsPortKind::Mem {
-                let has_element_type = width.fixed.is_some() || width.struct_type.is_some();
+                let has_element_type =
+                    width.fixed.is_some() || width.float.is_some() || width.struct_type.is_some();
                 let min_dims = if has_element_type { 1 } else { 2 };
                 if width.dimensions.len() < min_dims {
                     emit_header_diagnostic(
@@ -502,7 +561,7 @@ fn build_module_signature(
             ports.push(PortSignature {
                 name: name_text,
                 direction,
-                signed: port.is_signed(),
+                signed: port.is_signed() || float.is_some(),
                 hls_kind,
                 width,
             });
@@ -1010,6 +1069,7 @@ fn expand_mem_port(
         struct_type: port.width.struct_type.clone(),
         dimensions: port.width.dimensions.get(1..).unwrap_or_default().to_vec(),
         fixed: port.width.fixed.clone(),
+        float: port.width.float,
     };
     let elem_width = resolve_width(&elem_width_expr, env, globals);
     let base = &port.name;
@@ -1062,6 +1122,7 @@ fn width_expr(width: &ast::SignalWidth) -> WidthExpr {
             .map(|expression| expression.syntax().text().to_string())
             .collect(),
         fixed: None,
+        float: None,
     }
 }
 
@@ -1070,6 +1131,17 @@ fn resolve_width(
     env: &[(String, ExprInfo)],
     globals: &GlobalScope,
 ) -> Width {
+    if let Some((exp_bits, mant_bits)) = expression.float {
+        let mut width = Width::Bits(1 + u32::from(exp_bits) + u32::from(mant_bits));
+        for dimension in expression.dimensions.iter().rev() {
+            let size = resolve_dimension(dimension, env, globals);
+            width = match size {
+                Some(size) => Width::Array(size, Box::new(width)),
+                None => Width::UnknownArray(Box::new(width)),
+            };
+        }
+        return width;
+    }
     if let Some(fixed) = &expression.fixed {
         let int_bits = resolve_nonneg_dimension(&fixed.int_bits, env, globals);
         let frac_bits = resolve_nonneg_dimension(&fixed.frac_bits, env, globals);
