@@ -32,13 +32,13 @@ module statements import lucid_globals::*; (
             logic [31:0] R_i, RC_i_368;
             for (RC_i_368 = 32'd0; RC_i_368 < 3'b100; RC_i_368 = RC_i_368 + 32'd1) begin
                 R_i = 32'(1'b1) + (RC_i_368 * 32'(2'b10));
-                L_sum = 9'((L_sum + bits[R_i]));
+                L_sum = (L_sum + bits[R_i]);
             end
         end
         begin : repeatBlock_loop_439
             logic [31:0] RC_loop_439;
             for (RC_loop_439 = 32'd0; RC_loop_439 < 3'b100; RC_loop_439 = RC_loop_439 + 32'd1) begin
-                L_sum = 9'((L_sum + 1'b1));
+                L_sum = (L_sum + 1'b1);
             end
         end
         case (mode)

@@ -1506,7 +1506,7 @@ mod tests {
         assert!(m0.text.contains("y = a;"), "{}", m0.text);
         assert!(!m0.text.contains("~a"), "{}", m0.text);
         assert!(!m0.text.contains("if ("), "{}", m0.text);
-        assert!(m1.text.contains("y = 8'(~(a));"), "{}", m1.text);
+        assert!(m1.text.contains("y = ~(a);"), "{}", m1.text);
         assert!(!m1.text.contains("if ("), "{}", m1.text);
         assert_sv_clean(&translated.files);
     }
@@ -1714,7 +1714,7 @@ mod tests {
             &db,
             FileId(204),
             PathBuf::from("src/req_mono.luc"),
-            "module req_mono #(N : N > 0) (input a[N], output y[N + 1]) {\n    always { y = c{1b0, a} }\n}\n"
+            "module req_mono #(N : N > 0) (input a[N], output y[N + 1]) {\n    always {\n        if (N > 1) {\n            y = c{1b0, a}\n        } else {\n            y = c{1b1, a}\n        }\n    }\n}\n"
                 .to_owned(),
         );
         let hls_file = SourceFile::new(
@@ -1742,7 +1742,7 @@ mod tests {
         assert_eq!(g.lucid_name, "generic_reg");
         assert!(!g.monomorphized);
         assert!(g.inlined_params.is_empty());
-        assert!(g.text.contains("parameter WIDTH ="), "{}", g.text);
+        assert!(g.text.contains("parameter WIDTH = 8"), "{}", g.text);
 
         // Monomorphized module auto-uses test (~) and default (=) values with clean base module name.
         let mono_preview =
@@ -1855,5 +1855,152 @@ mod tests {
             "{}",
             hls_16.modules[0].text
         );
+    }
+
+    #[test]
+    fn width_cast_elision_removes_redundant_casts_and_preserves_semantic_casts() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(210),
+            PathBuf::from("src/cast_elide.luc"),
+            r#"
+module cast_elide (
+    input a8[8],
+    input b8[8],
+    input c8[8],
+    input a4[4],
+    input b4[4],
+    input c3[3],
+    output sum8[8],
+    output sum9[9],
+    output inv8[8],
+    output chain8[8],
+    output wide_inv[16],
+    output wide_sub[16],
+    output shift_sum[10],
+    output cat_sum[12],
+    output mixed_narrow[8]
+) {
+    always {
+        sum8 = a8 + b8
+        sum9 = a8 + b8
+        inv8 = ~a8
+        chain8 = (a8 + b8) + c8
+        wide_inv = ~a8
+        wide_sub = a8 - b8
+        shift_sum = (a8 + b8) >> 1
+        cat_sum = c{a8 + b8, c3}
+        mixed_narrow = (a4 - b4) + c8
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let sv = translated
+            .files
+            .iter()
+            .find(|f| f.name == "cast_elide.sv")
+            .unwrap();
+        // Provably redundant casts are elided.
+        assert!(sv.text.contains("sum8 = (a8 + b8);"), "{}", sv.text);
+        assert!(sv.text.contains("sum9 = (a8 + b8);"), "{}", sv.text);
+        assert!(sv.text.contains("inv8 = ~(a8);"), "{}", sv.text);
+        assert!(
+            sv.text.contains("chain8 = (((a8 + b8)) + c8);"),
+            "{}",
+            sv.text
+        );
+        // Semantically significant casts are preserved.
+        assert!(sv.text.contains("wide_inv = 8'(~(a8));"), "{}", sv.text);
+        assert!(sv.text.contains("wide_sub = 9'((a8 - b8));"), "{}", sv.text);
+        assert!(
+            sv.text
+                .contains("shift_sum = 9'(((9'((a8 + b8))) >> 1'b1));"),
+            "{}",
+            sv.text
+        );
+        assert!(
+            sv.text.contains("cat_sum = {9'((a8 + b8)), c3};"),
+            "{}",
+            sv.text
+        );
+        assert!(
+            sv.text.contains("mixed_narrow = ((5'((a4 - b4))) + c8);"),
+            "{}",
+            sv.text
+        );
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn generic_counter_with_param_arithmetic_widths_and_slices_stays_generic() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(211),
+            PathBuf::from("src/counter.luc"),
+            r#"
+module counter #(
+    SIZE ~ 8 : SIZE > 0,
+    DIV = 2 : DIV >= 0,
+    TOP = 0 : TOP >= 0
+) (
+    input clk,
+    input rst,
+    output value[SIZE]
+) {
+    .clk(clk), .rst(rst) {
+        dff ctr[SIZE + DIV]
+    }
+    always {
+        value = ctr.q[SIZE + DIV - 1 -: SIZE]
+        ctr.d = ctr.q + 1
+        if (TOP != 0 && ctr.q == TOP) {
+            ctr.d = 0
+        }
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+        let preview = super::translate_file_preview(
+            &db,
+            project,
+            source,
+            &HashMap::new(),
+            &TranslateOptions::default(),
+        );
+        assert!(preview.diagnostics.is_empty(), "{:?}", preview.diagnostics);
+        assert_eq!(preview.modules.len(), 1);
+        let m = &preview.modules[0];
+        assert!(!m.monomorphized, "counter should stay generic:\n{}", m.text);
+        assert!(m.inlined_params.is_empty());
+        assert!(m.text.contains("parameter SIZE = 8,"), "{}", m.text);
+        assert!(m.text.contains("parameter DIV = 2,"), "{}", m.text);
+        assert!(m.text.contains("parameter TOP = 0"), "{}", m.text);
+        assert!(
+            m.text.contains("D_ctr_q[((SIZE + DIV) - 1)-:SIZE]"),
+            "{}",
+            m.text
+        );
+        assert!(
+            m.text.contains("D_ctr_d = (D_ctr_q + 1'b1);")
+                || m.text.contains("D_ctr_d = (D_ctr_q + 1'd1);"),
+            "{}",
+            m.text
+        );
+        assert_sv_clean(&[crate::SvFile {
+            name: m.sv_file_name.clone(),
+            text: m.text.clone(),
+        }]);
     }
 }

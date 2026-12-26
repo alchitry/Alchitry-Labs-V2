@@ -16,7 +16,7 @@ module widths (
         lanes = data[7'b0000011:1'b0];
         index = 1'b0;
         mask = 5'b00111;
-        shifted = 35'((data << 2'b11));
+        shifted = (data << 2'b11);
         scaled = 16'b0000000000101000;
     end
 endmodule

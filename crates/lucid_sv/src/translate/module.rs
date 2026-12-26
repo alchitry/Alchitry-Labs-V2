@@ -216,7 +216,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 let default = parameter
                     .default()
                     .and_then(|default| default.expr())
-                    .map(|expression| self.expression(&expression))
+                    .map(|expression| self.parameter_default_value(&expression))
                     .unwrap_or_else(|| "0".to_owned());
                 output.push_str(&format!(
                     "    parameter {name} = {default}{}\n",

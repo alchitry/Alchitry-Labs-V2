@@ -13,7 +13,7 @@ module child__WIDTH_4__DEPTH_8 (
     logic [7:0] D_total_d, D_total_q = '0;
     always_comb begin
         D_total_d = D_total_q;
-        D_total_d = 9'((D_total_q + data));
+        D_total_d = (D_total_q + data);
         result = D_total_q;
         count = D_total_q[3'b010:1'b0];
     end
@@ -37,7 +37,7 @@ module child__WIDTH_6__DEPTH_12 (
     logic [11:0] D_total_d, D_total_q = '0;
     always_comb begin
         D_total_d = D_total_q;
-        D_total_d = 13'((D_total_q + data));
+        D_total_d = (D_total_q + data);
         result = D_total_q;
         count = D_total_q[4'b0011:1'b0];
     end

@@ -111,13 +111,17 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let padding = "    ".repeat(indent);
         match statement {
             ast::AlwaysStat::Assign(assign) => {
+                let target_ctx = assign
+                    .target()
+                    .map(|signal| self.target_width_context(&signal))
+                    .unwrap_or_default();
                 let target = assign
                     .target()
                     .map(|signal| self.signal(&signal, false))
                     .unwrap_or_default();
                 let value = assign
                     .value()
-                    .map(|value| self.expression(&value))
+                    .map(|value| self.expression_in_context(&value, &target_ctx))
                     .unwrap_or_else(|| "'x".to_owned());
                 output.push_str(&format!("{padding}{target} = {value};\n"));
             }
@@ -171,7 +175,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     return;
                 };
                 if let Some(initializer) = signal.init() {
-                    let value = self.expression(&initializer);
+                    let target_ctx = self.sig_dec_width_context(&signal);
+                    let value = self.expression_in_context(&initializer, &target_ctx);
                     output.push_str(&format!("{padding}{sv_name} = {value};\n"));
                 }
                 self.state.local_names.push((name, sv_name));

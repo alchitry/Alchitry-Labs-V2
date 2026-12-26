@@ -26,6 +26,46 @@ pub(super) enum SignalMode {
     Raw,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) enum WidthContext {
+    /// Self-determined or unknown enclosing width: always emit Lucid width casts.
+    #[default]
+    SelfDetermined,
+    /// Expression directly supplies the low bits to a known target width.
+    Target {
+        concrete: Option<u32>,
+        symbolic: Option<String>,
+    },
+}
+
+fn normalize_symbolic_width(text: &str) -> String {
+    let mut s = text.trim();
+    while s.starts_with('(') && s.ends_with(')') {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 impl<'ctx, 'a> Translator<'ctx, 'a> {
     fn reverse_shape(&mut self, expression: &ast::Expr, value: &str) -> (String, String) {
         if let Some(info) = self.expression_info(expression) {
@@ -93,6 +133,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
     }
 
     pub(super) fn expression(&mut self, expression: &ast::Expr) -> String {
+        self.expression_in_context(expression, &WidthContext::SelfDetermined)
+    }
+
+    pub(super) fn expression_in_context(
+        &mut self,
+        expression: &ast::Expr,
+        ctx: &WidthContext,
+    ) -> String {
         let laid_out_struct_constant = matches!(expression, ast::Expr::StructConst(_))
             && self.expression_info(expression).is_some_and(|info| {
                 matches!(info.info.value.width(), Width::Struct(id) if self.ctx.struct_layouts.contains_key(&id))
@@ -131,7 +179,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .unwrap_or_else(|| "'x".to_owned()),
             ast::Expr::Group(group) => group
                 .expr()
-                .map(|value| format!("({})", self.expression(&value)))
+                .map(|value| format!("({})", self.expression_in_context(&value, ctx)))
                 .unwrap_or_else(|| "'x".to_owned()),
             ast::Expr::Prefix(prefix) => {
                 let operator = prefix
@@ -145,31 +193,78 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         ast::PrefixOp::ReduceXor => "^",
                     })
                     .unwrap_or("");
+                let elide = self.prefix_cast_is_redundant(expression, prefix, ctx);
+                let operand_ctx = if elide && prefix.op() == Some(ast::PrefixOp::Invert) {
+                    ctx
+                } else {
+                    &WidthContext::SelfDetermined
+                };
                 let operand = prefix
                     .expr()
-                    .map(|value| self.expression(&value))
+                    .map(|value| self.expression_in_context(&value, operand_ctx))
                     .unwrap_or_else(|| "'x".to_owned());
                 let result = format!("{operator}({operand})");
                 match prefix.op() {
-                    Some(ast::PrefixOp::Invert) => self.cast_to_lucid_width(expression, &result),
+                    Some(ast::PrefixOp::Invert) => {
+                        if elide {
+                            result
+                        } else {
+                            self.cast_to_lucid_width(expression, &result)
+                        }
+                    }
                     Some(ast::PrefixOp::Negate) => {
-                        let result = self.cast_to_lucid_width(expression, &result);
+                        let result = if elide {
+                            result
+                        } else {
+                            self.cast_to_lucid_width(expression, &result)
+                        };
                         format!("$signed({result})")
                     }
                     _ => result,
                 }
             }
             ast::Expr::Bin(binary) => {
+                let op = binary.op();
+                let elide = self.bin_cast_is_redundant(expression, binary, ctx);
+                let propagate_to_children = matches!(
+                    op,
+                    Some(
+                        ast::BinOp::Add
+                            | ast::BinOp::Subtract
+                            | ast::BinOp::Multiply
+                            | ast::BinOp::BitAnd
+                            | ast::BinOp::BitOr
+                            | ast::BinOp::BitXor
+                    )
+                ) && (elide
+                    || matches!(
+                        op,
+                        Some(ast::BinOp::BitAnd | ast::BinOp::BitOr | ast::BinOp::BitXor)
+                    ))
+                    && {
+                        let expr_signed = self.expression_signed(expression);
+                        let lhs_signed = binary
+                            .lhs()
+                            .is_some_and(|value| self.expression_signed(&value));
+                        let rhs_signed = binary
+                            .rhs()
+                            .is_some_and(|value| self.expression_signed(&value));
+                        lhs_signed == expr_signed && rhs_signed == expr_signed
+                    };
+                let child_ctx = if propagate_to_children {
+                    ctx
+                } else {
+                    &WidthContext::SelfDetermined
+                };
                 let left = binary
                     .lhs()
-                    .map(|value| self.expression(&value))
+                    .map(|value| self.expression_in_context(&value, child_ctx))
                     .unwrap_or_else(|| "'x".to_owned());
                 let right = binary
                     .rhs()
-                    .map(|value| self.expression(&value))
+                    .map(|value| self.expression_in_context(&value, child_ctx))
                     .unwrap_or_else(|| "'x".to_owned());
-                let operator = binary
-                    .op()
+                let operator = op
                     .map(|op| match op {
                         ast::BinOp::Multiply => "*",
                         ast::BinOp::Divide => "/",
@@ -194,7 +289,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .unwrap_or("+");
                 let result = format!("({left} {operator} {right})");
                 if matches!(
-                    binary.op(),
+                    op,
                     Some(
                         ast::BinOp::Multiply
                             | ast::BinOp::Divide
@@ -205,7 +300,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             | ast::BinOp::ShiftRightArithmetic
                             | ast::BinOp::ShiftLeftArithmetic
                     )
-                ) {
+                ) && !elide
+                {
                     self.cast_to_lucid_width(expression, &result)
                 } else {
                     result
@@ -599,6 +695,270 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         .is_some_and(|value| self.expression_signed(&value)),
                     _ => false,
                 }
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn target_width_context(&self, signal: &ast::Signal) -> WidthContext {
+        if signal.bit_selection().is_none() {
+            let joined = signal
+                .names()
+                .map(|name| name.text())
+                .collect::<Vec<_>>()
+                .join(".");
+            let concrete = self
+                .state
+                .signal_widths
+                .get(&joined)
+                .and_then(|width| match width {
+                    Width::Bits(bits) if *bits > 0 => Some(*bits),
+                    _ => None,
+                });
+            let root = super::strip_dff_suffix(&joined);
+            let symbolic = self
+                .state
+                .symbolic_dimensions
+                .get(&joined)
+                .or_else(|| self.state.symbolic_dimensions.get(root))
+                .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])));
+            if concrete.is_some() || symbolic.is_some() {
+                return WidthContext::Target { concrete, symbolic };
+            }
+            return WidthContext::SelfDetermined;
+        }
+        let range = signal.syntax().text_range();
+        if let Some(info) = self.state.types.expressions.iter().find(|info| {
+            info.start == u32::from(range.start()) && info.end == u32::from(range.end())
+        }) && let Width::Bits(bits) = info.info.width()
+            && bits > 0
+        {
+            return WidthContext::Target {
+                concrete: Some(bits),
+                symbolic: None,
+            };
+        }
+        WidthContext::SelfDetermined
+    }
+
+    pub(super) fn sig_dec_width_context(&self, signal: &ast::SigDec) -> WidthContext {
+        let Some(name) = signal.name().map(|name| name.text()) else {
+            return WidthContext::SelfDetermined;
+        };
+        let concrete = self
+            .state
+            .signal_widths
+            .get(&name)
+            .and_then(|width| match width {
+                Width::Bits(bits) if *bits > 0 => Some(*bits),
+                _ => None,
+            });
+        let symbolic = self
+            .state
+            .symbolic_dimensions
+            .get(&name)
+            .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])));
+        if concrete.is_some() || symbolic.is_some() {
+            WidthContext::Target { concrete, symbolic }
+        } else {
+            WidthContext::SelfDetermined
+        }
+    }
+
+    /// Formats a generic SV `parameter` default expression.
+    /// Plain unsized Lucid integer literals (`8`, `0`, `-4`) emit as unsized SV
+    /// integers so arithmetic on parameters (such as `SIZE + DIV`) never wraps
+    /// at the literal's minimum bit-width.
+    pub(super) fn parameter_default_value(&mut self, expression: &ast::Expr) -> String {
+        match expression {
+            ast::Expr::Literal(literal)
+                if literal
+                    .token()
+                    .is_some_and(|t| t.kind() == lucid_syntax::SyntaxKind::INT) =>
+            {
+                literal
+                    .token()
+                    .map(|t| t.text().replace('_', ""))
+                    .unwrap_or_else(|| "0".to_owned())
+            }
+            ast::Expr::Prefix(prefix) if prefix.op() == Some(ast::PrefixOp::Negate) => {
+                if let Some(ast::Expr::Literal(literal)) = prefix.expr()
+                    && let Some(token) = literal.token()
+                    && token.kind() == lucid_syntax::SyntaxKind::INT
+                {
+                    return format!("-{}", token.text().replace('_', ""));
+                }
+                self.expression(expression)
+            }
+            _ => self.expression(expression),
+        }
+    }
+
+    /// If `expression` is a non-negative integer expression referencing only module
+    /// parameters (for example `SIZE + DIV - 1` or `SIZE` inside a bit-slice of a
+    /// generic module), renders it cleanly via `WExpr` without bogus `$bits(...)` casts.
+    fn param_width_expr(&self, expression: &ast::Expr) -> Option<String> {
+        if self.state.monomorphized {
+            return None;
+        }
+        let mut saw_param = false;
+        for node in expression.syntax().descendants() {
+            if ast::FunctionCall::cast(node.clone()).is_some()
+                || ast::BitSelection::cast(node.clone()).is_some()
+            {
+                return None;
+            }
+            if let Some(prefix) = ast::PrefixExpr::cast(node.clone())
+                && prefix.op() == Some(ast::PrefixOp::Negate)
+            {
+                return None;
+            }
+            if let Some(sig) = ast::Signal::cast(node) {
+                let parts: Vec<_> = sig.names().map(|n| n.text()).collect();
+                if parts.len() == 1 && self.state.param_names.contains(&parts[0]) {
+                    saw_param = true;
+                } else {
+                    return None;
+                }
+            }
+        }
+        if !saw_param {
+            return None;
+        }
+        WExpr::from_expr(expression).map(|width| {
+            width.to_sv_with_context(&self.state.param_map, self.state.current_global.as_deref())
+        })
+    }
+
+    fn concrete_expr_width(&self, expression: &ast::Expr) -> Option<u32> {
+        match self.expression_info(expression)?.info.width() {
+            Width::Bits(bits) if bits > 0 => Some(bits),
+            _ => None,
+        }
+    }
+
+    fn expr_symbolic_1d_width(&self, expression: &ast::Expr) -> Option<String> {
+        match expression {
+            ast::Expr::Group(group) => self.expr_symbolic_1d_width(&group.expr()?),
+            ast::Expr::Signal(signal) if signal.bit_selection().is_none() => {
+                let joined = signal
+                    .names()
+                    .map(|name| name.text())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let root = super::strip_dff_suffix(&joined);
+                self.state
+                    .symbolic_dimensions
+                    .get(&joined)
+                    .or_else(|| self.state.symbolic_dimensions.get(root))
+                    .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])))
+            }
+            _ => None,
+        }
+    }
+
+    /// True iff omitting the Lucid width cast on `prefix` (`~x` or `-x`) provably
+    /// preserves exact bit-for-bit SystemVerilog semantics under `ctx`.
+    fn prefix_cast_is_redundant(
+        &self,
+        expression: &ast::Expr,
+        prefix: &ast::PrefixExpr,
+        ctx: &WidthContext,
+    ) -> bool {
+        let WidthContext::Target { concrete, symbolic } = ctx else {
+            return false;
+        };
+        let Some(operand) = prefix.expr() else {
+            return false;
+        };
+        match prefix.op() {
+            Some(ast::PrefixOp::Invert) => {
+                if let (Some(target_w), Some(op_w)) =
+                    (*concrete, self.concrete_expr_width(expression))
+                {
+                    return target_w <= op_w;
+                }
+                if let (Some(target_sym), Some(op_sym)) =
+                    (symbolic, self.expr_symbolic_1d_width(&operand))
+                {
+                    return *target_sym == op_sym;
+                }
+                false
+            }
+            Some(ast::PrefixOp::Negate) => {
+                // `$signed(-(x))` makes `-(x)` self-determined inside `$signed(...)`,
+                // so only elide when operand already has width >= op_w and target <= op_w.
+                if let (Some(target_w), Some(op_w), Some(operand_w)) = (
+                    *concrete,
+                    self.concrete_expr_width(expression),
+                    self.concrete_expr_width(&operand),
+                ) {
+                    return target_w <= op_w && operand_w >= op_w;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// True iff omitting the Lucid width cast on `binary` provably preserves exact
+    /// bit-for-bit SystemVerilog semantics under `ctx`.
+    fn bin_cast_is_redundant(
+        &self,
+        expression: &ast::Expr,
+        binary: &ast::BinExpr,
+        ctx: &WidthContext,
+    ) -> bool {
+        let WidthContext::Target { concrete, symbolic } = ctx else {
+            return false;
+        };
+        let (Some(op), Some(lhs), Some(rhs)) = (binary.op(), binary.lhs(), binary.rhs()) else {
+            return false;
+        };
+        match op {
+            ast::BinOp::Add | ast::BinOp::Subtract | ast::BinOp::Multiply => {
+                // Modular low-bits-only ops: if W_target <= W_op, SV evaluates at
+                // max(W_target, w(lhs), w(rhs)) and truncates to W_target, producing
+                // identical low W_target bits for both signed and unsigned operands.
+                if let (Some(target_w), Some(op_w)) =
+                    (*concrete, self.concrete_expr_width(expression))
+                {
+                    return target_w <= op_w;
+                }
+                if let Some(target_sym) = symbolic {
+                    // Since W_op >= max(w(lhs), w(rhs)) + 1 > w(operand), matching
+                    // either operand's 1-D symbolic width proves W_target < W_op.
+                    if self.expr_symbolic_1d_width(&lhs).as_deref() == Some(target_sym.as_str())
+                        || self.expr_symbolic_1d_width(&rhs).as_deref() == Some(target_sym.as_str())
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            ast::BinOp::ShiftLeft | ast::BinOp::ShiftLeftArithmetic => {
+                if let (Some(target_w), Some(op_w)) =
+                    (*concrete, self.concrete_expr_width(expression))
+                {
+                    return target_w <= op_w;
+                }
+                if let Some(target_sym) = symbolic {
+                    return self.expr_symbolic_1d_width(&lhs).as_deref()
+                        == Some(target_sym.as_str());
+                }
+                false
+            }
+            ast::BinOp::Divide | ast::BinOp::ShiftRight | ast::BinOp::ShiftRightArithmetic => {
+                // Right shift and division observe high bits of LHS; safe to elide
+                // outer cast only when W_target <= w(lhs) so SV does not widen LHS.
+                if let (Some(target_w), Some(lhs_w)) = (*concrete, self.concrete_expr_width(&lhs)) {
+                    return target_w <= lhs_w;
+                }
+                if let Some(target_sym) = symbolic {
+                    return self.expr_symbolic_1d_width(&lhs).as_deref()
+                        == Some(target_sym.as_str());
+                }
+                false
             }
             _ => false,
         }
@@ -1403,7 +1763,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         .direction()
                         .map(|direction| direction.text().to_string())
                         .unwrap_or_else(|| "+".to_owned());
-                    let width = self.expression(width);
+                    let width = self
+                        .param_width_expr(width)
+                        .unwrap_or_else(|| self.expression(width));
                     result.push_str(&format!("[{start}{direction}:{width}]"));
                 }
             }
@@ -1419,6 +1781,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         lucid_base: &str,
         dimension: usize,
     ) -> String {
+        if let Some(param_expr) = self.param_width_expr(expression) {
+            return param_expr;
+        }
         let signed = self.expression_signed(expression);
         let size = self.known_dimension_size_for_name(lucid_base, dimension);
         if signed

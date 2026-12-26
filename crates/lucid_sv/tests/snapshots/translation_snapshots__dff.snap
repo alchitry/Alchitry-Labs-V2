@@ -32,7 +32,7 @@ typedef struct packed {
             D_saved_d.high = data[3'b111:3'b100];
         end
         D_loose_d = D_counter_q;
-        D_guarded_d = 3'((D_guarded_q + 1'b1));
+        D_guarded_d = (D_guarded_q + 1'b1);
         value = (D_loose_q ^ {D_saved_q.high, D_saved_q.low});
         state = D_guarded_q;
     end
