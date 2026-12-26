@@ -353,6 +353,7 @@ impl EditorTabPanel {
                 .set_completion_highlighter(Rc::new(fuzzy_completion_highlights));
             state.lsp_mut().completion_provider = Some(provider.clone());
             state.lsp_mut().hover_provider = Some(hover_provider);
+            state.lsp_mut().inlay_hint_provider = Some(provider.clone());
             state.lsp_mut().definition_provider = Some(provider);
             state.lsp_mut().show_document = Some(show_document);
             state

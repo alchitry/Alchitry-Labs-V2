@@ -986,3 +986,116 @@ fn code_action_returns_quick_fix_workspace_edit() {
     assert_eq!(edits[0]["newText"], json!(" (.clk(clk))"));
     server.shutdown();
 }
+
+#[test]
+fn hls_inlay_hints_and_hover_report_ii_latency_and_bottlenecks() {
+    let dir = TempDir::new("hls-inlay");
+    let uri = path_uri(&dir.path().join("hls_demo.luc"));
+    let text = concat!(
+        "#[backpressure]\n",
+        "hls pipeline mac_pipe (\n",
+        "    input a[16],\n",
+        "    input b[16],\n",
+        "    input c[32],\n",
+        "    output y[32]\n",
+        ") {\n",
+        "    y = a * b + c\n",
+        "}\n",
+        "\n",
+        "hls module pair_sum (\n",
+        "    mem a[16][16],\n",
+        "    output total[32]\n",
+        ") {\n",
+        "    var acc[32]\n",
+        "    acc = 0\n",
+        "    pipeline for (i, 15) {\n",
+        "        acc = acc + a[i] + a[i + 1]\n",
+        "    }\n",
+        "    total = acc\n",
+        "}\n",
+    );
+    let (mut server, init_result) = TestServer::start(dir.path(), json!({ "lint": false }));
+    assert_eq!(
+        init_result["capabilities"]["inlayHintProvider"],
+        json!(true)
+    );
+
+    server.open_doc(&uri, "lucid", 1, text);
+    let diags = server.next_diagnostics_for(&uri);
+    assert!(
+        diags["diagnostics"].as_array().unwrap().is_empty(),
+        "unexpected diagnostics: {diags:#?}"
+    );
+
+    let resp = server.request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 21, "character": 0 }
+            }
+        }),
+    );
+    let hints = resp
+        .response_result
+        .expect("inlayHint succeeded")
+        .as_array()
+        .cloned()
+        .expect("array of inlay hints");
+    let labels: Vec<&str> = hints
+        .iter()
+        .filter_map(|hint| hint["label"].as_str())
+        .collect();
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("pipeline: II = 1") && label.contains("skid buffer")),
+        "expected streaming pipeline II=1 inlay hint, got: {labels:#?}"
+    );
+    assert!(
+        labels.iter().any(|label| {
+            label.contains("pipelined: II = 2")
+                && label.contains("latency =")
+                && label.contains("bottleneck:")
+        }),
+        "expected pipelined loop II=2 bottleneck inlay hint, got: {labels:#?}"
+    );
+
+    // Hover on `pipeline for` header line (line 16) shows modulo loop schedule details.
+    let loop_hover = server
+        .request(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 16, "character": 6 }
+            }),
+        )
+        .response_result
+        .expect("hover succeeded");
+    let loop_md = loop_hover["contents"]["value"].as_str().unwrap_or("");
+    assert!(
+        loop_md.contains("Initiation Interval (II): 2") && loop_md.contains("ResMII = 2"),
+        "expected modulo loop hover schedule, got: {loop_md}"
+    );
+
+    // Hover on `mac_pipe` declaration name (line 1) shows streaming pipeline schedule details.
+    let pipe_hover = server
+        .request(
+            "textDocument/hover",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 15 }
+            }),
+        )
+        .response_result
+        .expect("hover succeeded");
+    let pipe_md = pipe_hover["contents"]["value"].as_str().unwrap_or("");
+    assert!(
+        pipe_md.contains("HLS Pipeline Schedule")
+            && pipe_md.contains("Initiation Interval (II): 1"),
+        "expected pipeline hover schedule, got: {pipe_md}"
+    );
+
+    server.shutdown();
+}

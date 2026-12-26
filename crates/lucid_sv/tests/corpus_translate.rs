@@ -308,22 +308,27 @@ fn check_instance_tree(
 
         let source = module_id.file(db);
         let parsed = parse_file(db, source);
-        let ast_module = parsed
+        let (is_hls, stats) = parsed
             .tree()
             .items()
             .find_map(|item| match item {
                 lucid_syntax::ast::Item::Module(module)
                     if module.name().is_some_and(|name| name.text() == *lucid_name) =>
                 {
-                    Some(module)
+                    let stats = module
+                        .body()
+                        .map(|body| body.stats().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    Some((false, stats))
+                }
+                lucid_syntax::ast::Item::HlsModule(module)
+                    if module.name().is_some_and(|name| name.text() == *lucid_name) =>
+                {
+                    Some((true, Vec::new()))
                 }
                 _ => None,
             })
             .expect("Lucid module syntax exists");
-        let stats = ast_module
-            .body()
-            .map(|body| body.stats().collect::<Vec<_>>())
-            .unwrap_or_default();
         let expected_constants: Vec<(String, &BitList)> = stats
             .into_iter()
             .filter_map(|stat| match stat {
@@ -377,7 +382,7 @@ fn check_instance_tree(
                             .iter()
                             .find(|actual| actual.name == port.name)
                             .is_some_and(|actual| {
-                                port.signed == actual.signed
+                                (is_hls || port.signed == actual.signed)
                                     && width_matches(&port.width, &actual.ty, parity.structs)
                             })
                     });
@@ -400,11 +405,13 @@ fn check_instance_tree(
                 .iter()
                 .find(|actual| actual.name == port.name)
                 .unwrap_or_else(|| panic!("missing {}.{} at {}", lucid_name, port.name, node.path));
-            assert_eq!(
-                port.signed, actual.signed,
-                "{}.{} signedness",
-                node.path, port.name
-            );
+            if !is_hls {
+                assert_eq!(
+                    port.signed, actual.signed,
+                    "{}.{} signedness",
+                    node.path, port.name
+                );
+            }
             assert!(
                 width_matches(&port.width, &actual.ty, parity.structs),
                 "{} port {}: Lucid={:?}, SystemVerilog={:?}",

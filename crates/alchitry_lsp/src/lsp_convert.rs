@@ -4,7 +4,9 @@ use text_size::{TextRange, TextSize};
 
 pub use alchitry_diagnostics::LineIndex;
 
-use alchitry_project::{CompletionKind, Language, WorkspaceCompletion, WorkspaceHover};
+use alchitry_project::{
+    CompletionKind, Language, WorkspaceCompletion, WorkspaceHover, WorkspaceInlayHint,
+};
 
 pub fn to_lsp_position(index: &LineIndex, offset: TextSize) -> lsp_types::Position {
     let (line, character) = index.line_col_utf16(offset);
@@ -54,6 +56,22 @@ pub fn to_lsp_completion(item: &WorkspaceCompletion) -> lsp_types::CompletionIte
         detail: item.detail.clone(),
         insert_text: item.insert_text.clone(),
         ..lsp_types::CompletionItem::default()
+    }
+}
+
+pub fn to_lsp_inlay_hint(index: &LineIndex, hint: &WorkspaceInlayHint) -> lsp_types::InlayHint {
+    lsp_types::InlayHint {
+        position: to_lsp_position(index, hint.offset),
+        label: lsp_types::InlayHintLabel::String(hint.label.clone()),
+        kind: Some(lsp_types::InlayHintKind::TYPE),
+        text_edits: None,
+        tooltip: hint
+            .tooltip
+            .as_ref()
+            .map(|text| lsp_types::InlayHintTooltip::String(text.clone())),
+        padding_left: Some(hint.padding_left),
+        padding_right: Some(hint.padding_right),
+        data: None,
     }
 }
 

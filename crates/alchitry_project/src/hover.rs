@@ -58,6 +58,9 @@ impl Workspace {
                 }),
             });
         }
+        if let Some(hls_hover) = self.hls_schedule_hover(file, offset) {
+            return Some(hls_hover);
+        }
         let occurrences = self.symbol_occurrences();
         let occurrence = occurrences
             .iter()
@@ -91,7 +94,7 @@ impl Workspace {
             .iter()
             .find(|candidate| candidate.key == occurrence.key && candidate.decl)
             .cloned();
-        let declaration = decl_occurrence.and_then(|decl| {
+        let mut declaration = decl_occurrence.and_then(|decl| {
             if matches!(
                 occurrence.key,
                 SymbolKey::LocalStructMember(_, _) | SymbolKey::GlobalStructMember(_, _, _)
@@ -130,6 +133,13 @@ impl Workspace {
                 detail: None,
             })
         });
+        if let SymbolKey::Module(module_name) = &occurrence.key
+            && let Some(decl) = declaration.as_mut()
+            && (decl.line.starts_with("hls module ") || decl.line.starts_with("hls pipeline "))
+            && let Some(schedule_detail) = self.hls_schedule_detail_for_module(module_name)
+        {
+            decl.detail = Some(schedule_detail);
+        }
         Some(WorkspaceHover {
             range: occurrence.range,
             text: format!("{kind} {name}"),

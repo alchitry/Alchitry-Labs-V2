@@ -130,6 +130,8 @@ pub struct Workspace {
     python_checker: Option<Box<dyn PythonChecker>>,
     cached_python_key: Option<Vec<(FileId, PathBuf, String)>>,
     cached_python_diagnostics: Vec<Diagnostic>,
+    pub(crate) hls_input_revision: u64,
+    pub(crate) cached_hls_schedule: Option<crate::hls_schedule::CachedHlsSchedule>,
 }
 
 impl Default for Workspace {
@@ -178,6 +180,8 @@ impl Workspace {
             python_checker: None,
             cached_python_key: None,
             cached_python_diagnostics: Vec::new(),
+            hls_input_revision: 0,
+            cached_hls_schedule: None,
         }
     }
 
@@ -208,6 +212,7 @@ impl Workspace {
             if symbols_changed {
                 self.cached_symbols = None;
                 self.constraint_cache = None;
+                self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
                 if affects_sv {
                     self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
                 }
@@ -235,6 +240,7 @@ impl Workspace {
         );
         self.cached_symbols = None;
         self.constraint_cache = None;
+        self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
         if is_sv_language(language) || role == FileRole::Test {
             self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
         }
@@ -248,6 +254,7 @@ impl Workspace {
             self.cached_acf_parses.remove(&file.id);
             self.cached_symbols = None;
             self.constraint_cache = None;
+            self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
             if let Some(info) = self.project_info.as_mut() {
                 info.files.retain(|entry| entry.id != file.id);
                 if info.top_file == Some(file.id) {
@@ -279,6 +286,7 @@ impl Workspace {
     pub fn set_top(&mut self, top: Option<String>) {
         self.top_override = top;
         self.apply_effective_top();
+        self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
     }
 
     pub fn set_board(&mut self, board: Option<Board>) {
@@ -288,6 +296,7 @@ impl Workspace {
             info.board = board;
         }
         self.constraint_cache = None;
+        self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
     }
 
     pub fn board(&self) -> Option<Board> {

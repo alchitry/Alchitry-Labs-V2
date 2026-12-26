@@ -165,7 +165,11 @@ pub(crate) fn run_prepared(
             status,
         });
     }
-    let reports = read_build_reports(&prepared.directory, prepared.board, Some(&captured_output));
+    let mut reports =
+        read_build_reports(&prepared.directory, prepared.board, Some(&captured_output));
+    if let Some(timing) = reports.timing.as_mut() {
+        crate::resolve_timing_with_name_map(timing, &prepared.translation.name_map);
+    }
     let expected_extension = board_bitstream_extension(prepared.board);
     let board_bitstream_destination = board_bitstream_path(&prepared.directory, prepared.board);
     let allow_direct_oss_output = match prepared.board.family() {

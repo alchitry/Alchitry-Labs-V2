@@ -15,15 +15,16 @@ use lsp_server::{Connection, Message, Notification, Request};
 use lsp_types::{
     CodeAction, CodeActionKind as LspCodeActionKind, CodeActionOrCommand, CodeActionParams,
     CompletionParams, CompletionResponse, DocumentFormattingParams, DocumentHighlight,
-    DocumentHighlightKind, GotoDefinitionResponse, Location, Range, ReferenceParams, RenameParams,
-    TextDocumentPositionParams, TextEdit, WorkspaceEdit,
+    DocumentHighlightKind, GotoDefinitionResponse, InlayHintParams, Location, Range,
+    ReferenceParams, RenameParams, TextDocumentPositionParams, TextEdit, WorkspaceEdit,
 };
 use serde_json::{Value, json};
 use text_size::{TextRange, TextSize};
 
 use crate::{
     lsp_convert::{
-        LineIndex, from_lsp_position, from_lsp_range, to_lsp_completion, to_lsp_hover, to_lsp_range,
+        LineIndex, from_lsp_position, from_lsp_range, to_lsp_completion, to_lsp_hover,
+        to_lsp_inlay_hint, to_lsp_range,
     },
     server::{ServerError, decode_params},
     state::{ActiveBuild, ServerState, has_extension, path_to_uri, uri_to_path},
@@ -187,6 +188,26 @@ pub(crate) fn hover(state: &mut ServerState, params: &Value) -> Result<Value, Se
         .hover(file_id, offset)
         .map(|hover| to_lsp_hover(&index, &hover));
     serde_json::to_value(result).map_err(ServerError::internal)
+}
+
+pub(crate) fn inlay_hint(state: &mut ServerState, params: &Value) -> Result<Value, ServerError> {
+    let params: InlayHintParams = decode_params(params)?;
+    let (_, file_id) = state
+        .ensure_uri(&params.text_document.uri)
+        .map_err(ServerError::invalid_params)?;
+    let file = state
+        .workspace
+        .file(file_id)
+        .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
+    let index = LineIndex::new(&file.text);
+    let range = from_lsp_range(&index, params.range);
+    let hints: Vec<_> = state
+        .workspace
+        .inlay_hints(file_id, range)
+        .iter()
+        .map(|hint| to_lsp_inlay_hint(&index, hint))
+        .collect();
+    serde_json::to_value(hints).map_err(ServerError::internal)
 }
 
 pub(crate) fn references(state: &mut ServerState, params: &Value) -> Result<Value, ServerError> {

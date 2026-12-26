@@ -115,6 +115,7 @@ fn server_capabilities() -> ServerCapabilities {
         }),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         ..ServerCapabilities::default()
     }
 }
@@ -254,6 +255,7 @@ fn handle_request(
         "textDocument/definition" => handlers::definition(state, &request.params),
         "textDocument/completion" => handlers::completion(state, &request.params),
         "textDocument/hover" => handlers::hover(state, &request.params),
+        "textDocument/inlayHint" => handlers::inlay_hint(state, &request.params),
         "textDocument/references" => handlers::references(state, &request.params),
         "textDocument/documentHighlight" => handlers::document_highlight(state, &request.params),
         "textDocument/codeAction" => handlers::code_action(state, &request.params),

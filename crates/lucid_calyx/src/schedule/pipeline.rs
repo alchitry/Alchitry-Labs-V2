@@ -39,7 +39,20 @@ pub fn emit_feedforward_pipeline(
     backpressure: bool,
 ) -> EmittedPipelineSv {
     let mut used_primitives = BTreeSet::new();
-    let mut signal_map = Vec::new();
+    let mut signal_map = vec![
+        ("clk".to_owned(), "clk".to_owned(), "Input".to_owned()),
+        ("rst".to_owned(), "rst".to_owned(), "Input".to_owned()),
+        (
+            "in_valid".to_owned(),
+            "in_valid".to_owned(),
+            "Input".to_owned(),
+        ),
+        (
+            "out_valid".to_owned(),
+            "out_valid".to_owned(),
+            "Output".to_owned(),
+        ),
+    ];
     let s_total = sched.stage_count.max(1);
     let internal_stages = s_total.saturating_sub(1);
 
@@ -67,6 +80,16 @@ pub fn emit_feedforward_pipeline(
             "input".to_owned(),
             "logic".to_owned(),
             "out_ready".to_owned(),
+        ));
+        signal_map.push((
+            "in_ready".to_owned(),
+            "in_ready".to_owned(),
+            "Output".to_owned(),
+        ));
+        signal_map.push((
+            "out_ready".to_owned(),
+            "out_ready".to_owned(),
+            "Input".to_owned(),
         ));
     }
 

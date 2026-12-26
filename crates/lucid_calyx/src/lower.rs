@@ -535,7 +535,41 @@ impl<'a> ModuleLowerer<'a> {
     }
 
     fn collect_signal_map(&self) -> Vec<(String, String, String)> {
-        let mut entries = Vec::new();
+        let mut entries = vec![
+            ("clk".to_owned(), "clk".to_owned(), "Input".to_owned()),
+            ("rst".to_owned(), "rst".to_owned(), "Input".to_owned()),
+        ];
+        match self.module.kind {
+            HlsModuleKind::Module => {
+                entries.push(("start".to_owned(), "start".to_owned(), "Input".to_owned()));
+                entries.push(("done".to_owned(), "done".to_owned(), "Output".to_owned()));
+                entries.push(("busy".to_owned(), "busy".to_owned(), "Output".to_owned()));
+            }
+            HlsModuleKind::Pipeline { backpressure } => {
+                entries.push((
+                    "in_valid".to_owned(),
+                    "in_valid".to_owned(),
+                    "Input".to_owned(),
+                ));
+                entries.push((
+                    "out_valid".to_owned(),
+                    "out_valid".to_owned(),
+                    "Output".to_owned(),
+                ));
+                if backpressure {
+                    entries.push((
+                        "in_ready".to_owned(),
+                        "in_ready".to_owned(),
+                        "Output".to_owned(),
+                    ));
+                    entries.push((
+                        "out_ready".to_owned(),
+                        "out_ready".to_owned(),
+                        "Input".to_owned(),
+                    ));
+                }
+            }
+        }
         for port in &self.module.ports {
             match port {
                 HlsPort::Input { name, .. } => {

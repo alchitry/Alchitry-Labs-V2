@@ -1,17 +1,20 @@
 use std::{ops::Range as ByteRange, path::Path, rc::Rc, time::Duration};
 
 use alchitry_diagnostics::FileId;
-use alchitry_lsp::lsp_convert::{LineIndex, to_lsp_completion, to_lsp_hover, to_lsp_range};
+use alchitry_lsp::lsp_convert::{
+    LineIndex, to_lsp_completion, to_lsp_hover, to_lsp_inlay_hint, to_lsp_range,
+};
 use alchitry_project::{WorkspaceCompletion, WorkspaceHover};
 use gpui_kit::{
     base::input::{
-        CompletionProvider, DefinitionProvider, HoverProvider, Rope, ShowDocumentHandler,
+        CompletionProvider, DefinitionProvider, HoverProvider, InlayHintProvider, Rope,
+        ShowDocumentHandler,
     },
     *,
 };
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Hover, LocationLink,
-    TextEdit, Uri,
+    CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Hover, InlayHint,
+    LocationLink, TextEdit, Uri,
 };
 use text_size::{TextRange, TextSize};
 use url::Url;
@@ -270,6 +273,90 @@ impl HoverProvider for WorkspaceLanguageProvider {
 
 pub(crate) fn format_hover(text: &str, hover: WorkspaceHover) -> Hover {
     to_lsp_hover(&LineIndex::new(text), &hover)
+}
+
+impl InlayHintProvider for WorkspaceLanguageProvider {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        range: ByteRange<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<InlayHint>>> {
+        if !self.is_current() {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let text = text.to_string();
+        // Fast-path: skip scheduling worker hops for non-HLS files.
+        if !text.contains("hls") {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let provider = self.clone();
+        let initial_revision = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|document| document.revision);
+        let text_range = TextRange::new(
+            TextSize::from(range.start.min(u32::MAX as usize) as u32),
+            TextSize::from(range.end.min(u32::MAX as usize) as u32),
+        );
+        cx.spawn(async move |cx| {
+            let receiver = cx.update(|_| {
+                if !provider.is_current() {
+                    return None;
+                }
+                let current_revision = provider
+                    .shared
+                    .documents
+                    .borrow()
+                    .get(provider.file)
+                    .map(|document| document.revision);
+                if current_revision != initial_revision {
+                    return None;
+                }
+                let revision = current_revision.unwrap_or_default();
+                provider
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .filter(|_| provider.is_current())
+                    .map(|session| {
+                        session
+                            .analysis
+                            .inlay_hints(provider.file, Some(text_range), revision)
+                    })
+            });
+            let Some(receiver) = receiver else {
+                return Ok(Vec::new());
+            };
+            let hints = match receiver.recv().await {
+                Ok(Ok(hints)) => hints,
+                Ok(Err(error)) => return Err(anyhow::anyhow!(error)),
+                Err(_) => return Ok(Vec::new()),
+            };
+            let still_current = cx.update(|_| {
+                provider.is_current()
+                    && provider
+                        .shared
+                        .documents
+                        .borrow()
+                        .get(provider.file)
+                        .map(|document| document.revision)
+                        == initial_revision
+            });
+            if !still_current {
+                return Ok(Vec::new());
+            }
+            let index = LineIndex::new(&text);
+            Ok(hints
+                .iter()
+                .map(|hint| to_lsp_inlay_hint(&index, hint))
+                .collect())
+        })
+    }
 }
 
 impl DefinitionProvider for WorkspaceLanguageProvider {

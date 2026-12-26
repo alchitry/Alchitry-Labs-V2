@@ -13,7 +13,8 @@ use std::{
 use alchitry_diagnostics::{Diagnostic, FileId, LineIndex, Origin, Severity};
 use alchitry_project::{
     DesignHierarchy, FileRole, Language, PythonChecker, RenameTarget, Workspace,
-    WorkspaceCodeAction, WorkspaceCompletion, WorkspaceHover, constraints::TopPorts,
+    WorkspaceCodeAction, WorkspaceCompletion, WorkspaceHover, WorkspaceInlayHint,
+    constraints::TopPorts,
 };
 use gpui_kit::BackgroundExecutor;
 use text_size::{TextRange, TextSize};
@@ -132,6 +133,12 @@ enum AnalysisRequest {
         offset: TextSize,
         revision: u64,
         reply: async_channel::Sender<Result<Option<WorkspaceHover>, String>>,
+    },
+    InlayHints {
+        file: FileId,
+        range: Option<TextRange>,
+        revision: u64,
+        reply: async_channel::Sender<Result<Vec<WorkspaceInlayHint>, String>>,
     },
     Definition {
         file: FileId,
@@ -384,6 +391,22 @@ impl AnalysisController {
         let _ = self.sender.send_blocking(AnalysisRequest::Hover {
             file,
             offset,
+            revision,
+            reply,
+        });
+        receiver
+    }
+
+    pub fn inlay_hints(
+        &self,
+        file: FileId,
+        range: Option<TextRange>,
+        revision: u64,
+    ) -> async_channel::Receiver<Result<Vec<WorkspaceInlayHint>, String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let _ = self.sender.send_blocking(AnalysisRequest::InlayHints {
+            file,
+            range,
             revision,
             reply,
         });
@@ -699,6 +722,18 @@ impl WorkerState {
                     return;
                 }
                 let result = self.workspace.hover(file, offset);
+                let _ = reply.try_send(Ok(result));
+            }
+            AnalysisRequest::InlayHints {
+                file,
+                range,
+                revision,
+                reply,
+            } => {
+                if self.revisions.get(&file).copied().unwrap_or_default() != revision {
+                    return;
+                }
+                let result = self.workspace.inlay_hints(file, range);
                 let _ = reply.try_send(Ok(result));
             }
             AnalysisRequest::Definition {

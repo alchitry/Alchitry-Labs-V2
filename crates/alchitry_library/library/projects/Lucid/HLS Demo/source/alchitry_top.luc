@@ -1,0 +1,40 @@
+module alchitry_top (
+    input clk,              // 100MHz clock
+    input rst_n,            // reset button (active low)
+    output led[8],          // 8 user controllable LEDs
+    input usb_rx,           // USB->Serial input
+    output usb_tx           // USB->Serial output
+) {
+    sig rst
+
+    .clk(clk) {
+        reset_conditioner reset_cond
+
+        .rst(rst) {
+            dff started(#INIT(0))
+            dff result[8](#INIT(0))
+            hls_gcd gcd(#WIDTH(8))
+        }
+    }
+
+    always {
+        reset_cond.in = ~rst_n
+        rst = reset_cond.out
+
+        gcd.a_in = 8d108
+        gcd.b_in = 8d72
+        gcd.start = 0
+
+        if (!started.q) {
+            gcd.start = 1
+            started.d = 1
+        }
+
+        if (gcd.done) {
+            result.d = gcd.res
+        }
+
+        led = result.q
+        usb_tx = usb_rx
+    }
+}

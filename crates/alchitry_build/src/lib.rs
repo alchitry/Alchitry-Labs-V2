@@ -33,8 +33,8 @@ pub use ip::{
 pub use runner::{BuildReports, board_bin_path, board_bitstream_path, read_build_reports};
 pub use stage::stage_sources;
 pub use timing::{
-    ClockTiming, TimingPathSummary, TimingSummary, parse_icecube_timing, parse_nextpnr_report,
-    parse_vivado_timing,
+    ClockTiming, MappedTimingEndpoint, TimingPathSummary, TimingSummary, map_timing_endpoint,
+    parse_icecube_timing, parse_nextpnr_report, parse_vivado_timing, resolve_timing_with_name_map,
 };
 pub use tools::{
     IceCubePaths, detect_icecube_dir, detect_vivado_dir, resolve_icecube_license,

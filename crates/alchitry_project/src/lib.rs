@@ -3,6 +3,7 @@ mod code_actions;
 mod completion;
 mod diagnostics;
 mod hierarchy;
+mod hls_schedule;
 mod hover;
 mod outline;
 mod project_ops;
@@ -21,6 +22,7 @@ pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo, UNSUPP
 pub use code_actions::{CodeActionKind, WorkspaceCodeAction};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use hierarchy::{DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode};
+pub use hls_schedule::{WorkspaceInlayHint, format_schedule_markdown};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use outline::{OutlineItem, OutlineKind, extract_file_outline};
 pub use project_ops::{

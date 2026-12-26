@@ -1,0 +1,74 @@
+/**
+    "name": "HLS Register Init Sequencer"
+    "description": "Sequential HLS controller that steps through an SPI or I2C register initialization table."
+**/
+/******************************************************************************
+
+   The MIT License (MIT)
+
+   Copyright (c) 2026 Alchitry
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+   *****************************************************************************
+
+   HLS Register Init Sequencer: Walks a table of NUM_REGS (address, data) pairs
+   stored in synchronous memories and issues one SPI/I2C write transaction per
+   entry using the standard Alchitry tx_start / tx_busy level handshake
+   (compatible with spi_controller and i2c_controller), reporting how many
+   registers were programmed in sent_count.
+*/
+hls module hls_reg_init_sequencer #(
+    NUM_REGS = 8 : NUM_REGS >= 1
+)(
+    mem reg_addr[NUM_REGS][8],
+    mem reg_data[NUM_REGS][8],
+    input tx_busy,
+    output tx_start,
+    output tx_addr[8],
+    output tx_data[8],
+    output sent_count[8]
+) {
+    var count[8]
+    var cur_addr[8]
+    var cur_data[8]
+
+    tx_start = 0
+    tx_addr = 0
+    tx_data = 0
+    count = 0
+
+    for (i, NUM_REGS) {
+        while (tx_busy != 0) {
+            tx_start = 0
+        }
+        cur_addr = reg_addr[i]
+        cur_data = reg_data[i]
+        tx_addr = cur_addr
+        tx_data = cur_data
+        tx_start = 1
+        tx_start = 0
+        while (tx_busy != 0) {
+            tx_start = 0
+        }
+        count = count + 1
+    }
+
+    sent_count = count
+}

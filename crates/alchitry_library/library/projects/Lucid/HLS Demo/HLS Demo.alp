@@ -1,0 +1,61 @@
+{
+    "template": {
+        "name": "HLS Demo",
+        "description": "Demonstrates vendor-agnostic Lucid HLS modules and pipelined loops on Alchitry Cu and Au",
+        "boards": ["All"],
+        "priority": 12
+    },
+    "project": {
+        "type": "V1.4",
+        "projectName": "HLS Demo",
+        "board": "Alchitry Au",
+        "sourceFiles": [
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/alchitry_top.luc"
+                },
+                "top": true
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Conditioning/reset_conditioner.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "HLS/hls_gcd.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "HLS/hls_dot_product.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "HLS/hls_fir_filter.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "HLS/hls_reg_init_sequencer.luc"
+                }
+            }
+        ],
+        "constraintFiles": [
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Constraints/alchitry.acf"
+                }
+            }
+        ],
+        "ipCores": []
+    }
+}
