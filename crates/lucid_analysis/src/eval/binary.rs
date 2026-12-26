@@ -297,15 +297,20 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
             return ExprInfo::poison();
         };
+        let signed = bits.signed
+            && matches!(
+                operator,
+                ast::BinOp::ShiftLeftArithmetic | ast::BinOp::ShiftRightArithmetic
+            );
         let Some(shift_number) = shift_value else {
             return ExprInfo::new(
-                Value::Bits(BitList::new(vec![Bit::Bx; output_width as usize], false)),
+                Value::Bits(BitList::new(vec![Bit::Bx; output_width as usize], signed)),
                 constness,
             );
         };
         let Some(shift_count) = shift_number.to_usize() else {
             return ExprInfo::new(
-                Value::Bits(BitList::new(vec![Bit::Bx; output_width as usize], false)),
+                Value::Bits(BitList::new(vec![Bit::Bx; output_width as usize], signed)),
                 constness,
             );
         };
@@ -330,11 +335,6 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 }
             })
             .collect();
-        let signed = bits.signed
-            && matches!(
-                operator,
-                ast::BinOp::ShiftLeftArithmetic | ast::BinOp::ShiftRightArithmetic
-            );
         ExprInfo::new(Value::Bits(BitList::new(result_bits, signed)), constness)
     }
 

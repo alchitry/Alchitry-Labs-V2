@@ -188,11 +188,20 @@ impl Workspace {
         } else {
             ""
         };
+        let num_ty = member_ast
+            .fixed_type()
+            .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+            .or_else(|| {
+                member_ast
+                    .float_type()
+                    .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+            })
+            .unwrap_or_default();
         let ast_width = member_ast
             .width()
             .map(|width| format_lucid_width(&width))
             .unwrap_or_default();
-        let member_decl = format!("{signed_prefix}{member_name}{ast_width}");
+        let member_decl = format!("{signed_prefix}{num_ty}{member_name}{ast_width}");
         let line = format!("struct {qualified_struct} {{\n    {member_decl}\n}}");
 
         Some(HoverDeclaration {
@@ -769,16 +778,21 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
         }
         if let Some(member) = ast::StructMember::cast(ancestor.clone()) {
             let signed = if member.is_signed() { "signed " } else { "" };
-            let fixed = member
+            let num_ty = member
                 .fixed_type()
                 .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                .or_else(|| {
+                    member
+                        .float_type()
+                        .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                })
                 .unwrap_or_default();
             let name = member.name()?.text();
             let width = member
                 .width()
                 .map(|width| format_lucid_width(&width))
                 .unwrap_or_default();
-            return Some(format!("{signed}{fixed}{name}{width}"));
+            return Some(format!("{signed}{num_ty}{name}{width}"));
         }
         if let Some(struct_dec) = ast::StructDec::cast(ancestor.clone()) {
             let name = struct_dec.name()?.text();
@@ -786,16 +800,21 @@ fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> 
                 .members()
                 .filter_map(|member| {
                     let signed = if member.is_signed() { "signed " } else { "" };
-                    let fixed = member
+                    let num_ty = member
                         .fixed_type()
                         .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                        .or_else(|| {
+                            member
+                                .float_type()
+                                .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                        })
                         .unwrap_or_default();
                     let member_name = member.name()?.text();
                     let width = member
                         .width()
                         .map(|width| format_lucid_width(&width))
                         .unwrap_or_default();
-                    Some(format!("{signed}{fixed}{member_name}{width}"))
+                    Some(format!("{signed}{num_ty}{member_name}{width}"))
                 })
                 .collect::<Vec<_>>();
             return if members.is_empty() {
@@ -882,9 +901,13 @@ fn format_lucid_module_header(
                 .ports()
                 .filter_map(|port| {
                     let signed = if port.is_signed() { "signed " } else { "" };
-                    let fixed = port
+                    let num_ty = port
                         .fixed_type()
                         .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                        .or_else(|| {
+                            port.float_type()
+                                .map(|ft| format!("{} ", clean_lucid_node(ft.syntax())))
+                        })
                         .unwrap_or_default();
                     let stream = if port.is_stream() { "stream " } else { "" };
                     let dir = port
@@ -896,7 +919,7 @@ fn format_lucid_module_header(
                         .width()
                         .map(|width| format_lucid_width(&width))
                         .unwrap_or_default();
-                    Some(format!("{signed}{fixed}{stream}{dir} {port_name}{width}"))
+                    Some(format!("{signed}{num_ty}{stream}{dir} {port_name}{width}"))
                 })
                 .collect::<Vec<_>>();
             if items.is_empty() {

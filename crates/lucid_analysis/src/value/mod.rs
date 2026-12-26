@@ -14,6 +14,7 @@ pub struct StructMember {
     pub name: String,
     pub width: Width,
     pub signed: bool,
+    pub scalar: Option<crate::signature::HlsScalarType>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]

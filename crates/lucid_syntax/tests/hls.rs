@@ -474,3 +474,24 @@ module compat (
     assert!(formatted_once.contains("bfloat16 input c"));
     assert!(formatted_once.contains("float32 var acc = 0.0"));
 }
+
+#[test]
+fn parses_real_subtraction_without_whitespace_scientific_notation_and_builtin_expr_args() {
+    let source = r#"
+hls module real_lex_parse (
+    float32 input x,
+    float32 output y,
+    output i[8],
+    output hex_ok[12]
+) {
+    float32 var a = 1.0-0.5
+    float32 var b = x-1.5
+    float32 var c = 1e-5 + 2.5e3 - .25 + 4.
+    y = $sqrt(1.0 + 3.0) + a + b + c
+    i = $to_int(2.0 * x, 8)
+    hex_ok = 12h1e5 + $fixed_point(-2.5, 12, 4) + $fixed_point(1.0 + 1.5, 12, 4)
+}
+"#;
+    let parsed = valid(source);
+    assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+}

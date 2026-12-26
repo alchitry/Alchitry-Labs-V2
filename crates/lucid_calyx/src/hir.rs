@@ -426,6 +426,11 @@ pub enum HlsExpr {
         expr: Box<HlsExpr>,
         ty: ScalarTy,
     },
+    /// Raw bit-level reinterpretation without numeric int<->float/fixed conversion.
+    Bitcast {
+        expr: Box<HlsExpr>,
+        ty: ScalarTy,
+    },
     Unary {
         op: HlsUnaryOp,
         expr: Box<HlsExpr>,
@@ -460,6 +465,7 @@ impl HlsExpr {
             | Self::DynSlice { ty, .. }
             | Self::Concat { ty, .. }
             | Self::Cast { ty, .. }
+            | Self::Bitcast { ty, .. }
             | Self::Unary { ty, .. }
             | Self::Binary { ty, .. }
             | Self::Ternary { ty, .. }

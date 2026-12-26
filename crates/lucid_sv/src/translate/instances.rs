@@ -169,6 +169,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             for (name, sv_name, external_default) in child_params {
                 let local_name = instance_parameter_name(&instance_name, &name);
                 let connection = params.get(&name);
+                let per_instance = arrayed && connection.is_some_and(|connection| connection.local);
                 let value = if let Some(connection) = connection {
                     self.connection_value(connection, &name, true, SignalMode::Read)
                 } else if let ChildModule::Lucid(child_module, child_types, _) = &child {
@@ -205,7 +206,6 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     &value,
                 );
                 rename.insert(name.clone(), local_name.clone());
-                let per_instance = arrayed && connection.is_some_and(|connection| connection.local);
                 if connection.is_some() || matches!(child, ChildModule::Lucid(..)) {
                     overrides.push((
                         sv_name,

@@ -211,6 +211,7 @@ fn width_single_argument_returns_outer_array_size() {
             name: "field".to_owned(),
             width: Width::Bits(8),
             signed: false,
+            scalar: None,
         }],
     });
     let (value, diagnostics) = evaluate_in_scope("$width(<color>(.field(8d1)))", &scope);
@@ -575,11 +576,13 @@ fn flatten_uses_systemverilog_packed_struct_member_order() {
                 name: "red".to_owned(),
                 width: Width::Bits(8),
                 signed: false,
+                scalar: None,
             },
             StructMember {
                 name: "green".to_owned(),
                 width: Width::Bits(8),
                 signed: false,
+                scalar: None,
             },
         ],
     });

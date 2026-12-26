@@ -47,15 +47,79 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             .filter_map(|dimension| dimension.expr())
                             .map(|expression| self.dimension_value(&expression))
                             .collect();
-                        if width.struct_type().is_none() && !dims.is_empty() {
+                        if let Some(struct_type) = width.struct_type() {
+                            let names = struct_type.names().map(|n| n.text()).collect::<Vec<_>>();
+                            if let Some(short_name) = names.last() {
+                                let qualified_name = names.join(".");
+                                if let Some(structure) = self
+                                    .ctx
+                                    .struct_layouts
+                                    .values()
+                                    .find(|s| s.name == qualified_name || s.name == *short_name)
+                                {
+                                    let mut shape =
+                                        lucid_analysis::value::Width::Struct(structure.id);
+                                    for dim_str in dims.iter().rev() {
+                                        shape = match dim_str.trim().parse::<u32>() {
+                                            Ok(size) => lucid_analysis::value::Width::Array(
+                                                size,
+                                                Box::new(shape),
+                                            ),
+                                            Err(_) => lucid_analysis::value::Width::UnknownArray(
+                                                Box::new(shape),
+                                            ),
+                                        };
+                                    }
+                                    self.state.signal_widths.insert(sv_name.clone(), shape);
+                                }
+                            }
+                            if !dims.is_empty() {
+                                self.state.symbolic_dimensions.insert(sv_name.clone(), dims);
+                            }
+                            self.declaration_type(Some(width), signal.is_signed())
+                        } else if !dims.is_empty() {
+                            let mut shape =
+                                match dims.last().and_then(|d| d.trim().parse::<u32>().ok()) {
+                                    Some(bits) => lucid_analysis::value::Width::Bits(bits),
+                                    None => lucid_analysis::value::Width::UnknownBits,
+                                };
+                            for dim_str in dims[..dims.len() - 1].iter().rev() {
+                                shape = match dim_str.trim().parse::<u32>() {
+                                    Ok(size) => {
+                                        lucid_analysis::value::Width::Array(size, Box::new(shape))
+                                    }
+                                    Err(_) => {
+                                        lucid_analysis::value::Width::UnknownArray(Box::new(shape))
+                                    }
+                                };
+                            }
+                            self.state.signal_widths.insert(sv_name.clone(), shape);
+                            self.state
+                                .symbolic_dimensions
+                                .insert(sv_name.clone(), dims.clone());
                             format!("{base} [({})-1:0]", super::types::product_width(&dims, 1))
                         } else {
+                            self.state
+                                .signal_widths
+                                .insert(sv_name.clone(), lucid_analysis::value::Width::Bits(1));
                             self.declaration_type(Some(width), signal.is_signed())
                         }
                     } else {
+                        self.state
+                            .signal_widths
+                            .insert(sv_name.clone(), lucid_analysis::value::Width::Bits(1));
                         self.declaration_type(None, signal.is_signed())
                     }
                 };
+                if let Some(shape) = self.state.signal_widths.get(&sv_name).cloned()
+                    && let Some(size) = self.struct_array_size(&sv_name, &shape)
+                {
+                    self.state.struct_array_widths.insert(sv_name.clone(), size);
+                    self.state.flattened_signals.insert(sv_name.clone());
+                }
+                self.state
+                    .local_signed
+                    .insert(sv_name.clone(), signal.is_signed());
                 sections
                     .declarations
                     .push_str(&format!("    {ty} {sv_name};\n"));
@@ -320,6 +384,13 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         output.push_str(&format!("{padding}begin : repeatBlock_{suffix}\n"));
         if let Some(name) = &loop_name {
             let variable = format!("R_{name}");
+            self.state
+                .signal_widths
+                .insert(variable.clone(), lucid_analysis::value::Width::Bits(32));
+            self.state
+                .symbolic_dimensions
+                .insert(variable.clone(), vec!["32".to_owned()]);
+            self.state.local_signed.insert(variable.clone(), false);
             output.push_str(&format!(
                 "{}logic [31:0] {variable}, {counter};\n",
                 "    ".repeat(indent + 1)

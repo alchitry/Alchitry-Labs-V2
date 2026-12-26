@@ -31,11 +31,30 @@ pub(super) enum WidthContext {
     /// Self-determined or unknown enclosing width: always emit Lucid width casts.
     #[default]
     SelfDetermined,
-    /// Expression directly supplies the low bits to a known target width.
+    /// Expression supplies the low bits to a known target width.
+    /// `direct_assign` is true only before descending through width-propagating
+    /// operators (`~`, `+`, `-`, `*`, `&`, `|`, `^`) whose siblings or signedness
+    /// could widen or alter SV evaluation context for `/`, `>>`, and `>>>`.
     Target {
         concrete: Option<u32>,
         symbolic: Option<String>,
+        direct_assign: bool,
     },
+}
+
+impl WidthContext {
+    fn child_propagated(&self) -> Self {
+        match self {
+            Self::SelfDetermined => Self::SelfDetermined,
+            Self::Target {
+                concrete, symbolic, ..
+            } => Self::Target {
+                concrete: *concrete,
+                symbolic: symbolic.clone(),
+                direct_assign: false,
+            },
+        }
+    }
 }
 
 fn normalize_symbolic_width(text: &str) -> String {
@@ -67,6 +86,24 @@ fn normalize_symbolic_width(text: &str) -> String {
 }
 
 impl<'ctx, 'a> Translator<'ctx, 'a> {
+    pub(super) fn resolve_signal_lookup_key(&self, names: &[String]) -> String {
+        if let [first, rest @ ..] = names
+            && let Some((_, local)) = self
+                .state
+                .local_names
+                .iter()
+                .rev()
+                .find(|(name, _)| name == first)
+        {
+            return if rest.is_empty() {
+                local.clone()
+            } else {
+                format!("{local}.{}", rest.join("."))
+            };
+        }
+        names.join(".")
+    }
+
     fn reverse_shape(&mut self, expression: &ast::Expr, value: &str) -> (String, String) {
         if let Some(info) = self.expression_info(expression) {
             match info.info.width() {
@@ -80,11 +117,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 }
                 Width::UnknownArray(_) => {
                     let signal_dimensions = if let ast::Expr::Signal(signal) = expression {
-                        let joined = signal
-                            .names()
-                            .map(|name| name.text())
-                            .collect::<Vec<_>>()
-                            .join(".");
+                        let names: Vec<String> = signal.names().map(|name| name.text()).collect();
+                        let joined = self.resolve_signal_lookup_key(&names);
                         let root = super::strip_dff_suffix(&joined);
                         self.state
                             .symbolic_dimensions
@@ -108,11 +142,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             }
         }
         if let ast::Expr::Signal(signal) = expression {
-            let joined = signal
-                .names()
-                .map(|name| name.text())
-                .collect::<Vec<_>>()
-                .join(".");
+            let names: Vec<String> = signal.names().map(|name| name.text()).collect();
+            let joined = self.resolve_signal_lookup_key(&names);
             let root = super::strip_dff_suffix(&joined);
             if let Some(dimensions) = self
                 .state
@@ -195,13 +226,13 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .unwrap_or("");
                 let elide = self.prefix_cast_is_redundant(expression, prefix, ctx);
                 let operand_ctx = if elide && prefix.op() == Some(ast::PrefixOp::Invert) {
-                    ctx
+                    ctx.child_propagated()
                 } else {
-                    &WidthContext::SelfDetermined
+                    WidthContext::SelfDetermined
                 };
                 let operand = prefix
                     .expr()
-                    .map(|value| self.expression_in_context(&value, operand_ctx))
+                    .map(|value| self.expression_in_context(&value, &operand_ctx))
                     .unwrap_or_else(|| "'x".to_owned());
                 let result = format!("{operator}({operand})");
                 match prefix.op() {
@@ -226,6 +257,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             ast::Expr::Bin(binary) => {
                 let op = binary.op();
                 let elide = self.bin_cast_is_redundant(expression, binary, ctx);
+                let lhs_signed = binary
+                    .lhs()
+                    .is_some_and(|value| self.expression_signed(&value));
+                let rhs_signed = binary
+                    .rhs()
+                    .is_some_and(|value| self.expression_signed(&value));
                 let propagate_to_children = matches!(
                     op,
                     Some(
@@ -243,27 +280,52 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     ))
                     && {
                         let expr_signed = self.expression_signed(expression);
-                        let lhs_signed = binary
-                            .lhs()
-                            .is_some_and(|value| self.expression_signed(&value));
-                        let rhs_signed = binary
-                            .rhs()
-                            .is_some_and(|value| self.expression_signed(&value));
                         lhs_signed == expr_signed && rhs_signed == expr_signed
                     };
                 let child_ctx = if propagate_to_children {
-                    ctx
+                    ctx.child_propagated()
                 } else {
-                    &WidthContext::SelfDetermined
+                    WidthContext::SelfDetermined
                 };
-                let left = binary
+                let mut left = binary
                     .lhs()
-                    .map(|value| self.expression_in_context(&value, child_ctx))
+                    .map(|value| self.expression_in_context(&value, &child_ctx))
                     .unwrap_or_else(|| "'x".to_owned());
-                let right = binary
+                let mut right = binary
                     .rhs()
-                    .map(|value| self.expression_in_context(&value, child_ctx))
+                    .map(|value| self.expression_in_context(&value, &child_ctx))
                     .unwrap_or_else(|| "'x".to_owned());
+                if !self.state.monomorphized
+                    && lhs_signed != rhs_signed
+                    && !matches!(
+                        op,
+                        Some(
+                            ast::BinOp::ShiftRight
+                                | ast::BinOp::ShiftLeft
+                                | ast::BinOp::ShiftRightArithmetic
+                                | ast::BinOp::ShiftLeftArithmetic
+                                | ast::BinOp::LogicalAnd
+                                | ast::BinOp::LogicalOr
+                        )
+                    )
+                {
+                    if !lhs_signed
+                        && binary
+                            .lhs()
+                            .as_ref()
+                            .is_some_and(|e| self.is_generic_param_signal(e))
+                    {
+                        left = format!("$unsigned({left})");
+                    }
+                    if !rhs_signed
+                        && binary
+                            .rhs()
+                            .as_ref()
+                            .is_some_and(|e| self.is_generic_param_signal(e))
+                    {
+                        right = format!("$unsigned({right})");
+                    }
+                }
                 let operator = op
                     .map(|op| match op {
                         ast::BinOp::Multiply => "*",
@@ -287,6 +349,16 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         ast::BinOp::LogicalOr => "||",
                     })
                     .unwrap_or("+");
+                if !self.state.monomorphized
+                    && !elide
+                    && matches!(ctx, WidthContext::SelfDetermined)
+                    && self.expression_width(expression).is_none()
+                    && !lhs_signed
+                    && !rhs_signed
+                    && matches!(op, Some(ast::BinOp::Add | ast::BinOp::Subtract))
+                {
+                    return format!("({{1'b0, {left}}} {operator} {{1'b0, {right}}})");
+                }
                 let result = format!("({left} {operator} {right})");
                 if matches!(
                     op,
@@ -302,7 +374,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     )
                 ) && !elide
                 {
-                    self.cast_to_lucid_width(expression, &result)
+                    let casted = self.cast_to_lucid_width(expression, &result);
+                    if matches!(op, Some(ast::BinOp::ShiftLeft | ast::BinOp::ShiftRight))
+                        && lhs_signed
+                    {
+                        format!("$unsigned({casted})")
+                    } else {
+                        casted
+                    }
                 } else {
                     result
                 }
@@ -612,6 +691,17 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 );
                 "'0".to_owned()
             }
+            (
+                "$to_float" | "$to_float16" | "$to_bfloat" | "$to_int" | "$to_signed" | "$to_fixed"
+                | "$sqrt",
+                _,
+            ) => {
+                self.unsupported(
+                    call.syntax().text_range(),
+                    "HLS floating-point and conversion built-ins are only supported inside `hls module` and `hls pipeline`",
+                );
+                "'0".to_owned()
+            }
             _ => format!("{name}({})", args.join(", ")),
         }
     }
@@ -634,11 +724,19 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
         match expression {
             ast::Expr::Signal(signal) => {
+                if signal.bit_selection().is_some() {
+                    return false;
+                }
                 let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
-                signal.bit_selection().is_none()
-                    && self.state.types.declarations.iter().any(|declaration| {
-                        declaration.name == names.join(".") && declaration.signed
-                    })
+                let key = self.resolve_signal_lookup_key(&names);
+                if let Some(&signed) = self.state.local_signed.get(&key) {
+                    return signed;
+                }
+                self.state.types.declarations.iter().any(|declaration| {
+                    declaration.kind != lucid_analysis::SignalKind::Temporary
+                        && declaration.name == key
+                        && declaration.signed
+                })
             }
             ast::Expr::Group(group) => group
                 .expr()
@@ -651,14 +749,10 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 _ => false,
             },
             ast::Expr::Bin(binary) => match binary.op() {
-                Some(
-                    ast::BinOp::ShiftRight
-                    | ast::BinOp::ShiftLeft
-                    | ast::BinOp::ShiftRightArithmetic
-                    | ast::BinOp::ShiftLeftArithmetic,
-                ) => binary
+                Some(ast::BinOp::ShiftRightArithmetic | ast::BinOp::ShiftLeftArithmetic) => binary
                     .lhs()
                     .is_some_and(|value| self.expression_signed(&value)),
+                Some(ast::BinOp::ShiftRight | ast::BinOp::ShiftLeft) => false,
                 Some(
                     ast::BinOp::Multiply
                     | ast::BinOp::Divide
@@ -702,11 +796,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
 
     pub(super) fn target_width_context(&self, signal: &ast::Signal) -> WidthContext {
         if signal.bit_selection().is_none() {
-            let joined = signal
-                .names()
-                .map(|name| name.text())
-                .collect::<Vec<_>>()
-                .join(".");
+            let names: Vec<String> = signal.names().map(|name| name.text()).collect();
+            let joined = self.resolve_signal_lookup_key(&names);
             let concrete = self
                 .state
                 .signal_widths
@@ -721,9 +812,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .symbolic_dimensions
                 .get(&joined)
                 .or_else(|| self.state.symbolic_dimensions.get(root))
-                .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])));
+                .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])))
+                .or_else(|| concrete.map(|b| b.to_string()));
             if concrete.is_some() || symbolic.is_some() {
-                return WidthContext::Target { concrete, symbolic };
+                return WidthContext::Target {
+                    concrete,
+                    symbolic,
+                    direct_assign: true,
+                };
             }
             return WidthContext::SelfDetermined;
         }
@@ -735,20 +831,27 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         {
             return WidthContext::Target {
                 concrete: Some(bits),
-                symbolic: None,
+                symbolic: Some(bits.to_string()),
+                direct_assign: true,
             };
         }
         WidthContext::SelfDetermined
     }
 
     pub(super) fn sig_dec_width_context(&self, signal: &ast::SigDec) -> WidthContext {
-        let Some(name) = signal.name().map(|name| name.text()) else {
+        let key = self
+            .state
+            .always_locals
+            .get(&u32::from(signal.syntax().text_range().start()))
+            .cloned()
+            .or_else(|| signal.name().map(|name| name.text()));
+        let Some(key) = key else {
             return WidthContext::SelfDetermined;
         };
         let concrete = self
             .state
             .signal_widths
-            .get(&name)
+            .get(&key)
             .and_then(|width| match width {
                 Width::Bits(bits) if *bits > 0 => Some(*bits),
                 _ => None,
@@ -756,10 +859,15 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let symbolic = self
             .state
             .symbolic_dimensions
-            .get(&name)
-            .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])));
+            .get(&key)
+            .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])))
+            .or_else(|| concrete.map(|b| b.to_string()));
         if concrete.is_some() || symbolic.is_some() {
-            WidthContext::Target { concrete, symbolic }
+            WidthContext::Target {
+                concrete,
+                symbolic,
+                direct_assign: true,
+            }
         } else {
             WidthContext::SelfDetermined
         }
@@ -794,6 +902,19 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
     }
 
+    fn is_generic_param_signal(&self, expression: &ast::Expr) -> bool {
+        match expression {
+            ast::Expr::Group(group) => group
+                .expr()
+                .is_some_and(|e| self.is_generic_param_signal(&e)),
+            ast::Expr::Signal(sig) if sig.bit_selection().is_none() => {
+                let parts: Vec<_> = sig.names().map(|n| n.text()).collect();
+                parts.len() == 1 && self.state.param_names.contains(&parts[0])
+            }
+            _ => false,
+        }
+    }
+
     /// If `expression` is a non-negative integer expression referencing only module
     /// parameters (for example `SIZE + DIV - 1` or `SIZE` inside a bit-slice of a
     /// generic module), renders it cleanly via `WExpr` without bogus `$bits(...)` casts.
@@ -802,6 +923,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             return None;
         }
         let mut saw_param = false;
+        let mut saw_literal = false;
         for node in expression.syntax().descendants() {
             if ast::FunctionCall::cast(node.clone()).is_some()
                 || ast::BitSelection::cast(node.clone()).is_some()
@@ -813,6 +935,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             {
                 return None;
             }
+            if ast::Literal::cast(node.clone()).is_some() {
+                saw_literal = true;
+            }
             if let Some(sig) = ast::Signal::cast(node) {
                 let parts: Vec<_> = sig.names().map(|n| n.text()).collect();
                 if parts.len() == 1 && self.state.param_names.contains(&parts[0]) {
@@ -822,7 +947,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 }
             }
         }
-        if !saw_param {
+        if !saw_param || (!saw_literal && !self.is_generic_param_signal(expression)) {
             return None;
         }
         WExpr::from_expr(expression).map(|width| {
@@ -841,17 +966,20 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         match expression {
             ast::Expr::Group(group) => self.expr_symbolic_1d_width(&group.expr()?),
             ast::Expr::Signal(signal) if signal.bit_selection().is_none() => {
-                let joined = signal
-                    .names()
-                    .map(|name| name.text())
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let names: Vec<String> = signal.names().map(|name| name.text()).collect();
+                let joined = self.resolve_signal_lookup_key(&names);
                 let root = super::strip_dff_suffix(&joined);
                 self.state
                     .symbolic_dimensions
                     .get(&joined)
                     .or_else(|| self.state.symbolic_dimensions.get(root))
                     .and_then(|dims| (dims.len() == 1).then(|| normalize_symbolic_width(&dims[0])))
+                    .or_else(|| {
+                        self.state.signal_widths.get(&joined).and_then(|w| match w {
+                            Width::Bits(bits) if *bits > 0 => Some(bits.to_string()),
+                            _ => None,
+                        })
+                    })
             }
             _ => None,
         }
@@ -865,7 +993,10 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         prefix: &ast::PrefixExpr,
         ctx: &WidthContext,
     ) -> bool {
-        let WidthContext::Target { concrete, symbolic } = ctx else {
+        let WidthContext::Target {
+            concrete, symbolic, ..
+        } = ctx
+        else {
             return false;
         };
         let Some(operand) = prefix.expr() else {
@@ -909,7 +1040,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         binary: &ast::BinExpr,
         ctx: &WidthContext,
     ) -> bool {
-        let WidthContext::Target { concrete, symbolic } = ctx else {
+        let WidthContext::Target {
+            concrete,
+            symbolic,
+            direct_assign,
+        } = ctx
+        else {
             return false;
         };
         let (Some(op), Some(lhs), Some(rhs)) = (binary.op(), binary.lhs(), binary.rhs()) else {
@@ -949,8 +1085,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 false
             }
             ast::BinOp::Divide | ast::BinOp::ShiftRight | ast::BinOp::ShiftRightArithmetic => {
-                // Right shift and division observe high bits of LHS; safe to elide
-                // outer cast only when W_target <= w(lhs) so SV does not widen LHS.
+                // Right shift and division observe high bits and signedness of LHS;
+                // only elide at a direct assignment target (no sibling widening or
+                // outer binary unsigned promotion) when W_target <= w(lhs).
+                if !*direct_assign {
+                    return false;
+                }
                 if let (Some(target_w), Some(lhs_w)) = (*concrete, self.concrete_expr_width(&lhs)) {
                     return target_w <= lhs_w;
                 }
@@ -1120,7 +1260,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             rest.splice(0..0, members.into_iter().map(Ok));
         }
         let mut value = self.named_signal(&head, mode);
-        let mut current_path = head.join(".");
+        let mut current_path = self.resolve_signal_lookup_key(&head);
         if !rest.is_empty()
             && self.state.flattened_signals.contains(&current_path)
             && let Some(flattened) = self.packed_flattened_chain(&value, &current_path, &rest)
@@ -1354,7 +1494,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
 
     fn struct_member_prefix_len(&self, names: &[String]) -> Option<usize> {
         for prefix_len in (1..names.len()).rev() {
-            let name = names[..prefix_len].join(".");
+            let name = self.resolve_signal_lookup_key(&names[..prefix_len]);
             let Some(width) = self.state.signal_widths.get(&name) else {
                 continue;
             };
@@ -1652,13 +1792,18 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         {
             return bits.signed;
         }
-        signal.bit_selection().is_none()
-            && self
-                .state
-                .types
-                .declarations
-                .iter()
-                .any(|declaration| declaration.name == names.join(".") && declaration.signed)
+        if signal.bit_selection().is_some() {
+            return false;
+        }
+        let key = self.resolve_signal_lookup_key(names);
+        if let Some(&signed) = self.state.local_signed.get(&key) {
+            return signed;
+        }
+        self.state.types.declarations.iter().any(|declaration| {
+            declaration.kind != lucid_analysis::SignalKind::Temporary
+                && declaration.name == key
+                && declaration.signed
+        })
     }
 
     pub(super) fn named_signal(&self, names: &[String], mode: SignalMode) -> String {
@@ -1827,7 +1972,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             && signal.bit_selection().is_none()
         {
             let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
-            if let Some(size) = self.known_dimension_size_for_name(&names.join("."), dimension) {
+            let key = self.resolve_signal_lookup_key(&names);
+            if let Some(size) = self.known_dimension_size_for_name(&key, dimension) {
                 return Some(size);
             }
         }

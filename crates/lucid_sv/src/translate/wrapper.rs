@@ -238,7 +238,8 @@ fn emit_hls_wrapper<'a>(
                 continue;
             };
             let name = name_node.text();
-            let signed_kw = if port.is_signed() { " signed" } else { "" };
+            let signed = port.is_signed() || port.float_type().is_some();
+            let signed_kw = if signed { " signed" } else { "" };
             if port.is_mem() {
                 let dims: Vec<String> = port
                     .width()
@@ -253,7 +254,16 @@ fn emit_hls_wrapper<'a>(
                     .first()
                     .map(|entries| format!("logic [($clog2({entries}))-1:0]"))
                     .unwrap_or_else(|| "logic".to_owned());
-                let elem_ty = if let Some(ft) = port.fixed_type() {
+                let elem_ty = if let Some(ft) = port.float_type().and_then(|ft| ft.kind()) {
+                    let bits = u32::from(ft.exp_bits()) + u32::from(ft.mant_bits()) + 1;
+                    if dims.len() >= 2 {
+                        let mut factors = dims[1..].to_vec();
+                        factors.push(bits.to_string());
+                        format!("logic [({})-1:0]", factors.join(" * "))
+                    } else {
+                        format!("logic{signed_kw} [{bits}-1:0]")
+                    }
+                } else if let Some(ft) = port.fixed_type() {
                     let i = ft
                         .int_bits()
                         .map(|e| translator.dimension_value(&e))
@@ -262,7 +272,14 @@ fn emit_hls_wrapper<'a>(
                         .frac_bits()
                         .map(|e| translator.dimension_value(&e))
                         .unwrap_or_else(|| "0".to_owned());
-                    format!("logic{signed_kw} [(({i}) + ({f}))-1:0]")
+                    let base_w = format!("(({i}) + ({f}))");
+                    if dims.len() >= 2 {
+                        let mut factors = dims[1..].to_vec();
+                        factors.push(base_w);
+                        format!("logic [({})-1:0]", factors.join(" * "))
+                    } else {
+                        format!("logic{signed_kw} [{base_w}-1:0]")
+                    }
                 } else if dims.len() >= 2 {
                     format!("logic{signed_kw} [({})-1:0]", dims[1])
                 } else {
@@ -288,7 +305,25 @@ fn emit_hls_wrapper<'a>(
                 .and_then(|d| d.token())
                 .map(|t| t.text().to_owned())
                 .unwrap_or_else(|| "input".to_owned());
-            let ty = if let Some(ft) = port.fixed_type() {
+            let dims: Vec<String> = port
+                .width()
+                .map(|w| {
+                    w.array_sizes()
+                        .filter_map(|s| s.expr())
+                        .map(|e| translator.dimension_value(&e))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ty = if let Some(ft) = port.float_type().and_then(|ft| ft.kind()) {
+                let bits = u32::from(ft.exp_bits()) + u32::from(ft.mant_bits()) + 1;
+                if dims.is_empty() {
+                    format!("logic{signed_kw} [{bits}-1:0]")
+                } else {
+                    let mut factors = dims;
+                    factors.push(bits.to_string());
+                    format!("logic [({})-1:0]", factors.join(" * "))
+                }
+            } else if let Some(ft) = port.fixed_type() {
                 let i = ft
                     .int_bits()
                     .map(|e| translator.dimension_value(&e))
@@ -297,7 +332,14 @@ fn emit_hls_wrapper<'a>(
                     .frac_bits()
                     .map(|e| translator.dimension_value(&e))
                     .unwrap_or_else(|| "0".to_owned());
-                format!("logic{signed_kw} [(({i}) + ({f}))-1:0]")
+                let base_w = format!("(({i}) + ({f}))");
+                if dims.is_empty() {
+                    format!("logic{signed_kw} [{base_w}-1:0]")
+                } else {
+                    let mut factors = dims;
+                    factors.push(base_w);
+                    format!("logic [({})-1:0]", factors.join(" * "))
+                }
             } else {
                 translator.declaration_type_named(&name, port.width(), port.is_signed())
             };

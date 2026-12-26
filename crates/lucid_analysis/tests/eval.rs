@@ -497,11 +497,13 @@ fn bitwise_and_equality_work_on_arrays_and_structs() {
                     name: "a".to_owned(),
                     width: Width::Bits(4),
                     signed: false,
+                    scalar: None,
                 },
                 StructMember {
                     name: "b".to_owned(),
                     width: Width::Bits(4),
                     signed: false,
+                    scalar: None,
                 },
             ],
         },
@@ -545,6 +547,7 @@ fn struct_const_and_member_selection_report_errors_and_truncation() {
                 name: "a".to_owned(),
                 width: Width::Bits(4),
                 signed: false,
+                scalar: None,
             }],
         },
     );
@@ -637,6 +640,7 @@ fn builtin_error_paths_report_expected_diagnostics() {
                 name: "a".to_owned(),
                 width: Width::Bits(4),
                 signed: false,
+                scalar: None,
             }],
         },
     );

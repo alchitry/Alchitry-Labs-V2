@@ -266,21 +266,31 @@ impl CheckContext<'_> {
                     }],
                 );
             }
-            let width = if member.fixed_type().is_some() || member.float_type().is_some() {
+            let signed = member.is_signed() || member.float_type().is_some();
+            let (width, scalar) = if member.fixed_type().is_some() || member.float_type().is_some()
+            {
                 self.resolve_numeric_and_width(
                     member.fixed_type(),
                     member.float_type(),
                     member.width(),
-                    member.is_signed(),
+                    signed,
                 )
-                .0
             } else {
-                self.resolve_width(member.width())
+                let w = self.resolve_width(member.width());
+                let scalar = match &w {
+                    Width::Bits(bits) => Some(crate::signature::HlsScalarType::Int {
+                        width: *bits,
+                        signed,
+                    }),
+                    _ => None,
+                };
+                (w, scalar)
             };
             members.push(StructMember {
                 name: member_name,
                 width,
-                signed: member.is_signed() || member.float_type().is_some(),
+                signed,
+                scalar,
             });
         }
         self.scope.add_struct(StructType {

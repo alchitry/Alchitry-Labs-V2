@@ -46,6 +46,44 @@ fn canon_f32(val: f32) -> u32 {
     if exp == 0 { bits & 0x8000_0000 } else { bits }
 }
 
+/// Exact f64 -> f32 (IEEE-754 binary32, 1/8/23, bias 127) with unattenuated RNE
+/// followed by FTZ on `out_exp <= 0` (matching hardware `alchitry_fp_mult_pipe` / `alchitry_fp_div`).
+fn f64_to_f32_ftz_rne(v: f64) -> u32 {
+    if v.is_nan() {
+        return F32_QNAN;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u32) << 31;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        return sign | 0x7f80_0000;
+    }
+    if exp == 0 {
+        return sign;
+    }
+    let unbiased = exp - 1023;
+    let mut out_exp = unbiased + 127;
+    // Drop bottom 29 bits of 52-bit f64 fraction with exact RNE.
+    let frac_hi = (frac >> 29) as u32;
+    let guard = (frac >> 28) & 1;
+    let sticky = u64::from((frac & ((1u64 << 28) - 1)) != 0);
+    let round_up = u32::from(guard == 1 && (sticky == 1 || (frac_hi & 1) == 1));
+    let mut mant = (1u32 << 23) | frac_hi;
+    mant += round_up;
+    if (mant >> 24) != 0 {
+        mant >>= 1;
+        out_exp += 1;
+    }
+    if out_exp >= 255 {
+        return sign | 0x7f80_0000;
+    }
+    if out_exp <= 0 {
+        return sign;
+    }
+    sign | ((out_exp as u32) << 23) | (mant & 0x007f_ffff)
+}
+
 /// Exact f32 -> bf16 conversion with FTZ + RNE.
 fn f32_to_bf16(bits: u32) -> u16 {
     let sign = (bits >> 31) as u16;
@@ -333,6 +371,11 @@ fn fuzz_float32_primitives_bit_exact_against_rust_f32() {
             pairs.push((a, b));
         }
     }
+    // Explicit FTZ-before-subnormal-attenuation boundary pairs where host x86_64 f32
+    // gradual underflow rounds up to 0x0080_0000 (2^-126) while unattenuated 24-bit RNE + FTZ
+    // rounds to 1.111...1 * 2^-127 (exp=0) and flushes to +0.0 (and vice versa).
+    pairs.push((0x2035_010b, 0x1f35_08db));
+    pairs.push((0x207f_ffff, 0x1f80_0000));
     // 250 deterministic random normal pairs covering wide exponents & RNE ties
     for _ in 0..250 {
         let sa = rng.next_u32() & 1;
@@ -498,8 +541,14 @@ fn fuzz_float32_primitives_bit_exact_against_rust_f32() {
         let fb = ftz_f32(vb);
         let exp_add = canon_f32(fa + fb);
         let exp_sub = canon_f32(fa - fb);
-        let exp_mul = canon_f32(fa * fb);
-        let exp_div = canon_f32(fa / fb);
+        let exp_mul = f64_to_f32_ftz_rne((fa as f64) * (fb as f64));
+        let div_f64 = (fa as f64) / (fb as f64);
+        let exp_div =
+            if div_f64.is_finite() && div_f64 != 0.0 && div_f64.abs() < (2.0f64).powi(-125) {
+                f64_to_f32_ftz_rne(div_f64)
+            } else {
+                canon_f32(fa / fb)
+            };
         let exp_sqrt = canon_f32(fa.sqrt());
         let exp_neg = va ^ 0x8000_0000;
         let eq = u8::from(fa == fb);
@@ -837,5 +886,180 @@ endmodule
     assert!(
         out.contains("PASS_F16_BF16"),
         "float16/bfloat16 fuzz failed:\n{out}"
+    );
+}
+
+#[test]
+fn interval3_back_to_back_and_1bit_int_fp_converters() {
+    if !tool_available("iverilog") || !tool_available("vvp") {
+        eprintln!("skipping interval3/1-bit converter test: iverilog/vvp not installed");
+        return;
+    }
+
+    let tb = r#"module tb;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic reset = 1;
+
+  // @interval(3) back-to-back launch + @stable output verification
+  logic go = 0;
+  logic [31:0] a32 = 0, b32 = 0, out_add32, out_mul32;
+  logic done_add32, done_mul32;
+  logic [15:0] a16 = 0, b16 = 0, out_add16, out_mul16;
+  logic done_add16, done_mul16;
+  logic [15:0] abf = 0, bbf = 0, out_addbf, out_mulbf;
+  logic done_addbf, done_mulbf;
+
+  std_f32_add  u_add32 (.clk(clk), .reset(reset), .go(go), .left(a32), .right(b32), .out(out_add32), .done(done_add32));
+  std_f32_mult u_mul32 (.clk(clk), .reset(reset), .go(go), .left(a32), .right(b32), .out(out_mul32), .done(done_mul32));
+  std_f16_add  u_add16 (.clk(clk), .reset(reset), .go(go), .left(a16), .right(b16), .out(out_add16), .done(done_add16));
+  std_f16_mult u_mul16 (.clk(clk), .reset(reset), .go(go), .left(a16), .right(b16), .out(out_mul16), .done(done_mul16));
+  std_bf16_add  u_addbf (.clk(clk), .reset(reset), .go(go), .left(abf), .right(bbf), .out(out_addbf), .done(done_addbf));
+  std_bf16_mult u_mulbf (.clk(clk), .reset(reset), .go(go), .left(abf), .right(bbf), .out(out_mulbf), .done(done_mulbf));
+
+  // 1-bit IN_W=1 and OUT_W=1 signed & unsigned converters across f32, f16, bf16
+  logic in1 = 0;
+  logic [31:0] u1_to_f32, s1_to_f32;
+  logic [15:0] u1_to_f16, s1_to_f16, u1_to_bf16, s1_to_bf16;
+  std_int_to_f32  #(.IN_W(1), .IS_SIGNED(0), .FRAC_BITS(0)) u_u1_f32  (.in(in1), .out(u1_to_f32));
+  std_int_to_f32  #(.IN_W(1), .IS_SIGNED(1), .FRAC_BITS(0)) u_s1_f32  (.in(in1), .out(s1_to_f32));
+  std_int_to_f16  #(.IN_W(1), .IS_SIGNED(0), .FRAC_BITS(0)) u_u1_f16  (.in(in1), .out(u1_to_f16));
+  std_int_to_f16  #(.IN_W(1), .IS_SIGNED(1), .FRAC_BITS(0)) u_s1_f16  (.in(in1), .out(s1_to_f16));
+  std_int_to_bf16 #(.IN_W(1), .IS_SIGNED(0), .FRAC_BITS(0)) u_u1_bf16 (.in(in1), .out(u1_to_bf16));
+  std_int_to_bf16 #(.IN_W(1), .IS_SIGNED(1), .FRAC_BITS(0)) u_s1_bf16 (.in(in1), .out(s1_to_bf16));
+
+  logic [31:0] fp32_in = 0;
+  logic f32_to_u1, f32_to_s1;
+  std_f32_to_int #(.OUT_W(1), .IS_SIGNED(0), .FRAC_BITS(0)) u_f32_u1 (.in(fp32_in), .out(f32_to_u1));
+  std_f32_to_int #(.OUT_W(1), .IS_SIGNED(1), .FRAC_BITS(0)) u_f32_s1 (.in(fp32_in), .out(f32_to_s1));
+
+  integer errors = 0;
+
+  initial begin
+    // Verify 1-bit combinational converters
+    in1 = 1'b0; #1;
+    if (u1_to_f32 !== 32'h0000_0000 || s1_to_f32 !== 32'h0000_0000) begin
+      $display("FAIL 1bit zero -> f32: u=%h s=%h", u1_to_f32, s1_to_f32);
+      errors = errors + 1;
+    end
+    in1 = 1'b1; #1;
+    if (u1_to_f32 !== 32'h3f80_0000 || s1_to_f32 !== 32'hbf80_0000) begin
+      $display("FAIL 1bit one -> f32: u=%h s=%h", u1_to_f32, s1_to_f32);
+      errors = errors + 1;
+    end
+    if (u1_to_f16 !== 16'h3c00 || s1_to_f16 !== 16'hbc00) begin
+      $display("FAIL 1bit one -> f16: u=%h s=%h", u1_to_f16, s1_to_f16);
+      errors = errors + 1;
+    end
+    if (u1_to_bf16 !== 16'h3f80 || s1_to_bf16 !== 16'hbf80) begin
+      $display("FAIL 1bit one -> bf16: u=%h s=%h", u1_to_bf16, s1_to_bf16);
+      errors = errors + 1;
+    end
+
+    // Verify OUT_W=1 unsigned [0, 1] and signed [-1, 0]
+    fp32_in = 32'h3f00_0000; #1; // +0.5 -> truncates to 0 for both
+    if (f32_to_u1 !== 1'b0 || f32_to_s1 !== 1'b0) begin
+      $display("FAIL +0.5 -> 1bit: u=%b s=%b", f32_to_u1, f32_to_s1);
+      errors = errors + 1;
+    end
+    fp32_in = 32'h4000_0000; #1; // +2.0 -> u1 saturates to 1, s1 max is 0
+    if (f32_to_u1 !== 1'b1 || f32_to_s1 !== 1'b0) begin
+      $display("FAIL +2.0 -> 1bit: u=%b s=%b", f32_to_u1, f32_to_s1);
+      errors = errors + 1;
+    end
+    fp32_in = 32'hbf80_0000; #1; // -1.0 -> u1 clamps to 0, s1 is -1 (1'b1)
+    if (f32_to_u1 !== 1'b0 || f32_to_s1 !== 1'b1) begin
+      $display("FAIL -1.0 -> 1bit: u=%b s=%b", f32_to_u1, f32_to_s1);
+      errors = errors + 1;
+    end
+
+    // Reset and run @interval(3) back-to-back launches!
+    repeat (3) @(posedge clk);
+    @(negedge clk);
+    reset = 0;
+
+    // Cycle 0: launch transaction #0: 1.5 + 2.0 = 3.5 (0x4060_0000), 1.5 * 2.0 = 3.0 (0x4040_0000)
+    @(negedge clk);
+    go = 1;
+    a32 = 32'h3fc0_0000; b32 = 32'h4000_0000;
+    a16 = 16'h3e00;      b16 = 16'h4000;
+    abf = 16'h3fc0;      bbf = 16'h4000;
+    @(posedge clk); #1; // posedge 0->1: Stage 1 latches tx #0
+    go = 0;
+    a32 = 32'h0; b32 = 32'h0;
+
+    @(posedge clk); #1; // posedge 1->2: Stage 2 latches tx #0
+    if (done_add32 || done_mul32) begin
+      $display("FAIL early done at cycle 2");
+      errors = errors + 1;
+    end
+
+    @(posedge clk); #1; // posedge 2->3: done == 1 for tx #0!
+    if (!done_add32 || !done_mul32 || !done_add16 || !done_mul16 || !done_addbf || !done_mulbf) begin
+      $display("FAIL missing done at cycle 3");
+      errors = errors + 1;
+    end
+    if (out_add32 !== 32'h4060_0000 || out_mul32 !== 32'h4040_0000) begin
+      $display("FAIL tx0 f32 add=%h mul=%h", out_add32, out_mul32);
+      errors = errors + 1;
+    end
+    if (out_add16 !== 16'h4300 || out_mul16 !== 16'h4200) begin
+      $display("FAIL tx0 f16 add=%h mul=%h", out_add16, out_mul16);
+      errors = errors + 1;
+    end
+    if (out_addbf !== 16'h4060 || out_mulbf !== 16'h4040) begin
+      $display("FAIL tx0 bf16 add=%h mul=%h", out_addbf, out_mulbf);
+      errors = errors + 1;
+    end
+
+    // Cycle 3 (WHILE done == 1!): immediately launch transaction #1 (@interval(3)):
+    // 4.0 + 0.5 = 4.5 (0x4090_0000), 4.0 * 0.5 = 2.0 (0x4000_0000)
+    @(negedge clk);
+    go = 1;
+    a32 = 32'h4080_0000; b32 = 32'h3f00_0000;
+    a16 = 16'h4400;      b16 = 16'h3800;
+    abf = 16'h4080;      bbf = 16'h3f00;
+    @(posedge clk); #1; // posedge 3->4: Stage 1 MUST accept tx #1, AND out MUST stay @stable at tx #0!
+    go = 0;
+    if (out_add32 !== 32'h4060_0000 || out_mul32 !== 32'h4040_0000) begin
+      $display("FAIL @stable violated at cycle 4: add=%h mul=%h", out_add32, out_mul32);
+      errors = errors + 1;
+    end
+
+    @(posedge clk); #1; // posedge 4->5: out MUST still stay @stable at tx #0!
+    if (out_add32 !== 32'h4060_0000 || out_mul32 !== 32'h4040_0000) begin
+      $display("FAIL @stable violated at cycle 5: add=%h mul=%h", out_add32, out_mul32);
+      errors = errors + 1;
+    end
+
+    @(posedge clk); #1; // posedge 5->6: done == 1 for tx #1!
+    if (!done_add32 || !done_mul32 || !done_add16 || !done_mul16 || !done_addbf || !done_mulbf) begin
+      $display("FAIL missing back-to-back done at cycle 6 (tx #1 was dropped!)");
+      errors = errors + 1;
+    end
+    if (out_add32 !== 32'h4090_0000 || out_mul32 !== 32'h4000_0000) begin
+      $display("FAIL tx1 f32 add=%h mul=%h", out_add32, out_mul32);
+      errors = errors + 1;
+    end
+    if (out_add16 !== 16'h4480 || out_mul16 !== 16'h4000) begin
+      $display("FAIL tx1 f16 add=%h mul=%h", out_add16, out_mul16);
+      errors = errors + 1;
+    end
+    if (out_addbf !== 16'h4090 || out_mulbf !== 16'h4000) begin
+      $display("FAIL tx1 bf16 add=%h mul=%h", out_addbf, out_mulbf);
+      errors = errors + 1;
+    end
+
+    if (errors == 0) $display("PASS_INTERVAL3_AND_1BIT");
+    else $display("FAIL_INTERVAL3_AND_1BIT errors=%0d", errors);
+    $finish;
+  end
+endmodule
+"#;
+
+    let out = run_iverilog_tb("interval3_1bit", tb);
+    assert!(
+        out.contains("PASS_INTERVAL3_AND_1BIT"),
+        "@interval(3) / 1-bit converter test failed:\n{out}"
     );
 }

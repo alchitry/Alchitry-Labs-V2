@@ -55,6 +55,10 @@ pub trait EvalScope {
     fn resolve_call(&self, _name: &str) -> Option<ExprInfo> {
         None
     }
+
+    fn is_hls(&self) -> bool {
+        false
+    }
 }
 
 pub struct Evaluator<'a, S: DiagnosticSink> {

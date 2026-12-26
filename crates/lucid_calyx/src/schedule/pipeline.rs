@@ -196,7 +196,9 @@ pub fn emit_feedforward_pipeline(
 
         match &node.op {
             NodeOp::Const(val) => {
-                prod_expr[id] = sv_const(*val, w);
+                writeln!(decls, "  {ty_s} {wire};").unwrap();
+                writeln!(assigns, "  assign {wire} = {};", sv_const(*val, w)).unwrap();
+                prod_expr[id] = wire;
             }
             NodeOp::InvariantRead { name } => {
                 prod_expr[id] = name.clone();
@@ -277,6 +279,23 @@ pub fn emit_feedforward_pipeline(
                     .collect();
                 writeln!(decls, "  {ty_s} {wire};").unwrap();
                 writeln!(assigns, "  assign {wire} = {{{}}};", rendered.join(", ")).unwrap();
+                prod_expr[id] = wire;
+            }
+            NodeOp::Bitcast { expr } => {
+                let src = get_at(
+                    *expr,
+                    st,
+                    &prod_expr,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut decls,
+                    &mut seq_reset,
+                    &mut seq_step,
+                );
+                let src_w = dfg.nodes[*expr].ty.total_bits().max(1);
+                writeln!(decls, "  {ty_s} {wire};").unwrap();
+                let expr_sv = sv_resize_expr(&src, src_w, w, false);
+                writeln!(assigns, "  assign {wire} = {expr_sv};").unwrap();
                 prod_expr[id] = wire;
             }
             NodeOp::Cast { expr } => {
@@ -597,15 +616,30 @@ pub fn emit_feedforward_pipeline(
                 );
                 let src_ty = dfg.nodes[*value].ty;
                 writeln!(decls, "  {ty_s} {wire};").unwrap();
-                let casted = sv_cast_expr_safe(
-                    &format!("_ow{id}"),
-                    &src,
-                    src_ty,
-                    node.ty,
-                    &mut decls,
-                    &mut assigns,
-                );
-                writeln!(assigns, "  assign {wire} = {casted};").unwrap();
+                if src_ty == node.ty {
+                    writeln!(assigns, "  assign {wire} = {src};").unwrap();
+                } else if src_ty.is_float() || node.ty.is_float() {
+                    emit_sv_fp_cast(
+                        id,
+                        &src,
+                        src_ty,
+                        node.ty,
+                        &wire,
+                        &mut instances,
+                        &mut assigns,
+                        &mut used_primitives,
+                    );
+                } else {
+                    let casted = sv_cast_expr_safe(
+                        &format!("_ow{id}"),
+                        &src,
+                        src_ty,
+                        node.ty,
+                        &mut decls,
+                        &mut assigns,
+                    );
+                    writeln!(assigns, "  assign {wire} = {casted};").unwrap();
+                }
                 prod_expr[id] = wire;
             }
             NodeOp::LoopVar { .. }
@@ -727,8 +761,11 @@ pub fn emit_feedforward_pipeline(
 }
 
 /// Emits the streaming wrapper around `{name}__core` for Calyx-backed
-/// `hls pipeline`s (those containing loops, memory accesses, or sub-calls).
-/// When `backpressure` is true, uses a registered 2-entry output skid buffer.
+/// `hls pipeline`s (those containing loops, iterative division/sqrt, memory
+/// accesses, stateful registers, or sub-calls). Latches scalar/packed data
+/// inputs on `_core_start` so multi-cycle cores observe stable sample operands
+/// after upstream advances, and uses a registered 2-entry output skid buffer
+/// when `backpressure` is true.
 pub fn emit_core_pipeline_wrapper(
     module: &HlsModuleIr,
     core_name: &str,
@@ -761,13 +798,14 @@ pub fn emit_core_pipeline_wrapper(
         ));
     }
 
+    let mut data_inputs: Vec<(String, ScalarTy)> = Vec::new();
     let mut data_outputs: Vec<(String, u32)> = Vec::new();
-    let mut pass_ports: Vec<String> = Vec::new();
+    let mut mem_pass_ports: Vec<String> = Vec::new();
     for port in &module.ports {
         match port {
             HlsPort::Input { name, ty } => {
                 port_decls.push(("input".to_owned(), sv_logic_ty(*ty), name.clone()));
-                pass_ports.push(name.clone());
+                data_inputs.push((name.clone(), *ty));
             }
             HlsPort::Output { name, ty } => {
                 port_decls.push(("output".to_owned(), sv_logic_ty(*ty), name.clone()));
@@ -791,7 +829,7 @@ pub fn emit_core_pipeline_wrapper(
                     ("output", "logic".to_owned(), format!("{name}_ce")),
                 ] {
                     port_decls.push((dir.to_owned(), ty_s, pname.clone()));
-                    pass_ports.push(pname);
+                    mem_pass_ports.push(pname);
                 }
             }
         }
@@ -805,16 +843,47 @@ pub fn emit_core_pipeline_wrapper(
     }
     writeln!(out, ");").unwrap();
 
+    writeln!(out, "  logic _core_start;").unwrap();
+    writeln!(out, "  logic _core_busy;").unwrap();
+    for (name, ty) in &data_inputs {
+        let ty_s = sv_logic_ty(*ty);
+        writeln!(out, "  {ty_s} _in_hold_{name};").unwrap();
+        writeln!(out, "  {ty_s} _core_in_{name};").unwrap();
+        writeln!(
+            out,
+            "  assign _core_in_{name} = _core_start ? {name} : _in_hold_{name};"
+        )
+        .unwrap();
+    }
+    if !data_inputs.is_empty() {
+        writeln!(out, "  always_ff @(posedge clk) begin").unwrap();
+        writeln!(out, "    if (rst) begin").unwrap();
+        for (name, ty) in &data_inputs {
+            let w = ty.total_bits().max(1);
+            writeln!(out, "      _in_hold_{name} <= {w}'d0;").unwrap();
+        }
+        writeln!(out, "    end else if (_core_start) begin").unwrap();
+        for (name, _) in &data_inputs {
+            writeln!(out, "      _in_hold_{name} <= {name};").unwrap();
+        }
+        writeln!(out, "    end").unwrap();
+        writeln!(out, "  end").unwrap();
+    }
+
     if !backpressure {
+        writeln!(out, "  assign _core_start = in_valid && !_core_busy;").unwrap();
         writeln!(out, "  {core_name} u_core (").unwrap();
         let mut conns: Vec<(String, String)> = vec![
             ("clk".to_owned(), "clk".to_owned()),
             ("rst".to_owned(), "rst".to_owned()),
-            ("start".to_owned(), "in_valid".to_owned()),
+            ("start".to_owned(), "_core_start".to_owned()),
             ("done".to_owned(), "out_valid".to_owned()),
-            ("busy".to_owned(), String::new()),
+            ("busy".to_owned(), "_core_busy".to_owned()),
         ];
-        for p in &pass_ports {
+        for (p, _) in &data_inputs {
+            conns.push((p.clone(), format!("_core_in_{p}")));
+        }
+        for p in &mem_pass_ports {
             conns.push((p.clone(), p.clone()));
         }
         for (p, _) in &data_outputs {
@@ -827,9 +896,7 @@ pub fn emit_core_pipeline_wrapper(
         writeln!(out, "  );").unwrap();
     } else {
         // Registered 2-entry skid buffer on core outputs.
-        writeln!(out, "  logic _core_start;").unwrap();
         writeln!(out, "  logic _core_done;").unwrap();
-        writeln!(out, "  logic _core_busy;").unwrap();
         writeln!(out, "  logic _main_valid;").unwrap();
         writeln!(out, "  logic _skid_valid;").unwrap();
         for (name, w) in &data_outputs {
@@ -883,7 +950,10 @@ pub fn emit_core_pipeline_wrapper(
             ("done".to_owned(), "_core_done".to_owned()),
             ("busy".to_owned(), "_core_busy".to_owned()),
         ];
-        for p in &pass_ports {
+        for (p, _) in &data_inputs {
+            conns.push((p.clone(), format!("_core_in_{p}")));
+        }
+        for p in &mem_pass_ports {
             conns.push((p.clone(), p.clone()));
         }
         for (p, _) in &data_outputs {
@@ -1607,6 +1677,30 @@ pub(crate) fn lower_pipelined_for(
                     acc_w += rw;
                 }
                 prod_port[id] = Some(acc_p);
+            }
+            NodeOp::Bitcast { expr } => {
+                let src_p = pipe_val_at(
+                    ctx.builder,
+                    ctx.id_counter,
+                    dfg,
+                    &prod_port,
+                    &prod_stage,
+                    &mut stage_regs,
+                    &mut assigns,
+                    *expr,
+                    st,
+                    &one_1,
+                )?;
+                let resized = resize_bits(
+                    ctx.builder,
+                    ctx.id_counter,
+                    src_p,
+                    dfg.nodes[*expr].ty.total_bits().max(1),
+                    node.ty.total_bits().max(1),
+                    false,
+                    &mut assigns,
+                );
+                prod_port[id] = Some(resized);
             }
             NodeOp::Cast { expr } => {
                 let src_p = pipe_val_at(

@@ -73,6 +73,8 @@ pub enum NodeOp {
     Concat { parts: Vec<NodeId> },
     /// Type / width / signedness / fixed-point / floating-point conversion cast.
     Cast { expr: NodeId },
+    /// Zero-cost raw bit reinterpretation (no numeric int<->float conversion).
+    Bitcast { expr: NodeId },
     /// Combinational unary op.
     Unary { op: HlsUnaryOp, expr: NodeId },
     /// Combinational binary op (excludes `*`, `/`, `%`, and FP add/sub/mul).
@@ -186,6 +188,7 @@ pub fn extract_loop_dfg(
         Some((loop_var, loop_var_width)),
         body,
         var_types,
+        None,
         timing,
         budget_ns,
         true,
@@ -202,7 +205,52 @@ pub fn extract_feedforward_dfg(
     timing: &TimingModel,
     budget_ns: f64,
 ) -> Result<LoopDfg, ExtractReject> {
-    extract_dfg_inner(None, body, var_types, timing, budget_ns, false)
+    extract_dfg_inner(None, body, var_types, None, timing, budget_ns, false)
+}
+
+/// Like [`extract_feedforward_dfg`], additionally validating that only declared
+/// `live_inputs` ports are read as external stage-0 inputs while local `var` /
+/// `output` registers must be fully written within the sample (falling back to
+/// the stateful Calyx core if cross-sample state is observed).
+pub fn extract_feedforward_dfg_with_inputs(
+    body: &[HlsStmt],
+    var_types: &HashMap<String, ScalarTy>,
+    live_inputs: &std::collections::HashSet<String>,
+    timing: &TimingModel,
+    budget_ns: f64,
+) -> Result<LoopDfg, ExtractReject> {
+    extract_dfg_inner(
+        None,
+        body,
+        var_types,
+        Some(live_inputs),
+        timing,
+        budget_ns,
+        false,
+    )
+}
+
+fn full_bit_mask(width: u32) -> u128 {
+    let w = width.clamp(1, 128);
+    if w == 128 {
+        u128::MAX
+    } else {
+        (1u128 << w) - 1
+    }
+}
+
+fn slice_bit_mask(low: u32, high: u32) -> u128 {
+    if high < low || low >= 128 {
+        return 0;
+    }
+    let hi = high.min(127);
+    let len = hi - low + 1;
+    let base = if len >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << len) - 1
+    };
+    base << low
 }
 
 struct DfgBuilder<'a> {
@@ -210,12 +258,15 @@ struct DfgBuilder<'a> {
     loop_var_node: Option<NodeId>,
     allow_mem: bool,
     var_types: &'a HashMap<String, ScalarTy>,
+    live_inputs: Option<&'a std::collections::HashSet<String>>,
     timing: &'a TimingModel,
     budget_ns: f64,
     nodes: Vec<DfgNode>,
     edges: Vec<DepEdge>,
     /// Current SSA value of each variable in this iteration.
     env: HashMap<String, NodeId>,
+    /// Bitmask of bits written so far in this sample for non-input vars (`<= 128` bits).
+    written_mask: HashMap<String, u128>,
     /// Initial `RecRead` node created when a live-in recurrent var is first read.
     rec_reads: HashMap<String, NodeId>,
     /// Variables written somewhere in the body.
@@ -233,6 +284,7 @@ fn extract_dfg_inner(
     loop_var: Option<(&str, u32)>,
     body: &[HlsStmt],
     var_types: &HashMap<String, ScalarTy>,
+    live_inputs: Option<&std::collections::HashSet<String>>,
     timing: &TimingModel,
     budget_ns: f64,
     allow_mem: bool,
@@ -247,11 +299,13 @@ fn extract_dfg_inner(
         loop_var_node: None,
         allow_mem,
         var_types,
+        live_inputs,
         timing,
         budget_ns,
         nodes: Vec::new(),
         edges: Vec::new(),
         env: HashMap::new(),
+        written_mask: HashMap::new(),
         rec_reads: HashMap::new(),
         written_vars,
         read_before_write: BTreeSet::new(),
@@ -297,6 +351,17 @@ fn extract_dfg_inner(
             .get(&var)
             .copied()
             .unwrap_or_else(|| builder.nodes[val_node].ty);
+        if builder.loop_var.is_none()
+            && let Some(inputs) = builder.live_inputs
+            && !inputs.contains(&var)
+        {
+            let expected_mask = full_bit_mask(ty.total_bits());
+            if builder.written_mask.get(&var).copied().unwrap_or(0) != expected_mask {
+                return Err(ExtractReject::UnsupportedStmt(
+                    "partial/conditional stateful write in feedforward",
+                ));
+            }
+        }
         if builder.loop_var.is_some() && builder.read_before_write.contains(&var) {
             // Loop-carried recurrence: write back to `V_<var>` and add `d = 1`
             // edge from `RecWrite` back to `RecRead`.
@@ -444,6 +509,8 @@ impl DfgBuilder<'_> {
                     HlsLValue::Var { name, ty } => {
                         let casted = self.maybe_cast(val_id, *ty);
                         self.env.insert(name.clone(), casted);
+                        self.written_mask
+                            .insert(name.clone(), full_bit_mask(ty.total_bits()));
                         Ok(())
                     }
                     HlsLValue::VarSlice {
@@ -454,7 +521,21 @@ impl DfgBuilder<'_> {
                         ty,
                     } => {
                         // Read-modify-write via static slices + concat in SSA.
-                        let cur_id = self.read_var(name, ScalarTy::uint(*var_width));
+                        let cur_id = if let Some(&existing) = self.env.get(name) {
+                            existing
+                        } else if self.loop_var.is_none()
+                            && self.live_inputs.is_some_and(|inp| !inp.contains(name))
+                        {
+                            self.add_node(
+                                NodeOp::Const(0),
+                                ScalarTy::uint(*var_width),
+                                0,
+                                0.0,
+                                None,
+                            )
+                        } else {
+                            self.read_var(name, ScalarTy::uint(*var_width))?
+                        };
                         let casted = self.maybe_cast(val_id, *ty);
                         let mut parts = Vec::new();
                         if *high + 1 < *var_width {
@@ -489,7 +570,7 @@ impl DfgBuilder<'_> {
                             self.add_edge(cur_id, lo_id, self.nodes[cur_id].latency, 0, true);
                             parts.push(lo_id);
                         }
-                        let new_id = if parts.len() == 1 {
+                        let mut new_id = if parts.len() == 1 {
                             parts[0]
                         } else {
                             let cat_id = self.add_node(
@@ -506,7 +587,14 @@ impl DfgBuilder<'_> {
                             }
                             cat_id
                         };
+                        if let Some(&decl_ty) = self.var_types.get(name)
+                            && self.nodes[new_id].ty != decl_ty
+                        {
+                            new_id = self.maybe_bitcast(new_id, decl_ty);
+                        }
                         self.env.insert(name.clone(), new_id);
+                        *self.written_mask.entry(name.clone()).or_insert(0) |=
+                            slice_bit_mask(*low, *high);
                         Ok(())
                     }
                     HlsLValue::Mem {
@@ -557,21 +645,29 @@ impl DfgBuilder<'_> {
                 }
                 let cond_id = self.lower_expr(cond)?;
                 let base_env = self.env.clone();
+                let base_mask = self.written_mask.clone();
 
                 self.lower_stmts(then_body)?;
                 let then_env = self.env.clone();
+                let then_mask = self.written_mask.clone();
 
                 self.env = base_env.clone();
+                self.written_mask = base_mask.clone();
                 self.lower_stmts(else_body)?;
                 let else_env = self.env.clone();
+                let else_mask = self.written_mask.clone();
 
                 // Merge every variable modified in either branch via `Mux`.
                 let mut merged = base_env.clone();
+                let mut merged_mask = base_mask;
                 let mut all_keys: BTreeSet<String> = then_env.keys().cloned().collect();
                 all_keys.extend(else_env.keys().cloned());
                 for k in all_keys {
                     let t_val = then_env.get(&k).copied();
                     let e_val = else_env.get(&k).copied();
+                    let t_m = then_mask.get(&k).copied().unwrap_or(0);
+                    let e_m = else_mask.get(&k).copied().unwrap_or(0);
+                    merged_mask.insert(k.clone(), t_m & e_m);
                     match (t_val, e_val) {
                         (Some(t), Some(e)) if t == e => {
                             merged.insert(k, t);
@@ -606,7 +702,8 @@ impl DfgBuilder<'_> {
                                 .get(&k)
                                 .copied()
                                 .unwrap_or_else(|| self.nodes[t].ty);
-                            let prev = self.read_var(&k, ty);
+                            self.env = base_env.clone();
+                            let prev = self.read_var(&k, ty)?;
                             let t_c = self.maybe_cast(t, ty);
                             let mux_id = self.add_node(
                                 NodeOp::Mux {
@@ -630,7 +727,8 @@ impl DfgBuilder<'_> {
                                 .get(&k)
                                 .copied()
                                 .unwrap_or_else(|| self.nodes[e].ty);
-                            let prev = self.read_var(&k, ty);
+                            self.env = base_env.clone();
+                            let prev = self.read_var(&k, ty)?;
                             let e_c = self.maybe_cast(e, ty);
                             let mux_id = self.add_node(
                                 NodeOp::Mux {
@@ -652,6 +750,7 @@ impl DfgBuilder<'_> {
                     }
                 }
                 self.env = merged;
+                self.written_mask = merged_mask;
                 Ok(())
             }
             HlsStmt::While { .. } => Err(ExtractReject::UnsupportedStmt("while")),
@@ -660,11 +759,29 @@ impl DfgBuilder<'_> {
         }
     }
 
-    fn read_var(&mut self, name: &str, fallback_ty: ScalarTy) -> NodeId {
-        if let Some(&id) = self.env.get(name) {
-            return id;
-        }
+    fn read_var(&mut self, name: &str, fallback_ty: ScalarTy) -> Result<NodeId, ExtractReject> {
         let ty = self.var_types.get(name).copied().unwrap_or(fallback_ty);
+        if self.loop_var.is_none()
+            && let Some(inputs) = self.live_inputs
+            && !inputs.contains(name)
+        {
+            if let Some(&id) = self.env.get(name) {
+                if self.written_mask.get(name).copied().unwrap_or(0)
+                    != full_bit_mask(ty.total_bits())
+                {
+                    return Err(ExtractReject::UnsupportedExpr(
+                        "partial stateful read-before-write in feedforward",
+                    ));
+                }
+                return Ok(id);
+            }
+            return Err(ExtractReject::UnsupportedExpr(
+                "stateful read-before-write in feedforward",
+            ));
+        }
+        if let Some(&id) = self.env.get(name) {
+            return Ok(id);
+        }
         if self.loop_var.is_some() && self.written_vars.contains(name) {
             self.read_before_write.insert(name.to_owned());
             let id = self.add_node(
@@ -678,7 +795,7 @@ impl DfgBuilder<'_> {
             );
             self.rec_reads.insert(name.to_owned(), id);
             self.env.insert(name.to_owned(), id);
-            id
+            Ok(id)
         } else {
             let id = self.add_node(
                 NodeOp::InvariantRead {
@@ -690,8 +807,17 @@ impl DfgBuilder<'_> {
                 None,
             );
             self.env.insert(name.to_owned(), id);
-            id
+            Ok(id)
         }
+    }
+
+    fn maybe_bitcast(&mut self, id: NodeId, dst_ty: ScalarTy) -> NodeId {
+        if self.nodes[id].ty == dst_ty {
+            return id;
+        }
+        let bc_id = self.add_node(NodeOp::Bitcast { expr: id }, dst_ty, 0, 0.0, None);
+        self.add_edge(id, bc_id, self.nodes[id].latency, 0, true);
+        bc_id
     }
 
     fn maybe_cast(&mut self, id: NodeId, dst_ty: ScalarTy) -> NodeId {
@@ -732,7 +858,7 @@ impl DfgBuilder<'_> {
                 }
                 Ok(id)
             }
-            HlsExpr::Var { name, ty } => Ok(self.read_var(name, *ty)),
+            HlsExpr::Var { name, ty } => self.read_var(name, *ty),
             HlsExpr::MemRead {
                 name,
                 is_port,
@@ -834,6 +960,10 @@ impl DfgBuilder<'_> {
                 let inner_id = self.lower_expr(inner)?;
                 Ok(self.maybe_cast(inner_id, *ty))
             }
+            HlsExpr::Bitcast { expr: inner, ty } => {
+                let inner_id = self.lower_expr(inner)?;
+                Ok(self.maybe_bitcast(inner_id, *ty))
+            }
             HlsExpr::Unary {
                 op,
                 expr: inner,
@@ -846,17 +976,18 @@ impl DfgBuilder<'_> {
                 if *op == HlsUnaryOp::Neg
                     && let Some(fmt) = ty.float_format()
                 {
+                    let casted_in = self.maybe_cast(inner_id, *ty);
                     let id = self.add_node(
                         NodeOp::FpNeg {
                             fmt,
-                            expr: inner_id,
+                            expr: casted_in,
                         },
                         *ty,
                         0,
                         self.timing.op_delay_ns(TimingOp::Bitwise, 1),
                         None,
                     );
-                    self.add_edge(inner_id, id, self.nodes[inner_id].latency, 0, true);
+                    self.add_edge(casted_in, id, self.nodes[casted_in].latency, 0, true);
                     return Ok(id);
                 }
                 let top = TimingModel::unary_op_timing(*op);
@@ -896,6 +1027,8 @@ impl DfgBuilder<'_> {
                 if let Some(fmt) = ty.float_format()
                     && matches!(op, HlsBinOp::Add | HlsBinOp::Sub | HlsBinOp::Mul)
                 {
+                    let l_id = self.maybe_cast(l_id, *ty);
+                    let r_id = self.maybe_cast(r_id, *ty);
                     let stages = 3u32;
                     let id = self.add_node(
                         NodeOp::PipeFp {
@@ -928,6 +1061,9 @@ impl DfgBuilder<'_> {
                     .float_format()
                     .or_else(|| self.nodes[r_id].ty.float_format())
                 {
+                    let cmp_ty = ScalarTy::Float(fmt);
+                    let l_id = self.maybe_cast(l_id, cmp_ty);
+                    let r_id = self.maybe_cast(r_id, cmp_ty);
                     let id = self.add_node(
                         NodeOp::FpCmp {
                             op: *op,

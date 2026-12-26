@@ -929,13 +929,17 @@ fn translate_preview_for_file(
     let Some(translation) = workspace.translate_file_preview(file, param_overrides) else {
         return Err("File not found in workspace.".to_owned());
     };
+    let has_module_param_errors = translation
+        .modules
+        .iter()
+        .any(|m| !m.param_errors.is_empty());
     let translation_errors: Vec<SvPreviewDiagnostic> = translation
         .diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.file == file && diagnostic.severity == Severity::Error)
         .map(|diagnostic| preview_diagnostic(diagnostic, &line_index))
         .collect();
-    if !translation_errors.is_empty() {
+    if !translation_errors.is_empty() && !has_module_param_errors {
         return Ok(SvPreviewOutput {
             modules: Vec::new(),
             diagnostics: translation_errors,

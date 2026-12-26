@@ -817,3 +817,718 @@ fn extract_stat_tail(yosys_out: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[test]
+fn hls_float_arrays_mems_structs_slice_bitcast_real_exprs_and_1bit_casts_sim_and_lint() {
+    let mut ws = Workspace::new_empty();
+    ws.set_board(Some(Board::Au));
+    ws.set_top(Some("top_fp_agg".to_owned()));
+    ws.upsert_file(
+        "source/fp_agg.luc",
+        r#"
+global Geo {
+    struct vec2 {
+        float32 x,
+        float16 y
+    }
+}
+
+#[backpressure]
+hls pipeline sign_flip_pipe (
+    float32 stream input x,
+    float32 stream output y
+) {
+    float32 var f = x
+    f[31] = 1b1
+    y = f + 1.0
+}
+
+hls module agg_kernel (
+    input idx[1],
+    input ub1[1],
+    signed input sb1[1],
+    float32 input x_in,
+    float16 input h_in,
+    float32 output out_arr,
+    float32 output out_struct,
+    float32 output out_expr,
+    output u1_out[1],
+    output s1_out[1],
+    output cmp_out[1]
+) {
+    struct pair_bf {
+        bfloat16 a,
+        bfloat16 b
+    }
+
+    float32 var arr[2] = {2.5, 1.5}
+    float32 var mat[2][2] = {{4.0, 3.0}, {2.0, 1.0}}
+    float32 mem lut[2] = {-0.5, 0.25}
+
+    var g<Geo.vec2> = <Geo.vec2>(.x(1.5), .y(0.5))
+    var p<pair_bf> = <pair_bf>(.a(1.25), .b(0.75))
+
+    // Constant-indexed float array write + dynamic 1D/2D float array reads + dynamic float mem read/write
+    arr[1] = arr[idx] + mat[idx][1] + lut[idx]
+    lut[idx] = arr[1]
+    out_arr = lut[idx]
+
+    // Global & local float struct member read/write
+    g.x = g.x + $to_float(g.y) + $to_float(p.a) + $to_float(p.b)
+    out_struct = g.x
+
+    // No-space subtraction `1.0-0.5`, `x_in-1.5`, scientific notation `5e-1`,
+    // compound `$sqrt(1.0 + 3.0)`, negated float16 `-(h_in + 1.0)`, `(1.0 + 2.0) < h_in`,
+    // and 1-bit `$to_float`, `$to_int(..., 1)`, `$to_signed(..., 1)`
+    float16 var neg_h = -(h_in + 1.0)
+    cmp_out = (1.0 + 2.0) < h_in
+    u1_out = $to_int(x_in, 1)
+    s1_out = $to_signed(x_in, 1)
+    out_expr = (1.0-0.5) + (x_in-1.5) + 5e-1 + $sqrt(1.0 + 3.0) + $to_float(neg_h) + $to_float(ub1) + $to_float(sb1)
+}
+
+module top_fp_agg (
+    input clk,
+    input rst,
+    input pipe_valid,
+    input pipe_ready,
+    input pipe_x[32],
+    output pipe_y[32],
+    output pipe_out_valid,
+    output pipe_in_ready,
+    input start,
+    input idx,
+    input ub1,
+    signed input sb1,
+    input x_in[32],
+    input h_in[16],
+    output out_arr[32],
+    output out_struct[32],
+    output out_expr[32],
+    output u1_out,
+    output s1_out,
+    output cmp_out,
+    output done
+) {
+    sign_flip_pipe u_pipe (.clk(clk), .rst(rst))
+    agg_kernel u_agg (.clk(clk), .rst(rst))
+
+    always {
+        u_pipe.in_valid = pipe_valid
+        u_pipe.out_ready = pipe_ready
+        u_pipe.x = pipe_x
+        pipe_y = u_pipe.y
+        pipe_out_valid = u_pipe.out_valid
+        pipe_in_ready = u_pipe.in_ready
+
+        u_agg.start = start
+        u_agg.idx = idx
+        u_agg.ub1 = ub1
+        u_agg.sb1 = sb1
+        u_agg.x_in = x_in
+        u_agg.h_in = h_in
+        out_arr = u_agg.out_arr
+        out_struct = u_agg.out_struct
+        out_expr = u_agg.out_expr
+        u1_out = u_agg.u1_out
+        s1_out = u_agg.s1_out
+        cmp_out = u_agg.cmp_out
+        done = u_agg.done
+    }
+}
+"#,
+        FileRole::Source,
+    )
+    .unwrap();
+
+    assert_no_errors(&mut ws);
+    let translation = ws.translate();
+    assert!(
+        !translation
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error),
+        "translation errors: {:#?}",
+        translation.diagnostics
+    );
+
+    // `sign_flip_pipe` must remain an II=1 feed-forward pipeline with bitcast slice write.
+    let flip_rep = translation
+        .hls_reports
+        .iter()
+        .find(|r| r.module_name.starts_with("sign_flip_pipe"))
+        .expect("schedule report for sign_flip_pipe");
+    assert_eq!(flip_rep.achieved_ii, 1, "{flip_rep:#?}");
+
+    // `lucid_globals.sv` must emit 32-bit `x` and 16-bit `y` in `Geo`'s `vec2` typedef.
+    let globals_sv = translation
+        .files
+        .iter()
+        .find(|f| f.name == "lucid_globals.sv")
+        .expect("lucid_globals.sv");
+    assert!(
+        globals_sv.text.contains("[31:0] x;") && globals_sv.text.contains("[15:0] y;"),
+        "expected 32-bit and 16-bit float fields in lucid_globals.sv:\n{}",
+        globals_sv.text
+    );
+
+    let dir = tempdir().unwrap();
+    let sv_files = write_translation(dir.path(), &translation.files);
+
+    if tool_available("verilator") {
+        run_verilator_lint(&sv_files, "top_fp_agg");
+    }
+
+    if tool_available("iverilog") && tool_available("vvp") {
+        // Calculations for idx = 1:
+        // - arr = {2.5, 1.5} -> arr[1] = 2.5
+        // - mat = {{4.0, 3.0}, {2.0, 1.0}} -> mat[1] = {4.0, 3.0} -> mat[1][1] = 4.0
+        // - lut = {-0.5, 0.25} -> lut[1] = -0.5
+        // - out_arr = 2.5 + 4.0 + (-0.5) = 6.0 (32'h40c0_0000)
+        // - out_struct = 1.5 + 0.5 + 1.25 + 0.75 = 4.0 (32'h4080_0000)
+        // - x_in = -2.0 (32'hc000_0000), h_in = 4.0 (16'h4400), b1 = 1 (+1.0), sb1 = 1 (-1.0):
+        //   neg_h = -(4.0 + 1.0) = -5.0
+        //   cmp_out = (3.0 < 4.0) = 1
+        //   u1_out = $to_int(-2.0, 1) = 0
+        //   s1_out = $to_signed(-2.0, 1) = 1 (-1)
+        //   out_expr = 0.5 + (-3.5) + 0.5 + 2.0 + (-5.0) + 1.0 + (-1.0) = -5.5 (32'hc0b0_0000)
+        // - sign_flip_pipe(2.5 = 32'h4020_0000): f[31]=1 -> -2.5 + 1.0 = -1.5 (32'hbfc0_0000)
+        let tb = r#"module tb;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic rst = 1;
+  logic pipe_valid = 0, pipe_ready = 1;
+  logic [31:0] pipe_x = 0, pipe_y;
+  logic pipe_out_valid, pipe_in_ready;
+  logic start = 0, idx = 1, ub1 = 1;
+  logic signed sb1 = 1'sb1;
+  logic [31:0] x_in = 32'hc000_0000;
+  logic [15:0] h_in = 16'h4400;
+  logic [31:0] out_arr, out_struct, out_expr;
+  logic u1_out, s1_out, cmp_out, done;
+
+  top_fp_agg dut (.*);
+
+  initial begin
+    repeat (3) @(posedge clk);
+    @(negedge clk);
+    rst = 0;
+
+    // Launch both streaming sign_flip_pipe and sequential agg_kernel
+    @(negedge clk);
+    pipe_valid = 1;
+    pipe_x = 32'h4020_0000; // +2.5
+    start = 1;
+    @(posedge clk); #1;
+    pipe_valid = 0;
+    start = 0;
+
+    begin : wait_both
+      logic got_pipe = 0, got_agg = 0;
+      logic [31:0] cap_pipe = 0;
+      integer cyc = 0;
+      while ((!got_pipe || !got_agg) && cyc < 300) begin
+        if (pipe_out_valid) begin got_pipe = 1; cap_pipe = pipe_y; end
+        if (done) got_agg = 1;
+        if (!got_pipe || !got_agg) begin
+          @(posedge clk); #1;
+        end
+        cyc = cyc + 1;
+      end
+      if (!got_pipe || !got_agg) begin
+        $display("FAIL timeout pipe=%b agg=%b", got_pipe, got_agg);
+        $finish;
+      end
+      if (cap_pipe !== 32'hbfc0_0000) begin
+        $display("FAIL sign_flip_pipe got=%h exp=bfc00000", cap_pipe);
+        $finish;
+      end
+      if (out_arr !== 32'h40c0_0000) begin
+        $display("FAIL out_arr got=%h exp=40c00000", out_arr);
+        $finish;
+      end
+      if (out_struct !== 32'h4080_0000) begin
+        $display("FAIL out_struct got=%h exp=40800000", out_struct);
+        $finish;
+      end
+      if (out_expr !== 32'hc0b0_0000) begin
+        $display("FAIL out_expr got=%h exp=c0b00000", out_expr);
+        $finish;
+      end
+      if (u1_out !== 1'b0 || s1_out !== 1'b1 || cmp_out !== 1'b1) begin
+        $display("FAIL 1bit/cmp u1=%b s1=%b cmp=%b", u1_out, s1_out, cmp_out);
+        $finish;
+      end
+    end
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+        let tb_path = dir.path().join("tb.sv");
+        std::fs::write(&tb_path, tb).unwrap();
+        run_iverilog(dir.path(), &sv_files, &tb_path);
+    }
+}
+
+#[test]
+fn hls_core_backed_div_sqrt_pipeline_latches_inputs_reports_honest_ii_and_stateful_fallback_sims() {
+    let mut ws = Workspace::new_empty();
+    ws.set_board(Some(Board::Au));
+    ws.set_top(Some("top_core_pipes".to_owned()));
+    ws.upsert_file(
+        "source/core_pipes.luc",
+        r#"
+global PairPkg {
+    struct vec2 {
+        float32 x,
+        float16 y
+    }
+}
+
+#[backpressure]
+hls pipeline div_sqrt_pipe (
+    float32 stream input a,
+    float32 stream input b,
+    float32 stream output y
+) {
+    y = $sqrt(a) / b
+}
+
+#[backpressure]
+hls pipeline stateful_acc (
+    float32 stream input x,
+    float32 stream output y
+) {
+    float32 var acc
+    acc = acc + x
+    y = acc
+}
+
+#[backpressure]
+hls pipeline partial_if (
+    input en,
+    float32 stream input x,
+    float32 stream output y
+) {
+    if (en) {
+        y = x
+    }
+}
+
+#[backpressure]
+hls pipeline struct_ff (
+    float32 stream input a,
+    float16 stream input b,
+    float32 stream output y
+) {
+    var v<PairPkg.vec2>
+    v.x = a
+    v.y = b
+    y = v.x + $to_float(v.y)
+}
+
+hls pipeline cmp_chain (
+    float32 stream input a,
+    float32 stream input b,
+    float32 stream input c,
+    float32 stream input d,
+    stream output y[1]
+) {
+    sig c1 = a < b
+    sig c2 = (c1 ? a : b) < c
+    sig c3 = (c2 ? b : c) < d
+    sig c4 = (c3 ? c : d) < a
+    y = c4
+}
+
+module top_core_pipes (
+    input clk,
+    input rst,
+    input ds_valid,
+    output ds_ready,
+    input ds_a[32],
+    input ds_b[32],
+    output ds_y[32],
+    output ds_out_valid,
+    input acc_valid,
+    output acc_ready,
+    input acc_x[32],
+    output acc_y[32],
+    output acc_out_valid,
+    input pif_en,
+    input pif_valid,
+    input pif_x[32],
+    output pif_y[32],
+    output pif_out_valid,
+    input sff_valid,
+    input sff_a[32],
+    input sff_b[16],
+    output sff_y[32],
+    output sff_out_valid,
+    input cmp_valid,
+    output cmp_y,
+    output cmp_out_valid
+) {
+    div_sqrt_pipe u_ds (.clk(clk), .rst(rst))
+    stateful_acc u_acc (.clk(clk), .rst(rst))
+    partial_if u_pif (.clk(clk), .rst(rst))
+    struct_ff u_sff (.clk(clk), .rst(rst))
+    cmp_chain u_cmp (.clk(clk), .rst(rst))
+
+    always {
+        u_ds.in_valid = ds_valid
+        u_ds.out_ready = 1
+        u_ds.a = ds_a
+        u_ds.b = ds_b
+        ds_ready = u_ds.in_ready
+        ds_y = u_ds.y
+        ds_out_valid = u_ds.out_valid
+
+        u_acc.in_valid = acc_valid
+        u_acc.out_ready = 1
+        u_acc.x = acc_x
+        acc_ready = u_acc.in_ready
+        acc_y = u_acc.y
+        acc_out_valid = u_acc.out_valid
+
+        u_pif.en = pif_en
+        u_pif.in_valid = pif_valid
+        u_pif.out_ready = 1
+        u_pif.x = pif_x
+        pif_y = u_pif.y
+        pif_out_valid = u_pif.out_valid
+
+        u_sff.in_valid = sff_valid
+        u_sff.out_ready = 1
+        u_sff.a = sff_a
+        u_sff.b = sff_b
+        sff_y = u_sff.y
+        sff_out_valid = u_sff.out_valid
+
+        u_cmp.in_valid = cmp_valid
+        u_cmp.a = ds_a
+        u_cmp.b = ds_b
+        u_cmp.c = acc_x
+        u_cmp.d = sff_a
+        cmp_y = u_cmp.y
+        cmp_out_valid = u_cmp.out_valid
+    }
+}
+"#,
+        FileRole::Source,
+    )
+    .unwrap();
+
+    assert_no_errors(&mut ws);
+
+    // Check FpCmp timing-driven combinational stage cuts on iCE40 (5ns vs 100ns).
+    let slow_tr = ws.translate_with(&TranslateOptions {
+        target_family: TargetFamily::Ice40,
+        clock_period_ns: Some(100.0),
+        ..TranslateOptions::default()
+    });
+    let fast_tr = ws.translate_with(&TranslateOptions {
+        target_family: TargetFamily::Ice40,
+        clock_period_ns: Some(5.0),
+        ..TranslateOptions::default()
+    });
+    let slow_cmp_stages = slow_tr
+        .hls_reports
+        .iter()
+        .find(|r| r.module_name.starts_with("cmp_chain"))
+        .unwrap()
+        .stage_count;
+    let fast_cmp_stages = fast_tr
+        .hls_reports
+        .iter()
+        .find(|r| r.module_name.starts_with("cmp_chain"))
+        .unwrap()
+        .stage_count;
+    assert!(
+        fast_cmp_stages > slow_cmp_stages,
+        "expected FpCmp chain to insert stage cuts at 200MHz on iCE40: slow={slow_cmp_stages}, fast={fast_cmp_stages}"
+    );
+
+    // Check honest II >= 2 on sequential core-backed pipelines and II = 1 on fully-written struct_ff.
+    for core_name in ["div_sqrt_pipe", "stateful_acc", "partial_if"] {
+        let rep = slow_tr
+            .hls_reports
+            .iter()
+            .find(|r| r.module_name.starts_with(core_name))
+            .unwrap_or_else(|| panic!("missing report for {core_name}"));
+        assert!(
+            rep.achieved_ii >= 2,
+            "expected sequential core-backed `{core_name}` to report achieved_ii >= 2, got: {rep:#?}"
+        );
+    }
+    let sff_rep = slow_tr
+        .hls_reports
+        .iter()
+        .find(|r| r.module_name.starts_with("struct_ff"))
+        .expect("report for struct_ff");
+    assert_eq!(
+        sff_rep.achieved_ii, 1,
+        "fully-assigned struct temp should stay II=1: {sff_rep:#?}"
+    );
+
+    let dir = tempdir().unwrap();
+    let sv_files = write_translation(dir.path(), &slow_tr.files);
+
+    if tool_available("verilator") {
+        run_verilator_lint(&sv_files, "top_core_pipes");
+    }
+
+    if tool_available("iverilog") && tool_available("vvp") {
+        // Crucial test for Item #6: drive ds_a = 9.0, ds_b = 2.0 on handshake cycle, then
+        // immediately change ds_a = 0.0, ds_b = 0.0 on the VERY NEXT CYCLE!
+        // Without input latching in emit_core_pipeline_wrapper, `y = $sqrt(a) / b` reads
+        // `b = 0.0` ~28 cycles later when `div` starts, producing Inf/NaN instead of 3.0 / 2.0 = 1.5!
+        let tb = r#"module tb;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic rst = 1;
+  logic ds_valid = 0, ds_ready, ds_out_valid;
+  logic [31:0] ds_a = 0, ds_b = 0, ds_y;
+  logic acc_valid = 0, acc_ready, acc_out_valid;
+  logic [31:0] acc_x = 0, acc_y;
+  logic pif_en = 1, pif_valid = 0, pif_out_valid;
+  logic [31:0] pif_x = 0, pif_y;
+  logic sff_valid = 0, sff_out_valid;
+  logic [31:0] sff_a = 0, sff_y;
+  logic [15:0] sff_b = 0;
+  logic cmp_valid = 0, cmp_y, cmp_out_valid;
+
+  top_core_pipes dut (.*);
+
+  initial begin
+    repeat (3) @(posedge clk);
+    @(negedge clk);
+    rst = 0;
+
+    // 1. Test div_sqrt_pipe input latching across multi-cycle sqrt -> div execution!
+    @(negedge clk);
+    ds_valid = 1;
+    ds_a = 32'h4110_0000; // 9.0 (sqrt = 3.0)
+    ds_b = 32'h4000_0000; // 2.0 (3.0 / 2.0 = 1.5 = 32'h3fc0_0000)
+    sff_valid = 1;
+    sff_a = 32'h4000_0000; // 2.0
+    sff_b = 16'h3e00;      // 1.5 (f16) -> 2.0 + 1.5 = 3.5 = 32'h4060_0000
+    @(posedge clk); #1;
+    // Immediately clobber ds_a and ds_b to 0.0 on the cycle after handshake!
+    ds_valid = 0;
+    ds_a = 32'h0000_0000;
+    ds_b = 32'h0000_0000;
+    sff_valid = 0;
+
+    begin : wait_ds_and_sff
+      logic got_ds = 0, got_sff = 0;
+      logic [31:0] cap_ds = 0, cap_sff = 0;
+      integer cyc = 0;
+      while ((!got_ds || !got_sff) && cyc < 200) begin
+        if (ds_out_valid) begin got_ds = 1; cap_ds = ds_y; end
+        if (sff_out_valid) begin got_sff = 1; cap_sff = sff_y; end
+        @(posedge clk); #1;
+        cyc = cyc + 1;
+      end
+      if (!got_ds || !got_sff) begin
+        $display("FAIL timeout ds=%b sff=%b", got_ds, got_sff);
+        $finish;
+      end
+      if (cap_ds !== 32'h3fc0_0000) begin
+        $display("FAIL div_sqrt_pipe unlatched corruption: got=%h exp=3fc00000", cap_ds);
+        $finish;
+      end
+      if (cap_sff !== 32'h4060_0000) begin
+        $display("FAIL struct_ff got=%h exp=40600000", cap_sff);
+        $finish;
+      end
+    end
+
+    // 2. Test stateful_acc across two samples: 1.5, then 2.5 -> 4.0 (32'h4080_0000)
+    @(negedge clk);
+    acc_valid = 1; acc_x = 32'h3fc0_0000; // 1.5
+    @(posedge clk); #1;
+    acc_valid = 0; acc_x = 0;
+    while (!acc_out_valid) begin @(posedge clk); #1; end
+    if (acc_y !== 32'h3fc0_0000) begin
+      $display("FAIL stateful_acc sample 1 got=%h exp=3fc00000", acc_y);
+      $finish;
+    end
+    @(posedge clk); #1;
+
+    @(negedge clk);
+    acc_valid = 1; acc_x = 32'h4020_0000; // 2.5
+    @(posedge clk); #1;
+    acc_valid = 0; acc_x = 0;
+    while (!acc_out_valid) begin @(posedge clk); #1; end
+    if (acc_y !== 32'h4080_0000) begin
+      $display("FAIL stateful_acc sample 2 got=%h exp=40800000", acc_y);
+      $finish;
+    end
+
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+        let tb_path = dir.path().join("tb.sv");
+        std::fs::write(&tb_path, tb).unwrap();
+        run_iverilog(dir.path(), &sv_files, &tb_path);
+    }
+}
+
+#[test]
+fn hls_multi_specialization_sv_wrapper_preserves_float_and_mem_port_widths() {
+    let mut ws = Workspace::new_empty();
+    ws.set_board(Some(Board::Au));
+    ws.set_top(Some("sv_top".to_owned()));
+    ws.upsert_file(
+        "source/fp_scale.luc",
+        r#"
+hls module fp_scale #(
+    MODE = 1 : MODE >= 1
+) (
+    float32 mem coeff[4],
+    float32 input x,
+    float16 input bias,
+    bfloat16 output y
+) {
+    if (MODE == 1) {
+        y = $to_bfloat(coeff[0] * x + $to_float(bias))
+    } else {
+        y = $to_bfloat(coeff[1] + x + $to_float(bias))
+    }
+}
+"#,
+        FileRole::Source,
+    )
+    .unwrap();
+
+    let sv_top_src = r#"module sv_top (
+    input logic clk,
+    input logic rst,
+    input logic start,
+    input logic [31:0] x,
+    input logic [15:0] bias,
+    output logic [15:0] y1,
+    output logic [15:0] y2,
+    output logic done1,
+    output logic done2
+);
+    logic [1:0] c1_addr, c2_addr;
+    logic [31:0] c1_wdata, c2_wdata;
+    logic c1_we, c1_ce, c2_we, c2_ce;
+    logic [31:0] c1_rdata, c2_rdata;
+    logic busy1, busy2;
+
+    always_ff @(posedge clk) begin
+        c1_rdata <= (c1_addr == 2'd0) ? 32'h4000_0000 : 32'h4040_0000; // [0]=2.0, [1]=3.0
+        c2_rdata <= (c2_addr == 2'd0) ? 32'h4000_0000 : 32'h4040_0000;
+    end
+
+    fp_scale #(.MODE(1)) u1 (
+        .clk(clk), .rst(rst), .start(start), .done(done1), .busy(busy1),
+        .coeff_addr(c1_addr), .coeff_wdata(c1_wdata), .coeff_we(c1_we), .coeff_ce(c1_ce), .coeff_rdata(c1_rdata),
+        .x(x), .bias(bias), .y(y1)
+    );
+
+    fp_scale #(.MODE(2)) u2 (
+        .clk(clk), .rst(rst), .start(start), .done(done2), .busy(busy2),
+        .coeff_addr(c2_addr), .coeff_wdata(c2_wdata), .coeff_we(c2_we), .coeff_ce(c2_ce), .coeff_rdata(c2_rdata),
+        .x(x), .bias(bias), .y(y2)
+    );
+endmodule
+"#;
+    ws.upsert_file("source/sv_top.sv", sv_top_src, FileRole::Source)
+        .unwrap();
+
+    assert_no_errors(&mut ws);
+    let translation = ws.translate();
+    assert!(
+        !translation
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error),
+        "translation errors: {:#?}",
+        translation.diagnostics
+    );
+
+    // Ensure `fp_scale.sv` dispatch wrapper was generated with 32-bit and 16-bit float ports!
+    let wrapper = translation
+        .files
+        .iter()
+        .find(|f| f.name == "fp_scale.sv")
+        .expect("expected multi-specialization fp_scale.sv dispatch wrapper");
+    assert!(
+        wrapper.text.contains("[32-1:0] coeff_rdata")
+            && wrapper.text.contains("[32-1:0] x")
+            && wrapper.text.contains("[16-1:0] bias")
+            && wrapper.text.contains("[16-1:0] y"),
+        "expected full float widths in fp_scale.sv dispatch wrapper:\n{}",
+        wrapper.text
+    );
+
+    let dir = tempdir().unwrap();
+    let mut sv_files = write_translation(dir.path(), &translation.files);
+    let sv_top_path = dir.path().join("sv_top.sv");
+    std::fs::write(&sv_top_path, sv_top_src).unwrap();
+    sv_files.push(sv_top_path);
+
+    if tool_available("verilator") {
+        run_verilator_lint(&sv_files, "sv_top");
+    }
+
+    if tool_available("iverilog") && tool_available("vvp") {
+        // x = 4.0 (32'h4080_0000), bias = 0.5 (f16: 16'h3800):
+        // u1 (MODE=1): coeff[0]*x + bias = 2.0 * 4.0 + 0.5 = 8.5 (bf16: 16'h4108)
+        // u2 (MODE=2): coeff[1] + x + bias = 3.0 + 4.0 + 0.5 = 7.5 (bf16: 16'h40f0)
+        let tb = r#"module tb;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  logic rst = 1, start = 0;
+  logic [31:0] x = 32'h4080_0000;
+  logic [15:0] bias = 16'h3800;
+  logic [15:0] y1, y2;
+  logic done1, done2;
+
+  sv_top dut (.*);
+
+  initial begin
+    repeat (3) @(posedge clk);
+    @(negedge clk);
+    rst = 0;
+    @(negedge clk);
+    start = 1;
+    @(posedge clk); #1;
+    start = 0;
+
+    begin : wait_both
+      logic got1 = 0, got2 = 0;
+      logic [15:0] cap1 = 0, cap2 = 0;
+      integer cyc = 0;
+      while ((!got1 || !got2) && cyc < 150) begin
+        if (done1) begin got1 = 1; cap1 = y1; end
+        if (done2) begin got2 = 1; cap2 = y2; end
+        @(posedge clk); #1;
+        cyc = cyc + 1;
+      end
+      if (!got1 || !got2) begin
+        $display("FAIL timeout got1=%b got2=%b", got1, got2);
+        $finish;
+      end
+      if (cap1 !== 16'h4108 || cap2 !== 16'h40f0) begin
+        $display("FAIL wrapper got y1=%h (exp 4108) y2=%h (exp 40f0)", cap1, cap2);
+        $finish;
+      end
+    end
+    $display("PASS");
+    $finish;
+  end
+endmodule
+"#;
+        let tb_path = dir.path().join("tb.sv");
+        std::fs::write(&tb_path, tb).unwrap();
+        run_iverilog(dir.path(), &sv_files, &tb_path);
+    }
+}

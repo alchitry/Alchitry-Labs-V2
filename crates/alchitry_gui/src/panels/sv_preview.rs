@@ -311,7 +311,10 @@ impl SvPreviewPanel {
             let affects_lucid = self.shared.documents.borrow().get(file).is_some_and(|doc| {
                 matches!(
                     doc.language,
-                    Language::Lucid | Language::SystemVerilog | Language::SystemVerilogHeader
+                    Language::Lucid
+                        | Language::SystemVerilog
+                        | Language::SystemVerilogHeader
+                        | Language::Acf
                 )
             });
             if !affects_lucid {

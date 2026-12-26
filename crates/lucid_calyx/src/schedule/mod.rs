@@ -47,6 +47,8 @@ pub enum BottleneckKind {
     TimingCut { cuts: u32 },
     /// User-specified `#[ii(N)]` constrained the initiation interval.
     RequestedIi { ii: u32 },
+    /// Non-pipelined iterative/control core backing an `hls pipeline`.
+    SequentialCore { min_cycles: u32 },
 }
 
 /// Human-readable scheduling bottleneck entry for IDE inlay hints and diagnostics.

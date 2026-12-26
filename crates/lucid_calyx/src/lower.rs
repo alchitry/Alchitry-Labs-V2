@@ -15,7 +15,7 @@ use crate::hir::{
     HlsUnaryOp, ScalarTy,
 };
 use crate::primitives::sv_primitive_modules;
-use crate::schedule::dfg::{extract_feedforward_dfg, extract_loop_dfg};
+use crate::schedule::dfg::extract_loop_dfg;
 use crate::schedule::pipeline::{
     PipeLowerCtx, PipeVarBinding, const_u128, emit_core_pipeline_wrapper,
     emit_feedforward_pipeline, lower_pipelined_for,
@@ -122,9 +122,14 @@ pub fn compile_hls_program(
                 root_mod.clock_margin_bps,
             );
             let mut var_types = HashMap::new();
+            let mut live_inputs = HashSet::new();
             for p in &root_mod.ports {
                 match p {
-                    HlsPort::Input { name, ty } | HlsPort::Output { name, ty } => {
+                    HlsPort::Input { name, ty } => {
+                        var_types.insert(name.clone(), *ty);
+                        live_inputs.insert(name.clone());
+                    }
+                    HlsPort::Output { name, ty } => {
                         var_types.insert(name.clone(), *ty);
                     }
                     HlsPort::Mem { .. } => {}
@@ -133,7 +138,13 @@ pub fn compile_hls_program(
             for v in &root_mod.vars {
                 var_types.insert(v.name.clone(), v.ty);
             }
-            if let Ok(dfg) = extract_feedforward_dfg(&root_mod.body, &var_types, &tm, budget) {
+            if let Ok(dfg) = crate::schedule::dfg::extract_feedforward_dfg_with_inputs(
+                &root_mod.body,
+                &var_types,
+                &live_inputs,
+                &tm,
+                budget,
+            ) {
                 let sched =
                     schedule_feedforward(&root_mod.name, backpressure, &dfg, eff_clk, budget);
                 let emitted = emit_feedforward_pipeline(root_mod, &dfg, &sched, backpressure);
@@ -506,32 +517,72 @@ impl<'a> ModuleLowerer<'a> {
 
     fn collect_reports(&self) -> Vec<ScheduleReport> {
         let mut out = self.loop_reports.clone();
-        if self.comb_timing_cuts > 0 {
-            let kind = match self.module.kind {
-                HlsModuleKind::Module => ScheduleKind::Module,
-                HlsModuleKind::Pipeline { backpressure } => ScheduleKind::Pipeline { backpressure },
-            };
-            out.push(ScheduleReport {
-                module_name: self.module.name.clone(),
-                kind,
-                achieved_ii: 1,
-                stage_count: self.comb_timing_cuts + 1,
-                total_latency: None,
-                effective_clock_ns: self.effective_clock_ns,
-                combinational_budget_ns: self.budget_ns,
-                timing_cuts: self.comb_timing_cuts,
-                res_mii: 1,
-                rec_mii: 1,
-                bottlenecks: vec![Bottleneck {
-                    kind: BottleneckKind::TimingCut {
-                        cuts: self.comb_timing_cuts,
+        match self.module.kind {
+            HlsModuleKind::Pipeline { backpressure } => {
+                let min_cycles = estimate_core_min_cycles(&self.module.body)
+                    .saturating_add(self.comb_timing_cuts)
+                    .max(2);
+                let mut bottlenecks = vec![Bottleneck {
+                    kind: BottleneckKind::SequentialCore { min_cycles },
+                    message: if backpressure {
+                        format!(
+                            "non-pipelined core executes sequentially ({min_cycles}+ cycles per sample)"
+                        )
+                    } else {
+                        format!(
+                            "non-pipelined core requires {min_cycles}+ cycles per sample; add #[backpressure] to throttle upstream"
+                        )
                     },
-                    message: format!(
-                        "{} timing-driven combinational cut(s) inserted for {:.1} ns budget",
-                        self.comb_timing_cuts, self.budget_ns
-                    ),
-                }],
-            });
+                }];
+                if self.comb_timing_cuts > 0 {
+                    bottlenecks.push(Bottleneck {
+                        kind: BottleneckKind::TimingCut {
+                            cuts: self.comb_timing_cuts,
+                        },
+                        message: format!(
+                            "{} timing-driven combinational cut(s) inserted for {:.1} ns budget",
+                            self.comb_timing_cuts, self.budget_ns
+                        ),
+                    });
+                }
+                out.push(ScheduleReport {
+                    module_name: self.module.name.clone(),
+                    kind: ScheduleKind::Pipeline { backpressure },
+                    achieved_ii: min_cycles,
+                    stage_count: min_cycles,
+                    total_latency: Some(u64::from(min_cycles)),
+                    effective_clock_ns: self.effective_clock_ns,
+                    combinational_budget_ns: self.budget_ns,
+                    timing_cuts: self.comb_timing_cuts,
+                    res_mii: min_cycles,
+                    rec_mii: 1,
+                    bottlenecks,
+                });
+            }
+            HlsModuleKind::Module if self.comb_timing_cuts > 0 => {
+                out.push(ScheduleReport {
+                    module_name: self.module.name.clone(),
+                    kind: ScheduleKind::Module,
+                    achieved_ii: 1,
+                    stage_count: self.comb_timing_cuts + 1,
+                    total_latency: None,
+                    effective_clock_ns: self.effective_clock_ns,
+                    combinational_budget_ns: self.budget_ns,
+                    timing_cuts: self.comb_timing_cuts,
+                    res_mii: 1,
+                    rec_mii: 1,
+                    bottlenecks: vec![Bottleneck {
+                        kind: BottleneckKind::TimingCut {
+                            cuts: self.comb_timing_cuts,
+                        },
+                        message: format!(
+                            "{} timing-driven combinational cut(s) inserted for {:.1} ns budget",
+                            self.comb_timing_cuts, self.budget_ns
+                        ),
+                    }],
+                });
+            }
+            HlsModuleKind::Module => {}
         }
         out
     }
@@ -1644,6 +1695,17 @@ impl<'a> ModuleLowerer<'a> {
                 let out_p = self.emit_cast(p, inner_ty, *ty, assigns);
                 Ok((out_p, *ty))
             }
+            HlsExpr::Bitcast { expr: inner, ty } => {
+                let (p, inner_ty) = self.lower_expr(inner, pre, assigns)?;
+                let out_p = self.resize_bits(
+                    p,
+                    inner_ty.total_bits().max(1),
+                    ty.total_bits().max(1),
+                    false,
+                    assigns,
+                );
+                Ok((out_p, *ty))
+            }
             HlsExpr::Unary {
                 op,
                 expr: inner,
@@ -1898,9 +1960,16 @@ impl<'a> ModuleLowerer<'a> {
         // family's per-cycle combinational budget, register-cut the child into a
         // 1-cycle temporary `std_reg` in `pre`.
         let rhs_is_const = matches!(rhs, HlsExpr::Const { .. });
-        let op_delay = TimingModel::bin_op_timing(op, rhs_is_const)
-            .map(|top| self.timing.op_delay_ns(top, ty.total_bits().max(1)))
-            .unwrap_or(0.0);
+        let op_delay = if lhs.ty().is_float() || rhs.ty().is_float() {
+            self.timing.op_delay_ns(
+                crate::timing::TimingOp::FpCmp,
+                lhs.ty().total_bits().max(rhs.ty().total_bits()),
+            )
+        } else {
+            TimingModel::bin_op_timing(op, rhs_is_const)
+                .map(|top| self.timing.op_delay_ns(top, ty.total_bits().max(1)))
+                .unwrap_or(0.0)
+        };
         let l_delay = self.expr_comb_delay_ns(lhs);
         let r_delay = self.expr_comb_delay_ns(rhs);
         let cut_lhs = l_delay > 0.0 && l_delay + op_delay > self.budget_ns;
@@ -2647,7 +2716,10 @@ fn collect_expr_mems_and_calls(
             mems.insert(name.clone());
             collect_expr_mems_and_calls(index, mems, calls);
         }
-        HlsExpr::Slice { expr, .. } | HlsExpr::Cast { expr, .. } | HlsExpr::Unary { expr, .. } => {
+        HlsExpr::Slice { expr, .. }
+        | HlsExpr::Cast { expr, .. }
+        | HlsExpr::Bitcast { expr, .. }
+        | HlsExpr::Unary { expr, .. } => {
             collect_expr_mems_and_calls(expr, mems, calls);
         }
         HlsExpr::DynSlice { expr, offset, .. } => {
@@ -2675,6 +2747,109 @@ fn collect_expr_mems_and_calls(
             }
         }
     }
+}
+
+fn estimate_expr_core_cycles(expr: &HlsExpr) -> u32 {
+    match expr {
+        HlsExpr::Const { .. } | HlsExpr::Var { .. } => 0,
+        HlsExpr::MemRead { index, .. } => estimate_expr_core_cycles(index) + 2,
+        HlsExpr::Slice { expr, .. }
+        | HlsExpr::Cast { expr, .. }
+        | HlsExpr::Bitcast { expr, .. } => estimate_expr_core_cycles(expr),
+        HlsExpr::DynSlice { expr, offset, .. } => {
+            estimate_expr_core_cycles(expr) + estimate_expr_core_cycles(offset)
+        }
+        HlsExpr::Concat { parts, .. } => parts.iter().map(estimate_expr_core_cycles).sum(),
+        HlsExpr::Unary { op, expr, ty } => {
+            let self_c = if *op == HlsUnaryOp::Sqrt {
+                ty.float_format()
+                    .map_or(29, |fmt| u32::from(fmt.mant_bits()) + 6)
+            } else {
+                0
+            };
+            estimate_expr_core_cycles(expr) + self_c
+        }
+        HlsExpr::Binary { op, lhs, rhs, ty } => {
+            let self_c = match op {
+                HlsBinOp::Div | HlsBinOp::Mod => {
+                    if let Some(fmt) = ty.float_format() {
+                        u32::from(fmt.mant_bits()) + 6
+                    } else {
+                        ty.total_bits().max(4) + 2
+                    }
+                }
+                HlsBinOp::Mul => 4,
+                HlsBinOp::Add | HlsBinOp::Sub if ty.is_float() => 4,
+                _ => 0,
+            };
+            estimate_expr_core_cycles(lhs) + estimate_expr_core_cycles(rhs) + self_c
+        }
+        HlsExpr::Ternary { cond, tru, fal, .. } => {
+            estimate_expr_core_cycles(cond)
+                + estimate_expr_core_cycles(tru).max(estimate_expr_core_cycles(fal))
+        }
+        HlsExpr::Call { args, .. } => {
+            args.iter()
+                .map(|(_, a)| estimate_expr_core_cycles(a))
+                .sum::<u32>()
+                + 2
+        }
+    }
+}
+
+fn estimate_core_min_cycles(stmts: &[HlsStmt]) -> u32 {
+    let mut total = 0u32;
+    for stmt in stmts {
+        total = total.saturating_add(match stmt {
+            HlsStmt::Assign { target, value } => {
+                let target_c = match target {
+                    HlsLValue::Mem { index, .. } => estimate_expr_core_cycles(index) + 2,
+                    _ => 1,
+                };
+                estimate_expr_core_cycles(value) + target_c
+            }
+            HlsStmt::Seq(s) => estimate_core_min_cycles(s),
+            HlsStmt::Par(s) => s
+                .iter()
+                .map(|b| estimate_core_min_cycles(std::slice::from_ref(b)))
+                .max()
+                .unwrap_or(0),
+            HlsStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                estimate_expr_core_cycles(cond)
+                    + estimate_core_min_cycles(then_body)
+                        .max(estimate_core_min_cycles(else_body))
+                        .max(1)
+            }
+            HlsStmt::While { cond, body } => {
+                estimate_expr_core_cycles(cond) + estimate_core_min_cycles(body).max(1) + 1
+            }
+            HlsStmt::For {
+                const_count,
+                pipelined,
+                body,
+                ..
+            } => {
+                let trips = const_count.unwrap_or(2).clamp(1, 1024) as u32;
+                let body_c = estimate_core_min_cycles(body).max(1);
+                if *pipelined {
+                    trips + body_c
+                } else {
+                    trips.saturating_mul(body_c + 1)
+                }
+            }
+            HlsStmt::Call { args, .. } => {
+                args.iter()
+                    .map(|(_, a)| estimate_expr_core_cycles(a))
+                    .sum::<u32>()
+                    + 2
+            }
+        });
+    }
+    total.max(2)
 }
 
 fn expr_mems_disjoint(a: &HlsExpr, b: &HlsExpr) -> bool {
@@ -2773,7 +2948,9 @@ impl<'a> ModuleLowerer<'a> {
             | HlsExpr::Var { .. }
             | HlsExpr::MemRead { .. }
             | HlsExpr::Call { .. } => 0.0,
-            HlsExpr::Slice { expr, .. } => self.expr_comb_delay_ns(expr),
+            HlsExpr::Slice { expr, .. } | HlsExpr::Bitcast { expr, .. } => {
+                self.expr_comb_delay_ns(expr)
+            }
             HlsExpr::Cast { expr, ty } => {
                 let d_in = self.expr_comb_delay_ns(expr);
                 if expr.ty().is_float() || ty.is_float() {

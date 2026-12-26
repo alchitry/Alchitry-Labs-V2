@@ -148,6 +148,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .types
             .declarations
             .iter()
+            .filter(|declaration| declaration.kind != lucid_analysis::SignalKind::Temporary)
             .map(|declaration| (declaration.name.clone(), declaration.width.clone()))
             .collect();
         if let Some(body) = &body {
@@ -305,24 +306,36 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             );
         }
         if let Some(body) = module.body() {
-            for node in body.syntax().descendants() {
-                if let Some(signal) = ast::SigDec::cast(node.clone()) {
-                    if let Some(name) = signal.name()
-                        && let Some(width) = signal.width()
-                    {
-                        declarations.push((name.text(), Some(width)));
+            for stat in body.stats() {
+                match stat {
+                    ast::Stat::Sig(signal) => {
+                        if let Some(name) = signal.name() {
+                            declarations.push((name.text(), signal.width()));
+                        }
                     }
-                } else if let Some(dff) = ast::DffDec::cast(node)
-                    && let Some(name) = dff.name()
-                {
-                    declarations.push((name.text(), dff.width()));
+                    ast::Stat::Dff(dff) => {
+                        if let Some(name) = dff.name() {
+                            declarations.push((name.text(), dff.width()));
+                        }
+                    }
+                    ast::Stat::AssignBlock(block) => {
+                        for node in block.syntax().descendants() {
+                            if let Some(dff) = ast::DffDec::cast(node)
+                                && let Some(name) = dff.name()
+                            {
+                                declarations.push((name.text(), dff.width()));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         for (name, width) in declarations {
-            let sizes = width
-                .map(|width| width.array_sizes().collect::<Vec<_>>())
-                .unwrap_or_default();
+            let Some(width) = width else {
+                continue;
+            };
+            let sizes = width.array_sizes().collect::<Vec<_>>();
             let dimensions = sizes
                 .into_iter()
                 .filter_map(|dimension| dimension.expr())
@@ -347,18 +360,28 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             );
         }
         if let Some(body) = module.body() {
-            for node in body.syntax().descendants() {
-                if let Some(signal) = ast::SigDec::cast(node.clone()) {
-                    if let Some(name) = signal.name()
-                        && let Some(width) = signal.width()
-                    {
-                        declarations.push((name.text(), width, false));
+            for stat in body.stats() {
+                match stat {
+                    ast::Stat::Sig(signal) => {
+                        if let (Some(name), Some(width)) = (signal.name(), signal.width()) {
+                            declarations.push((name.text(), width, false));
+                        }
                     }
-                } else if let Some(dff) = ast::DffDec::cast(node)
-                    && let Some(name) = dff.name()
-                    && let Some(width) = dff.width()
-                {
-                    declarations.push((name.text(), width, true));
+                    ast::Stat::Dff(dff) => {
+                        if let (Some(name), Some(width)) = (dff.name(), dff.width()) {
+                            declarations.push((name.text(), width, true));
+                        }
+                    }
+                    ast::Stat::AssignBlock(block) => {
+                        for node in block.syntax().descendants() {
+                            if let Some(dff) = ast::DffDec::cast(node)
+                                && let (Some(name), Some(width)) = (dff.name(), dff.width())
+                            {
+                                declarations.push((name.text(), width, true));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -428,7 +451,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .declarations
                     .push_str(&format!("    {ty} {sv_name};\n"));
                 if let Some(initializer) = signal.init() {
-                    let value = self.expression(&initializer);
+                    let target_ctx = self.sig_dec_width_context(&signal);
+                    let value = self.expression_in_context(&initializer, &target_ctx);
                     sections
                         .assigns
                         .push_str(&format!("    assign {sv_name} = {value};\n"));
@@ -512,7 +536,28 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         for member in structure.members() {
             let member_name =
                 crate::names::legal_name(member.name().map(|name| name.text()).unwrap_or_default());
-            let ty = self.declaration_type(member.width(), member.is_signed());
+            let signed = member.is_signed() || member.float_type().is_some();
+            let ty = if let Some(ft) = member.float_type().and_then(|ft| ft.kind()) {
+                let bits = u32::from(ft.exp_bits()) + u32::from(ft.mant_bits()) + 1;
+                let (base, mut dims) = self.declaration_parts(member.width(), signed);
+                dims.push(super::packed_dimension(&bits.to_string()));
+                format!("{base}{}", super::spaced(&dims.concat()))
+            } else if let Some(ft) = member.fixed_type() {
+                let int_b = ft
+                    .int_bits()
+                    .map(|e| self.dimension_value(&e))
+                    .unwrap_or_else(|| "0".to_owned());
+                let frac_b = ft
+                    .frac_bits()
+                    .map(|e| self.dimension_value(&e))
+                    .unwrap_or_else(|| "0".to_owned());
+                let total = format!("({int_b}) + ({frac_b})");
+                let (base, mut dims) = self.declaration_parts(member.width(), signed);
+                dims.push(super::packed_dimension(&total));
+                format!("{base}{}", super::spaced(&dims.concat()))
+            } else {
+                self.declaration_type(member.width(), signed)
+            };
             output.push_str(&format!("    {ty} {member_name};\n"));
         }
         output.push_str(&format!("}} {sv_name};\n\n"));

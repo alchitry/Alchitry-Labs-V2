@@ -42,7 +42,7 @@ module alchitry_fp_add_pipe #(
 
   always_comb begin
     a_sign = left[W-1];
-    b_sign = right[W-1] ^ SUB_OP[0];
+    b_sign = right[W-1] ^ (SUB_OP != 0);
     a_exp  = left[W-2:MANT_W];
     b_exp  = right[W-2:MANT_W];
     a_frac = left[MANT_W-1:0];
@@ -417,9 +417,12 @@ module alchitry_fp_add_calyx #(
   output logic [EXP_W+MANT_W:0] out,
   output logic done
 );
+  localparam int W = 1 + EXP_W + MANT_W;
   logic v0, v1;
   logic start;
-  assign start = go && !v0 && !v1 && !done;
+  logic [W-1:0] pipe_out, out_hold;
+  assign start = go && !v0 && !v1;
+  assign out   = done ? pipe_out : out_hold;
 
   alchitry_fp_add_pipe #(
     .EXP_W(EXP_W),
@@ -431,15 +434,19 @@ module alchitry_fp_add_calyx #(
     .en(start || v0 || v1),
     .left(left),
     .right(right),
-    .out(out)
+    .out(pipe_out)
   );
 
   always_ff @(posedge clk) begin
     if (reset) begin
-      v0   <= 1'b0;
-      v1   <= 1'b0;
-      done <= 1'b0;
+      v0       <= 1'b0;
+      v1       <= 1'b0;
+      done     <= 1'b0;
+      out_hold <= {W{1'b0}};
     end else begin
+      if (done) begin
+        out_hold <= pipe_out;
+      end
       v0   <= start;
       v1   <= v0;
       done <= v1;
@@ -462,9 +469,12 @@ module alchitry_fp_mult_calyx #(
   output logic [EXP_W+MANT_W:0] out,
   output logic done
 );
+  localparam int W = 1 + EXP_W + MANT_W;
   logic v0, v1;
   logic start;
-  assign start = go && !v0 && !v1 && !done;
+  logic [W-1:0] pipe_out, out_hold;
+  assign start = go && !v0 && !v1;
+  assign out   = done ? pipe_out : out_hold;
 
   alchitry_fp_mult_pipe #(
     .EXP_W(EXP_W),
@@ -475,15 +485,19 @@ module alchitry_fp_mult_calyx #(
     .en(start || v0 || v1),
     .left(left),
     .right(right),
-    .out(out)
+    .out(pipe_out)
   );
 
   always_ff @(posedge clk) begin
     if (reset) begin
-      v0   <= 1'b0;
-      v1   <= 1'b0;
-      done <= 1'b0;
+      v0       <= 1'b0;
+      v1       <= 1'b0;
+      done     <= 1'b0;
+      out_hold <= {W{1'b0}};
     end else begin
+      if (done) begin
+        out_hold <= pipe_out;
+      end
       v0   <= start;
       v1   <= v0;
       done <= v1;
@@ -965,6 +979,8 @@ module alchitry_int_to_fp #(
   input logic [IN_W-1:0] in,
   output logic [EXP_W+MANT_W:0] out
 );
+  localparam int IN_W_I = IN_W;
+  localparam int FRAC_BITS_I = FRAC_BITS;
   localparam int OUT_W = 1 + EXP_W + MANT_W;
   localparam int EXP_MAX = (1 << EXP_W) - 1;
   localparam int BIAS = (1 << (EXP_W - 1)) - 1;
@@ -985,7 +1001,7 @@ module alchitry_int_to_fp #(
 
   always_comb begin
     sign_b  = (IS_SIGNED != 0) ? in[IN_W-1] : 1'b0;
-    mag     = sign_b ? (~in + {{(IN_W-1){1'b0}}, 1'b1}) : in;
+    mag     = sign_b ? (-in) : in;
     is_zero = (mag == {IN_W{1'b0}});
 
     msb_idx   = 12'd0;
@@ -997,9 +1013,9 @@ module alchitry_int_to_fp #(
       end
     end
 
-    lshift_amt = (IN_W[11:0] - 12'd1) - msb_idx;
+    lshift_amt = (IN_W_I[11:0] - 12'd1) - msb_idx;
     norm_in    = mag << lshift_amt;
-    exp_pre    = $signed(msb_idx) - $signed(FRAC_BITS[11:0]) + $signed(BIAS[11:0]);
+    exp_pre    = $signed(msb_idx) - $signed(FRAC_BITS_I[11:0]) + $signed(BIAS[11:0]);
   end
 
   generate
@@ -1054,6 +1070,9 @@ module alchitry_fp_to_int #(
   output logic [OUT_W-1:0] out
 );
   localparam int IN_W = 1 + EXP_W + MANT_W;
+  localparam int OUT_W_I = OUT_W;
+  localparam int MANT_W_I = MANT_W;
+  localparam int FRAC_BITS_I = FRAC_BITS;
   localparam int EXP_MAX = (1 << EXP_W) - 1;
   localparam int BIAS = (1 << (EXP_W - 1)) - 1;
   localparam int WIDE_W = OUT_W + MANT_W + 1;
@@ -1074,8 +1093,8 @@ module alchitry_fp_to_int #(
     is_zero   = (e == {EXP_W{1'b0}});
     is_inf    = (e == EXP_MAX[EXP_W-1:0]) && (f == {MANT_W{1'b0}});
     is_nan    = (e == EXP_MAX[EXP_W-1:0]) && (f != {MANT_W{1'b0}});
-    e_scaled  = $signed({{(12-EXP_W){1'b0}}, e}) - $signed(BIAS[11:0]) + $signed(FRAC_BITS[11:0]);
-    shift_amt = e_scaled - $signed(MANT_W[11:0]);
+    e_scaled  = $signed({{(12-EXP_W){1'b0}}, e}) - $signed(BIAS[11:0]) + $signed(FRAC_BITS_I[11:0]);
+    shift_amt = e_scaled - $signed(MANT_W_I[11:0]);
     shift_pos = shift_amt[11:0];
     shift_neg = 12'd0 - shift_amt[11:0];
     wide_sig  = {{OUT_W{1'b0}}, 1'b1, f};
@@ -1086,31 +1105,55 @@ module alchitry_fp_to_int #(
       shifted = wide_sig >> shift_neg;
     end
     mag_out = shifted[OUT_W-1:0];
+  end
 
-    if (is_zero || is_nan) begin
-      out = {OUT_W{1'b0}};
-    end else if (IS_SIGNED == 0) begin
-      if (s || e_scaled < 12'sd0) begin
-        out = {OUT_W{1'b0}};
-      end else if (is_inf || e_scaled >= $signed(OUT_W[11:0])) begin
-        out = {OUT_W{1'b1}};
-      end else begin
-        out = mag_out;
+  generate
+    if (OUT_W == 1) begin : gen_out1
+      always_comb begin
+        if (is_zero || is_nan) begin
+          out = 1'b0;
+        end else if (IS_SIGNED == 0) begin
+          if (s || (!is_inf && e_scaled < 12'sd0)) begin
+            out = 1'b0;
+          end else begin
+            out = 1'b1;
+          end
+        end else begin
+          if (s && (is_inf || e_scaled >= 12'sd0)) begin
+            out = 1'b1;
+          end else begin
+            out = 1'b0;
+          end
+        end
       end
-    end else begin
-      if (e_scaled < 12'sd0) begin
-        out = {OUT_W{1'b0}};
-      end else if (!s && (is_inf || e_scaled >= $signed(OUT_W[11:0] - 12'sd1))) begin
-        out = {1'b0, {(OUT_W-1){1'b1}}};
-      end else if (s && (is_inf || e_scaled >= $signed(OUT_W[11:0] - 12'sd1))) begin
-        out = {1'b1, {(OUT_W-1){1'b0}}};
-      end else if (s) begin
-        out = ~mag_out + {{(OUT_W-1){1'b0}}, 1'b1};
-      end else begin
-        out = mag_out;
+    end else begin : gen_out_wide
+      always_comb begin
+        if (is_zero || is_nan) begin
+          out = {OUT_W{1'b0}};
+        end else if (IS_SIGNED == 0) begin
+          if (s || (!is_inf && e_scaled < 12'sd0)) begin
+            out = {OUT_W{1'b0}};
+          end else if (is_inf || e_scaled >= $signed(OUT_W_I[11:0])) begin
+            out = {OUT_W{1'b1}};
+          end else begin
+            out = mag_out;
+          end
+        end else begin
+          if (!is_inf && e_scaled < 12'sd0) begin
+            out = {OUT_W{1'b0}};
+          end else if (!s && (is_inf || e_scaled >= $signed(OUT_W_I[11:0] - 12'sd1))) begin
+            out = {1'b0, {(OUT_W-1){1'b1}}};
+          end else if (s && (is_inf || e_scaled >= $signed(OUT_W_I[11:0] - 12'sd1))) begin
+            out = {1'b1, {(OUT_W-1){1'b0}}};
+          end else if (s) begin
+            out = -mag_out;
+          end else begin
+            out = mag_out;
+          end
+        end
       end
     end
-  end
+  endgenerate
 endmodule
 
 // ============================================================================

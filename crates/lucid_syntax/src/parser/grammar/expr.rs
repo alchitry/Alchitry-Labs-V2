@@ -222,28 +222,7 @@ pub(crate) fn function(parser: &mut Parser<'_>) -> CompletedMarker {
     parser.expect(SyntaxKind::FUNCTION_ID);
     parser.eat_nls();
     parser.expect(SyntaxKind::L_PAREN);
-    parser.eat_nls();
-    while !parser.at_eof() && !parser.at(SyntaxKind::R_PAREN) {
-        let before = parser.position();
-        if parser.at(SyntaxKind::REAL) {
-            literal(parser);
-        } else {
-            expr(parser);
-        }
-        if parser.at_skip_nls(SyntaxKind::R_PAREN) {
-            parser.eat_nls();
-            break;
-        }
-        if !parser.at_skip_nls(SyntaxKind::COMMA) {
-            break;
-        }
-        parser.eat_nls();
-        parser.eat(SyntaxKind::COMMA);
-        parser.eat_nls();
-        if parser.at(SyntaxKind::R_PAREN) || parser.position() == before {
-            break;
-        }
-    }
+    parse_expr_list(parser, SyntaxKind::R_PAREN);
     parser.expect_close(SyntaxKind::R_PAREN, TokenSet::default());
     marker.complete(parser, SyntaxKind::FUNCTION_CALL)
 }

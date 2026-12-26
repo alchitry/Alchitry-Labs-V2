@@ -1028,10 +1028,9 @@ fn classify_modules<'db>(
         let param_names: HashSet<String> = sig.params.iter().map(|p| p.name.clone()).collect();
         let has_non_scalar_external = external_instances.iter().any(|ext| {
             ext.module == *name
-                && ext
-                    .params
-                    .iter()
-                    .any(|(_, val)| !matches!(val, Value::Bits(_)))
+                && ext.params.iter().any(|(_, val)| {
+                    !matches!(val, Value::Bits(bits) if !bits.signed && bits.bits.len() <= 32)
+                })
         });
 
         let generic_types = module_types(db, project, module_id);
@@ -1046,6 +1045,36 @@ fn classify_modules<'db>(
             let forwarded = collect_param_forwarded_children(&ast_module, &param_names);
             if !forwarded.is_empty() {
                 param_edges.insert(name.clone(), forwarded);
+            }
+        }
+    }
+
+    // If any Lucid caller passes a signed, non-scalar, or >32-bit parameter override
+    // to a `Generic` module, promote that child to `Monomorphized` so `parameter int unsigned`
+    // never drops signedness or truncates >32-bit constants.
+    for &caller_id in lucid_modules.values() {
+        let def_env = *default_env(db, project, caller_id);
+        let facts = check_module(db, project, caller_id, def_env);
+        for inst in &facts.instances {
+            if kinds.get(&inst.module_name) != Some(&ModuleTranslationKind::Generic) {
+                continue;
+            }
+            let elem_envs = if inst.instance_params.is_empty() {
+                std::slice::from_ref(&inst.params)
+            } else {
+                inst.instance_params.as_slice()
+            };
+            let has_non_u32 = elem_envs.iter().any(|env| {
+                env.iter().any(|(_, info)| {
+                    info.constness.is_known()
+                        && !matches!(&info.value, Value::Bits(bits) if !bits.signed && bits.bits.len() <= 32)
+                })
+            });
+            if has_non_u32 {
+                kinds.insert(
+                    inst.module_name.clone(),
+                    ModuleTranslationKind::Monomorphized,
+                );
             }
         }
     }
@@ -1080,19 +1109,25 @@ fn is_non_trivial_rtl_module(
     param_names: &HashSet<String>,
     generic_types: &lucid_analysis::ModuleTypes,
 ) -> bool {
-    // 1. Check parameter defaults: non-scalar, dependent on another parameter, or function call.
+    // 1. Check parameter defaults: must have an explicit scalar unsigned <=32-bit default
+    //    that does not depend on another parameter or call a function.
     for param in params {
-        if let Some(default) = &param.default
-            && !matches!(default.width(), Width::Bits(_))
-        {
+        let Some(default) = &param.default else {
+            return true;
+        };
+        let Value::Bits(bits) = &default.value else {
+            return true;
+        };
+        if !matches!(default.width(), Width::Bits(_)) || bits.signed || bits.bits.len() > 32 {
             return true;
         }
     }
     if let Some(param_list) = ast_module.param_list() {
         for param in param_list.params() {
-            if let Some(expr) = param.default().and_then(|d| d.expr())
-                && (expr_references_any(&expr, param_names) || expr_has_function_call(&expr))
-            {
+            let Some(expr) = param.default().and_then(|d| d.expr()) else {
+                return true;
+            };
+            if expr_references_any(&expr, param_names) || expr_has_function_call(&expr) {
                 return true;
             }
         }
@@ -1105,11 +1140,31 @@ fn is_non_trivial_rtl_module(
         .map(|e| ((e.start, e.end), &e.info))
         .collect();
 
-    // Track 1-D non-struct signal/port/dff declarations and their normalized symbolic
-    // widths + signedness so we can identify provably-elided width casts and trivial
-    // 1-D parameterized bit-slices.
-    let mut decl_1d_widths = HashMap::<String, String>::new();
+    // Track 1-D non-struct signal/port/dff declarations: `(normalized_width, has_explicit_width)`
+    // and signedness, removing any name declared multiple times (e.g. sibling block-local `sig`s).
+    let mut decl_1d_widths = HashMap::<String, (String, bool)>::new();
     let mut decl_signed = HashMap::<String, bool>::new();
+    let mut seen_decl_names = HashSet::<String>::new();
+    let mut ambiguous_names = HashSet::<String>::new();
+
+    let mut record_decl =
+        |name: String, signed: bool, sym_info: Option<(String, bool)>, allow_dup_same: bool| {
+            if !seen_decl_names.insert(name.clone()) {
+                let same = allow_dup_same
+                    && decl_signed.get(&name) == Some(&signed)
+                    && decl_1d_widths.get(&name) == sym_info.as_ref();
+                if !same {
+                    ambiguous_names.insert(name.clone());
+                    decl_1d_widths.remove(&name);
+                    decl_signed.remove(&name);
+                }
+                return;
+            }
+            decl_signed.insert(name.clone(), signed);
+            if let Some(info) = sym_info {
+                decl_1d_widths.insert(name, info);
+            }
+        };
 
     // 2. Check port widths: trivial allows 1-D non-struct bit-vectors with simple
     //    scalar parameter arithmetic (such as `[WIDTH]` or `[SIZE + DIV]`).
@@ -1120,14 +1175,10 @@ fn is_non_trivial_rtl_module(
                     return true;
                 }
                 if let Some(name) = port.name().map(|n| n.text()) {
-                    decl_signed.insert(name.clone(), port.is_signed());
-                    if let Some(sym) = simple_1d_width_key(&width) {
-                        decl_1d_widths.insert(name, sym);
-                    }
+                    record_decl(name, port.is_signed(), simple_1d_width_key(&width), false);
                 }
             } else if let Some(name) = port.name().map(|n| n.text()) {
-                decl_signed.insert(name.clone(), port.is_signed());
-                decl_1d_widths.insert(name, "1".to_owned());
+                record_decl(name, port.is_signed(), Some(("1".to_owned(), false)), false);
             }
         }
     }
@@ -1144,14 +1195,10 @@ fn is_non_trivial_rtl_module(
                     return true;
                 }
                 if let Some(name) = sig.name().map(|n| n.text()) {
-                    decl_signed.insert(name.clone(), sig.is_signed());
-                    if let Some(sym) = simple_1d_width_key(&width) {
-                        decl_1d_widths.insert(name, sym);
-                    }
+                    record_decl(name, sig.is_signed(), simple_1d_width_key(&width), true);
                 }
             } else if let Some(name) = sig.name().map(|n| n.text()) {
-                decl_signed.insert(name.clone(), sig.is_signed());
-                decl_1d_widths.insert(name, "1".to_owned());
+                record_decl(name, sig.is_signed(), Some(("1".to_owned(), false)), true);
             }
         } else if let Some(dff) = ast::DffDec::cast(node.clone()) {
             if let Some(width) = dff.width() {
@@ -1160,25 +1207,23 @@ fn is_non_trivial_rtl_module(
                 }
                 if let Some(name) = dff.name().map(|n| n.text()) {
                     let signed = dff.is_signed();
-                    decl_signed.insert(name.clone(), signed);
-                    decl_signed.insert(format!("{name}.q"), signed);
-                    decl_signed.insert(format!("{name}.d"), signed);
-                    if let Some(sym) = simple_1d_width_key(&width) {
-                        decl_1d_widths.insert(name.clone(), sym.clone());
-                        decl_1d_widths.insert(format!("{name}.q"), sym.clone());
-                        decl_1d_widths.insert(format!("{name}.d"), sym);
-                    }
+                    let sym = simple_1d_width_key(&width);
+                    record_decl(name.clone(), signed, sym.clone(), false);
+                    record_decl(format!("{name}.q"), signed, sym.clone(), false);
+                    record_decl(format!("{name}.d"), signed, sym, false);
                 }
             } else if let Some(name) = dff.name().map(|n| n.text()) {
                 let signed = dff.is_signed();
-                decl_signed.insert(name.clone(), signed);
-                decl_signed.insert(format!("{name}.q"), signed);
-                decl_signed.insert(format!("{name}.d"), signed);
-                decl_1d_widths.insert(name.clone(), "1".to_owned());
-                decl_1d_widths.insert(format!("{name}.q"), "1".to_owned());
-                decl_1d_widths.insert(format!("{name}.d"), "1".to_owned());
+                let sym = Some(("1".to_owned(), false));
+                record_decl(name.clone(), signed, sym.clone(), false);
+                record_decl(format!("{name}.q"), signed, sym.clone(), false);
+                record_decl(format!("{name}.d"), signed, sym, false);
             }
         }
+    }
+    for amb in &ambiguous_names {
+        decl_1d_widths.remove(amb);
+        decl_signed.remove(amb);
     }
 
     // Collect expressions whose Lucid width cast is provably elided by the enclosing
@@ -1194,10 +1239,11 @@ fn is_non_trivial_rtl_module(
                     .map(|n| n.text())
                     .collect::<Vec<_>>()
                     .join(".");
-                if let Some(target_sym) = decl_1d_widths.get(&key) {
+                if let Some((target_sym, _)) = decl_1d_widths.get(&key) {
                     mark_elided_casts(
                         &value,
                         target_sym,
+                        true,
                         &decl_1d_widths,
                         &decl_signed,
                         &mut elided_expr_ranges,
@@ -1206,17 +1252,26 @@ fn is_non_trivial_rtl_module(
             }
         } else if let Some(sig) = ast::SigDec::cast(node)
             && let (Some(name), Some(init)) = (sig.name().map(|n| n.text()), sig.init())
-            && let Some(target_sym) = decl_1d_widths.get(&name)
+            && let Some((target_sym, _)) = decl_1d_widths.get(&name)
         {
             mark_elided_casts(
                 &init,
                 target_sym,
+                true,
                 &decl_1d_widths,
                 &decl_signed,
                 &mut elided_expr_ranges,
             );
         }
     }
+
+    let expr_width_unknown = |expr: &ast::Expr| -> bool {
+        let r = expr.syntax().text_range();
+        let key = (u32::from(r.start()), u32::from(r.end()));
+        expr_map
+            .get(&key)
+            .is_some_and(|info| info.width().is_unknown())
+    };
 
     for node in body.syntax().descendants() {
         if let Some(member) = ast::StructMember::cast(node.clone()) {
@@ -1248,13 +1303,57 @@ fn is_non_trivial_rtl_module(
                     return true;
                 }
             }
+        } else if let Some(concat) = ast::ConcatExpr::cast(node.clone()) {
+            // Concatenation `c{data, TAG}` observes exact operand bit-widths; parameter
+            // expressions become 32-bit in generic SV, whereas known-width ports/sigs
+            // keep their declared `[WIDTH-1:0]` vector width. Only reject elements whose
+            // width is unknown AND is not a declared vector signal/slice.
+            for elem in concat.elements() {
+                if expr_has_unfixed_param_width(&elem, param_names, &decl_1d_widths, &expr_map) {
+                    return true;
+                }
+            }
         } else if let Some(dup) = ast::DupExpr::cast(node.clone()) {
-            // Parameter-dependent bit replication (`Nx{...}`) requires monomorphization
-            // because zero-count replications (`0x{...}`) are invalid in SystemVerilog.
+            // Parameter-dependent bit replication (`Nx{...}`) or replicating an unfixed
+            // parameter value (`4x{TAG}`) requires monomorphization.
             if let Some(count) = dup.lhs()
                 && expr_references_any(&count, param_names)
             {
                 return true;
+            }
+            if let Some(rhs) = dup.rhs()
+                && expr_has_unfixed_param_width(&rhs, param_names, &decl_1d_widths, &expr_map)
+            {
+                return true;
+            }
+        } else if let Some(array) = ast::ArrayExpr::cast(node.clone()) {
+            // In generic mode, `Translator` cannot emit `$bits(...)` element-padding casts
+            // on array literals (`[a, 2b10]`), so all elements must share one declared width.
+            let elems: Vec<_> = array.elements().collect();
+            if elems.iter().any(&expr_width_unknown) {
+                let first_sym = elems
+                    .first()
+                    .and_then(|e| expr_1d_width_key(e, &decl_1d_widths));
+                let all_same = first_sym.is_some()
+                    && elems
+                        .iter()
+                        .all(|e| expr_1d_width_key(e, &decl_1d_widths) == first_sym);
+                if !all_same {
+                    return true;
+                }
+            }
+        } else if let Some(ternary) = ast::TernaryExpr::cast(node.clone()) {
+            // Signed ternary in `Translator` casts mismatched branches to the ternary's
+            // Lucid width, which falls back to `$bits(...)` if width is unknown.
+            if let (Some(t_expr), Some(e_expr)) = (ternary.then_expr(), ternary.else_expr())
+                && expr_is_signed_simple(&t_expr, &decl_signed)
+                && expr_is_signed_simple(&e_expr, &decl_signed)
+                && (expr_width_unknown(&t_expr) || expr_width_unknown(&e_expr))
+            {
+                let t_sym = expr_1d_width_key(&t_expr, &decl_1d_widths);
+                if t_sym.is_none() || t_sym != expr_1d_width_key(&e_expr, &decl_1d_widths) {
+                    return true;
+                }
             }
         } else if let Some(if_stat) = ast::IfStat::cast(node.clone()) {
             // Constant parameter-only `if (DIV > 0)` / `if (TOP != 0)` benefits from
@@ -1278,13 +1377,7 @@ fn is_non_trivial_rtl_module(
             }
         } else if let Some(func) = ast::FunctionCall::cast(node.clone()) {
             for arg in func.args() {
-                if expr_references_any(&arg, param_names) {
-                    return true;
-                }
-                let r = arg.syntax().text_range();
-                if let Some(info) = expr_map.get(&(u32::from(r.start()), u32::from(r.end())))
-                    && info.width().is_unknown()
-                {
+                if expr_references_any(&arg, param_names) || expr_width_unknown(&arg) {
                     return true;
                 }
             }
@@ -1324,7 +1417,7 @@ fn is_non_trivial_rtl_module(
         } else if let Some(prefix) = ast::PrefixExpr::cast(node.clone())
             && matches!(
                 prefix.op(),
-                Some(ast::PrefixOp::Invert | ast::PrefixOp::Negate)
+                Some(ast::PrefixOp::Invert | ast::PrefixOp::Negate | ast::PrefixOp::ReduceAnd)
             )
         {
             if node.ancestors().any(|anc| {
@@ -1334,6 +1427,13 @@ fn is_non_trivial_rtl_module(
                     })
             }) {
                 continue;
+            }
+            if prefix.op() == Some(ast::PrefixOp::ReduceAnd)
+                && prefix.expr().is_some_and(|op_expr| {
+                    expr_has_unfixed_param_width(&op_expr, param_names, &decl_1d_widths, &expr_map)
+                })
+            {
+                return true;
             }
             let r = prefix.syntax().text_range();
             let key = (u32::from(r.start()), u32::from(r.end()));
@@ -1347,6 +1447,27 @@ fn is_non_trivial_rtl_module(
     }
 
     false
+}
+
+/// True when `expr`'s SV bit-width in generic mode would expand a parameter to 32 bits
+/// (e.g. `TAG` or `TAG | 1`), as opposed to a declared port/sig/dff vector (`data` of
+/// width `[WIDTH]`) whose SV vector width already equals its Lucid width.
+fn expr_has_unfixed_param_width(
+    expr: &ast::Expr,
+    param_names: &HashSet<String>,
+    decl_1d_widths: &HashMap<String, (String, bool)>,
+    expr_map: &HashMap<(u32, u32), &ExprInfo>,
+) -> bool {
+    let r = expr.syntax().text_range();
+    let key = (u32::from(r.start()), u32::from(r.end()));
+    let unknown = expr_map
+        .get(&key)
+        .is_some_and(|info| info.width().is_unknown())
+        || expr_references_any(expr, param_names);
+    if !unknown {
+        return false;
+    }
+    expr_1d_width_key(expr, decl_1d_widths).is_none()
 }
 
 /// True iff `expr` is a simple non-negative scalar arithmetic expression made solely
@@ -1374,17 +1495,20 @@ fn is_simple_param_arith_expr(expr: &ast::Expr, param_names: &HashSet<String>) -
     WExpr::from_expr(expr).is_some()
 }
 
-fn simple_1d_width_key(width: &ast::SignalWidth) -> Option<String> {
+fn simple_1d_width_key(width: &ast::SignalWidth) -> Option<(String, bool)> {
     if width.struct_type().is_some() {
         return None;
     }
     let sizes: Vec<_> = width.array_sizes().collect();
+    if sizes.is_empty() {
+        return Some(("1".to_owned(), false));
+    }
     if sizes.len() != 1 {
         return None;
     }
     let expr = sizes[0].expr()?;
     let wexpr = WExpr::from_expr(&expr)?;
-    Some(normalize_width_key(&wexpr.to_sv(&HashMap::new())))
+    Some((normalize_width_key(&wexpr.to_sv(&HashMap::new())), true))
 }
 
 fn normalize_width_key(text: &str) -> String {
@@ -1418,12 +1542,12 @@ fn normalize_width_key(text: &str) -> String {
 fn bit_selection_is_trivial(
     sel: &ast::BitSelection,
     param_names: &HashSet<String>,
-    decl_1d_widths: &HashMap<String, String>,
+    decl_1d_widths: &HashMap<String, (String, bool)>,
 ) -> bool {
     let Some(parent_sig) = sel.syntax().parent().and_then(ast::Signal::cast) else {
         return false;
     };
-    // Only allow a single BitSelection on a plain 1-D signal/port/dff (no structs or chained slices).
+    // Only allow a single BitSelection on a packed 1-D vector signal/port/dff (not a 1-bit scalar).
     let sel_count = parent_sig
         .syntax()
         .children()
@@ -1437,7 +1561,10 @@ fn bit_selection_is_trivial(
         .map(|n| n.text())
         .collect::<Vec<_>>()
         .join(".");
-    if !decl_1d_widths.contains_key(&key) {
+    if !decl_1d_widths
+        .get(&key)
+        .is_some_and(|(_, has_width)| *has_width)
+    {
         return false;
     }
     let children: Vec<_> = sel.syntax().children().collect();
@@ -1467,12 +1594,15 @@ fn bit_selection_is_trivial(
     false
 }
 
-fn expr_1d_width_key(expr: &ast::Expr, decl_1d_widths: &HashMap<String, String>) -> Option<String> {
+fn expr_1d_width_key(
+    expr: &ast::Expr,
+    decl_1d_widths: &HashMap<String, (String, bool)>,
+) -> Option<String> {
     match expr {
         ast::Expr::Group(g) => expr_1d_width_key(&g.expr()?, decl_1d_widths),
         ast::Expr::Signal(sig) if sig.bit_selection().is_none() => {
             let key = sig.names().map(|n| n.text()).collect::<Vec<_>>().join(".");
-            decl_1d_widths.get(&key).cloned()
+            decl_1d_widths.get(&key).map(|(sym, _)| sym.clone())
         }
         _ => None,
     }
@@ -1514,6 +1644,12 @@ fn expr_is_signed_simple(expr: &ast::Expr, decl_signed: &HashMap<String, bool>) 
                 .is_some_and(|e| expr_is_signed_simple(&e, decl_signed)),
             _ => false,
         },
+        ast::Expr::Ternary(t) => {
+            t.then_expr()
+                .is_some_and(|e| expr_is_signed_simple(&e, decl_signed))
+                && t.else_expr()
+                    .is_some_and(|e| expr_is_signed_simple(&e, decl_signed))
+        }
         _ => false,
     }
 }
@@ -1521,14 +1657,22 @@ fn expr_is_signed_simple(expr: &ast::Expr, decl_signed: &HashMap<String, bool>) 
 fn mark_elided_casts(
     expr: &ast::Expr,
     target_sym: &str,
-    decl_1d_widths: &HashMap<String, String>,
+    direct_assign: bool,
+    decl_1d_widths: &HashMap<String, (String, bool)>,
     decl_signed: &HashMap<String, bool>,
     out: &mut HashSet<(u32, u32)>,
 ) {
     match expr {
         ast::Expr::Group(g) => {
             if let Some(inner) = g.expr() {
-                mark_elided_casts(&inner, target_sym, decl_1d_widths, decl_signed, out);
+                mark_elided_casts(
+                    &inner,
+                    target_sym,
+                    direct_assign,
+                    decl_1d_widths,
+                    decl_signed,
+                    out,
+                );
             }
         }
         ast::Expr::Prefix(p) if p.op() == Some(ast::PrefixOp::Invert) => {
@@ -1537,7 +1681,14 @@ fn mark_elided_casts(
             {
                 let r = p.syntax().text_range();
                 out.insert((u32::from(r.start()), u32::from(r.end())));
-                mark_elided_casts(&operand, target_sym, decl_1d_widths, decl_signed, out);
+                mark_elided_casts(
+                    &operand,
+                    target_sym,
+                    false,
+                    decl_1d_widths,
+                    decl_signed,
+                    out,
+                );
             }
         }
         ast::Expr::Bin(b) => {
@@ -1556,17 +1707,35 @@ fn mark_elided_casts(
                         if expr_is_signed_simple(&lhs, decl_signed) == expr_s
                             && expr_is_signed_simple(&rhs, decl_signed) == expr_s
                         {
-                            mark_elided_casts(&lhs, target_sym, decl_1d_widths, decl_signed, out);
-                            mark_elided_casts(&rhs, target_sym, decl_1d_widths, decl_signed, out);
+                            mark_elided_casts(
+                                &lhs,
+                                target_sym,
+                                false,
+                                decl_1d_widths,
+                                decl_signed,
+                                out,
+                            );
+                            mark_elided_casts(
+                                &rhs,
+                                target_sym,
+                                false,
+                                decl_1d_widths,
+                                decl_signed,
+                                out,
+                            );
                         }
                     }
                 }
-                ast::BinOp::ShiftLeft
-                | ast::BinOp::ShiftLeftArithmetic
-                | ast::BinOp::ShiftRight
-                | ast::BinOp::ShiftRightArithmetic
-                | ast::BinOp::Divide => {
+                ast::BinOp::ShiftLeft | ast::BinOp::ShiftLeftArithmetic => {
                     if expr_1d_width_key(&lhs, decl_1d_widths).as_deref() == Some(target_sym) {
+                        let r = b.syntax().text_range();
+                        out.insert((u32::from(r.start()), u32::from(r.end())));
+                    }
+                }
+                ast::BinOp::ShiftRight | ast::BinOp::ShiftRightArithmetic | ast::BinOp::Divide => {
+                    if direct_assign
+                        && expr_1d_width_key(&lhs, decl_1d_widths).as_deref() == Some(target_sym)
+                    {
                         let r = b.syntax().text_range();
                         out.insert((u32::from(r.start()), u32::from(r.end())));
                     }
@@ -1576,8 +1745,22 @@ fn mark_elided_casts(
                     if expr_is_signed_simple(&lhs, decl_signed) == expr_s
                         && expr_is_signed_simple(&rhs, decl_signed) == expr_s
                     {
-                        mark_elided_casts(&lhs, target_sym, decl_1d_widths, decl_signed, out);
-                        mark_elided_casts(&rhs, target_sym, decl_1d_widths, decl_signed, out);
+                        mark_elided_casts(
+                            &lhs,
+                            target_sym,
+                            false,
+                            decl_1d_widths,
+                            decl_signed,
+                            out,
+                        );
+                        mark_elided_casts(
+                            &rhs,
+                            target_sym,
+                            false,
+                            decl_1d_widths,
+                            decl_signed,
+                            out,
+                        );
                     }
                 }
                 _ => {}

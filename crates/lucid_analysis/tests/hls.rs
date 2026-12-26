@@ -979,3 +979,143 @@ hls module bad_floats (
         "expected at least 4 L0611 diagnostics, got {l0611_count}: {diags:#?}"
     );
 }
+
+#[test]
+fn rejects_hls_float_builtins_and_real_literals_in_rtl_globals_and_consts() {
+    let rtl_src = r#"
+global BadGlobal {
+    const BAD_REAL = 3.14
+}
+
+module rtl_bad (
+    input x[8],
+    output y[32],
+    output z[16]
+) {
+    always {
+        y = $to_float(x)
+        z = $fixed_point(-2.5, 16, 4) + $fixed_point(1.0 + 1.5, 16, 4)
+    }
+}
+
+hls module hls_bad_const (
+    float32 output out_f
+) {
+    const PI = 3.14
+    out_f = 1.0
+}
+"#;
+    let diags = check_sources(&[("rtl_bad.luc", rtl_src)], None);
+    let codes = error_codes(&diags);
+    // BAD_REAL (L0202), $to_float in RTL (L0611), const PI = 3.14 in HLS (L0202)
+    assert!(
+        codes.contains(&codes::HLS_INVALID_FLOAT_OP),
+        "expected L0611 for $to_float in RTL: {diags:#?}"
+    );
+    let l0202_count = diags.iter().filter(|d| d.code == "L0202").count();
+    assert!(
+        l0202_count >= 2,
+        "expected L0202 for non-HLS real constants in global and const, got {diags:#?}"
+    );
+}
+
+#[test]
+fn validates_float_arrays_structs_real_domain_holes_and_fixed_calls() {
+    let valid_src = r#"
+global Geo {
+    struct vec2 {
+        float32 x,
+        float16 y
+    }
+}
+
+hls pipeline fixed_callee (
+    signed fixed<8, 8> input v,
+    signed fixed<8, 8> output r
+) {
+    r = v
+}
+
+hls module valid_aggregates (
+    input idx[1],
+    float32 output out_f
+) {
+    struct local_pair {
+        float32 a,
+        bfloat16 b
+    }
+    fixed_callee fc
+    float32 var mat[2][2] = {{1.0, 2.0}, {3.0, 4.0}}
+    float32 mem lut[2] = {1.5, -2.5}
+    var g<Geo.vec2> = <Geo.vec2>(.x(1.0), .y(0.5))
+    var lp<local_pair> = <local_pair>(.a(2.0), .b(1.25))
+    signed fixed<8, 8> var fx
+    fx = fc(1.5)
+    mat[idx][1] = mat[0][idx] + lut[idx] + g.x + lp.a
+    out_f = $sqrt(1.0 + 3.0) + mat[idx][1] + $to_float(g.y) + $to_float(lp.b) + $to_float(fx)
+}
+"#;
+    let valid_diags = check_sources(&[("valid_aggregates.luc", valid_src)], None);
+    assert!(
+        error_codes(&valid_diags).is_empty(),
+        "expected zero errors for valid float arrays/structs/fixed calls, got: {valid_diags:#?}"
+    );
+
+    let invalid_src = r#"
+hls module invalid_holes (
+    float32 input f,
+    input n[8],
+    float32 output out_f,
+    output out_n[8]
+) {
+    struct vec2 {
+        float32 x,
+        float32 y
+    }
+    float32 var arr4[4]
+    float32 var arr8[8]
+    mem int_mem[2][8] = {1.5, 2.5}
+    var v<vec2>
+
+    // Array vs scalar / mismatched array lengths
+    out_f = arr4
+    arr4 = arr8
+    out_f = $to_float(arr4)
+
+    // Zero-width $to_fixed
+    out_n = $to_fixed(f, 0, 0)
+
+    // Real literal mixed with int, assigned to int mem, concat/dup/non-float builtin, loop bounds
+    out_n = n + 1.5
+    int_mem[0] = 1.5
+    out_n = c{1.5}
+    out_n = 2x{f}
+    out_n = $signed(1.5)
+    v.x = 42
+    for (1.5) {
+        out_f = f
+    }
+    repeat (1.5) {
+        out_f = f
+    }
+}
+"#;
+    let bad_diags = check_sources(&[("invalid_holes.luc", invalid_src)], None);
+    let count_code = |code: &str| bad_diags.iter().filter(|d| d.code == code).count();
+    assert!(
+        count_code("L0201") >= 3,
+        "expected >= 3 L0201 dimension diagnostics (scalar=arr4, arr4=arr8, $to_float(arr4)), got: {bad_diags:#?}"
+    );
+    assert!(
+        count_code(codes::HLS_INVALID_FIXED_TYPE) >= 1,
+        "expected L0608 for $to_fixed(f, 0, 0), got: {bad_diags:#?}"
+    );
+    assert!(
+        count_code(codes::HLS_FLOAT_TYPE_MISMATCH) >= 6,
+        "expected >= 6 L0610 diagnostics (int_mem init, n+1.5, int_mem[0]=1.5, v.x=42, for/repeat 1.5), got: {bad_diags:#?}"
+    );
+    assert!(
+        count_code(codes::HLS_INVALID_FLOAT_OP) >= 3,
+        "expected >= 3 L0611 diagnostics (c{{1.5}}, 2x{{f}}, $signed(1.5)), got: {bad_diags:#?}"
+    );
+}

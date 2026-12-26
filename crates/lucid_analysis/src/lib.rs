@@ -28,7 +28,7 @@ pub use db::{
     AnalysisDatabase, Db, Direction, ExternalModule, GlobalId, ModuleId, ModuleInterface,
     ModuleRef, ParamEnv, ParamInfo, PortInfo, Project, QueryEvent, SourceFile,
 };
-pub use diag::{file_diagnostics, project_diagnostics};
+pub use diag::{file_diagnostics, module_diagnostics_in, project_diagnostics};
 pub use drivers::module_drivers;
 pub use elaboration::{Elaboration, InstanceNode, elaborate};
 pub use global::{EnumInfo, GlobalScope, global_scope};

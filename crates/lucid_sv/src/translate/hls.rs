@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
-    Direction, HlsPortKind, ModuleKind, ModuleRef, ModuleTypes, ParamEnv, default_env,
-    module_interface, module_signature,
+    Direction, HlsPortKind, HlsScalarType, ModuleKind, ModuleRef, ModuleTypes, ParamEnv,
+    default_env, module_interface, module_signature,
     value::{Bit, StructType, Value, Width},
 };
 use lucid_calyx::hir::{
@@ -41,6 +41,7 @@ struct VarBinding {
     ty: ScalarTy,
     width: Width,
     signed: bool,
+    leaf_ty: Option<ScalarTy>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,7 @@ struct MemBinding {
     addr_width: u32,
     elem_ty: ScalarTy,
     elem_width: Width,
+    elem_leaf_ty: Option<ScalarTy>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,14 +197,15 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             let signed = port.is_signed() || port.float_type().is_some();
 
             if port.is_mem() {
-                let (entries, addr_width, elem_ty, elem_width) = self.resolve_mem_shape(
-                    &lucid_name,
-                    port.fixed_type(),
-                    port.float_type(),
-                    port.width(),
-                    signed,
-                    port.syntax().text_range(),
-                );
+                let (entries, addr_width, elem_ty, elem_width, elem_leaf_ty) = self
+                    .resolve_mem_shape(
+                        &lucid_name,
+                        port.fixed_type(),
+                        port.float_type(),
+                        port.width(),
+                        signed,
+                        port.syntax().text_range(),
+                    );
                 let hir_name = lucid_name.clone();
                 self.used_mem_names.insert(hir_name.clone());
                 self.ports.push(HlsPort::Mem {
@@ -219,13 +222,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                         addr_width,
                         elem_ty,
                         elem_width,
+                        elem_leaf_ty,
                     },
                 );
                 continue;
             }
 
             let sv_port = legal_name(lucid_name.clone());
-            let (ty, width) = self.resolve_decl_type(
+            let (ty, width, leaf_ty) = self.resolve_decl_type(
                 &lucid_name,
                 name_node.syntax().text_range(),
                 port.fixed_type(),
@@ -267,6 +271,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     ty,
                     width,
                     signed,
+                    leaf_ty,
                 },
             );
         }
@@ -388,11 +393,12 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         float: Option<ast::FloatType>,
         width_ast: Option<ast::SignalWidth>,
         signed: bool,
-    ) -> (ScalarTy, Width) {
+    ) -> (ScalarTy, Width, Option<ScalarTy>) {
         if let Some(ft) = float
             && let Some(kind) = ft.kind()
         {
             let fmt = float_format_from_ast(kind);
+            let leaf = ScalarTy::Float(fmt);
             let total = fmt.total_bits();
             let mut full_width = Width::Bits(total);
             if let Some(w) = width_ast {
@@ -407,14 +413,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             }
             let bits = type_bit_count(&full_width, &self.struct_layouts).unwrap_or(total);
             let scalar = if matches!(full_width, Width::Bits(_)) {
-                ScalarTy::Float(fmt)
+                leaf
             } else {
                 ScalarTy::Int {
                     width: bits.max(1),
                     signed: false,
                 }
             };
-            return (scalar, full_width);
+            return (scalar, full_width, Some(leaf));
         }
 
         if let Some(ft) = fixed
@@ -440,7 +446,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     signed: false,
                 }
             };
-            return (scalar, full_width);
+            return (scalar, full_width, Some(ty));
         }
 
         let width = self
@@ -455,7 +461,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             width: bits,
             signed: signed && matches!(width, Width::Bits(_)),
         };
-        (ty, width)
+        (ty, width, None)
     }
 
     fn resolve_ast_width(&self, width_ast: Option<&ast::SignalWidth>) -> Option<Width> {
@@ -498,7 +504,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         width_ast: Option<ast::SignalWidth>,
         signed: bool,
         range: TextRange,
-    ) -> (u64, u32, ScalarTy, Width) {
+    ) -> (u64, u32, ScalarTy, Width, Option<ScalarTy>) {
         let dims: Vec<u32> = width_ast
             .as_ref()
             .map(|w| {
@@ -520,18 +526,19 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             && let Some(kind) = ft.kind()
         {
             let fmt = float_format_from_ast(kind);
+            let leaf = ScalarTy::Float(fmt);
             let total = fmt.total_bits();
             let mut elem_width = Width::Bits(total);
             for d in dims.iter().skip(1).rev() {
                 elem_width = Width::Array(*d, Box::new(elem_width));
             }
             let elem_ty = if dims.len() <= 1 {
-                ScalarTy::Float(fmt)
+                leaf
             } else {
                 let bits = type_bit_count(&elem_width, &self.struct_layouts).unwrap_or(total);
                 ScalarTy::uint(bits.max(1))
             };
-            return (entries, addr_width, elem_ty, elem_width);
+            return (entries, addr_width, elem_ty, elem_width, Some(leaf));
         }
 
         if let Some(ft) = fixed
@@ -547,7 +554,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 let bits = type_bit_count(&elem_width, &self.struct_layouts).unwrap_or(total);
                 ScalarTy::uint(bits.max(1))
             };
-            return (entries, addr_width, elem_ty, elem_width);
+            return (entries, addr_width, elem_ty, elem_width, Some(ty));
         }
 
         if let Some(st) = width_ast.as_ref().and_then(|w| w.struct_type()) {
@@ -560,7 +567,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 let bits = type_bit_count(&elem_width, &self.struct_layouts)
                     .unwrap_or(1)
                     .max(1);
-                return (entries, addr_width, ScalarTy::uint(bits), elem_width);
+                return (entries, addr_width, ScalarTy::uint(bits), elem_width, None);
             }
         }
 
@@ -576,10 +583,10 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 width: bits,
                 signed: signed && dims.len() == 2,
             };
-            (entries, addr_width, elem_ty, elem_width)
+            (entries, addr_width, elem_ty, elem_width, None)
         } else {
             self.unsupported(range, format!("Memory '{name}' has unresolved dimensions"));
-            (entries, addr_width, ScalarTy::uint(1), Width::Bits(1))
+            (entries, addr_width, ScalarTy::uint(1), Width::Bits(1), None)
         }
     }
 
@@ -604,7 +611,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         &self,
         struct_id: u32,
         member_name: &str,
-    ) -> Option<(u32, u32, Width, bool)> {
+    ) -> Option<(u32, u32, Width, bool, Option<ScalarTy>)> {
         let st = self.struct_layouts.get(&struct_id)?;
         let mut lsb = 0u32;
         for member in st.members.iter().rev() {
@@ -613,7 +620,13 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 if w == 0 {
                     return None;
                 }
-                return Some((lsb, lsb + w - 1, member.width.clone(), member.signed));
+                return Some((
+                    lsb,
+                    lsb + w - 1,
+                    member.width.clone(),
+                    member.signed,
+                    member.scalar.and_then(hls_scalar_to_hir),
+                ));
             }
             lsb = lsb.checked_add(w)?;
         }
@@ -720,7 +733,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             return;
         };
         let lucid_name = name_node.text();
-        let (ty, width) = self.resolve_decl_type(
+        let (ty, width, leaf_ty) = self.resolve_decl_type(
             &lucid_name,
             name_node.syntax().text_range(),
             fixed,
@@ -739,7 +752,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         // still assigning to the newly declared variable in exact source order.
         let init_expr = init
             .as_ref()
-            .and_then(|expr| self.lower_expr_for_ty(expr, Some(ty)));
+            .and_then(|expr| self.lower_expr_for_width(expr, &width, leaf_ty, Some(ty)));
         self.bind_var(
             lucid_name,
             VarBinding {
@@ -747,6 +760,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 ty,
                 width,
                 signed,
+                leaf_ty,
             },
         );
         if let Some(value) = init_expr {
@@ -763,7 +777,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         };
         let lucid_name = name_node.text();
         let signed = mem_dec.is_signed() || mem_dec.float_type().is_some();
-        let (entries, addr_width, elem_ty, elem_width) = self.resolve_mem_shape(
+        let (entries, addr_width, elem_ty, elem_width, elem_leaf_ty) = self.resolve_mem_shape(
             &lucid_name,
             mem_dec.fixed_type(),
             mem_dec.float_type(),
@@ -785,7 +799,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 is_port: false,
                 addr_width,
                 elem_ty,
-                elem_width,
+                elem_width: elem_width.clone(),
+                elem_leaf_ty,
             },
         );
 
@@ -794,7 +809,9 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 // Lucid `{e_hi, ..., e_0}` places the last element at index 0.
                 let elems: Vec<_> = arr.elements().collect();
                 for (idx, elem) in elems.iter().rev().enumerate() {
-                    if let Some(val) = self.lower_expr(elem) {
+                    if let Some(val) =
+                        self.lower_expr_for_width(elem, &elem_width, elem_leaf_ty, Some(elem_ty))
+                    {
                         out.push(HlsStmt::Assign {
                             target: HlsLValue::Mem {
                                 name: hir_name.clone(),
@@ -917,11 +934,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             let bits = type_bit_count(&resolved_width, &self.struct_layouts)
                 .unwrap_or(1)
                 .max(1);
-            let ty = if let Some((exp_b, mant_b)) = port.width.float
+            let ty = if matches!(resolved_width, Width::Bits(_))
+                && let Some((exp_b, mant_b)) = port.width.float
                 && let Some(fmt) = FloatFormat::from_exp_mant(exp_b, mant_b)
             {
                 ScalarTy::Float(fmt)
-            } else if let Some(fixed_expr) = &port.width.fixed {
+            } else if matches!(resolved_width, Width::Bits(_))
+                && let Some(fixed_expr) = &port.width.fixed
+            {
                 let int_b = self
                     .eval_param_expr_str(&fixed_expr.int_bits, child_env)
                     .unwrap_or(0);
@@ -980,7 +1000,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         let (Some(target_sig), Some(val_expr)) = (assign.target(), assign.value()) else {
             return;
         };
-        let Some(target) = self.lower_lvalue(&target_sig) else {
+        let Some((target, target_width, target_leaf_ty)) = self.lower_lvalue_typed(&target_sig)
+        else {
             return;
         };
 
@@ -997,7 +1018,9 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             HlsLValue::Var { ty, .. } | HlsLValue::VarSlice { ty, .. } => Some(*ty),
             HlsLValue::Mem { elem_ty, .. } => Some(*elem_ty),
         };
-        let Some(value) = self.lower_expr_for_ty(&val_expr, target_ty) else {
+        let Some(value) =
+            self.lower_expr_for_width(&val_expr, &target_width, target_leaf_ty, target_ty)
+        else {
             return;
         };
         out.push(HlsStmt::Assign { target, value });
@@ -1021,8 +1044,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             return;
         };
         let mut args = Vec::with_capacity(binding.inputs.len());
-        for (arg_expr, (port_name, _)) in call.args().zip(&binding.inputs) {
-            let Some(expr) = self.lower_expr(&arg_expr) else {
+        for (arg_expr, (port_name, port_ty)) in call.args().zip(&binding.inputs) {
+            let Some(expr) = self.lower_expr_for_ty(&arg_expr, Some(*port_ty)) else {
                 return;
             };
             args.push((port_name.clone(), expr));
@@ -1254,6 +1277,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 VarBinding {
                     hir_name: hir_var.clone(),
                     ty: ScalarTy::uint(var_width),
+                    leaf_ty: None,
                     width: Width::Bits(var_width),
                     signed: false,
                 },
@@ -1391,13 +1415,19 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         }
     }
 
-    fn lower_lvalue(&mut self, signal: &ast::Signal) -> Option<HlsLValue> {
-        let names: Vec<String> = signal.names().map(|n| n.text()).collect();
-        let base_name = names.first()?.as_str();
+    fn lower_lvalue_typed(
+        &mut self,
+        signal: &ast::Signal,
+    ) -> Option<(HlsLValue, Width, Option<ScalarTy>)> {
+        let parts = collect_signal_parts(signal);
+        let Some(SignalPart::Name(base_name_owned)) = parts.first() else {
+            return None;
+        };
+        let base_name = base_name_owned.as_str();
 
         // Memory write: `mem[idx]`
         if let Some(mem) = self.mem_map.get(base_name).cloned() {
-            let Some(sel) = signal.bit_selection() else {
+            let Some(SignalPart::Selection(sel)) = parts.get(1) else {
                 self.unsupported(
                     signal.syntax().text_range(),
                     format!("Memory '{base_name}' assignment requires an index"),
@@ -1405,7 +1435,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 return None;
             };
             let indices: Vec<_> = sel.array_indices().collect();
-            if indices.len() != 1 || names.len() > 1 {
+            if indices.len() != 1 || parts.len() > 2 {
                 self.unsupported(
                     signal.syntax().text_range(),
                     format!(
@@ -1416,13 +1446,17 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             }
             let idx_ast = indices[0].expr()?;
             let idx_hir = self.lower_expr(&idx_ast)?;
-            return Some(HlsLValue::Mem {
-                name: mem.hir_name,
-                is_port: mem.is_port,
-                addr_width: mem.addr_width,
-                elem_ty: mem.elem_ty,
-                index: idx_hir,
-            });
+            return Some((
+                HlsLValue::Mem {
+                    name: mem.hir_name,
+                    is_port: mem.is_port,
+                    addr_width: mem.addr_width,
+                    elem_ty: mem.elem_ty,
+                    index: idx_hir,
+                },
+                mem.elem_width,
+                mem.elem_leaf_ty,
+            ));
         }
 
         let Some(binding) = self.lookup_var(base_name).cloned() else {
@@ -1434,37 +1468,42 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         };
 
         let var_width = binding.ty.total_bits().max(1);
-        if names.len() == 1 && signal.bit_selection().is_none() {
-            return Some(HlsLValue::Var {
-                name: binding.hir_name,
-                ty: binding.ty,
-            });
+        if parts.len() == 1 {
+            return Some((
+                HlsLValue::Var {
+                    name: binding.hir_name,
+                    ty: binding.ty,
+                },
+                binding.width,
+                binding.leaf_ty,
+            ));
         }
 
         // Resolve static field / slice offset within the packed variable.
-        let (low, high, slice_ty) = self.resolve_static_projection(
+        let (low, high, slice_ty, slice_width, slice_leaf_ty) = self.resolve_static_projection(
             &binding.width,
             binding.ty,
             binding.signed,
-            &names[1..],
-            signal.bit_selection().as_ref(),
+            binding.leaf_ty,
+            &parts[1..],
             signal.syntax().text_range(),
         )?;
 
-        if low == 0 && high + 1 == var_width {
-            Some(HlsLValue::Var {
+        let lval = if low == 0 && high + 1 == var_width {
+            HlsLValue::Var {
                 name: binding.hir_name,
                 ty: slice_ty,
-            })
+            }
         } else {
-            Some(HlsLValue::VarSlice {
+            HlsLValue::VarSlice {
                 name: binding.hir_name,
                 var_width,
                 low,
                 high,
                 ty: slice_ty,
-            })
-        }
+            }
+        };
+        Some((lval, slice_width, slice_leaf_ty))
     }
 
     fn resolve_static_projection(
@@ -1472,10 +1511,10 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         base_width: &Width,
         base_ty: ScalarTy,
         base_signed: bool,
-        member_path: &[String],
-        bit_sel: Option<&ast::BitSelection>,
+        base_leaf_ty: Option<ScalarTy>,
+        parts: &[SignalPart],
         range: TextRange,
-    ) -> Option<(u32, u32, ScalarTy)> {
+    ) -> Option<(u32, u32, ScalarTy, Width, Option<ScalarTy>)> {
         let total = type_bit_count(base_width, &self.struct_layouts)
             .unwrap_or_else(|| base_ty.total_bits())
             .max(1);
@@ -1483,129 +1522,167 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         let mut cur_width = base_width.clone();
         let mut cur_bits = total;
         let mut cur_signed = base_signed;
+        let mut cur_leaf_ty = base_leaf_ty;
         let mut cur_ty = base_ty;
 
-        for member in member_path {
-            let Width::Struct(struct_id) = cur_width else {
-                self.unsupported(
-                    range,
-                    format!("Cannot access member '.{member}' on non-struct value"),
-                );
-                return None;
-            };
-            let Some((rel_low, rel_high, m_width, m_signed)) =
-                self.struct_member_slice(struct_id, member)
-            else {
-                self.unsupported(range, format!("Unknown struct member '.{member}'"));
-                return None;
-            };
-            cur_low += rel_low;
-            cur_bits = rel_high - rel_low + 1;
-            cur_width = m_width;
-            cur_signed = m_signed;
-            cur_ty = ScalarTy::Int {
-                width: cur_bits,
-                signed: cur_signed && matches!(cur_width, Width::Bits(_)),
-            };
+        for part in parts {
+            match part {
+                SignalPart::Name(member) => {
+                    let Width::Struct(struct_id) = cur_width else {
+                        self.unsupported(
+                            range,
+                            format!("Cannot access member '.{member}' on non-struct value"),
+                        );
+                        return None;
+                    };
+                    let Some((rel_low, rel_high, m_width, m_signed, m_leaf)) =
+                        self.struct_member_slice(struct_id, member)
+                    else {
+                        self.unsupported(range, format!("Unknown struct member '.{member}'"));
+                        return None;
+                    };
+                    cur_low += rel_low;
+                    cur_bits = rel_high - rel_low + 1;
+                    cur_width = m_width;
+                    cur_signed = m_signed;
+                    cur_leaf_ty = m_leaf;
+                    cur_ty = ScalarTy::Int {
+                        width: cur_bits,
+                        signed: cur_signed && matches!(cur_width, Width::Bits(_)),
+                    };
+                }
+                SignalPart::Selection(sel) => {
+                    for idx in sel.array_indices() {
+                        let idx_expr = idx.expr()?;
+                        let Some(const_idx) = self.eval_const_i128(&idx_expr) else {
+                            self.unsupported(
+                                idx.syntax().text_range(),
+                                "Dynamic bit-index assignment on a variable is not supported in Phase 1; use `mem` for dynamically indexed storage",
+                            );
+                            return None;
+                        };
+                        let Ok(idx_u32) = u32::try_from(const_idx) else {
+                            self.unsupported(
+                                idx.syntax().text_range(),
+                                "Index must be non-negative",
+                            );
+                            return None;
+                        };
+                        match &cur_width {
+                            Width::Array(_, elem) => {
+                                let elem_bits =
+                                    type_bit_count(elem, &self.struct_layouts).unwrap_or(1);
+                                cur_low += idx_u32 * elem_bits;
+                                cur_bits = elem_bits;
+                                cur_width = (**elem).clone();
+                                cur_ty = ScalarTy::Int {
+                                    width: cur_bits,
+                                    signed: cur_signed && matches!(cur_width, Width::Bits(_)),
+                                };
+                            }
+                            Width::Bits(_) => {
+                                cur_low += idx_u32;
+                                cur_bits = 1;
+                                cur_width = Width::Bits(1);
+                                cur_leaf_ty = None;
+                                cur_ty = ScalarTy::uint(1);
+                            }
+                            _ => {
+                                self.unsupported(
+                                    idx.syntax().text_range(),
+                                    "Unsupported index target",
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    if let Some(cs) = sel.const_selectors().next() {
+                        let mut exprs = cs.exprs();
+                        let hi = exprs.next().and_then(|e| self.eval_const_i128(&e));
+                        let lo = exprs.next().and_then(|e| self.eval_const_i128(&e));
+                        if let (Some(h), Some(l)) = (hi, lo)
+                            && h >= l
+                            && l >= 0
+                        {
+                            let l_u = l as u32;
+                            let h_u = h as u32;
+                            let count = h_u - l_u + 1;
+                            let elem_bits = match &cur_width {
+                                Width::Array(_, elem) => {
+                                    let eb =
+                                        type_bit_count(elem, &self.struct_layouts).unwrap_or(1);
+                                    cur_width = Width::Array(count, elem.clone());
+                                    eb
+                                }
+                                _ => {
+                                    cur_width = Width::Bits(count);
+                                    cur_leaf_ty = None;
+                                    1
+                                }
+                            };
+                            cur_low += l_u * elem_bits;
+                            cur_bits = count * elem_bits;
+                            cur_ty = ScalarTy::uint(cur_bits.max(1));
+                        } else {
+                            self.unsupported(cs.syntax().text_range(), "Non-constant bit slice");
+                            return None;
+                        }
+                    }
+                    if let Some(fw) = sel.fixed_width_selectors().next() {
+                        let mut exprs = fw.exprs();
+                        let base_i = exprs.next().and_then(|e| self.eval_const_i128(&e));
+                        let width_i = exprs.next().and_then(|e| self.eval_const_i128(&e));
+                        let is_minus = fw
+                            .direction()
+                            .is_some_and(|t| t.kind() == SyntaxKind::MINUS);
+                        if let (Some(b), Some(w)) = (base_i, width_i)
+                            && w > 0
+                        {
+                            let lo = if is_minus { b - w + 1 } else { b };
+                            if lo < 0 {
+                                self.unsupported(
+                                    fw.syntax().text_range(),
+                                    "Bit slice out of range",
+                                );
+                                return None;
+                            }
+                            let count = w as u32;
+                            let elem_bits = match &cur_width {
+                                Width::Array(_, elem) => {
+                                    let eb =
+                                        type_bit_count(elem, &self.struct_layouts).unwrap_or(1);
+                                    cur_width = Width::Array(count, elem.clone());
+                                    eb
+                                }
+                                _ => {
+                                    cur_width = Width::Bits(count);
+                                    cur_leaf_ty = None;
+                                    1
+                                }
+                            };
+                            cur_low += (lo as u32) * elem_bits;
+                            cur_bits = count * elem_bits;
+                            cur_ty = ScalarTy::uint(cur_bits.max(1));
+                        } else {
+                            self.unsupported(
+                                fw.syntax().text_range(),
+                                "Dynamic slice assignment is not supported in Phase 1",
+                            );
+                            return None;
+                        }
+                    }
+                }
+            }
         }
 
-        if let Some(sel) = bit_sel {
-            for idx in sel.array_indices() {
-                let idx_expr = idx.expr()?;
-                let Some(const_idx) = self.eval_const_i128(&idx_expr) else {
-                    self.unsupported(
-                        idx.syntax().text_range(),
-                        "Dynamic bit-index assignment on a variable is not supported in Phase 1; use `mem` for dynamically indexed storage",
-                    );
-                    return None;
-                };
-                let Ok(idx_u32) = u32::try_from(const_idx) else {
-                    self.unsupported(idx.syntax().text_range(), "Index must be non-negative");
-                    return None;
-                };
-                match &cur_width {
-                    Width::Array(_, elem) => {
-                        let elem_bits = type_bit_count(elem, &self.struct_layouts).unwrap_or(1);
-                        cur_low += idx_u32 * elem_bits;
-                        cur_bits = elem_bits;
-                        cur_width = (**elem).clone();
-                        cur_ty = ScalarTy::Int {
-                            width: cur_bits,
-                            signed: cur_signed && matches!(cur_width, Width::Bits(_)),
-                        };
-                    }
-                    Width::Bits(_) => {
-                        cur_low += idx_u32;
-                        cur_bits = 1;
-                        cur_width = Width::Bits(1);
-                        cur_ty = ScalarTy::uint(1);
-                    }
-                    _ => {
-                        self.unsupported(idx.syntax().text_range(), "Unsupported index target");
-                        return None;
-                    }
-                }
-            }
-            if let Some(cs) = sel.const_selectors().next() {
-                let mut exprs = cs.exprs();
-                let hi = exprs.next().and_then(|e| self.eval_const_i128(&e));
-                let lo = exprs.next().and_then(|e| self.eval_const_i128(&e));
-                if let (Some(h), Some(l)) = (hi, lo)
-                    && h >= l
-                    && l >= 0
-                {
-                    let elem_bits = match &cur_width {
-                        Width::Array(_, elem) => {
-                            type_bit_count(elem, &self.struct_layouts).unwrap_or(1)
-                        }
-                        _ => 1,
-                    };
-                    let l_u = l as u32;
-                    let h_u = h as u32;
-                    cur_low += l_u * elem_bits;
-                    cur_bits = (h_u - l_u + 1) * elem_bits;
-                    cur_ty = ScalarTy::uint(cur_bits.max(1));
-                } else {
-                    self.unsupported(cs.syntax().text_range(), "Non-constant bit slice");
-                    return None;
-                }
-            }
-            if let Some(fw) = sel.fixed_width_selectors().next() {
-                let mut exprs = fw.exprs();
-                let base_i = exprs.next().and_then(|e| self.eval_const_i128(&e));
-                let width_i = exprs.next().and_then(|e| self.eval_const_i128(&e));
-                let is_minus = fw
-                    .direction()
-                    .is_some_and(|t| t.kind() == SyntaxKind::MINUS);
-                if let (Some(b), Some(w)) = (base_i, width_i)
-                    && w > 0
-                {
-                    let lo = if is_minus { b - w + 1 } else { b };
-                    if lo < 0 {
-                        self.unsupported(fw.syntax().text_range(), "Bit slice out of range");
-                        return None;
-                    }
-                    let elem_bits = match &cur_width {
-                        Width::Array(_, elem) => {
-                            type_bit_count(elem, &self.struct_layouts).unwrap_or(1)
-                        }
-                        _ => 1,
-                    };
-                    cur_low += (lo as u32) * elem_bits;
-                    cur_bits = (w as u32) * elem_bits;
-                    cur_ty = ScalarTy::uint(cur_bits.max(1));
-                } else {
-                    self.unsupported(
-                        fw.syntax().text_range(),
-                        "Dynamic slice assignment is not supported in Phase 1",
-                    );
-                    return None;
-                }
-            }
+        if matches!(cur_width, Width::Bits(_))
+            && let Some(leaf_ty) = cur_leaf_ty
+        {
+            cur_ty = leaf_ty;
         }
 
         let cur_high = cur_low + cur_bits.saturating_sub(1);
-        Some((cur_low, cur_high, cur_ty))
+        Some((cur_low, cur_high, cur_ty, cur_width, cur_leaf_ty))
     }
 
     fn expr_uses_repeat_var(&self, expr: &ast::Expr) -> bool {
@@ -1775,6 +1852,63 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         Some((acc, w.max(1), signed))
     }
 
+    fn lower_expr_for_width(
+        &mut self,
+        expr: &ast::Expr,
+        target_width: &Width,
+        leaf_ty: Option<ScalarTy>,
+        expected: Option<ScalarTy>,
+    ) -> Option<HlsExpr> {
+        match (target_width, expr) {
+            (_, ast::Expr::Group(g)) => {
+                self.lower_expr_for_width(&g.expr()?, target_width, leaf_ty, expected)
+            }
+            (Width::Array(_, elem_w), ast::Expr::Array(arr)) => {
+                let elem_bits = type_bit_count(elem_w, &self.struct_layouts)
+                    .unwrap_or(1)
+                    .max(1);
+                let elem_expected = if matches!(elem_w.as_ref(), Width::Bits(_)) {
+                    leaf_ty
+                } else {
+                    Some(ScalarTy::uint(elem_bits))
+                };
+                let mut parts = Vec::new();
+                let mut total_w = 0u32;
+                for elem in arr.elements() {
+                    let h = self.lower_expr_for_width(&elem, elem_w, leaf_ty, elem_expected)?;
+                    let h_bits = h.ty().total_bits().max(1);
+                    let raw = if h.ty().is_float() || h.ty().is_fixed() {
+                        HlsExpr::Bitcast {
+                            expr: Box::new(h),
+                            ty: ScalarTy::uint(elem_bits),
+                        }
+                    } else if h_bits != elem_bits {
+                        HlsExpr::Cast {
+                            expr: Box::new(h),
+                            ty: ScalarTy::uint(elem_bits),
+                        }
+                    } else {
+                        h
+                    };
+                    total_w += elem_bits;
+                    parts.push(raw);
+                }
+                Some(HlsExpr::Concat {
+                    parts,
+                    ty: ScalarTy::uint(total_w.max(1)),
+                })
+            }
+            _ => {
+                let eff_expected = if matches!(target_width, Width::Bits(_)) {
+                    leaf_ty.or(expected)
+                } else {
+                    expected
+                };
+                self.lower_expr_for_ty(expr, eff_expected)
+            }
+        }
+    }
+
     fn lower_expr_for_ty(
         &mut self,
         expr: &ast::Expr,
@@ -1789,6 +1923,15 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             }
             match expr {
                 ast::Expr::Group(g) => return self.lower_expr_for_ty(&g.expr()?, expected),
+                ast::Expr::Prefix(p) if p.op() == Some(ast::PrefixOp::Negate) => {
+                    let operand = self.lower_expr_for_ty(&p.operand()?, expected)?;
+                    let op_ty = operand.ty();
+                    return Some(HlsExpr::Unary {
+                        op: HlsUnaryOp::Neg,
+                        expr: Box::new(operand),
+                        ty: op_ty,
+                    });
+                }
                 ast::Expr::Bin(bin) => return self.lower_bin_expr(bin, expr, expected),
                 ast::Expr::Ternary(tern) => return self.lower_ternary_expr(tern, expected),
                 ast::Expr::FunctionCall(fc) => {
@@ -1804,20 +1947,152 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 signed,
             },
         ) = expected
-            && let Some(real_val) = extract_real_literal(expr)
         {
-            let scaled = (real_val * (2f64).powi(frac_bits as i32)).round() as i128;
-            let total = int_bits.saturating_add(frac_bits).clamp(1, 128);
-            let mask = if total == 128 {
-                u128::MAX
-            } else {
-                (1u128 << total) - 1
-            };
-            let bits = (scaled as u128) & mask;
-            let _ = signed;
-            return Some(HlsExpr::Const { value: bits, ty });
+            if let Some(real_val) = extract_real_literal(expr) {
+                let scaled = (real_val * (2f64).powi(frac_bits as i32)).round() as i128;
+                let total = int_bits.saturating_add(frac_bits).clamp(1, 128);
+                let mask = if total == 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << total) - 1
+                };
+                let bits = (scaled as u128) & mask;
+                let _ = signed;
+                return Some(HlsExpr::Const { value: bits, ty });
+            }
+            match expr {
+                ast::Expr::Group(g) => return self.lower_expr_for_ty(&g.expr()?, expected),
+                ast::Expr::Ternary(tern) => return self.lower_ternary_expr(tern, expected),
+                _ => {}
+            }
         }
         self.lower_expr(expr)
+    }
+
+    fn infer_signal_scalar_ty(&self, sig: &ast::Signal) -> Option<ScalarTy> {
+        let parts = collect_signal_parts(sig);
+        let Some(SignalPart::Name(base_name_owned)) = parts.first() else {
+            return None;
+        };
+        let base_name = base_name_owned.as_str();
+        let (mut cur_width, mut cur_leaf_ty, mut idx_start) =
+            if let Some(mem) = self.mem_map.get(base_name) {
+                let Some(SignalPart::Selection(sel)) = parts.get(1) else {
+                    return None;
+                };
+                sel.array_indices().next()?;
+                let mut cur_w = mem.elem_width.clone();
+                let mut cur_l = mem.elem_leaf_ty;
+                for _ in sel.array_indices().skip(1) {
+                    match cur_w {
+                        Width::Array(_, elem) => cur_w = *elem,
+                        Width::Bits(_) => {
+                            cur_w = Width::Bits(1);
+                            cur_l = None;
+                        }
+                        _ => return None,
+                    }
+                }
+                if sel.const_selectors().next().is_some()
+                    || sel.fixed_width_selectors().next().is_some()
+                {
+                    return None;
+                }
+                (cur_w, cur_l, 2usize)
+            } else if let Some(binding) = self.lookup_var(base_name) {
+                if parts.len() == 1 && (binding.ty.is_float() || binding.ty.is_fixed()) {
+                    return Some(binding.ty);
+                }
+                (binding.width.clone(), binding.leaf_ty, 1usize)
+            } else if parts.len() == 1
+                && let Some(&ft) = self.const_fixed_types.get(base_name)
+            {
+                return Some(ft);
+            } else {
+                return None;
+            };
+
+        while idx_start < parts.len() {
+            match &parts[idx_start] {
+                SignalPart::Name(member) => {
+                    let Width::Struct(struct_id) = cur_width else {
+                        return None;
+                    };
+                    let (_, _, m_w, _, m_leaf) = self.struct_member_slice(struct_id, member)?;
+                    cur_width = m_w;
+                    cur_leaf_ty = m_leaf;
+                }
+                SignalPart::Selection(sel) => {
+                    if sel.const_selectors().next().is_some()
+                        || sel.fixed_width_selectors().next().is_some()
+                    {
+                        return None;
+                    }
+                    for _ in sel.array_indices() {
+                        match cur_width {
+                            Width::Array(_, elem) => cur_width = *elem,
+                            Width::Bits(_) => {
+                                cur_width = Width::Bits(1);
+                                cur_leaf_ty = None;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            idx_start += 1;
+        }
+        matches!(cur_width, Width::Bits(_))
+            .then_some(cur_leaf_ty)
+            .flatten()
+    }
+
+    fn infer_expr_scalar_ty(&self, expr: &ast::Expr) -> Option<ScalarTy> {
+        match expr {
+            ast::Expr::Group(g) => self.infer_expr_scalar_ty(&g.expr()?),
+            ast::Expr::Prefix(p) if p.op() == Some(ast::PrefixOp::Negate) => {
+                self.infer_expr_scalar_ty(&p.operand()?)
+            }
+            ast::Expr::Signal(sig) => self.infer_signal_scalar_ty(sig),
+            ast::Expr::Call(call) => {
+                let inst_name = call.name()?.text();
+                let (_, out_ty) = self.instance_map.get(&inst_name)?.outputs.first()?;
+                (out_ty.is_float() || out_ty.is_fixed()).then_some(*out_ty)
+            }
+            ast::Expr::FunctionCall(fc) => {
+                let raw = fc.function_id()?.text().to_owned();
+                match raw.strip_prefix('$').unwrap_or(&raw) {
+                    "to_float" => Some(ScalarTy::float32()),
+                    "to_float16" => Some(ScalarTy::float16()),
+                    "to_bfloat" => Some(ScalarTy::bfloat16()),
+                    "sqrt" => fc.args().next().and_then(|a| self.infer_expr_scalar_ty(&a)),
+                    "fixed_point" | "c_fixed_point" | "f_fixed_point" => {
+                        self.infer_fixed_point_call_ty(expr)
+                    }
+                    _ => None,
+                }
+            }
+            ast::Expr::Bin(bin) => {
+                let op = bin.op()?;
+                if !matches!(
+                    op,
+                    ast::BinOp::Add
+                        | ast::BinOp::Subtract
+                        | ast::BinOp::Multiply
+                        | ast::BinOp::Divide
+                ) {
+                    return None;
+                }
+                bin.lhs()
+                    .and_then(|l| self.infer_expr_scalar_ty(&l))
+                    .or_else(|| bin.rhs().and_then(|r| self.infer_expr_scalar_ty(&r)))
+            }
+            ast::Expr::Ternary(tern) => tern
+                .then_expr()
+                .and_then(|t| self.infer_expr_scalar_ty(&t))
+                .or_else(|| tern.else_expr().and_then(|e| self.infer_expr_scalar_ty(&e))),
+            _ => None,
+        }
     }
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Option<HlsExpr> {
@@ -1860,6 +2135,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             ast::Expr::Group(g) => self.lower_expr(&g.expr()?),
             ast::Expr::Literal(lit) => {
                 let tok = lit.token()?;
+                if tok.kind() == SyntaxKind::REAL
+                    && let Some(real_val) = extract_real_literal(expr)
+                {
+                    return Some(HlsExpr::Const {
+                        value: FloatFormat::Float32.from_f64_bits(real_val),
+                        ty: ScalarTy::float32(),
+                    });
+                }
                 let text = tok.text().replace('_', "");
                 let Some((val, width, signed)) = parse_literal_value(&text, tok.kind()) else {
                     self.unsupported(lit.syntax().text_range(), "Unsupported literal in HLS");
@@ -1915,8 +2198,17 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 let mut total_w = 0u32;
                 for elem in arr.elements() {
                     let h = self.lower_expr(&elem)?;
-                    total_w += h.ty().total_bits().max(1);
-                    parts.push(h);
+                    let raw = if h.ty().is_float() || h.ty().is_fixed() {
+                        let w = h.ty().total_bits().max(1);
+                        HlsExpr::Bitcast {
+                            expr: Box::new(h),
+                            ty: ScalarTy::uint(w),
+                        }
+                    } else {
+                        h
+                    };
+                    total_w += raw.ty().total_bits().max(1);
+                    parts.push(raw);
                 }
                 Some(HlsExpr::Concat {
                     parts,
@@ -1931,8 +2223,12 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
     }
 
     fn lower_signal_expr(&mut self, sig: &ast::Signal) -> Option<HlsExpr> {
+        let parts = collect_signal_parts(sig);
+        let Some(SignalPart::Name(base_name_owned)) = parts.first() else {
+            return None;
+        };
+        let base_name = base_name_owned.as_str();
         let names: Vec<String> = sig.names().map(|n| n.text()).collect();
-        let base_name = names.first()?.as_str();
 
         // Active unrolled `repeat` variable?
         if names.len() == 1
@@ -1942,19 +2238,19 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 value: rep_val as u128,
                 ty: ScalarTy::uint(32),
             };
-            return self.apply_read_projections(
+            return self.apply_signal_parts_read(
                 base_expr,
                 &Width::Bits(32),
                 false,
-                &[],
-                sig.bit_selection().as_ref(),
+                None,
+                &parts[1..],
                 sig.syntax().text_range(),
             );
         }
 
         // Memory read: `mem[idx]` (with optional trailing `.field` or bit slice)
         if let Some(mem) = self.mem_map.get(base_name).cloned() {
-            let Some(sel) = sig.bit_selection() else {
+            let Some(SignalPart::Selection(sel)) = parts.get(1) else {
                 self.unsupported(
                     sig.syntax().text_range(),
                     format!("Memory '{base_name}' read requires an index `mem[idx]`"),
@@ -1964,7 +2260,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             let mut idx_iter = sel.array_indices();
             let first_idx = idx_iter.next()?.expr()?;
             let idx_hir = self.lower_expr(&first_idx)?;
-            let read_expr = HlsExpr::MemRead {
+            let mut expr = HlsExpr::MemRead {
                 name: mem.hir_name,
                 is_port: mem.is_port,
                 addr_width: mem.addr_width,
@@ -1972,14 +2268,28 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 index: Box::new(idx_hir),
             };
             let rest_indices: Vec<_> = idx_iter.collect();
-            return self.apply_read_projections_parts(
-                read_expr,
-                &mem.elem_width,
-                mem.elem_ty.is_signed(),
-                &names[1..],
-                &rest_indices,
-                sel.const_selectors().next(),
-                sel.fixed_width_selectors().next(),
+            let const_sel = sel.const_selectors().next();
+            let fw_sel = sel.fixed_width_selectors().next();
+            let mut cur_width = mem.elem_width.clone();
+            let cur_signed = mem.elem_ty.is_signed();
+            let mut cur_leaf = mem.elem_leaf_ty;
+            if !rest_indices.is_empty() || const_sel.is_some() || fw_sel.is_some() {
+                (expr, cur_width, cur_leaf) = self.apply_selection_read(
+                    expr,
+                    cur_width,
+                    cur_signed,
+                    cur_leaf,
+                    &rest_indices,
+                    const_sel,
+                    fw_sel,
+                )?;
+            }
+            return self.apply_signal_parts_read(
+                expr,
+                &cur_width,
+                cur_signed,
+                cur_leaf,
+                &parts[2..],
                 sig.syntax().text_range(),
             );
         }
@@ -1990,12 +2300,15 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 name: binding.hir_name,
                 ty: binding.ty,
             };
-            return self.apply_read_projections(
+            if parts.len() == 1 {
+                return Some(base_expr);
+            }
+            return self.apply_signal_parts_read(
                 base_expr,
                 &binding.width,
                 binding.signed,
-                &names[1..],
-                sig.bit_selection().as_ref(),
+                binding.leaf_ty,
+                &parts[1..],
                 sig.syntax().text_range(),
             );
         }
@@ -2011,12 +2324,12 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     signed: s,
                 },
             };
-            return self.apply_read_projections(
+            return self.apply_signal_parts_read(
                 base_expr,
                 &val.width(),
                 s,
-                &names[1..],
-                sig.bit_selection().as_ref(),
+                None,
+                &parts[1..],
                 sig.syntax().text_range(),
             );
         }
@@ -2028,75 +2341,90 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         None
     }
 
-    fn apply_read_projections(
-        &mut self,
-        base_expr: HlsExpr,
-        base_width: &Width,
-        base_signed: bool,
-        member_path: &[String],
-        bit_sel: Option<&ast::BitSelection>,
-        range: TextRange,
-    ) -> Option<HlsExpr> {
-        let indices: Vec<_> = bit_sel
-            .map(|s| s.array_indices().collect())
-            .unwrap_or_default();
-        let const_sel = bit_sel.and_then(|s| s.const_selectors().next());
-        let fw_sel = bit_sel.and_then(|s| s.fixed_width_selectors().next());
-        self.apply_read_projections_parts(
-            base_expr,
-            base_width,
-            base_signed,
-            member_path,
-            &indices,
-            const_sel,
-            fw_sel,
-            range,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_read_projections_parts(
+    fn apply_signal_parts_read(
         &mut self,
         mut expr: HlsExpr,
         base_width: &Width,
         base_signed: bool,
-        member_path: &[String],
-        indices: &[ast::ArrayIndex],
-        const_sel: Option<ast::BitSelectorConst>,
-        fw_sel: Option<ast::BitSelectorFixWidth>,
+        base_leaf_ty: Option<ScalarTy>,
+        parts: &[SignalPart],
         range: TextRange,
     ) -> Option<HlsExpr> {
         let mut cur_width = base_width.clone();
         let mut cur_signed = base_signed;
+        let mut cur_leaf_ty = base_leaf_ty;
 
-        for member in member_path {
-            let Width::Struct(struct_id) = cur_width else {
-                self.unsupported(
-                    range,
-                    format!("Cannot access member '.{member}' on non-struct value"),
-                );
-                return None;
-            };
-            let Some((low, high, m_width, m_signed)) = self.struct_member_slice(struct_id, member)
-            else {
-                self.unsupported(range, format!("Unknown struct member '.{member}'"));
-                return None;
-            };
-            let m_bits = high - low + 1;
-            let ty = ScalarTy::Int {
-                width: m_bits,
-                signed: m_signed && matches!(m_width, Width::Bits(_)),
-            };
-            expr = HlsExpr::Slice {
-                expr: Box::new(expr),
-                low,
-                high,
-                ty,
-            };
-            cur_width = m_width;
-            cur_signed = m_signed;
+        for part in parts {
+            match part {
+                SignalPart::Name(member) => {
+                    let Width::Struct(struct_id) = cur_width else {
+                        self.unsupported(
+                            range,
+                            format!("Cannot access member '.{member}' on non-struct value"),
+                        );
+                        return None;
+                    };
+                    let Some((low, high, m_width, m_signed, m_leaf)) =
+                        self.struct_member_slice(struct_id, member)
+                    else {
+                        self.unsupported(range, format!("Unknown struct member '.{member}'"));
+                        return None;
+                    };
+                    let m_bits = high - low + 1;
+                    let ty = ScalarTy::Int {
+                        width: m_bits,
+                        signed: m_signed && matches!(m_width, Width::Bits(_)),
+                    };
+                    expr = HlsExpr::Slice {
+                        expr: Box::new(expr),
+                        low,
+                        high,
+                        ty,
+                    };
+                    cur_width = m_width;
+                    cur_signed = m_signed;
+                    cur_leaf_ty = m_leaf;
+                }
+                SignalPart::Selection(sel) => {
+                    let indices: Vec<_> = sel.array_indices().collect();
+                    let const_sel = sel.const_selectors().next();
+                    let fw_sel = sel.fixed_width_selectors().next();
+                    (expr, cur_width, cur_leaf_ty) = self.apply_selection_read(
+                        expr,
+                        cur_width,
+                        cur_signed,
+                        cur_leaf_ty,
+                        &indices,
+                        const_sel,
+                        fw_sel,
+                    )?;
+                }
+            }
         }
 
+        if matches!(cur_width, Width::Bits(_))
+            && let Some(leaf_ty) = cur_leaf_ty
+            && expr.ty() != leaf_ty
+        {
+            expr = HlsExpr::Bitcast {
+                expr: Box::new(expr),
+                ty: leaf_ty,
+            };
+        }
+        Some(expr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_selection_read(
+        &mut self,
+        mut expr: HlsExpr,
+        mut cur_width: Width,
+        cur_signed: bool,
+        mut cur_leaf_ty: Option<ScalarTy>,
+        indices: &[ast::ArrayIndex],
+        const_sel: Option<ast::BitSelectorConst>,
+        fw_sel: Option<ast::BitSelectorFixWidth>,
+    ) -> Option<(HlsExpr, Width, Option<ScalarTy>)> {
         for idx in indices {
             let idx_ast = idx.expr()?;
             let (elem_bits, next_width) = match &cur_width {
@@ -2104,8 +2432,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     type_bit_count(elem, &self.struct_layouts).unwrap_or(1),
                     (**elem).clone(),
                 ),
-                Width::Bits(_) => (1, Width::Bits(1)),
-                _ => (1, Width::Bits(1)),
+                Width::Bits(_) => {
+                    cur_leaf_ty = None;
+                    (1, Width::Bits(1))
+                }
+                _ => {
+                    cur_leaf_ty = None;
+                    (1, Width::Bits(1))
+                }
             };
             let next_ty = ScalarTy::Int {
                 width: elem_bits.max(1),
@@ -2156,14 +2490,21 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 && h >= l
                 && l >= 0
             {
+                let count = (h - l + 1) as u32;
                 let elem_bits = match &cur_width {
                     Width::Array(_, elem) => {
-                        type_bit_count(elem, &self.struct_layouts).unwrap_or(1)
+                        let eb = type_bit_count(elem, &self.struct_layouts).unwrap_or(1);
+                        cur_width = Width::Array(count, elem.clone());
+                        eb
                     }
-                    _ => 1,
+                    _ => {
+                        cur_width = Width::Bits(count);
+                        cur_leaf_ty = None;
+                        1
+                    }
                 };
                 let low = (l as u32) * elem_bits;
-                let width = ((h - l + 1) as u32) * elem_bits;
+                let width = count * elem_bits;
                 let high = low + width.saturating_sub(1);
                 expr = HlsExpr::Slice {
                     expr: Box::new(expr),
@@ -2196,8 +2537,16 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 .direction()
                 .is_some_and(|t| t.kind() == SyntaxKind::MINUS);
             let elem_bits = match &cur_width {
-                Width::Array(_, elem) => type_bit_count(elem, &self.struct_layouts).unwrap_or(1),
-                _ => 1,
+                Width::Array(_, elem) => {
+                    let eb = type_bit_count(elem, &self.struct_layouts).unwrap_or(1);
+                    cur_width = Width::Array(width_i, elem.clone());
+                    eb
+                }
+                _ => {
+                    cur_width = Width::Bits(width_i);
+                    cur_leaf_ty = None;
+                    1
+                }
             };
             let total_w = width_i * elem_bits;
             if let Some(b) = self.eval_const_i128(&base_ast) {
@@ -2255,7 +2604,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             }
         }
 
-        Some(expr)
+        Some((expr, cur_width, cur_leaf_ty))
     }
 
     fn lower_call_expr(&mut self, call: &ast::CallExpr) -> Option<HlsExpr> {
@@ -2276,8 +2625,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             return None;
         };
         let mut args = Vec::with_capacity(binding.inputs.len());
-        for (arg_expr, (port_name, _)) in call.args().zip(&binding.inputs) {
-            let h = self.lower_expr(&arg_expr)?;
+        for (arg_expr, (port_name, port_ty)) in call.args().zip(&binding.inputs) {
+            let h = self.lower_expr_for_ty(&arg_expr, Some(*port_ty))?;
             args.push((port_name.clone(), h));
         }
         Some(HlsExpr::Call {
@@ -2346,7 +2695,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                         ty: dst_ty,
                     });
                 }
-                let inner = self.lower_expr(arg0)?;
+                let arg_expected = self.infer_expr_scalar_ty(arg0);
+                let inner = self.lower_expr_for_ty(arg0, arg_expected)?;
                 if inner.ty() == dst_ty {
                     Some(inner)
                 } else {
@@ -2375,7 +2725,11 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     32
                 };
                 let arg0 = args.first()?;
-                let inner = self.lower_expr_for_ty(arg0, Some(ScalarTy::float32()))?;
+                let arg_expected = self
+                    .infer_expr_scalar_ty(arg0)
+                    .filter(|t| t.is_float())
+                    .or(Some(ScalarTy::float32()));
+                let inner = self.lower_expr_for_ty(arg0, arg_expected)?;
                 Some(HlsExpr::Cast {
                     expr: Box::new(inner),
                     ty: ScalarTy::Int { width, signed },
@@ -2412,7 +2766,11 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     return None;
                 }
                 let arg0 = args.first()?;
-                let inner = self.lower_expr_for_ty(arg0, Some(ScalarTy::float32()))?;
+                let arg_expected = self
+                    .infer_expr_scalar_ty(arg0)
+                    .filter(|t| t.is_float())
+                    .or(Some(ScalarTy::float32()));
+                let inner = self.lower_expr_for_ty(arg0, arg_expected)?;
                 Some(HlsExpr::Cast {
                     expr: Box::new(inner),
                     ty: ScalarTy::fixed(int_bits, frac_bits, true),
@@ -2420,14 +2778,12 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             }
             "sqrt" => {
                 let arg0 = args.first()?;
-                let default_expected = expected
+                let arg_expected = self
+                    .infer_expr_scalar_ty(arg0)
                     .filter(|t| t.is_float())
+                    .or_else(|| expected.filter(|t| t.is_float()))
                     .or(Some(ScalarTy::float32()));
-                let inner = if extract_real_literal(arg0).is_some() {
-                    self.lower_expr_for_ty(arg0, default_expected)?
-                } else {
-                    self.lower_expr_for_ty(arg0, expected.filter(|t| t.is_float()))?
-                };
+                let inner = self.lower_expr_for_ty(arg0, arg_expected)?;
                 let ty = inner.ty();
                 Some(HlsExpr::Unary {
                     op: HlsUnaryOp::Sqrt,
@@ -2461,7 +2817,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             "flatten" | "build" => {
                 let inner = self.lower_expr(args.first()?)?;
                 let w = inner.ty().total_bits().max(1);
-                Some(HlsExpr::Cast {
+                Some(HlsExpr::Bitcast {
                     expr: Box::new(inner),
                     ty: ScalarTy::uint(w),
                 })
@@ -2537,11 +2893,18 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                 width: m_bits,
                 signed: m.signed && matches!(m.width, Width::Bits(_)),
             };
+            let m_leaf = m.scalar.and_then(hls_scalar_to_hir);
             let val = match provided.get(&m.name) {
                 Some(e) => {
-                    let h = self.lower_expr(e)?;
+                    let h =
+                        self.lower_expr_for_width(e, &m.width, m_leaf, m_leaf.or(Some(m_ty)))?;
                     if h.ty() == m_ty {
                         h
+                    } else if h.ty().is_float() || h.ty().is_fixed() {
+                        HlsExpr::Bitcast {
+                            expr: Box::new(h),
+                            ty: m_ty,
+                        }
                     } else {
                         HlsExpr::Cast {
                             expr: Box::new(h),
@@ -2562,7 +2925,11 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
 
     fn lower_prefix_expr(&mut self, prefix: &ast::PrefixExpr) -> Option<HlsExpr> {
         let op = prefix.op()?;
-        let operand = self.lower_expr(&prefix.operand()?)?;
+        let operand_ast = prefix.operand()?;
+        let inferred = (op == ast::PrefixOp::Negate)
+            .then(|| self.infer_expr_scalar_ty(&operand_ast))
+            .flatten();
+        let operand = self.lower_expr_for_ty(&operand_ast, inferred)?;
         let op_ty = operand.ty();
         let (hir_op, ty) = match op {
             ast::PrefixOp::Not => (HlsUnaryOp::Not, ScalarTy::uint(1)),
@@ -2602,21 +2969,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         let op = bin.op()?;
         let lhs_ast = bin.lhs()?;
         let rhs_ast = bin.rhs()?;
-        let lhs_is_real = extract_real_literal(&lhs_ast).is_some();
-        let rhs_is_real = extract_real_literal(&rhs_ast).is_some();
-        let (lhs, rhs) = if lhs_is_real && !rhs_is_real {
-            let rhs = self.lower_expr_for_ty(&rhs_ast, expected)?;
-            let lhs = self.lower_expr_for_ty(&lhs_ast, Some(rhs.ty()))?;
-            (lhs, rhs)
-        } else if rhs_is_real && !lhs_is_real {
-            let lhs = self.lower_expr_for_ty(&lhs_ast, expected)?;
-            let rhs = self.lower_expr_for_ty(&rhs_ast, Some(lhs.ty()))?;
-            (lhs, rhs)
-        } else {
-            let lhs = self.lower_expr_for_ty(&lhs_ast, expected)?;
-            let rhs = self.lower_expr_for_ty(&rhs_ast, expected)?;
-            (lhs, rhs)
-        };
+        let lhs_inferred = self.infer_expr_scalar_ty(&lhs_ast);
+        let rhs_inferred = self.infer_expr_scalar_ty(&rhs_ast);
+        let child_expected = lhs_inferred.or(rhs_inferred).or(expected).or_else(|| {
+            (expr_contains_real_literal(&lhs_ast) || expr_contains_real_literal(&rhs_ast))
+                .then_some(ScalarTy::float32())
+        });
+        let lhs = self.lower_expr_for_ty(&lhs_ast, lhs_inferred.or(child_expected))?;
+        let rhs = self.lower_expr_for_ty(&rhs_ast, rhs_inferred.or(child_expected))?;
         let lt = lhs.ty();
         let rt = rhs.ty();
 
@@ -2721,21 +3081,14 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
         let cond = self.lower_expr(&tern.condition()?)?;
         let tru_ast = tern.then_expr()?;
         let fal_ast = tern.else_expr()?;
-        let tru_is_real = extract_real_literal(&tru_ast).is_some();
-        let fal_is_real = extract_real_literal(&fal_ast).is_some();
-        let (tru, fal) = if tru_is_real && !fal_is_real {
-            let fal = self.lower_expr_for_ty(&fal_ast, expected)?;
-            let tru = self.lower_expr_for_ty(&tru_ast, Some(fal.ty()))?;
-            (tru, fal)
-        } else if fal_is_real && !tru_is_real {
-            let tru = self.lower_expr_for_ty(&tru_ast, expected)?;
-            let fal = self.lower_expr_for_ty(&fal_ast, Some(tru.ty()))?;
-            (tru, fal)
-        } else {
-            let tru = self.lower_expr_for_ty(&tru_ast, expected)?;
-            let fal = self.lower_expr_for_ty(&fal_ast, expected)?;
-            (tru, fal)
-        };
+        let tru_inferred = self.infer_expr_scalar_ty(&tru_ast);
+        let fal_inferred = self.infer_expr_scalar_ty(&fal_ast);
+        let branch_expected = tru_inferred.or(fal_inferred).or(expected).or_else(|| {
+            (expr_contains_real_literal(&tru_ast) || expr_contains_real_literal(&fal_ast))
+                .then_some(ScalarTy::float32())
+        });
+        let tru = self.lower_expr_for_ty(&tru_ast, tru_inferred.or(branch_expected))?;
+        let fal = self.lower_expr_for_ty(&fal_ast, fal_inferred.or(branch_expected))?;
         let tt = tru.ty();
         let ft = fal.ty();
         let ty = if let Some(fmt) = tt.float_format().or_else(|| ft.float_format()) {
@@ -2761,6 +3114,40 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
     }
 }
 
+enum SignalPart {
+    Name(String),
+    Selection(ast::BitSelection),
+}
+
+fn collect_signal_parts(signal: &ast::Signal) -> Vec<SignalPart> {
+    signal
+        .syntax()
+        .children()
+        .filter_map(|child| {
+            if let Some(name) = ast::Name::cast(child.clone()) {
+                Some(SignalPart::Name(name.text()))
+            } else {
+                ast::BitSelection::cast(child).map(SignalPart::Selection)
+            }
+        })
+        .collect()
+}
+
+fn hls_scalar_to_hir(scalar: HlsScalarType) -> Option<ScalarTy> {
+    match scalar {
+        HlsScalarType::Float {
+            exp_bits,
+            mant_bits,
+        } => FloatFormat::from_exp_mant(exp_bits, mant_bits).map(ScalarTy::Float),
+        HlsScalarType::Fixed {
+            int_bits,
+            frac_bits,
+            signed,
+        } => Some(ScalarTy::fixed(int_bits, frac_bits, signed)),
+        HlsScalarType::Int { .. } => None,
+    }
+}
+
 const fn float_format_from_ast(kind: ast::FloatKind) -> FloatFormat {
     match kind {
         ast::FloatKind::Float32 => FloatFormat::Float32,
@@ -2769,21 +3156,74 @@ const fn float_format_from_ast(kind: ast::FloatKind) -> FloatFormat {
     }
 }
 
-/// Extracts a numeric value from a real literal (`0.5`, `-1.25`, `(0.5)`).
-fn extract_real_literal(expr: &ast::Expr) -> Option<f64> {
+fn expr_contains_real_literal(expr: &ast::Expr) -> bool {
     match expr {
-        ast::Expr::Group(g) => extract_real_literal(&g.expr()?),
-        ast::Expr::Prefix(p) if p.op() == Some(ast::PrefixOp::Negate) => {
-            extract_real_literal(&p.operand()?).map(|v| -v)
+        ast::Expr::Literal(lit) => lit.token().is_some_and(|t| t.kind() == SyntaxKind::REAL),
+        ast::Expr::Group(g) => g.expr().is_some_and(|e| expr_contains_real_literal(&e)),
+        ast::Expr::Prefix(p) => p.operand().is_some_and(|e| expr_contains_real_literal(&e)),
+        ast::Expr::Bin(b) => {
+            b.lhs().is_some_and(|e| expr_contains_real_literal(&e))
+                || b.rhs().is_some_and(|e| expr_contains_real_literal(&e))
         }
-        ast::Expr::Literal(lit) => {
-            let tok = lit.token()?;
-            (tok.kind() == SyntaxKind::REAL)
-                .then(|| tok.text().replace('_', "").parse::<f64>().ok())
-                .flatten()
+        ast::Expr::Ternary(t) => {
+            t.then_expr()
+                .is_some_and(|e| expr_contains_real_literal(&e))
+                || t.else_expr()
+                    .is_some_and(|e| expr_contains_real_literal(&e))
         }
-        _ => None,
+        ast::Expr::FunctionCall(fc) => {
+            let raw = fc
+                .function_id()
+                .map(|t| t.text().to_owned())
+                .unwrap_or_default();
+            raw.strip_prefix('$').unwrap_or(&raw) == "sqrt"
+                && fc
+                    .args()
+                    .next()
+                    .is_some_and(|a| expr_contains_real_literal(&a))
+        }
+        _ => false,
     }
+}
+
+/// Extracts and folds a constant real expression (`0.5`, `-1.25`, `1.0 + 3.0`, `1e-5`).
+fn extract_real_literal(expr: &ast::Expr) -> Option<f64> {
+    fn eval_real(expr: &ast::Expr) -> Option<(f64, bool)> {
+        match expr {
+            ast::Expr::Group(g) => eval_real(&g.expr()?),
+            ast::Expr::Prefix(p) if p.op() == Some(ast::PrefixOp::Negate) => {
+                let (v, saw_real) = eval_real(&p.operand()?)?;
+                Some((-v, saw_real))
+            }
+            ast::Expr::Literal(lit) => {
+                let tok = lit.token()?;
+                match tok.kind() {
+                    SyntaxKind::REAL => {
+                        Some((tok.text().replace('_', "").parse::<f64>().ok()?, true))
+                    }
+                    SyntaxKind::INT => {
+                        Some((tok.text().replace('_', "").parse::<f64>().ok()?, false))
+                    }
+                    _ => None,
+                }
+            }
+            ast::Expr::Bin(bin) => {
+                let (l, l_real) = eval_real(&bin.lhs()?)?;
+                let (r, r_real) = eval_real(&bin.rhs()?)?;
+                let v = match bin.op()? {
+                    ast::BinOp::Add => l + r,
+                    ast::BinOp::Subtract => l - r,
+                    ast::BinOp::Multiply => l * r,
+                    ast::BinOp::Divide => l / r,
+                    _ => return None,
+                };
+                Some((v, l_real || r_real))
+            }
+            _ => None,
+        }
+    }
+
+    eval_real(expr).and_then(|(v, saw_real)| (saw_real && v.is_finite()).then_some(v))
 }
 
 /// Parses a Lucid numeric literal (`8hFF`, `16d10`, `4b1010`, `42`) into

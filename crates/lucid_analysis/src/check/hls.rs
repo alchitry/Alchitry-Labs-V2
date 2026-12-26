@@ -61,6 +61,10 @@ impl EvalScope for HlsEvalScope<'_> {
             None
         }
     }
+
+    fn is_hls(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -412,6 +416,7 @@ impl CheckContext<'_> {
                     let _ = self.evaluate_hls(&expr);
                     self.check_top_level_calls(&expr);
                     self.record_reads(&expr);
+                    let _ = self.check_hls_numeric_expr(&expr);
                 }
             }
             ast::HlsStat::If(if_stat) => self.check_hls_if(if_stat),
@@ -500,16 +505,7 @@ impl CheckContext<'_> {
             let value = self.evaluate_hls(&initializer);
             self.check_top_level_calls(&initializer);
             self.record_reads(&initializer);
-            self.check_hls_numeric_assign(scalar, &initializer);
-            if !scalar.is_some_and(HlsScalarType::is_float) {
-                self.check_width_assignment(
-                    &width,
-                    &value,
-                    Some(&initializer),
-                    initializer.syntax().text_range(),
-                    "Signal initializer",
-                );
-            }
+            self.check_hls_typed_assign(&width, scalar, &value, &initializer, "Signal initializer");
             self.record_write(&name_text, range);
         }
         self.widths.insert(name_text.clone(), width.clone());
@@ -543,16 +539,13 @@ impl CheckContext<'_> {
             let value = self.evaluate_hls(&initializer);
             self.check_top_level_calls(&initializer);
             self.record_reads(&initializer);
-            self.check_hls_numeric_assign(scalar, &initializer);
-            if !scalar.is_some_and(HlsScalarType::is_float) {
-                self.check_width_assignment(
-                    &width,
-                    &value,
-                    Some(&initializer),
-                    initializer.syntax().text_range(),
-                    "Variable initializer",
-                );
-            }
+            self.check_hls_typed_assign(
+                &width,
+                scalar,
+                &value,
+                &initializer,
+                "Variable initializer",
+            );
             self.record_write(&name_text, range);
         }
         self.widths.insert(name_text.clone(), width.clone());
@@ -609,13 +602,7 @@ impl CheckContext<'_> {
             let value = self.evaluate_hls(&initializer);
             self.check_top_level_calls(&initializer);
             self.record_reads(&initializer);
-            self.check_width_assignment(
-                &width,
-                &value,
-                Some(&initializer),
-                initializer.syntax().text_range(),
-                "Memory initializer",
-            );
+            self.check_hls_typed_assign(&width, scalar, &value, &initializer, "Memory initializer");
             self.record_write(&name_text, range);
         }
         self.widths.insert(name_text.clone(), width.clone());
@@ -799,6 +786,12 @@ impl CheckContext<'_> {
                     exp_bits,
                     mant_bits,
                 })
+            } else if port.width.fixed.is_some() {
+                Some(HlsScalarType::Fixed {
+                    int_bits: 1,
+                    frac_bits: 0,
+                    signed: port.signed,
+                })
             } else {
                 None
             };
@@ -811,9 +804,15 @@ impl CheckContext<'_> {
                 .map(|p| p.width.clone())
                 .unwrap_or(Width::Unknown);
             let signed = resolved_port.is_some_and(|p| p.signed);
-            let port_scalar = port_scalar.or(match width {
-                Width::Bits(w) => Some(HlsScalarType::Int { width: w, signed }),
-                _ => None,
+            let port_scalar = port_scalar.or_else(|| {
+                let mut leaf = &width;
+                while let Width::Array(_, elem) | Width::UnknownArray(elem) = leaf {
+                    leaf = elem;
+                }
+                match leaf {
+                    Width::Bits(w) => Some(HlsScalarType::Int { width: *w, signed }),
+                    _ => None,
+                }
             });
             match port.direction {
                 Direction::Input => input_widths.push((port.name.clone(), width, port_scalar)),
@@ -898,8 +897,9 @@ impl CheckContext<'_> {
         self.check_top_level_calls(&value_expr);
         self.record_reads(&value_expr);
 
-        let target_scalar = self.resolve_target_scalar(&target, &write_name, base_name);
-        self.check_hls_numeric_assign(target_scalar, &value_expr);
+        let target_leaf_scalar = self
+            .resolve_signal_type(&target)
+            .and_then(|(_, scalar)| scalar);
 
         let target_width = if target_path.len() > 1
             && self.declarations.contains_key(base_name)
@@ -916,15 +916,13 @@ impl CheckContext<'_> {
             target_value.width()
         };
 
-        if !target_scalar.is_some_and(HlsScalarType::is_float) {
-            self.check_width_assignment(
-                &target_width,
-                &value,
-                Some(&value_expr),
-                value_expr.syntax().text_range(),
-                "Assignment",
-            );
-        }
+        self.check_hls_typed_assign(
+            &target_width,
+            target_leaf_scalar,
+            &value,
+            &value_expr,
+            "Assignment",
+        );
         self.record_write(&write_name, target_range);
     }
 
@@ -1024,16 +1022,13 @@ impl CheckContext<'_> {
             self.record_reads(arg);
             if let Some((port_name, expected_width, expected_scalar)) = info.input_widths.get(index)
             {
-                self.check_hls_numeric_assign(*expected_scalar, arg);
-                if !expected_scalar.is_some_and(HlsScalarType::is_float) {
-                    self.check_width_assignment(
-                        expected_width,
-                        &value,
-                        Some(arg),
-                        arg.syntax().text_range(),
-                        &format!("Call argument for '{port_name}'"),
-                    );
-                }
+                self.check_hls_typed_assign(
+                    expected_width,
+                    *expected_scalar,
+                    &value,
+                    arg,
+                    &format!("Call argument for '{port_name}'"),
+                );
             }
         }
     }
@@ -1124,6 +1119,19 @@ impl CheckContext<'_> {
             } else if let Some(value_expr) = element.expr() {
                 let value = self.evaluate_hls(&value_expr);
                 self.record_reads(&value_expr);
+                let arm_d = self.check_hls_numeric_expr(&value_expr);
+                if matches!(
+                    arm_d,
+                    HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                ) {
+                    self.emit(
+                        value_expr.syntax().text_range(),
+                        Severity::Error,
+                        codes::HLS_INVALID_FLOAT_OP,
+                        "Floating-point value cannot be used as a `case` pattern",
+                        Vec::new(),
+                    );
+                }
                 if !value.is_poisoned() && !value.constness.is_known() {
                     self.emit(
                         value_expr.syntax().text_range(),
@@ -1203,6 +1211,18 @@ impl CheckContext<'_> {
         let count_expr = &expressions[count_index];
         let count_info = self.evaluate_hls(count_expr);
         self.record_reads(count_expr);
+        if matches!(
+            self.check_hls_numeric_expr(count_expr),
+            HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+        ) {
+            self.emit(
+                count_expr.syntax().text_range(),
+                Severity::Error,
+                codes::HLS_FLOAT_TYPE_MISMATCH,
+                "Repeat count must be an integer constant, not a floating-point value",
+                Vec::new(),
+            );
+        }
         let count = self.hls_const_i64(
             &count_info,
             count_expr.syntax().text_range(),
@@ -1241,6 +1261,18 @@ impl CheckContext<'_> {
             let start_expr = &expressions[2];
             let info = self.evaluate_hls(start_expr);
             self.record_reads(start_expr);
+            if matches!(
+                self.check_hls_numeric_expr(start_expr),
+                HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+            ) {
+                self.emit(
+                    start_expr.syntax().text_range(),
+                    Severity::Error,
+                    codes::HLS_FLOAT_TYPE_MISMATCH,
+                    "Repeat start must be an integer constant, not a floating-point value",
+                    Vec::new(),
+                );
+            }
             self.hls_const_i64(
                 &info,
                 start_expr.syntax().text_range(),
@@ -1254,6 +1286,18 @@ impl CheckContext<'_> {
             let step_expr = &expressions[3];
             let step_info = self.evaluate_hls(step_expr);
             self.record_reads(step_expr);
+            if matches!(
+                self.check_hls_numeric_expr(step_expr),
+                HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+            ) {
+                self.emit(
+                    step_expr.syntax().text_range(),
+                    Severity::Error,
+                    codes::HLS_FLOAT_TYPE_MISMATCH,
+                    "Repeat step must be an integer constant, not a floating-point value",
+                    Vec::new(),
+                );
+            }
             let step = self.hls_const_i64(
                 &step_info,
                 step_expr.syntax().text_range(),
@@ -1409,6 +1453,18 @@ impl CheckContext<'_> {
         let count_info = self.evaluate_hls(count_expr);
         self.check_top_level_calls(count_expr);
         self.record_reads(count_expr);
+        if matches!(
+            self.check_hls_numeric_expr(count_expr),
+            HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+        ) {
+            self.emit(
+                count_expr.syntax().text_range(),
+                Severity::Error,
+                codes::HLS_FLOAT_TYPE_MISMATCH,
+                "For loop count must be an integer value, not a floating-point value",
+                Vec::new(),
+            );
+        }
         if !count_info.is_poisoned()
             && !count_info.width().is_unknown()
             && !count_info.width().is_simple()
@@ -1451,6 +1507,18 @@ impl CheckContext<'_> {
             let start_info = self.evaluate_hls(start_expr);
             self.check_top_level_calls(start_expr);
             self.record_reads(start_expr);
+            if matches!(
+                self.check_hls_numeric_expr(start_expr),
+                HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+            ) {
+                self.emit(
+                    start_expr.syntax().text_range(),
+                    Severity::Error,
+                    codes::HLS_FLOAT_TYPE_MISMATCH,
+                    "For loop start must be an integer value, not a floating-point value",
+                    Vec::new(),
+                );
+            }
             if !start_info.is_poisoned()
                 && !start_info.width().is_unknown()
                 && !start_info.width().is_simple()
@@ -1469,6 +1537,18 @@ impl CheckContext<'_> {
             let step_info = self.evaluate_hls(step_expr);
             self.check_top_level_calls(step_expr);
             self.record_reads(step_expr);
+            if matches!(
+                self.check_hls_numeric_expr(step_expr),
+                HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+            ) {
+                self.emit(
+                    step_expr.syntax().text_range(),
+                    Severity::Error,
+                    codes::HLS_FLOAT_TYPE_MISMATCH,
+                    "For loop step must be an integer value, not a floating-point value",
+                    Vec::new(),
+                );
+            }
             if step_info.constness.is_known()
                 && let Some(int_val) = step_info.value.integer()
                 && int_val.to_i64() == Some(0)
@@ -2130,32 +2210,340 @@ impl CheckContext<'_> {
         }
     }
 
-    fn resolve_target_scalar(
-        &self,
-        target: &ast::Signal,
-        write_name: &str,
-        base_name: &str,
-    ) -> Option<HlsScalarType> {
-        let scalar = self
-            .hls_scalar_types
-            .get(write_name)
-            .or_else(|| self.hls_scalar_types.get(base_name))
-            .copied()?;
-        if target.names().count() > 1 {
+    fn resolve_signal_type(&self, signal: &ast::Signal) -> Option<(Width, Option<HlsScalarType>)> {
+        enum Part {
+            Name(String),
+            Selection(ast::BitSelection),
+        }
+        let parts: Vec<Part> = signal
+            .syntax()
+            .children()
+            .filter_map(|child| {
+                if let Some(name) = ast::Name::cast(child.clone()) {
+                    Some(Part::Name(name.text()))
+                } else {
+                    ast::BitSelection::cast(child).map(Part::Selection)
+                }
+            })
+            .collect();
+        let names: Vec<String> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Name(n) => Some(n.clone()),
+                Part::Selection(_) => None,
+            })
+            .collect();
+        if names.is_empty() {
             return None;
         }
-        let Some(sel) = target.bit_selection() else {
-            return Some(scalar);
-        };
-        let is_single_index = sel.array_indices().count() == 1
-            && sel.const_selectors().count() == 0
-            && sel.fixed_width_selectors().count() == 0;
-        let is_indexed_container = self.hls_mems.contains(base_name)
-            || matches!(self.widths.get(base_name), Some(Width::Array(_, _)));
-        if is_single_index && is_indexed_container {
-            Some(scalar)
-        } else {
-            None
+        let (mut resolved_names, mut current_width, mut current_scalar) =
+            (1..=names.len()).rev().find_map(|count| {
+                let candidate = names[..count].join(".");
+                if let Some(w) = self.widths.get(&candidate) {
+                    let s = self.hls_scalar_types.get(&candidate).copied();
+                    return Some((count, w.clone(), s));
+                }
+                self.scope
+                    .resolve_signal(&names[..count])
+                    .map(|info| (count, info.width(), None))
+            })?;
+
+        for part in parts {
+            match part {
+                Part::Name(_) if resolved_names > 0 => resolved_names -= 1,
+                Part::Name(member_name) => {
+                    let Width::Struct(struct_id) = current_width else {
+                        return None;
+                    };
+                    let struct_type = self.scope.struct_type(struct_id)?;
+                    let member = struct_type.members.iter().find(|m| m.name == member_name)?;
+                    current_width = member.width.clone();
+                    current_scalar = member.scalar;
+                }
+                Part::Selection(sel) => {
+                    if sel.const_selectors().count() > 0 || sel.fixed_width_selectors().count() > 0
+                    {
+                        for _ in sel.array_indices() {
+                            match current_width {
+                                Width::Array(_, elem) | Width::UnknownArray(elem) => {
+                                    current_width = *elem;
+                                }
+                                _ => {
+                                    current_width = Width::UnknownBits;
+                                    break;
+                                }
+                            }
+                        }
+                        if matches!(current_width, Width::Bits(_) | Width::UnknownBits) {
+                            current_scalar = None;
+                            current_width = Width::UnknownBits;
+                        } else if let Width::Array(_, elem) | Width::UnknownArray(elem) =
+                            &current_width
+                        {
+                            current_width = Width::UnknownArray(elem.clone());
+                        }
+                        continue;
+                    }
+                    for _ in sel.array_indices() {
+                        match current_width {
+                            Width::Array(_, elem) | Width::UnknownArray(elem) => {
+                                current_width = *elem;
+                            }
+                            Width::Bits(_) | Width::UnknownBits => {
+                                current_width = Width::Bits(1);
+                                current_scalar = None;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        }
+        Some((current_width, current_scalar))
+    }
+
+    fn check_leaf_scalar_compat(
+        &self,
+        target_leaf: Option<HlsScalarType>,
+        rhs_leaf: Option<HlsScalarType>,
+        range: TextRange,
+    ) {
+        match (target_leaf, rhs_leaf) {
+            (
+                Some(HlsScalarType::Float {
+                    exp_bits: te,
+                    mant_bits: tm,
+                }),
+                Some(HlsScalarType::Float {
+                    exp_bits: re,
+                    mant_bits: rm,
+                }),
+            ) => {
+                if (te, tm) != (re, rm) {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        codes::HLS_FLOAT_TYPE_MISMATCH,
+                        format!(
+                            "Cannot assign '{}' container to '{}' target",
+                            float_fmt_name(re, rm),
+                            float_fmt_name(te, tm),
+                        ),
+                        Vec::new(),
+                    );
+                }
+            }
+            (
+                Some(HlsScalarType::Float {
+                    exp_bits: te,
+                    mant_bits: tm,
+                }),
+                Some(HlsScalarType::Int { .. } | HlsScalarType::Fixed { .. }) | None,
+            ) => {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    codes::HLS_FLOAT_TYPE_MISMATCH,
+                    format!(
+                        "Cannot assign integer/fixed-point container to '{}' target",
+                        float_fmt_name(te, tm),
+                    ),
+                    Vec::new(),
+                );
+            }
+            (
+                Some(HlsScalarType::Int { .. } | HlsScalarType::Fixed { .. }) | None,
+                Some(HlsScalarType::Float {
+                    exp_bits: re,
+                    mant_bits: rm,
+                }),
+            ) => {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    codes::HLS_FLOAT_TYPE_MISMATCH,
+                    format!(
+                        "Cannot assign '{}' container to integer/fixed-point target",
+                        float_fmt_name(re, rm),
+                    ),
+                    Vec::new(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn check_hls_typed_assign(
+        &self,
+        target_width: &Width,
+        target_leaf_scalar: Option<HlsScalarType>,
+        rhs_value: &ExprInfo,
+        rhs_expr: &ast::Expr,
+        context: &str,
+    ) {
+        let range = rhs_expr.syntax().text_range();
+        if target_width.is_unknown()
+            && let ast::Expr::Signal(sig) = rhs_expr
+            && let Some((rhs_w, rhs_leaf)) = self.resolve_signal_type(sig)
+            && matches!(rhs_w, Width::Array(..) | Width::UnknownArray(..))
+        {
+            let _ = self.check_hls_numeric_expr(rhs_expr);
+            self.check_leaf_scalar_compat(target_leaf_scalar, rhs_leaf, range);
+            return;
+        }
+
+        match target_width {
+            Width::Array(expected_len, elem_width) => {
+                if let ast::Expr::Array(array) = rhs_expr {
+                    let elems: Vec<_> = array.elements().collect();
+                    if elems.len() != *expected_len as usize {
+                        if rhs_value.is_poisoned() {
+                            self.emit(
+                                range,
+                                Severity::Error,
+                                INVALID_DIMENSIONS,
+                                format!("{context} width is incompatible with the target"),
+                                Vec::new(),
+                            );
+                        } else {
+                            self.check_width_assignment(
+                                target_width,
+                                rhs_value,
+                                Some(rhs_expr),
+                                range,
+                                context,
+                            );
+                        }
+                    } else if !rhs_value.is_poisoned()
+                        && !target_leaf_scalar.is_some_and(HlsScalarType::is_float)
+                    {
+                        self.check_width_assignment(
+                            target_width,
+                            rhs_value,
+                            Some(rhs_expr),
+                            range,
+                            context,
+                        );
+                    }
+                    let poisoned = ExprInfo::poison();
+                    for elem in &elems {
+                        self.check_hls_typed_assign(
+                            elem_width,
+                            target_leaf_scalar,
+                            &poisoned,
+                            elem,
+                            context,
+                        );
+                    }
+                } else {
+                    let rhs_d = self.check_hls_numeric_expr(rhs_expr);
+                    if matches!(
+                        rhs_d,
+                        HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                    ) {
+                        self.emit(
+                            range,
+                            Severity::Error,
+                            INVALID_DIMENSIONS,
+                            format!("{context} width is incompatible with the target"),
+                            Vec::new(),
+                        );
+                    } else {
+                        if let ast::Expr::Signal(sig) = rhs_expr
+                            && let Some((_, rhs_leaf)) = self.resolve_signal_type(sig)
+                        {
+                            self.check_leaf_scalar_compat(target_leaf_scalar, rhs_leaf, range);
+                        }
+                        self.check_width_assignment(
+                            target_width,
+                            rhs_value,
+                            Some(rhs_expr),
+                            range,
+                            context,
+                        );
+                    }
+                }
+            }
+            Width::UnknownArray(elem_width) => {
+                if let ast::Expr::Array(array) = rhs_expr {
+                    let poisoned = ExprInfo::poison();
+                    for elem in array.elements() {
+                        self.check_hls_typed_assign(
+                            elem_width,
+                            target_leaf_scalar,
+                            &poisoned,
+                            &elem,
+                            context,
+                        );
+                    }
+                } else {
+                    let _ = self.check_hls_numeric_expr(rhs_expr);
+                }
+            }
+            Width::Struct(_) => {
+                let rhs_d = self.check_hls_numeric_expr(rhs_expr);
+                if matches!(
+                    rhs_d,
+                    HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                ) {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        INVALID_DIMENSIONS,
+                        format!("{context} width is incompatible with the target"),
+                        Vec::new(),
+                    );
+                } else {
+                    self.check_width_assignment(
+                        target_width,
+                        rhs_value,
+                        Some(rhs_expr),
+                        range,
+                        context,
+                    );
+                }
+            }
+            Width::Bits(_) | Width::UnknownBits | Width::Unknown => {
+                if !rhs_value.is_poisoned()
+                    && matches!(
+                        rhs_value.width(),
+                        Width::Array(..) | Width::UnknownArray(..) | Width::Struct(_)
+                    )
+                {
+                    let _ = self.check_hls_numeric_expr(rhs_expr);
+                    self.check_width_assignment(
+                        target_width,
+                        rhs_value,
+                        Some(rhs_expr),
+                        range,
+                        context,
+                    );
+                    return;
+                }
+                if matches!(rhs_expr, ast::Expr::Array(_) | ast::Expr::StructConst(_)) {
+                    let _ = self.check_hls_numeric_expr(rhs_expr);
+                    if !target_width.is_unknown() {
+                        self.emit(
+                            range,
+                            Severity::Error,
+                            INVALID_DIMENSIONS,
+                            format!("{context} width is incompatible with the target"),
+                            Vec::new(),
+                        );
+                    }
+                    return;
+                }
+                self.check_hls_numeric_assign(target_leaf_scalar, rhs_expr);
+                if !target_leaf_scalar.is_some_and(HlsScalarType::is_float) {
+                    self.check_width_assignment(
+                        target_width,
+                        rhs_value,
+                        Some(rhs_expr),
+                        range,
+                        context,
+                    );
+                }
+            }
         }
     }
 
@@ -2219,7 +2607,7 @@ impl CheckContext<'_> {
                     Vec::new(),
                 );
             }
-            (Some(HlsScalarType::Int { .. }), HlsNumericDomain::RealLiteral) => {
+            (Some(HlsScalarType::Int { .. }) | None, HlsNumericDomain::RealLiteral) => {
                 self.emit(
                     range,
                     Severity::Error,
@@ -2232,7 +2620,7 @@ impl CheckContext<'_> {
                 Some(HlsScalarType::Int { .. } | HlsScalarType::Fixed { .. }) | None,
                 HlsNumericDomain::NonFloat,
             )
-            | (Some(HlsScalarType::Fixed { .. }) | None, HlsNumericDomain::RealLiteral) => {}
+            | (Some(HlsScalarType::Fixed { .. }), HlsNumericDomain::RealLiteral) => {}
         }
     }
 
@@ -2264,27 +2652,13 @@ impl CheckContext<'_> {
                         );
                     }
                 }
-                let names: Vec<_> = sig.names().map(|n| n.text()).collect();
-                let Some(base_name) = names.first() else {
-                    return HlsNumericDomain::Unknown;
-                };
-                if names.len() == 1
+                if let Some((width, scalar)) = self.resolve_signal_type(sig)
+                    && matches!(width, Width::Bits(_))
                     && let Some(HlsScalarType::Float {
                         exp_bits,
                         mant_bits,
-                    }) = self.hls_scalar_types.get(base_name).copied()
+                    }) = scalar
                 {
-                    if let Some(sel) = sig.bit_selection() {
-                        let is_single_index = sel.array_indices().count() == 1
-                            && sel.const_selectors().count() == 0
-                            && sel.fixed_width_selectors().count() == 0;
-                        let is_indexed_container = self.hls_mems.contains(base_name)
-                            || matches!(self.widths.get(base_name), Some(Width::Array(_, _)));
-                        if is_single_index && is_indexed_container {
-                            return HlsNumericDomain::Float(exp_bits, mant_bits);
-                        }
-                        return HlsNumericDomain::NonFloat;
-                    }
                     return HlsNumericDomain::Float(exp_bits, mant_bits);
                 }
                 HlsNumericDomain::NonFloat
@@ -2300,6 +2674,7 @@ impl CheckContext<'_> {
                     return HlsNumericDomain::Unknown;
                 };
                 if info.output_widths.len() == 1
+                    && matches!(info.output_widths[0].1, Width::Bits(_))
                     && let Some(HlsScalarType::Float {
                         exp_bits,
                         mant_bits,
@@ -2335,6 +2710,22 @@ impl CheckContext<'_> {
                                 Vec::new(),
                             );
                         }
+                        for (idx_arg, domain) in args.iter().zip(arg_domains.iter()).skip(1) {
+                            if matches!(
+                                domain,
+                                HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                            ) {
+                                self.emit(
+                                    idx_arg.syntax().text_range(),
+                                    Severity::Error,
+                                    codes::HLS_INVALID_FLOAT_OP,
+                                    format!(
+                                        "'{name}(...)' width arguments must be integer constants"
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
+                        }
                         HlsNumericDomain::NonFloat
                     }
                     "$sqrt" => match arg_domains.first().copied() {
@@ -2352,10 +2743,45 @@ impl CheckContext<'_> {
                         }
                         _ => HlsNumericDomain::Unknown,
                     },
-                    "$width" => HlsNumericDomain::NonFloat,
+                    "$fixed_point" | "$c_fixed_point" | "$f_fixed_point" => {
+                        for (idx, (arg, domain)) in args.iter().zip(arg_domains.iter()).enumerate()
+                        {
+                            if matches!(domain, HlsNumericDomain::Float(_, _))
+                                || (idx > 0 && matches!(domain, HlsNumericDomain::RealLiteral))
+                            {
+                                self.emit(
+                                    arg.syntax().text_range(),
+                                    Severity::Error,
+                                    codes::HLS_INVALID_FLOAT_OP,
+                                    format!(
+                                        "Built-in function '{name}' requires constant real/integer arguments"
+                                    ),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        HlsNumericDomain::NonFloat
+                    }
+                    "$width" => {
+                        for (arg, domain) in args.iter().zip(arg_domains.iter()) {
+                            if matches!(domain, HlsNumericDomain::RealLiteral) {
+                                self.emit(
+                                    arg.syntax().text_range(),
+                                    Severity::Error,
+                                    codes::HLS_INVALID_FLOAT_OP,
+                                    "Built-in function '$width' cannot be applied to an untyped real literal",
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        HlsNumericDomain::NonFloat
+                    }
                     _ => {
                         for (arg, domain) in args.iter().zip(arg_domains.iter()) {
-                            if matches!(domain, HlsNumericDomain::Float(_, _)) {
+                            if matches!(
+                                domain,
+                                HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                            ) {
                                 self.emit(
                                     range,
                                     Severity::Error,
@@ -2411,9 +2837,14 @@ impl CheckContext<'_> {
                     return HlsNumericDomain::Unknown;
                 };
 
-                let any_float = matches!(lhs_d, HlsNumericDomain::Float(_, _))
-                    || matches!(rhs_d, HlsNumericDomain::Float(_, _));
-                if any_float
+                let any_float_or_real = matches!(
+                    lhs_d,
+                    HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                ) || matches!(
+                    rhs_d,
+                    HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                );
+                if any_float_or_real
                     && !matches!(
                         op,
                         ast::BinOp::Add
@@ -2441,10 +2872,19 @@ impl CheckContext<'_> {
                 let unified_float = match (lhs_d, rhs_d) {
                     (HlsNumericDomain::NonFloat, HlsNumericDomain::NonFloat)
                     | (HlsNumericDomain::Unknown, HlsNumericDomain::NonFloat)
-                    | (HlsNumericDomain::NonFloat, HlsNumericDomain::Unknown)
-                    | (HlsNumericDomain::NonFloat, HlsNumericDomain::RealLiteral)
-                    | (HlsNumericDomain::RealLiteral, HlsNumericDomain::NonFloat) => {
+                    | (HlsNumericDomain::NonFloat, HlsNumericDomain::Unknown) => {
                         return HlsNumericDomain::NonFloat;
+                    }
+                    (HlsNumericDomain::NonFloat, HlsNumericDomain::RealLiteral)
+                    | (HlsNumericDomain::RealLiteral, HlsNumericDomain::NonFloat) => {
+                        self.emit(
+                            range,
+                            Severity::Error,
+                            codes::HLS_FLOAT_TYPE_MISMATCH,
+                            "Cannot mix real literal and integer/fixed-point operand without an explicit cast ($to_float, $to_float16, $to_bfloat, or $fixed_point)",
+                            Vec::new(),
+                        );
+                        return HlsNumericDomain::Unknown;
                     }
                     (HlsNumericDomain::Unknown, _) | (_, HlsNumericDomain::Unknown) => {
                         return HlsNumericDomain::Unknown;
@@ -2571,6 +3011,17 @@ impl CheckContext<'_> {
                         );
                         HlsNumericDomain::Unknown
                     }
+                    (HlsNumericDomain::RealLiteral, HlsNumericDomain::NonFloat)
+                    | (HlsNumericDomain::NonFloat, HlsNumericDomain::RealLiteral) => {
+                        self.emit(
+                            ternary.syntax().text_range(),
+                            Severity::Error,
+                            codes::HLS_FLOAT_TYPE_MISMATCH,
+                            "Ternary branches cannot mix real literal and integer/fixed-point values without an explicit cast",
+                            Vec::new(),
+                        );
+                        HlsNumericDomain::Unknown
+                    }
                     (HlsNumericDomain::RealLiteral, HlsNumericDomain::RealLiteral) => {
                         HlsNumericDomain::RealLiteral
                     }
@@ -2582,16 +3033,52 @@ impl CheckContext<'_> {
             }
             ast::Expr::Concat(concat) => {
                 for elem in concat.elements() {
-                    let _ = self.check_hls_numeric_expr(&elem);
+                    let d = self.check_hls_numeric_expr(&elem);
+                    if matches!(
+                        d,
+                        HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                    ) {
+                        self.emit(
+                            elem.syntax().text_range(),
+                            Severity::Error,
+                            codes::HLS_INVALID_FLOAT_OP,
+                            "Bit concatenation `c{...}` cannot contain floating-point operands",
+                            Vec::new(),
+                        );
+                    }
                 }
                 HlsNumericDomain::NonFloat
             }
             ast::Expr::Dup(dup) => {
                 if let Some(lhs) = dup.lhs() {
-                    let _ = self.check_hls_numeric_expr(&lhs);
+                    let d = self.check_hls_numeric_expr(&lhs);
+                    if matches!(
+                        d,
+                        HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                    ) {
+                        self.emit(
+                            lhs.syntax().text_range(),
+                            Severity::Error,
+                            codes::HLS_INVALID_FLOAT_OP,
+                            "Bit duplication count cannot be a floating-point value",
+                            Vec::new(),
+                        );
+                    }
                 }
                 if let Some(rhs) = dup.rhs() {
-                    let _ = self.check_hls_numeric_expr(&rhs);
+                    let d = self.check_hls_numeric_expr(&rhs);
+                    if matches!(
+                        d,
+                        HlsNumericDomain::Float(_, _) | HlsNumericDomain::RealLiteral
+                    ) {
+                        self.emit(
+                            rhs.syntax().text_range(),
+                            Severity::Error,
+                            codes::HLS_INVALID_FLOAT_OP,
+                            "Bit duplication `Nx{...}` cannot duplicate floating-point operands",
+                            Vec::new(),
+                        );
+                    }
                 }
                 HlsNumericDomain::NonFloat
             }
@@ -2602,9 +3089,27 @@ impl CheckContext<'_> {
                 HlsNumericDomain::NonFloat
             }
             ast::Expr::StructConst(sc) => {
+                let struct_def = sc.struct_type().and_then(|st| {
+                    let path: Vec<_> = st.names().map(|n| n.text()).collect();
+                    self.scope.resolve_struct(&path)
+                });
+                let poisoned = ExprInfo::poison();
                 for member in sc.members() {
                     if let Some(val) = member.value() {
-                        let _ = self.check_hls_numeric_expr(&val);
+                        if let Some(ref st) = struct_def
+                            && let Some(mname) = member.name().map(|n| n.text())
+                            && let Some(mdef) = st.members.iter().find(|m| m.name == mname)
+                        {
+                            self.check_hls_typed_assign(
+                                &mdef.width,
+                                mdef.scalar,
+                                &poisoned,
+                                &val,
+                                &format!("Struct member '{mname}'"),
+                            );
+                        } else {
+                            let _ = self.check_hls_numeric_expr(&val);
+                        }
                     }
                 }
                 HlsNumericDomain::NonFloat

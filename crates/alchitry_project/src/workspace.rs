@@ -206,18 +206,22 @@ impl Workspace {
             }
             file.language = language;
             file.role = role;
+            let file_id = file.id;
             if text_or_language_changed {
-                self.cached_acf_parses.remove(&file.id);
+                self.cached_acf_parses.remove(&file_id);
             }
             if symbols_changed {
                 self.cached_symbols = None;
                 self.constraint_cache = None;
                 self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
+                if language == Language::Lucid {
+                    self.sync_lucid_file_lists();
+                }
                 if affects_sv {
                     self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
                 }
             }
-            return Ok(file.id);
+            return Ok(file_id);
         }
 
         let id = FileId(self.next_file_id);
@@ -241,6 +245,9 @@ impl Workspace {
         self.cached_symbols = None;
         self.constraint_cache = None;
         self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
+        if language == Language::Lucid {
+            self.sync_lucid_file_lists();
+        }
         if is_sv_language(language) || role == FileRole::Test {
             self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
         }
@@ -255,6 +262,9 @@ impl Workspace {
             self.cached_symbols = None;
             self.constraint_cache = None;
             self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
+            if file.language == Language::Lucid {
+                self.sync_lucid_file_lists();
+            }
             if let Some(info) = self.project_info.as_mut() {
                 info.files.retain(|entry| entry.id != file.id);
                 if info.top_file == Some(file.id) {
@@ -528,15 +538,36 @@ impl Workspace {
     /// Returns the fastest clock period (in nanoseconds) declared in the
     /// project's parsed `.acf` constraints, if available.
     pub fn hls_clock_period_ns(&self) -> Option<f64> {
-        let max_hz = self
-            .constraint_cache
-            .as_ref()?
-            .set
-            .pins
-            .iter()
-            .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
-            .filter(|&hz| hz > 0)
-            .max()?;
+        let max_hz = if let Some(cache) = &self.constraint_cache {
+            cache
+                .set
+                .pins
+                .iter()
+                .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
+                .filter(|&hz| hz > 0)
+                .max()?
+        } else {
+            let acf_files: Vec<alchitry_constraints::ConstraintFile> = self
+                .files
+                .values()
+                .filter(|file| file.language == Language::Acf)
+                .map(|file| alchitry_constraints::ConstraintFile {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                    library: file.role == FileRole::Library,
+                })
+                .collect();
+            if acf_files.is_empty() {
+                return None;
+            }
+            let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
+            set.pins
+                .iter()
+                .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
+                .filter(|&hz| hz > 0)
+                .max()?
+        };
         Some(1_000_000_000.0 / (max_hz as f64))
     }
 
@@ -1094,12 +1125,15 @@ impl Workspace {
         for ancestor in token.parent_ancestors() {
             match ancestor.kind() {
                 lucid_syntax::SyntaxKind::SIG_DEC => return "signal",
+                lucid_syntax::SyntaxKind::VAR_DEC => return "variable",
+                lucid_syntax::SyntaxKind::MEM_DEC => return "memory",
                 lucid_syntax::SyntaxKind::DFF_DEC => return "dff",
                 lucid_syntax::SyntaxKind::CONST_DEC => return "constant",
                 lucid_syntax::SyntaxKind::MODULE_INST => return "module instance",
                 lucid_syntax::SyntaxKind::STRUCT_DEC => return "struct",
                 lucid_syntax::SyntaxKind::ENUM_DEC => return "enum",
                 lucid_syntax::SyntaxKind::REPEAT_STAT => return "repeat variable",
+                lucid_syntax::SyntaxKind::FOR_STAT => return "for variable",
                 _ => {}
             }
         }
@@ -1246,7 +1280,7 @@ impl Workspace {
         externals
     }
 
-    pub(crate) fn sync_lucid_project_inputs(&mut self, externals: Vec<ExternalModule>) {
+    pub(crate) fn sync_lucid_file_lists(&mut self) {
         let mut files = Vec::new();
         let mut extern_files = Vec::new();
         for file in self
@@ -1268,6 +1302,10 @@ impl Workspace {
         if self.project.extern_files(&self.db).as_slice() != extern_files.as_slice() {
             self.project.set_extern_files(&mut self.db).to(extern_files);
         }
+    }
+
+    pub(crate) fn sync_lucid_project_inputs(&mut self, externals: Vec<ExternalModule>) {
+        self.sync_lucid_file_lists();
         if self.project.externals(&self.db).as_slice() != externals.as_slice() {
             self.project.set_externals(&mut self.db).to(externals);
         }

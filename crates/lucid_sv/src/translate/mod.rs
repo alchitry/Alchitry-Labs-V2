@@ -49,7 +49,61 @@ pub fn translate_file_preview(
     options: &TranslateOptions,
 ) -> PreviewTranslation {
     let preview = monomorphize::build_preview_plan(db, project, file, param_overrides);
+
+    // Collect semantic errors from `check_module` on concrete preview specializations
+    // (including transitive child specializations) so parameter overrides that trigger
+    // negative slice widths, division by zero, or child constraint failures are reported
+    // instead of silently emitting invalid SystemVerilog.
+    let mut spec_errors: Vec<Vec<Diagnostic>> =
+        Vec::with_capacity(preview.plan.specializations.len());
+    for spec in &preview.plan.specializations {
+        let diags: Vec<Diagnostic> =
+            lucid_analysis::module_diagnostics_in(db, project, spec.module_id, spec.env)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+        spec_errors.push(diags);
+    }
+
+    let spec_index_by_sv_name: HashMap<&str, usize> = preview
+        .plan
+        .specializations
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.sv_name.as_str(), i))
+        .collect();
+
+    let collect_tree_errors = |root_idx: usize| -> Vec<Diagnostic> {
+        let mut visited = HashSet::new();
+        let mut stack = vec![root_idx];
+        let mut out = Vec::new();
+        while let Some(idx) = stack.pop() {
+            if !visited.insert(idx) {
+                continue;
+            }
+            out.extend(spec_errors[idx].iter().cloned());
+            for child_sv in preview.plan.specializations[idx].child_specs.values() {
+                if let Some(&child_idx) = spec_index_by_sv_name.get(child_sv.as_str()) {
+                    stack.push(child_idx);
+                }
+            }
+        }
+        out
+    };
+
     let translation = translate_with_plan(db, project, options, &preview.plan);
+    let mut all_diagnostics = translation.diagnostics;
+    for diags in &spec_errors {
+        for d in diags {
+            if !all_diagnostics.iter().any(|existing| {
+                existing.file == d.file
+                    && existing.range == d.range
+                    && existing.message == d.message
+            }) {
+                all_diagnostics.push(d.clone());
+            }
+        }
+    }
 
     let sv_files_by_name: HashMap<&str, &str> = translation
         .files
@@ -61,21 +115,44 @@ pub fn translate_file_preview(
     for entry in preview.entries {
         if let Some(spec_idx) = entry.root_spec_idx {
             let spec = &preview.plan.specializations[spec_idx];
-            let sv_file_name = format!("{}.sv", spec.sv_name);
-            let text = sv_files_by_name
-                .get(sv_file_name.as_str())
-                .copied()
-                .unwrap_or_default()
-                .to_owned();
-            modules.push(PreviewModule {
-                lucid_name: entry.lucid_name,
-                sv_name: spec.sv_name.clone(),
-                sv_file_name,
-                text,
-                monomorphized: entry.monomorphized,
-                inlined_params: entry.inlined_params,
-                param_errors: Vec::new(),
-            });
+            let has_user_override = param_overrides
+                .get(&entry.lucid_name)
+                .is_some_and(|pairs| !pairs.is_empty());
+            let tree_errs = collect_tree_errors(spec_idx);
+            if has_user_override && !tree_errs.is_empty() {
+                let mut param_errors: Vec<String> = Vec::new();
+                for err in tree_errs {
+                    if !param_errors.contains(&err.message) {
+                        param_errors.push(err.message);
+                    }
+                }
+                let sv_file_name = format!("{}.sv", spec.sv_name);
+                modules.push(PreviewModule {
+                    lucid_name: entry.lucid_name,
+                    sv_name: spec.sv_name.clone(),
+                    sv_file_name,
+                    text: String::new(),
+                    monomorphized: entry.monomorphized,
+                    inlined_params: entry.inlined_params,
+                    param_errors,
+                });
+            } else {
+                let sv_file_name = format!("{}.sv", spec.sv_name);
+                let text = sv_files_by_name
+                    .get(sv_file_name.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned();
+                modules.push(PreviewModule {
+                    lucid_name: entry.lucid_name,
+                    sv_name: spec.sv_name.clone(),
+                    sv_file_name,
+                    text,
+                    monomorphized: entry.monomorphized,
+                    inlined_params: entry.inlined_params,
+                    param_errors: Vec::new(),
+                });
+            }
         } else {
             let sv_name = module_name(&entry.lucid_name);
             let sv_file_name = format!("{sv_name}.sv");
@@ -107,7 +184,7 @@ pub fn translate_file_preview(
 
     PreviewTranslation {
         modules,
-        diagnostics: translation.diagnostics,
+        diagnostics: all_diagnostics,
     }
 }
 
@@ -161,7 +238,7 @@ fn translate_with_plan(
     };
 
     let mut hls_ir_modules = Vec::new();
-    let mut hls_meta: HashMap<
+    let mut hls_meta: BTreeMap<
         String,
         (
             String,
@@ -170,7 +247,7 @@ fn translate_with_plan(
             TextRange,
             &ModuleTypes,
         ),
-    > = HashMap::new();
+    > = BTreeMap::new();
 
     for spec in &plan.specializations {
         let source = spec.module_id.file(db);
@@ -433,6 +510,7 @@ pub(super) struct ModuleState<'a> {
     /// Repeat variables and always-block signals currently in scope.
     pub(super) local_names: Vec<(String, String)>,
     pub(super) always_locals: HashMap<u32, String>,
+    pub(super) local_signed: HashMap<String, bool>,
     pub(super) bound_inouts: HashSet<String>,
     pub(super) sequential: Vec<SequentialDff>,
     pub(super) diagnostics: Vec<Diagnostic>,
@@ -468,6 +546,7 @@ impl<'a> ModuleState<'a> {
             local_enums: HashSet::new(),
             local_names: Vec::new(),
             always_locals: HashMap::new(),
+            local_signed: HashMap::new(),
             bound_inouts: HashSet::new(),
             sequential: Vec::new(),
             diagnostics: Vec::new(),
@@ -2002,5 +2081,387 @@ module counter #(
             name: m.sv_file_name.clone(),
             text: m.text.clone(),
         }]);
+    }
+
+    fn run_iverilog_sim(sv_files: &[crate::SvFile], tb_sv: &str) -> Option<String> {
+        if !std::process::Command::new("iverilog")
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "lucid_sv_bug_reg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for f in sv_files {
+            let p = dir.join(&f.name);
+            std::fs::write(&p, &f.text).unwrap();
+            paths.push(p);
+        }
+        let tb_path = dir.join("tb.sv");
+        std::fs::write(&tb_path, tb_sv).unwrap();
+        paths.push(tb_path);
+        let out_bin = dir.join("sim.vvp");
+        let comp = std::process::Command::new("iverilog")
+            .args(["-g2012", "-s", "tb", "-o"])
+            .arg(&out_bin)
+            .args(&paths)
+            .output()
+            .unwrap();
+        assert!(
+            comp.status.success(),
+            "iverilog failed:\n{}\n{}",
+            String::from_utf8_lossy(&comp.stdout),
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = std::process::Command::new("vvp")
+            .arg(&out_bin)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "vvp failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        Some(String::from_utf8_lossy(&run.stdout).into_owned())
+    }
+
+    #[test]
+    fn generic_params_preserve_unsigned_semantics_32bit_arith_and_concat_widths() {
+        let db = AnalysisDatabase::default();
+        let src = SourceFile::new(
+            &db,
+            FileId(220),
+            PathBuf::from("src/param_semantics.luc"),
+            r#"
+module cmp_param #(LIMIT = 5) (
+    signed input x[4],
+    output hit
+) {
+    always {
+        hit = x < LIMIT
+    }
+}
+
+module slice_sum #(SIZE = 8, DIV = 8) (
+    input bus[20],
+    input q4[4],
+    output picked,
+    output eq_sum
+) {
+    always {
+        picked = bus[SIZE + DIV]
+        eq_sum = q4 == (SIZE + DIV)
+    }
+}
+
+module tagger #(TAG = 5) (
+    input data[4],
+    output pkt[7]
+) {
+    always {
+        pkt = c{data, TAG}
+    }
+}
+
+module top_param_check (
+    signed input x[4],
+    input bus[20],
+    input q4[4],
+    input data[4],
+    output hit_default,
+    output hit_inst,
+    output picked,
+    output eq_sum,
+    output pkt[7]
+) {
+    cmp_param u_def(.x(x))
+    cmp_param u_inst(#LIMIT(5), .x(x))
+    slice_sum u_sl(#SIZE(8), #DIV(8), .bus(bus), .q4(q4))
+    tagger u_tag(#TAG(5), .data(data))
+    always {
+        hit_default = u_def.hit
+        hit_inst = u_inst.hit
+        picked = u_sl.picked
+        eq_sum = u_sl.eq_sum
+        pkt = u_tag.pkt
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![src],
+            Vec::new(),
+            Vec::new(),
+            Some("top_param_check".to_owned()),
+        );
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+
+        // `tagger` uses `TAG` inside `c{data, TAG}` so it must be monomorphized to preserve 3-bit TAG.
+        assert!(
+            translated
+                .files
+                .iter()
+                .any(|f| f.name.starts_with("tagger__")),
+            "tagger should monomorphize so c{{data, TAG}} uses 3-bit TAG: {:?}",
+            translated.files.iter().map(|f| &f.name).collect::<Vec<_>>()
+        );
+
+        let tb = r#"
+module tb;
+    logic signed [3:0] x;
+    logic [19:0] bus;
+    logic [3:0] q4;
+    logic [3:0] data;
+    logic hit_default, hit_inst, picked, eq_sum;
+    logic [6:0] pkt;
+
+    top_param_check dut (
+        .x(x), .bus(bus), .q4(q4), .data(data),
+        .hit_default(hit_default), .hit_inst(hit_inst),
+        .picked(picked), .eq_sum(eq_sum), .pkt(pkt)
+    );
+
+    initial begin
+        x = -4'sd1; // 4'b1111 (unsigned 15): unsigned 15 < 5 must be 0
+        bus = 20'h1_0000; // bit 16 == 1, bit 0 == 0
+        q4 = 4'd0; // 0 == 16 must be 0 (must not wrap 8+8 to 0 in 4 bits!)
+        data = 4'b1010; // c{4'b1010, 3'b101} == 7'b1010_101 == 7'h55
+        #1;
+        $display("RES %0d %0d %0d %0d %02x", hit_default, hit_inst, picked, eq_sum, pkt);
+        $finish;
+    end
+endmodule
+"#;
+        if let Some(out) = run_iverilog_sim(&translated.files, tb) {
+            assert!(
+                out.contains("RES 0 0 1 0 55"),
+                "unexpected simulation output: {out}\nSV:\n{:#?}",
+                translated.files
+            );
+        }
+    }
+
+    #[test]
+    fn right_shift_cast_elision_and_scoped_local_sigs_match_lucid_semantics() {
+        let db = AnalysisDatabase::default();
+        let src = SourceFile::new(
+            &db,
+            FileId(221),
+            PathBuf::from("src/shift_and_scope.luc"),
+            r#"
+module shift_and_scope (
+    signed input s4[4],
+    input amt[2],
+    input u4[4],
+    signed input c8[8],
+    input sel,
+    input a4[4],
+    output arith_plus_u[4],
+    signed output log_plus_s[4],
+    output scoped_y8[8],
+    output scoped_y4[4]
+) {
+    always {
+        arith_plus_u = (s4 >>> amt) + u4
+        log_plus_s = (s4 >> amt) + c8
+        scoped_y8 = 0
+        scoped_y4 = 0
+        if (sel) {
+            sig tmp[8] = ~a4
+            scoped_y8 = tmp
+        } else {
+            sig tmp[4] = a4
+            scoped_y4 = tmp
+        }
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(&db, vec![src], Vec::new(), Vec::new(), None);
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+
+        let tb = r#"
+module tb;
+    logic signed [3:0] s4;
+    logic [1:0] amt;
+    logic [3:0] u4;
+    logic signed [7:0] c8;
+    logic sel;
+    logic [3:0] a4;
+    logic [3:0] arith_plus_u;
+    logic signed [3:0] log_plus_s;
+    logic [7:0] scoped_y8;
+    logic [3:0] scoped_y4;
+
+    shift_and_scope dut (.*);
+
+    initial begin
+        // s4 = -8 (4'b1000), amt = 1:
+        //   s4 >>> 1 = -4 (4'b1100), + 0 = 4'hc
+        //   s4 >> 1  = +4 (4'b0100), + 0 = 4'h4
+        // sel = 1, a4 = 4'h0:
+        //   ~a4 in Lucid has width 4 (4'hf), zero-extended into 8-bit `sig tmp[8]` -> 8'h0f
+        s4 = -4'sd8;
+        amt = 2'd1;
+        u4 = 4'd0;
+        c8 = 8'sd0;
+        sel = 1'b1;
+        a4 = 4'h0;
+        #1;
+        $display("RES %01x %01x %02x", arith_plus_u, log_plus_s, scoped_y8);
+        $finish;
+    end
+endmodule
+"#;
+        if let Some(out) = run_iverilog_sim(&translated.files, tb) {
+            assert!(
+                out.contains("RES c 4 0f"),
+                "unexpected simulation output: {out}\nSV:\n{}",
+                translated.files[0].text
+            );
+        }
+    }
+
+    #[test]
+    fn generic_classifier_handles_required_params_module_sigs_arrays_1bit_and_signed_ternary() {
+        let db = AnalysisDatabase::default();
+        // 1. Required parameter without default (`#(SIZE : SIZE > 0)`) must monomorphize in preview
+        //    so the parameter toolbar is shown instead of emitting `parameter SIZE = 0`.
+        let req_src = SourceFile::new(
+            &db,
+            FileId(222),
+            PathBuf::from("src/req_mod.luc"),
+            "module req_mod #(SIZE : SIZE > 0) (output value[SIZE]) {\n    always { value = 0 }\n}\n"
+                .to_owned(),
+        );
+        // 2. Module-level `sig` initializer + 1-bit port elide casts cleanly without `$bits(...)`.
+        let mod_sig_src = SourceFile::new(
+            &db,
+            FileId(223),
+            PathBuf::from("src/mod_sig.luc"),
+            "module mod_sig #(WIDTH = 8) (input bit_in, input data[WIDTH], output out[WIDTH], output lsb) {\n    sig next[WIDTH] = data + 1\n    always {\n        out = next\n        lsb = bit_in + data\n    }\n}\n"
+                .to_owned(),
+        );
+        // 3. Mixed-width array literal `[a, 2b10] == [2b01, b]` and signed ternary must monomorphize
+        //    instead of leaking `$bits(...)` or skipping array element padding.
+        let arr_src = SourceFile::new(
+            &db,
+            FileId(224),
+            PathBuf::from("src/arr_pad.luc"),
+            r#"
+module arr_pad #(WIDTH = 4) (
+    input a[WIDTH],
+    input b[WIDTH],
+    input sel,
+    signed input s[WIDTH],
+    output eq_arr,
+    signed output tern_out[WIDTH]
+) {
+    always {
+        eq_arr = {a, 2b10} == {2b01, b}
+        tern_out = sel ? s : -2d1
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![req_src, mod_sig_src, arr_src],
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        for f in [mod_sig_src, arr_src] {
+            let errs: Vec<_> = lucid_analysis::file_diagnostics(&db, project, f)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+            assert!(errs.is_empty(), "{errs:#?}");
+        }
+        let opts = TranslateOptions::default();
+
+        let req_preview =
+            super::translate_file_preview(&db, project, req_src, &HashMap::new(), &opts);
+        assert!(req_preview.modules[0].monomorphized);
+        assert_eq!(req_preview.modules[0].inlined_params.len(), 1);
+        assert!(!req_preview.modules[0].param_errors.is_empty());
+
+        let mod_sig_preview =
+            super::translate_file_preview(&db, project, mod_sig_src, &HashMap::new(), &opts);
+        assert!(
+            !mod_sig_preview.modules[0].monomorphized,
+            "{}",
+            mod_sig_preview.modules[0].text
+        );
+        assert!(
+            !mod_sig_preview.modules[0].text.contains("$bits("),
+            "module-level sig and 1-bit port casts must elide cleanly:\n{}",
+            mod_sig_preview.modules[0].text
+        );
+        assert_sv_clean(&[crate::SvFile {
+            name: mod_sig_preview.modules[0].sv_file_name.clone(),
+            text: mod_sig_preview.modules[0].text.clone(),
+        }]);
+
+        let arr_preview =
+            super::translate_file_preview(&db, project, arr_src, &HashMap::new(), &opts);
+        assert!(arr_preview.modules[0].monomorphized);
+        assert!(!arr_preview.modules[0].text.contains("$bits("));
+        let arr_sv = crate::SvFile {
+            name: arr_preview.modules[0].sv_file_name.clone(),
+            text: arr_preview.modules[0].text.clone(),
+        };
+        assert_sv_clean(std::slice::from_ref(&arr_sv));
+        let tb = r#"
+module tb;
+    logic [3:0] a, b;
+    logic sel;
+    logic signed [3:0] s, tern_out;
+    logic eq_arr;
+    arr_pad dut (.*);
+    initial begin
+        // In Lucid `{a, 2b10}` with WIDTH=4 pads `2b10` to `4'b0010`:
+        // {4'd1, 4'd2} == {4'd1, 4'd2} -> 1 when a=1, b=2!
+        //Wait: {4'd2, 2b10} == {2b01, 4'd2}? No: a=4'd1, 2b10->4'd2 => {4'd1, 4'd2};
+        // {2b01->4'd1, b=4'd2} => {4'd1, 4'd2}! Without padding: {4'b0001, 2'b10}=6'b000110 vs {2'b01, 4'b0010}=6'b010010 (unequal!).
+        a = 4'd1;
+        b = 4'd2;
+        sel = 1'b0;
+        s = 4'sd3;
+        #1;
+        $display("ARR %0d %0d", eq_arr, tern_out);
+        $finish;
+    end
+endmodule
+"#;
+        if let Some(out) = run_iverilog_sim(&[arr_sv], tb) {
+            assert!(out.contains("ARR 1 -1"), "unexpected output: {out}");
+        }
     }
 }

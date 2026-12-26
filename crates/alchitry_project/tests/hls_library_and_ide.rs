@@ -374,3 +374,193 @@ hls pipeline deep_pipe (
         "expected Cu (iCE40) to insert more pipeline stages than Au (Artix-7): cu={cu_stages}, au={au_stages}"
     );
 }
+
+#[test]
+fn float_hover_signatures_preview_override_errors_and_acf_clock_updates() {
+    use std::collections::HashMap;
+
+    // 1. Hover signatures preserve `float32`, `float16`, `bfloat16`, and `mem` on structs,
+    //    struct members, and HLS module headers.
+    let mut ws = Workspace::new_empty();
+    let float_src = r#"global Geo {
+    struct vec3 {
+        float32 x,
+        float16 y,
+        bfloat16 z
+    }
+}
+
+hls module fp_ker (
+    float32 mem table[4],
+    float16 stream input a,
+    bfloat16 output y
+) {
+    var v<Geo.vec3>
+    v.x = table[0] + $to_float(a)
+    v.y = a
+    v.z = $to_bfloat(v.x)
+    y = v.z
+}
+
+module top_caller (input clk, input rst) {
+    fp_ker u_ker (.clk(clk), .rst(rst))
+    always {
+        u_ker.start = 0
+        u_ker.table_rdata = 0
+        u_ker.a = 0
+    }
+}
+"#;
+    let fp_file = ws
+        .upsert_file("source/fp_ker.luc", float_src, FileRole::Source)
+        .unwrap();
+    assert_no_errors(&mut ws);
+
+    let struct_off = TextSize::from(float_src.rfind("vec3").unwrap() as u32);
+    let struct_decl = ws
+        .hover(fp_file, struct_off)
+        .and_then(|h| h.declaration)
+        .expect("hover on struct vec3 reference");
+    assert!(
+        struct_decl
+            .line
+            .contains("struct vec3 { float32 x, float16 y, bfloat16 z }"),
+        "expected float types in struct hover signature, got: {}",
+        struct_decl.line
+    );
+
+    let member_off = TextSize::from(float_src.find("v.x").unwrap() as u32 + 2);
+    let member_decl = ws
+        .hover(fp_file, member_off)
+        .and_then(|h| h.declaration)
+        .expect("hover on v.x");
+    assert!(
+        member_decl.line.contains("float32 x"),
+        "expected `float32 x` in member hover signature, got: {}",
+        member_decl.line
+    );
+
+    let mod_off = TextSize::from(float_src.rfind("fp_ker").unwrap() as u32);
+    let mod_decl = ws
+        .hover(fp_file, mod_off)
+        .and_then(|h| h.declaration)
+        .expect("hover on hls module fp_ker reference");
+    assert!(
+        mod_decl.line.contains("float32 mem table[4]")
+            && mod_decl.line.contains("float16 stream input a")
+            && mod_decl.line.contains("bfloat16 output y"),
+        "expected float and mem types in module hover signature, got: {}",
+        mod_decl.line
+    );
+
+    // 2. `translate_file_preview` works immediately after `upsert_file` WITHOUT calling
+    //    `ws.diagnostics()` first, AND surfaces `check_module` semantic errors when a
+    //    parameter override causes an invalid slice or child constraint failure.
+    let mut preview_ws = Workspace::new_empty();
+    preview_ws.set_board(Some(Board::Cu));
+    let _child_file = preview_ws
+        .upsert_file(
+            "source/child.luc",
+            "module child #(W = 8 : W >= 4) (input d[W], output q[W]) {\n    always { q = d }\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let parent_file = preview_ws
+        .upsert_file(
+            "source/parent.luc",
+            "module parent #(WIDTH = 8) (input x[8], output y[WIDTH]) {\n    child u(#W(WIDTH), .d(x[WIDTH-1:0]))\n    always { y = u.q ^ $resize(x[WIDTH-4:0], WIDTH) }\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+
+    // Default override-free preview succeeds WITHOUT calling `preview_ws.diagnostics()` first!
+    let ok_preview = preview_ws
+        .translate_file_preview(parent_file, &HashMap::new())
+        .expect("preview should succeed without prior diagnostics()");
+    assert!(
+        ok_preview.diagnostics.is_empty(),
+        "expected clean default preview, got: {:#?}",
+        ok_preview.diagnostics
+    );
+    assert!(ok_preview.modules[0].param_errors.is_empty());
+    assert!(!ok_preview.modules[0].text.is_empty());
+
+    // Invalid override `WIDTH = 2` violates child `W >= 4` and slice `WIDTH - 4`: must report error!
+    let mut bad_overrides = HashMap::new();
+    bad_overrides.insert(
+        "parent".to_owned(),
+        vec![("WIDTH".to_owned(), "2".to_owned())],
+    );
+    let bad_preview = preview_ws
+        .translate_file_preview(parent_file, &bad_overrides)
+        .expect("preview with bad override");
+    assert!(
+        !bad_preview.modules[0].param_errors.is_empty(),
+        "expected override semantic errors in module.param_errors, got empty (SV: {})",
+        bad_preview.modules[0].text
+    );
+    assert!(
+        !bad_preview.diagnostics.is_empty(),
+        "expected override semantic errors in preview.diagnostics"
+    );
+    assert!(
+        bad_preview.modules[0].text.is_empty(),
+        "broken override must not emit invalid SV"
+    );
+
+    // 3. Updating `.acf` clock frequency updates `hls_clock_period_ns()` and `translate_file_preview`
+    //    immediately without requiring `diagnostics()` to warm `constraint_cache`.
+    let mut acf_ws = Workspace::new_empty();
+    acf_ws.set_board(Some(Board::Cu));
+    let chain_file = acf_ws
+        .upsert_file(
+            "source/chain.luc",
+            r#"hls pipeline chain_pipe (
+    input a[16],
+    input b[16],
+    input c[16],
+    input d[16],
+    input e[16],
+    input f[16],
+    output y[16]
+) {
+    y = a + b + c + d + e + f
+}
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+    acf_ws
+        .upsert_file(
+            "constraint/clock.acf",
+            "STANDARD(LVCMOS33), SIDE(TOP) {\n    pin clk CLOCK FREQUENCY(10MHz)\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    assert!((acf_ws.hls_clock_period_ns().unwrap() - 100.0).abs() < 1e-6);
+    let slow_sv = acf_ws
+        .translate_file_preview(chain_file, &HashMap::new())
+        .unwrap()
+        .modules[0]
+        .text
+        .clone();
+
+    acf_ws
+        .upsert_file(
+            "constraint/clock.acf",
+            "STANDARD(LVCMOS33), SIDE(TOP) {\n    pin clk CLOCK FREQUENCY(250MHz)\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    assert!((acf_ws.hls_clock_period_ns().unwrap() - 4.0).abs() < 1e-6);
+    let fast_sv = acf_ws
+        .translate_file_preview(chain_file, &HashMap::new())
+        .unwrap()
+        .modules[0]
+        .text
+        .clone();
+    assert_ne!(
+        slow_sv, fast_sv,
+        "expected 250MHz .acf constraint update to insert pipeline stage registers in preview SV"
+    );
+}
