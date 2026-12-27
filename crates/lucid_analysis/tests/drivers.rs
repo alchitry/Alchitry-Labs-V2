@@ -177,13 +177,36 @@ fn instance_output_and_always_write_conflict_reports_l0512_with_label() {
             .contains("previously driven here")
     );
 
-    // Module-level `sig` initializer provides a default value without conflicting with an always write.
+    // Module-level `sig` initializer is a continuous driver and conflicts with another driver.
     let init_then_always = check(
         "module top (output out) {\n    sig val = 1\n    always {\n        val = 0\n        out = val\n    }\n}\n",
     );
+    let init_multi: Vec<_> = init_then_always
+        .iter()
+        .filter(|d| d.code == "L0512")
+        .collect();
+    assert_eq!(init_multi.len(), 1, "{init_then_always:#?}");
+    assert_eq!(init_multi[0].labels.len(), 1);
     assert!(
-        !init_then_always.iter().any(|d| d.code == "L0512"),
-        "{init_then_always:#?}"
+        init_multi[0].labels[0]
+            .message
+            .contains("previously driven here")
+    );
+
+    let init_then_instance = check(
+        "module child (output o) { always { o = 1; } }\nmodule top (output out) {\n    sig val = 1\n    child c (.o(val))\n    always {\n        out = val\n    }\n}\n",
+    );
+    assert!(
+        init_then_instance.iter().any(|d| d.code == "L0512"),
+        "{init_then_instance:#?}"
+    );
+
+    let dff_d_then_always = check(
+        "module top (input clk, input a, output out) {\n    dff reg (.clk(clk), .d(a))\n    always {\n        reg.d = ~a\n        out = reg.q\n    }\n}\n",
+    );
+    assert!(
+        dff_d_then_always.iter().any(|d| d.code == "L0512"),
+        "{dff_d_then_always:#?}"
     );
 }
 
@@ -259,4 +282,81 @@ fn fixed_width_selectors_track_partial_full_and_dynamic_driver_coverage() {
         "module top (input idx[2], output o[8]) {\n    always {\n        o[idx+:4] = 4d1\n    }\n}\n",
     );
     assert!(dynamic.iter().any(|d| d.code == "L0513"), "{dynamic:#?}");
+}
+
+#[test]
+fn always_local_sig_checks_read_before_write_without_latch_or_partial_driver_errors() {
+    let uninit_read = check(
+        "module top (output o[8]) {\n    always {\n        sig tmp[8]\n        o = tmp\n    }\n}\n",
+    );
+    assert!(
+        uninit_read.iter().any(|d| d.code == "L0514"),
+        "{uninit_read:#?}"
+    );
+    assert!(
+        uninit_read
+            .iter()
+            .all(|d| d.code != "L0513" && d.code != "L0515"),
+        "{uninit_read:#?}"
+    );
+
+    let conditional_unread_or_reassigned = check(
+        "module top (input sel, input a[8], output o1[8], output o2[8]) {\n    always {\n        sig branch_only[8]\n        sig reassigned[8]\n        if (sel) {\n            branch_only = a\n            o1 = branch_only\n            reassigned = a\n        } else {\n            o1 = 8d0\n        }\n        reassigned = 8hFF\n        o2 = reassigned\n    }\n}\n",
+    );
+    assert!(
+        conditional_unread_or_reassigned.is_empty(),
+        "{conditional_unread_or_reassigned:#?}"
+    );
+
+    let conditional_read_after = check(
+        "module top (input sel, input a[8], output o[8]) {\n    always {\n        sig tmp[8]\n        if (sel) {\n            tmp = a\n        }\n        o = tmp\n    }\n}\n",
+    );
+    assert!(
+        conditional_read_after.iter().any(|d| d.code == "L0514"),
+        "{conditional_read_after:#?}"
+    );
+    assert!(
+        conditional_read_after.iter().all(|d| d.code != "L0513"),
+        "{conditional_read_after:#?}"
+    );
+
+    let partial_slice_written_bits_read = check(
+        "module top (input a[4], output o[4]) {\n    always {\n        sig tmp[8]\n        tmp[3:0] = a\n        o = tmp[3:0]\n    }\n}\n",
+    );
+    assert!(
+        partial_slice_written_bits_read.is_empty(),
+        "{partial_slice_written_bits_read:#?}"
+    );
+
+    let partial_slice_unwritten_bits_read = check(
+        "module top (input a[4], output o[4]) {\n    always {\n        sig tmp[8]\n        tmp[3:0] = a\n        o = tmp[7:4]\n    }\n}\n",
+    );
+    assert!(
+        partial_slice_unwritten_bits_read
+            .iter()
+            .any(|d| d.code == "L0514"),
+        "{partial_slice_unwritten_bits_read:#?}"
+    );
+    assert!(
+        partial_slice_unwritten_bits_read
+            .iter()
+            .all(|d| d.code != "L0515"),
+        "{partial_slice_unwritten_bits_read:#?}"
+    );
+
+    let nested_and_same_named_locals = check(
+        "module top (input sel, input a, output o1, output o2, output o3) {\n    always {\n        if (sel) {\n            sig tmp = a\n            o1 = tmp\n        } else {\n            sig tmp\n            o1 = tmp\n        }\n        o2 = a\n    }\n    always {\n        sig tmp = ~a\n        o3 = tmp\n    }\n}\n",
+    );
+    assert!(
+        nested_and_same_named_locals
+            .iter()
+            .any(|d| d.code == "L0514"),
+        "{nested_and_same_named_locals:#?}"
+    );
+    assert!(
+        nested_and_same_named_locals
+            .iter()
+            .all(|d| d.code != "L0512" && d.code != "L0513"),
+        "{nested_and_same_named_locals:#?}"
+    );
 }

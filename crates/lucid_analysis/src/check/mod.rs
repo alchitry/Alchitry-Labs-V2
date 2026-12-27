@@ -142,6 +142,8 @@ pub(crate) struct CheckContext<'db> {
     pub(crate) directions: HashMap<String, Direction>,
     pub(crate) declarations: HashMap<String, Declaration>,
     pub(crate) readonly: HashSet<String>,
+    pub(crate) local_sigs: HashSet<String>,
+    pub(crate) local_sig_widths: HashMap<u32, Width>,
     pub(crate) wired_instance_ports: HashSet<String>,
     pub(crate) always_depth: usize,
     pub(crate) current_source: u32,
@@ -227,6 +229,8 @@ fn check_module_inner<'db>(
         directions: HashMap::new(),
         declarations: HashMap::new(),
         readonly: HashSet::new(),
+        local_sigs: HashSet::new(),
+        local_sig_widths: HashMap::new(),
         wired_instance_ports: ast_module
             .body()
             .into_iter()
@@ -515,6 +519,9 @@ impl<'db> CheckContext<'db> {
     }
 
     pub(crate) fn record_write(&mut self, name: &str, range: TextRange) {
+        if self.local_sigs.contains(name) {
+            return;
+        }
         self.facts
             .writes
             .push(access_fact(name, range, self.current_source));

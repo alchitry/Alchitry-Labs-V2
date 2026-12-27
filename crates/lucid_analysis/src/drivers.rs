@@ -212,9 +212,6 @@ fn check_multiple_drivers(
         let mut sources = HashSet::new();
         let mut first = None;
         for write in writes {
-            if write.source == 0 {
-                continue;
-            }
             if sources.insert(write.source) {
                 if let Some(first) = first {
                     emit(

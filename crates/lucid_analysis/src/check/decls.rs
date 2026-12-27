@@ -94,6 +94,12 @@ impl CheckContext<'_> {
             true,
         );
         let width = self.resolve_width(signal.width());
+        if self.always_depth > 0 {
+            self.local_sig_widths.insert(
+                u32::from(signal.syntax().text_range().start()),
+                width.clone(),
+            );
+        }
         self.signedness
             .insert(name_text.clone(), signal.is_signed());
         if let Some(initializer) = signal.init() {
@@ -106,7 +112,14 @@ impl CheckContext<'_> {
                 initializer.syntax().text_range(),
                 "Signal initializer",
             );
-            self.record_write(&name_text, range);
+            if self.always_depth == 0 {
+                let previous_source = self.begin_driver_source();
+                self.record_write(&name_text, range);
+                self.end_driver_source(previous_source);
+            }
+        }
+        if self.always_depth > 0 {
+            self.local_sigs.insert(name_text.clone());
         }
         self.widths.insert(name_text.clone(), width.clone());
         self.scope.add_local(

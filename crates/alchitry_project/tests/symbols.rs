@@ -661,7 +661,7 @@ fn hover_ignores_sv_dollar_tokens_in_strings_comments_and_unknown_calls() {
 }
 
 const HOVER_CHILD: &str = "module child #(\n    DIV = 4 : DIV > 1 // divider\n)(\n    input clk, // clock\n    output out[2]\n) {\n    always { out = {clk, clk} }\n}\n";
-const HOVER_TOP: &str = "module top (\n    input clk, // 100MHz\n    output led[8]\n) {\n    const LIMIT = 16 // max\n    sig ready[8] = 8b0 // ready signal\n    dff counter[24] (\n        .clk(clk),\n        #INIT(0)\n    ) // counter\n    child u (.clk(clk))\n    always {\n        ready = LIMIT\n        counter.d = counter.q + ready + u.out\n        led = counter.q[7:0]\n    }\n}\n";
+const HOVER_TOP: &str = "module top (\n    input clk, // 100MHz\n    output led[8]\n) {\n    const LIMIT = 16 // max\n    sig ready[8] = 8b0 // ready signal\n    dff counter[24] (\n        .clk(clk),\n        #INIT(0)\n    ) // counter\n    child u (.clk(clk))\n    always {\n        counter.d = counter.q + ready + u.out + LIMIT\n        led = counter.q[7:0]\n    }\n}\n";
 
 #[test]
 fn hover_skips_declaration_sites() {
@@ -706,7 +706,7 @@ fn hover_formats_clean_lucid_declarations_at_usage_sites() {
     let top_file = add_lucid(&mut workspace, "top.luc", HOVER_TOP);
 
     let sig_hover = workspace
-        .hover(top_file, at(HOVER_TOP, "ready = LIMIT") + TextSize::from(1))
+        .hover(top_file, at(HOVER_TOP, "+ ready") + TextSize::from(3))
         .expect("hover at signal usage");
     assert_eq!(sig_hover.declaration.unwrap().line, "sig ready[8]");
 

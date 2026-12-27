@@ -162,7 +162,9 @@ impl CheckContext<'_> {
                         connection.range,
                         "DFF d connection",
                     );
+                    let previous_source = self.begin_driver_source();
                     self.record_write(&format!("{name}.d"), connection.range);
+                    self.end_driver_source(previous_source);
                 }
                 "q" => {
                     if connection
